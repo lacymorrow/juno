@@ -68,6 +68,7 @@ pub mod message_queue; // Messages sent while Juno works, waiting their turn
 pub mod model_host; // Can Juno fetch a model from Hugging Face on this network: one answer for every download
 pub mod model_mirror; // Juno's own copy of the speech models, for networks that block Hugging Face
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
+pub mod permission_coach; // The card beside System Settings that points at the row
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
 pub mod platform; // Platform-specific functionality (macOS, Windows, Linux)
@@ -608,6 +609,7 @@ pub fn run() {
             // Where one capability stands right now, and whether a restart is
             // the missing step rather than something the person did wrong
             permission_moment,
+            permission_coach::permission_coach_state,
             // Juno's own Automation moment, in place of the OS asking cold
             allow_automation_permission,
             // The ask already made, for a surface that mounted after the event
