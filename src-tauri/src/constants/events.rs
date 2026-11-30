@@ -216,18 +216,12 @@ pub mod ui {
 pub mod menu {
     pub const SETTINGS_REQUESTED: &str = "settings-requested";
     pub const DEVTOOLS_REQUESTED: &str = "devtools-requested";
-    pub const PERMISSIONS_REQUESTED: &str = "permissions-requested";
     pub const FEEDBACK_REQUESTED: &str = "feedback-requested";
     pub const HELP_REQUESTED: &str = "help-requested";
     pub const NEW_CHAT_REQUESTED: &str = "new-chat-requested";
-    pub const IMPORT_CHAT_REQUESTED: &str = "import-chat-requested";
-    pub const EXPORT_CHAT_REQUESTED: &str = "export-chat-requested";
     pub const TOGGLE_FLOATING_BAR_REQUESTED: &str = "toggle-floating-bar-requested";
     pub const CENTER_FLOATING_BAR_REQUESTED: &str = "center-floating-bar-requested";
     pub const TOGGLE_DEV_PANEL_REQUESTED: &str = "toggle-dev-panel-requested";
-    pub const TOGGLE_FULLSCREEN_REQUESTED: &str = "toggle-fullscreen-requested";
-    pub const MINIMIZE_WINDOW_REQUESTED: &str = "minimize-window-requested";
-    pub const ZOOM_WINDOW_REQUESTED: &str = "zoom-window-requested";
     pub const UPDATE_CHECK_REQUESTED: &str = "update-check-requested";
     pub const ABOUT_REQUESTED: &str = "about-requested";
 

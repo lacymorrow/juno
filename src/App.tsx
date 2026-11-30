@@ -523,7 +523,11 @@ function App() {
                   </div>
                 )}
 
-                {appState.currentView === "permissions" && <PermissionsFlow />}
+                {appState.currentView === "permissions" && (
+                  <div className="h-full overflow-y-auto px-4 pt-4">
+                    <PermissionsFlow />
+                  </div>
+                )}
 
                 {appState.currentView === "history" && (
                   <HistoryView

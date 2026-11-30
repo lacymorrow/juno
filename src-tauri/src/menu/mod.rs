@@ -77,13 +77,9 @@ pub(crate) fn is_app_menu_event(event_id: &str) -> bool {
             | constants::app_menu_ids::TOGGLE_DEV_PANEL
             | constants::app_menu_ids::SHOW_DEVTOOLS
             | constants::app_menu_ids::SHOW_PERMISSIONS
-            | constants::app_menu_ids::TOGGLE_FULLSCREEN
             | constants::app_menu_ids::ZOOM_IN
             | constants::app_menu_ids::ZOOM_OUT
             | constants::app_menu_ids::ACTUAL_SIZE
-            | constants::app_menu_ids::MINIMIZE
-            | constants::app_menu_ids::ZOOM
-            | constants::app_menu_ids::BRING_ALL_TO_FRONT
             | constants::app_menu_ids::HELP
             | constants::app_menu_ids::KEYBOARD_SHORTCUTS
             | constants::app_menu_ids::SEND_FEEDBACK
