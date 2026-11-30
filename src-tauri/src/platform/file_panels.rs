@@ -2,8 +2,8 @@
 //!
 //! The share sheet already runs an `NSSavePanel` for a single response. Chat
 //! export and import need the same two panels for a whole conversation, and
-//! had neither: the menu items called commands that were never written, so Export Chat and Import Chat did
-//! nothing at all and said nothing about it.
+//! had neither: the menu items called commands that were never written, so
+//! Export Chat and Import Chat did nothing at all and said nothing about it.
 //!
 //! Everything AppKit runs on the main thread; the commands only dispatch.
 

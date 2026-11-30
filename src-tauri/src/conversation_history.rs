@@ -268,6 +268,10 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
 /// carries the query on argv, well under the OS limit.
 const EARLIER_TURNS_MAX_CHARS: usize = 60_000;
 
+/// Largest chat export Juno loads. Everything in it is saved and then sent to
+/// the model, pictures included.
+const IMPORT_MAX_BYTES: usize = 20 * 1024 * 1024;
+
 /// The parts of a chat export Juno reads back.
 #[derive(Deserialize)]
 struct ChatExport {
@@ -293,9 +297,12 @@ struct ExportedMessage {
 /// returned, and providers reject a replayed call that lacks its original
 /// result and thinking blocks.
 pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
+    if json.len() > IMPORT_MAX_BYTES {
+        return Err("That chat export is too large to import (limit 20 MB)".to_string());
+    }
     let export: ChatExport = serde_json::from_str(json)
         .map_err(|_| "That file is not a Juno chat export".to_string())?;
-    let messages: Vec<Message> = export
+    let said = export
         .conversation
         .into_iter()
         .filter(|m| !m.notice)
@@ -311,8 +318,24 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
             }
             "assistant" => reply_message(&m.content, false),
             _ => None,
-        })
-        .collect();
+        });
+    // Dropping tool rows leaves one reply in several pieces. Providers expect
+    // the two sides to take turns, so the pieces are joined.
+    let mut messages: Vec<Message> = Vec::new();
+    for next in said {
+        match messages.last_mut() {
+            Some(last) if last.role == next.role => {
+                if !last.content.is_empty() && !next.content.is_empty() {
+                    last.content.push_str("\n\n");
+                }
+                last.content.push_str(&next.content);
+                if let Some(images) = next.images {
+                    last.images.get_or_insert_with(Vec::new).extend(images);
+                }
+            }
+            _ => messages.push(next),
+        }
+    }
     if messages.is_empty() {
         return Err("That chat export has no messages in it".to_string());
     }
@@ -563,6 +586,25 @@ mod tests {
         ]}"#;
         let messages = parse_chat_export(json).unwrap();
         assert_eq!(messages[0].images.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_reply_split_by_a_tool_call_is_one_message() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"look"},
+            {"role":"assistant","content":"Looking."},
+            {"role":"tool_call_request","content":""},
+            {"role":"assistant","content":"Found it."}
+        ]}"#;
+        let messages = parse_chat_export(json).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "Looking.\n\nFound it.");
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused() {
+        let json = " ".repeat(IMPORT_MAX_BYTES + 1);
+        assert!(parse_chat_export(&json).unwrap_err().contains("too large"));
     }
 
     #[test]
