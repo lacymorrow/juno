@@ -224,6 +224,22 @@ describe("RecoverableBoundary", () => {
     expect(logged()[0]).toContain("panel broke");
   });
 
+  it("keeps the error inside Rust's line cap under a very long component stack", async () => {
+    broken.add("panel");
+    function Deep({ depth }: { depth: number }): React.ReactNode {
+      return depth === 0 ? <Surface /> : <Deep depth={depth - 1} />;
+    }
+    render(
+      <RecoverableBoundary surface="deep">
+        <Deep depth={400} />
+      </RecoverableBoundary>,
+    );
+    await waitFor(() => expect(logged()).toHaveLength(1));
+    // MAX_MESSAGE_CHARS in frontend_log.rs.
+    expect(logged()[0].length).toBeGreaterThan(4000);
+    expect(logged()[0].slice(0, 4000)).toContain("Error: panel broke");
+  });
+
   it("settles on the empty state and tries again when new data arrives", () => {
     broken.add("panel");
     const view = (key: number) => (
@@ -343,6 +359,25 @@ describe("window roots", () => {
     broken.add("toaster");
     render(<AppRoot />);
     expect(screen.getByTestId("intro")).toBeInTheDocument();
+  });
+
+  it("brings the toasts back when the person returns to the window", () => {
+    window.history.pushState({}, "", "/intro");
+    broken.add("toaster");
+    render(<AppRoot />);
+    expect(screen.queryByTestId("toaster")).not.toBeInTheDocument();
+    broken.clear();
+    act(() => void window.dispatchEvent(new Event("focus")));
+    expect(screen.getByTestId("toaster")).toBeInTheDocument();
+  });
+
+  it("brings the toasts back on a bar event, with no focus", async () => {
+    window.history.pushState({}, "", "/intro");
+    broken.add("toaster");
+    render(<AppRoot />);
+    broken.clear();
+    await emitBackend(EVENTS.BAR_STATE_UPDATE);
+    expect(screen.getByTestId("toaster")).toBeInTheDocument();
   });
 });
 
@@ -479,6 +514,16 @@ describe("main window panels", () => {
     expect(screen.queryByTestId("history")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Chat" }));
     expect(screen.getByTestId("composer-input")).toBeInTheDocument();
+  });
+
+  it("draws a dialog that failed when the same menu item is chosen again", async () => {
+    render(<App />);
+    broken.add("dialogs");
+    await emitBackend(EVENTS.MENU_SHOW_HELP);
+    expect(screen.queryByTestId("dialogs")).not.toBeInTheDocument();
+    broken.clear();
+    await emitBackend(EVENTS.MENU_SHOW_HELP);
+    expect(screen.getByTestId("dialogs")).toBeInTheDocument();
   });
 
   it("a broken developer panel leaves the composer", () => {

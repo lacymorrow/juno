@@ -13,6 +13,8 @@ import { formatArg } from "@/lib/forwardLogs";
 export const RETRY_WINDOW_MS = 10_000;
 /** Different errors logged per boundary, so a failing stream cannot flood the log. */
 const MAX_LOGGED_ERRORS = 10;
+/** Characters of the error put ahead of the component stack. */
+const MAX_HEADLINE_CHARS = 500;
 
 /**
  * Straight to Rust, not through `console`: release builds strip every
@@ -20,9 +22,11 @@ const MAX_LOGGED_ERRORS = 10;
  * reach Juno's log from the app people run.
  */
 async function logRenderError(surface: string, error: unknown, componentStack: string) {
-  // The component stack goes before the JS stack: Rust caps the line, and
-  // "which component" is the part that must survive.
-  const message = `[render] ${surface} failed:${componentStack} | ${formatArg(error)}`;
+  // Rust caps the line, so order is priority: what broke (kept short), then
+  // which component, then the JS stack. Cut by code point: half a surrogate
+  // pair would make Rust reject the whole call.
+  const headline = Array.from(String(error)).slice(0, MAX_HEADLINE_CHARS).join("");
+  const message = `[render] ${surface} failed: ${headline} |${componentStack} | ${formatArg(error)}`;
   try {
     await invoke(COMMANDS.APP_FRONTEND_LOG, { entries: [{ level: "error", message }] });
   } catch {
@@ -42,6 +46,8 @@ interface RecoverableBoundaryProps {
   resetOnEvents?: readonly string[];
   /** Try again when the person comes back to the window. */
   resetOnFocus?: boolean;
+  /** The quiet retry is spent and the fallback is staying up. */
+  onGiveUp?: () => void;
 }
 
 interface RecoverableBoundaryState {
@@ -76,6 +82,8 @@ export class RecoverableBoundary extends Component<
     if (now - this.lastRetry >= RETRY_WINDOW_MS) {
       this.lastRetry = now;
       this.reset();
+    } else {
+      this.props.onGiveUp?.();
     }
   }
 

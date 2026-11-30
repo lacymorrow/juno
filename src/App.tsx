@@ -578,7 +578,13 @@ function App() {
       {/* Inline tool approval is now handled in ChatMessageV2 */}
 
       {/* Modal System - Fixed to match expected props */}
-      <RecoverableBoundary surface="dialogs" resetKeys={[appState.activeModal]}>
+      {/* A dialog that cannot draw is closed, so asking for it again is a
+          change that retries it. */}
+      <RecoverableBoundary
+        surface="dialogs"
+        resetKeys={[appState.activeModal]}
+        onGiveUp={() => appState.setActiveModal(null)}
+      >
         <ModalSystem
           activeModal={appState.activeModal}
           onClose={() => appState.setActiveModal(null)}
