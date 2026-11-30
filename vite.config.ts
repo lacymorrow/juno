@@ -30,15 +30,33 @@ export default defineConfig(async (): Promise<UserConfig> => ({
 	// `console.warn` sites left no trace, for 30 releases, and the only thing
 	// that said otherwise was a comment (LAC-9328).
 	//
-	// Levels are filtered **once, at runtime**, by `RUST_LOG` (blanket `info`
-	// by default, so `console.debug` costs nothing until someone asks for it:
-	// `startup.rs::init_tracing`). A second filter here is worse than
-	// redundant: it cannot be changed on a Mac that already has the app, and
-	// a release build is the only place the log is the sole witness.
+	// Levels are filtered at runtime, in Rust, never here. A second filter at
+	// build time cannot be changed on a Mac that already has the app, and a
+	// release build is the only place the log is the sole witness.
 	//
-	// A chatty page cannot flood it: `forwardLogs` batches ordinary lines once
-	// a second and caps them at `MAX_PER_FLUSH`, saying so in the log when it
-	// does, and `file_log.rs` caps the day's file at 64 MB.
+	// What that runtime filter actually costs, because the first version of
+	// this comment overstated all three (LAC-9338):
+	//
+	//   - `console.debug` is not free. It is still stringified and sent over
+	//     IPC on every call; Rust is where it is dropped.
+	//   - Raising the level takes a target. `init_tracing` adds a global
+	//     `info` directive *after* reading the environment, and
+	//     `tracing-subscriber` keys directives by target rather than by
+	//     level, so that `info` replaces a bare `RUST_LOG=debug` and it does
+	//     nothing. `RUST_LOG=juno_lib=debug` is the form that works
+	//     (LAC-9337).
+	//   - A chatty page is batched; a looping one is not bounded.
+	//     `forwardLogs` gathers ordinary lines for a second and caps them at
+	//     `MAX_PER_FLUSH`, saying so in the log when it does, but an `error`
+	//     flushes immediately, so that cap never limits an error loop: it is
+	//     one IPC call per line until `file_log.rs` reaches its 64 MB daily
+	//     cap, after which Rust's own lines are lost for the rest of the day.
+	//
+	// Keeping a line out of the log is therefore the call site's job, not this
+	// file's: whatever is logged is on disk, unredacted, for a week.
+	// `src/lib/logShape.ts` says what to log in place of a payload, and
+	// `eslint.config.js` fails the build on the form that put MCP server
+	// tokens one release away from it.
 	build: {
 		minify: "terser",
 		terserOptions: {

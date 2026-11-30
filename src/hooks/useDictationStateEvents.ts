@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { EVENTS } from "@/lib/constants.generated";
 import { safeCleanupEventListener } from "@/lib/safeEventCleanup";
+import { shapeOf } from "@/lib/logShape";
 
 interface DictationStateChangeEvent {
   previous_state: string;
@@ -37,7 +38,9 @@ export function useDictationStateEvents({
           EVENTS.DICTATION_STATE_CHANGED,
           (event) => {
             if (mounted) {
-              console.log("[Dictation State] State changed:", event.payload);
+              console.log(
+                `[Dictation State] State changed: ${event.payload.previous_state} -> ${event.payload.new_state} (${event.payload.reason})`,
+              );
               onStateChanged(event.payload);
             }
           }
@@ -52,7 +55,7 @@ export function useDictationStateEvents({
           EVENTS.DICTATION_STATE_FORCE_RESET,
           (event) => {
             if (mounted) {
-              console.log("[Dictation State] Force reset:", event.payload);
+              console.log(`[Dictation State] Force reset: ${event.payload}`);
               onForceReset(event.payload);
             }
           }
@@ -67,7 +70,9 @@ export function useDictationStateEvents({
           EVENTS.DICTATION_STATE_INPUT_CHANGED,
           (event) => {
             if (mounted) {
-              console.log("[Dictation State] Input changed:", event.payload);
+              // `any` from the backend and dictation input carries transcribed text,
+              // so the shape goes to the log and the content does not (LAC-9338).
+              console.log("[Dictation State] Input changed:", shapeOf(event.payload));
               onInputChanged(event.payload);
             }
           }

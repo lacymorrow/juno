@@ -16,10 +16,19 @@ import { describe, expect, it } from "vitest";
  * plainly what it stripped, `forwardLogs` said plainly what it forwarded, and
  * no one place said the two were in conflict (LAC-9328).
  *
- * These run the real `terserOptions` from `vite.config.ts` over a snippet, so
- * the assertions cannot drift from what the build actually does. They are the
- * only gate on it: nothing else here reads the production minifier settings,
- * and a release build is the one place the log is the sole witness.
+  * These run the real `terserOptions` from `vite.config.ts` over a snippet, so
+  * the assertions cannot drift from what the build actually does.
+  *
+  * They cover `build.minify` and `build.terserOptions`, and nothing else.
+  * Terser is not the only way to delete a `console.*` call, and the others
+  * are invisible here: with
+  * `build.rolldownOptions.treeshake.manualPureFunctions: ["console.log"]`
+  * added, `vite build` drops the calls from `dist` and every test below
+  * still passes (measured, LAC-9338). The same goes for an esbuild switch,
+  * which ignores `terserOptions` and has its own `drop`. So this is a gate on
+  * the setting that caused LAC-9328, not on the property that a shipped
+  * bundle still contains its `console.*` calls; grepping `dist/assets` for a
+  * known log string is what would gate that.
  */
 
 const LEVELS = ["error", "warn", "info", "log", "debug"] as const;
