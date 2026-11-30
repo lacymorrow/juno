@@ -2237,7 +2237,11 @@ impl AgentBrain for ClaudeCliBrain {
         // No session to resume means the CLI knows nothing of this chat yet.
         let conversation = conversation_id_for(&app_handle).await;
         if conversation.as_deref().and_then(resume_id_for).is_none() {
-            query = conversation_history::with_earlier_turns(messages, &query);
+            let opening = conversation_history::with_earlier_turns(messages, &query);
+            if opening != query {
+                info!("[ClaudeCLI] New session: sending the earlier turns with this message");
+                query = opening;
+            }
         }
         let images = Self::extract_images(messages);
         let result = self

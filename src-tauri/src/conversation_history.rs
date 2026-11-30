@@ -272,6 +272,14 @@ const EARLIER_TURNS_MAX_CHARS: usize = 60_000;
 /// the model, pictures included.
 const IMPORT_MAX_BYTES: usize = 20 * 1024 * 1024;
 
+/// Pictures every vision API accepts. Another type would be refused on this
+/// turn and on every later one, since the message stays in the conversation.
+fn is_sendable_image(url: &str) -> bool {
+    ["png", "jpeg", "gif", "webp"]
+        .iter()
+        .any(|kind| url.starts_with(&format!("data:image/{kind};base64,")))
+}
+
 /// The parts of a chat export Juno reads back.
 #[derive(Deserialize)]
 struct ChatExport {
@@ -308,7 +316,9 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
         .filter(|m| !m.notice)
         .filter_map(|m| match m.role.as_str() {
             "user" => {
-                let images = m.images.filter(|i| !i.is_empty());
+                let mut images = m.images.unwrap_or_default();
+                images.retain(|url| is_sendable_image(url));
+                let images = (!images.is_empty()).then_some(images);
                 if m.content.trim().is_empty() && images.is_none() {
                     return None;
                 }
@@ -586,6 +596,14 @@ mod tests {
         ]}"#;
         let messages = parse_chat_export(json).unwrap();
         assert_eq!(messages[0].images.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_picture_the_model_would_refuse_is_dropped() {
+        let json = r#"{"conversation":[{"role":"user","content":"see","images":[
+            "data:image/svg+xml;base64,AA==","https://example.com/a.png"
+        ]}]}"#;
+        assert_eq!(parse_chat_export(json).unwrap()[0].images, None);
     }
 
     #[test]
