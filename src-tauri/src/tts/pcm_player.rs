@@ -127,6 +127,14 @@ impl PlaybackBuffer {
         self.stopped
     }
 
+    /// Give the samples' memory back once a line is over. cpal 0.15 never
+    /// frees a stream opened on a chosen device (its disconnect listener holds
+    /// the stream), so that stream's callback keeps this buffer alive.
+    pub fn release(&mut self) {
+        self.samples = VecDeque::new();
+        self.position = 0.0;
+    }
+
     /// The end marker arrived.
     pub fn is_rendered(&self) -> bool {
         self.rendered
@@ -742,6 +750,7 @@ mod mac {
         drop(level);
         let stopped = session.is_stopped();
         let heard = session.buffer().played_any();
+        session.buffer().release();
         SPEAKER.end(session);
         if stopped || crate::tts::is_tts_stop_requested() {
             Spoken::Status("TTS_STOPPED_BY_USER")
@@ -1175,6 +1184,18 @@ mod tests {
             Some(&PlayerEvent::Failed("no other output device".to_string()))
         );
         assert!(!events.contains(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_finished_line_gives_its_memory_back() {
+        let mut buffer = PlaybackBuffer::new();
+        buffer.push(&[0.5; 4_096], 22_050.0, now());
+        buffer.finish_render();
+        buffer.fill(&mut [0.0f32; 5_000], 22_050.0, false);
+        assert!(buffer.samples.capacity() >= 4_096, "draining keeps it");
+        buffer.release();
+        assert_eq!(buffer.samples.capacity(), 0);
+        assert!(buffer.played_any());
     }
 
     #[test]
