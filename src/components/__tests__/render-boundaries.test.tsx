@@ -33,7 +33,10 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 // Providers and chrome around every window.
 vi.mock("@/contexts/VoiceContext", () => ({
-  VoiceProvider: ({ children }: { children: React.ReactNode }) => children,
+  VoiceProvider: ({ children }: { children: React.ReactNode }) => {
+    if (broken.has("voice-provider")) throw new Error("voice provider broke");
+    return children;
+  },
 }));
 vi.mock("@/contexts/SettingsContext", () => ({
   SettingsProvider: ({ children }: { children: React.ReactNode }) => children,
@@ -111,6 +114,9 @@ vi.mock("@/components/ChatMessageV2", () => ({
   isToolRow: () => false,
 }));
 
+// A piece an agent's card can be built from.
+vi.mock("@/components/ui/badge", () => ({ Badge: surface("badge") }));
+
 // Settings sections.
 vi.mock("@/components/settings/index", () => ({
   GeneralSettings: surface("section-general"),
@@ -133,6 +139,7 @@ import { AgentSessionRows } from "@/components/AgentSessionRows";
 import { AgentSessionSwitcher } from "@/components/AgentSessionSwitcher";
 import { BarHost } from "@/components/bar/BarHost";
 import { ChatContainerV2 } from "@/components/chat/ChatContainerV2";
+import { JsxMessageRenderer } from "@/components/ui/jsx-message-renderer";
 import ModularSettingsWindow from "@/components/settings/ModularSettingsWindow";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import type { AgentSessionInfo } from "@/hooks/useAgentSessions";
@@ -314,6 +321,23 @@ describe("window roots", () => {
     expect(screen.getByTestId("toaster")).toBeInTheDocument();
   });
 
+  // Above the routes no window boundary can help: only the app root is left.
+  it("keeps a titled window's Reload button when a provider throws", () => {
+    window.history.pushState({}, "", "/onboarding");
+    broken.add("voice-provider");
+    render(<AppRoot />);
+    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+    expect(logged().join()).toContain("app root failed");
+  });
+
+  it("paints nothing in a transparent window when a provider throws", () => {
+    window.history.pushState({}, "", "/floating-panel");
+    broken.add("voice-provider");
+    const { container } = render(<AppRoot />);
+    expect(container).toBeEmptyDOMElement();
+    expect(logged().join()).toContain("app root failed");
+  });
+
   it("loses only the toasts when the toaster throws", () => {
     window.history.pushState({}, "", "/intro");
     broken.add("toaster");
@@ -391,6 +415,27 @@ describe("settings section", () => {
   });
 });
 
+describe("agent card", () => {
+  const card = (jsx: string) => (
+    <>
+      <div data-testid="beside" />
+      <JsxMessageRenderer jsx={jsx} />
+    </>
+  );
+
+  it("contains a card that throws and redraws it when new markup arrives", () => {
+    broken.add("badge");
+    const { rerender } = render(card("<Badge>one</Badge>"));
+    expect(screen.getByTestId("beside")).toBeInTheDocument();
+    expect(screen.queryByTestId("badge")).not.toBeInTheDocument();
+    expect(logged().join()).toContain("agent card failed");
+
+    broken.clear();
+    rerender(card("<Badge>two</Badge>"));
+    expect(screen.getByTestId("badge")).toBeInTheDocument();
+  });
+});
+
 /** A session list that throws as soon as anything reads it. */
 const badSessions = new Proxy([] as AgentSessionInfo[], {
   get() {
@@ -398,7 +443,7 @@ const badSessions = new Proxy([] as AgentSessionInfo[], {
   },
 });
 
-describe("agent cards", () => {
+describe("agent session cards", () => {
   it.each([
     ["switcher", <AgentSessionSwitcher sessions={badSessions} onFocus={() => {}} onCancel={() => {}} />],
     ["roster", <AgentRosterStrip sessions={badSessions} onFocus={() => {}} />],
