@@ -1,6 +1,6 @@
 [package]
 name = "juno"
-version = "0.8.309"
+version = "0.8.310"
 description = "A Tauri App"
 authors = ["Lacy Morrow <me@lacymorrow.com>"]
 edition = "2021"
