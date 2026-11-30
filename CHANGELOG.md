@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.308] - 2026-11-30
+
+### Fixed
+
+- **chat:** saved component replies render as cards again (LAC-9208) (#1073) (1b1b8680)
+
 ## [0.8.307] - 2026-11-30
 
 ### Fixed
@@ -1965,7 +1971,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.307...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.308...HEAD
+[0.8.308]: https://github.com/lacymorrow/juno/compare/cua-v0.8.307...v0.8.308
 [0.8.307]: https://github.com/lacymorrow/juno/compare/cua-v0.8.306...v0.8.307
 [0.8.305]: https://github.com/lacymorrow/juno/compare/cua-v0.8.304...v0.8.305
 [0.8.304]: https://github.com/lacymorrow/juno/compare/cua-v0.8.303...v0.8.304
