@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.309] - 2026-11-30
+
+### Added
+
+- **models:** Fable 5.2 and Haiku 5.5 join the current lineup (LAC-8375) (#1021) (6e9888dd)
+
+### Fixed
+
+- **menu:** make the six dead app menu items work (LAC-9169) (#1069) (50862dc8)
+- **dictation:** run live partials through the final-text filter (LAC-8264) (#1015) (e3204dfb)
+- **chat:** main chat window follows the macOS appearance (LAC-9155) (#1068) (4028d21c)
+
 ## [0.8.308] - 2026-11-30
 
 ### Fixed
@@ -1971,7 +1983,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.308...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.309...HEAD
+[0.8.309]: https://github.com/lacymorrow/juno/compare/cua-v0.8.308...v0.8.309
 [0.8.308]: https://github.com/lacymorrow/juno/compare/cua-v0.8.307...v0.8.308
 [0.8.307]: https://github.com/lacymorrow/juno/compare/cua-v0.8.306...v0.8.307
 [0.8.305]: https://github.com/lacymorrow/juno/compare/cua-v0.8.304...v0.8.305
