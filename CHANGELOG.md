@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.311] - 2026-11-30
+
+### Fixed
+
+- **bar:** render inline markdown in the Bar and Studio answer line (LAC-5168) (#1045) (6c491ff3)
+
 ## [0.8.310] - 2026-11-30
 
 ### Fixed
@@ -1989,7 +1995,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.310...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.311...HEAD
+[0.8.311]: https://github.com/lacymorrow/juno/compare/cua-v0.8.310...v0.8.311
 [0.8.310]: https://github.com/lacymorrow/juno/compare/cua-v0.8.309...v0.8.310
 [0.8.309]: https://github.com/lacymorrow/juno/compare/cua-v0.8.308...v0.8.309
 [0.8.308]: https://github.com/lacymorrow/juno/compare/cua-v0.8.307...v0.8.308
