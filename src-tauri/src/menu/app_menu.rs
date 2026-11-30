@@ -131,11 +131,6 @@ pub fn setup_app_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::
         .id(constants::app_menu_ids::SHOW_PERMISSIONS)
         .build(app)?;
 
-    let toggle_fullscreen_menu_item = MenuItemBuilder::new("Toggle Full Screen")
-        .id(constants::app_menu_ids::TOGGLE_FULLSCREEN)
-        .accelerator("CmdOrCtrl+Ctrl+F")
-        .build(app)?;
-
     let zoom_in_menu_item = MenuItemBuilder::new("Zoom In")
         .id(constants::app_menu_ids::ZOOM_IN)
         .accelerator("CmdOrCtrl+=")
@@ -167,28 +162,17 @@ pub fn setup_app_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::
     let view_submenu = view_builder
         .item(&show_permissions_menu_item)
         .separator()
-        .item(&toggle_fullscreen_menu_item)
+        .fullscreen()
         .build()?;
 
-    // Window Menu
-    let minimize_menu_item = MenuItemBuilder::new("Minimize")
-        .id(constants::app_menu_ids::MINIMIZE)
-        .accelerator("CmdOrCtrl+M")
-        .build(app)?;
-
-    let zoom_menu_item = MenuItemBuilder::new("Zoom")
-        .id(constants::app_menu_ids::ZOOM)
-        .build(app)?;
-
-    let bring_all_to_front_menu_item = MenuItemBuilder::new("Bring All to Front")
-        .id(constants::app_menu_ids::BRING_ALL_TO_FRONT)
-        .build(app)?;
-
+    // Window Menu. These are standard AppKit actions, so macOS performs them on
+    // the focused window itself. As custom items they emitted events that
+    // nothing listened to, and did nothing (LAC-9169).
     let window_submenu = SubmenuBuilder::new(app, "Window")
-        .item(&minimize_menu_item)
-        .item(&zoom_menu_item)
+        .minimize()
+        .maximize_with_text("Zoom")
         .separator()
-        .item(&bring_all_to_front_menu_item)
+        .bring_all_to_front()
         .build()?;
 
     // Help Menu
@@ -293,7 +277,7 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
         }
         constants::app_menu_ids::IMPORT_CHAT => {
             info!("[Menu] Import Chat menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::IMPORT_CHAT_REQUESTED, ()) {
+            if let Err(e) = app_handle.emit(constants::events::menu::IMPORT_CHAT, ()) {
                 error!(
                     "{} {}",
                     prefixes::MENU,
@@ -303,7 +287,7 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
         }
         constants::app_menu_ids::EXPORT_CHAT => {
             info!("[Menu] Export Chat menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::EXPORT_CHAT_REQUESTED, ()) {
+            if let Err(e) = app_handle.emit(constants::events::menu::EXPORT_CHAT, ()) {
                 error!(
                     "{} {}",
                     prefixes::MENU,
@@ -356,7 +340,7 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
         }
         constants::app_menu_ids::SHOW_PERMISSIONS => {
             info!("[Menu] Permissions menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::PERMISSIONS_REQUESTED, ()) {
+            if let Err(e) = app_handle.emit(constants::events::menu::VIEW_PERMISSIONS, ()) {
                 error!(
                     "{} {}",
                     prefixes::MENU,
@@ -399,22 +383,6 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
                 );
             }
             apply_zoom_to_focused_window(&app_handle, ZoomAction::Reset);
-        }
-
-        // Window Menu - handled by window management module
-        constants::app_menu_ids::MINIMIZE
-        | constants::app_menu_ids::ZOOM
-        | constants::app_menu_ids::BRING_ALL_TO_FRONT
-        | constants::app_menu_ids::TOGGLE_FULLSCREEN => {
-            let app_handle_clone = app_handle.clone();
-            let event_id_owned = event_id.to_string(); // Convert to owned String
-            tauri::async_runtime::spawn(async move {
-                crate::window_management::handle_window_menu_event(
-                    &app_handle_clone,
-                    &event_id_owned,
-                )
-                .await;
-            });
         }
 
         // Help Menu
