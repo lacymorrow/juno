@@ -143,7 +143,9 @@ export function AppRoot() {
         </TooltipProvider>
         {/* Toast notifications. Every knob lives in the Toaster wrapper so all
             windows show the same flat, collapsed stack. */}
-        <RecoverableBoundary surface="toasts">
+        {/* Retried on return, and by bar events: the bar window lives as long
+            as the app and may never be focused. */}
+        <RecoverableBoundary surface="toasts" resetOnEvents={BAR_EVENTS} resetOnFocus>
           <Toaster />
         </RecoverableBoundary>
       </VoiceProvider>
