@@ -51,4 +51,26 @@ describe("a saved component reply reopened from History", () => {
     expect(container.querySelector('[data-slot="card"]')).toBeNull();
     expect(screen.getByText("$42")).toBeTruthy();
   });
+
+  it("keeps a generic type in a code span intact", () => {
+    const { container } = open("Use `Vec<String>` for the **list**.");
+
+    expect(container.textContent).toContain("Use Vec<String> for the list.");
+    expect(container.textContent).not.toContain("`");
+  });
+
+  it("still renders a card that follows a generic type", () => {
+    const { container } = open(`Use \`Vec<String>\` here.\n\n${CARD}`);
+
+    expect(container.querySelector('[data-slot="card-title"]')).not.toBeNull();
+    expect(container.textContent).toContain("Use Vec<String> here.");
+  });
+
+  it("collapses a saved rationale, as it did live", () => {
+    const { container } = open("Done.\n\n<Why>AppleScript is fastest.</Why>");
+
+    expect(container.textContent).toContain("Done.");
+    expect(container.textContent).not.toContain("<Why>");
+    expect(screen.queryByText("AppleScript is fastest.")).toBeNull();
+  });
 });
