@@ -1,5 +1,9 @@
 # Open-source port map for Juno (2026-11-30)
 
+> **Superseded for ranking by `docs/plans/orca-improvement-map.md`** (263 rows, each placed as invisible default, one control, Advanced, Beta or skipped).
+> The license gate and engine facts below still stand. Two corrections: item 3, words appearing as you speak, is display only and Beta, because partial
+> transcripts are never acted on (rule of 2026-10-09). Item 7 is smaller than stated: Juno already has settings search in `ModularSettingsWindow.tsx`.
+
 **One line:** Yes, Orca is MIT, so its Voice pane is fair game. But the picker UI is the cheap part. The thing worth taking is the engine under it, transcribe.cpp (MIT, ggml), which Handy (Rust + Tauri, Juno's stack) already ships on. One crate swap turns Juno's two-engine, English-only, non-streaming dictation into Orca's full list and brings Intel Macs back.
 
 ## License gate (Juno is FSL-1.1-MIT)
