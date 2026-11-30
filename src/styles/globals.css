@@ -67,6 +67,11 @@
     body {
         @apply text-foreground;
     }
+    /* Colours the chat window's native title bar: see useChatDocumentTheme.
+       Dark only, so the light title bar stays as macOS draws it. */
+    html.chat-window.dark {
+        @apply bg-background;
+    }
 }
 
 /* Loading Bar Animation */
