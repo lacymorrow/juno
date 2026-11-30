@@ -162,7 +162,9 @@ export default function AssistantModelPicker({
           onValueChange={settings.handleActiveProviderChange}
         >
           <SelectTrigger id="ai-provider" className="w-[220px]">
-            <SelectValue placeholder="Select AI provider" />
+            {/* The name alone: the row's badge and reason do not fit here, and
+                the panel below says what is wrong with the active one. */}
+            <SelectValue placeholder="Select AI provider">{currentProvider?.name}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {settings.providers.map((provider) => (

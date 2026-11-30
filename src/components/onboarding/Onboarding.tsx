@@ -2315,8 +2315,8 @@ export default function OnboardingFlow({
                             : `Use the Copilot CLI sign-in (${copilot.status?.copilot_cli_login})`}
                         </button>
                       ) : copilot.status?.problem ? (
-                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                          <AlertCircle className="h-3 w-3" /> {copilot.status.problem}
+                        <span className="inline-flex items-start gap-1.5 text-muted-foreground">
+                          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" /> {copilot.status.problem}
                         </span>
                       ) : undefined
                     }
