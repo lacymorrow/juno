@@ -38,6 +38,7 @@ import { useDictationStateEvents } from "@/hooks/useDictationStateEvents";
 import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { useUpdater } from "@/hooks/useUpdater";
+import { useChatDocumentTheme } from "@/hooks/useSystemTheme";
 
 /**
  * One id per recurring notice. Sonner replaces a toast that reuses an id, so a
@@ -49,6 +50,8 @@ const TOAST_IDS = {
 } as const;
 
 function App() {
+  useChatDocumentTheme();
+
   // Initialize custom hooks
   const appState = useAppState();
   const conversation = useConversation();
