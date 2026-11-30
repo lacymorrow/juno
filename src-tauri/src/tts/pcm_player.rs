@@ -484,6 +484,8 @@ fn watch<O: Output>(
             drop(output);
             output = match open(Some(&lost)) {
                 Ok(output) => output,
+                // A stop that landed while looking for one is not a failure.
+                Err(_) if session.is_stopped() => return report(PlayerEvent::Finished),
                 Err(e) => return report(PlayerEvent::Failed(e)),
             };
             progress = DeviceProgress::new(Instant::now());
@@ -669,8 +671,10 @@ mod mac {
                 match open_stream(device, Some(asked.clone()), session.clone()) {
                     Ok(output) => {
                         warn!(
-                            "[Player] Speaker {} disappeared mid-line; continuing on {}",
-                            lost.name, output.opened_on.name
+                            "[Player] Speaker {} disappeared mid-line; continuing on {} with {} samples left",
+                            lost.name,
+                            output.opened_on.name,
+                            session.buffer().remaining()
                         );
                         return Ok(output);
                     }
@@ -1190,6 +1194,31 @@ mod tests {
             Some(&PlayerEvent::Failed("no other output device".to_string()))
         );
         assert!(!events.contains(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_stop_during_the_handover_is_not_a_failure() {
+        let (session, _) = line_of(100);
+        let mut events = Vec::new();
+        watch(
+            &session,
+            |lost| match lost {
+                Some(_) => {
+                    session.stop();
+                    Err("stopped".to_string())
+                }
+                None => Ok(FakeOutput {
+                    opened_on: speaker_named("Desk", None),
+                    session: session.clone(),
+                    heard: Arc::default(),
+                    per_tick: 10,
+                    lasts: 30,
+                }),
+            },
+            || false,
+            |event| events.push(event),
+        );
+        assert_eq!(events.last(), Some(&PlayerEvent::Finished));
     }
 
     #[test]
