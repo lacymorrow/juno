@@ -638,6 +638,8 @@ impl AnthropicBrain {
             .clone()
             .filter(|m| Provider::Copilot.knows_model(m))
             .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
+        // A plan can have this one turned off and others on.
+        let model = super::copilot::model_for(&model);
         let mut brain = Self::new(
             String::new(),
             Some(model),

@@ -172,7 +172,7 @@ export default function AssistantModelPicker({
                 disabled={!provider.is_available}
                 className={!provider.is_available ? "opacity-50" : undefined}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span>{provider.name}</span>
                   {!provider.is_available && (
                     <Badge
@@ -189,6 +189,11 @@ export default function AssistantModelPicker({
                     <Badge variant="secondary" className="text-xs text-muted-foreground">
                       Chat only
                     </Badge>
+                  )}
+                  {provider.unavailable_reason && (
+                    <span className="max-w-[280px] basis-full whitespace-normal text-xs text-muted-foreground">
+                      {provider.unavailable_reason}
+                    </span>
                   )}
                 </div>
               </SelectItem>
