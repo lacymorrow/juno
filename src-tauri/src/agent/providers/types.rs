@@ -40,25 +40,22 @@ pub mod model_ids {
     // still answers requests until then, so removing one early breaks
     // working function rather than tidying up after it.
     //
-    // Sonnet 4.5: `Deprecated` 2026-09-30, retirement 2026-11-30,
-    // replacement `claude-sonnet-5-5`. Re-read live on 2026-11-30 itself, the
-    // retirement date (LAC-9260 weekly check): the page still said
-    // `Deprecated`, NOT `Retired`, so the row stayed. LAC-8948 carries the
-    // removal and is waiting on that page flipping, not on the date, which
-    // has already passed.
+    // `CLAUDE_SONNET_4_5` (`claude-sonnet-4-5-20250929`): `Deprecated`
+    // 2026-09-30, retirement 2026-11-30, replacement `claude-sonnet-5-5`.
+    // That date has passed, and the page still read `Deprecated` when checked
+    // on it, so the row stays. LAC-8948 carries the removal; its trigger is
+    // the page reading `Retired`, not the calendar.
     //
-    // Opus 4.5: `Deprecated` 2026-11-23, retirement 2027-01-22, replacement
-    // `claude-opus-5-5`. New since the 2026-11-16 check, which read it
-    // `Active`; this is the only catalog-relevant thing that moved in the
-    // 2026-11-30 check.
+    // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
+    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`.
     //
     // Every other row here reads `Active`, Haiku 4.5 included.
     //
-    // Do not act on an announced retirement date alone: verify the page
-    // says `Retired`. And keep each date in this comment rather than in notes
-    // elsewhere: Sonnet 4.5's was tracked outside this file for seven weeks
-    // while the row carried no marker at all, which is why its removal became
-    // a ticket with nothing in the code to trigger it (LAC-8948).
+    // Do not act on an announced retirement date alone: verify the page says
+    // `Retired`. Keep each date here rather than in notes elsewhere, because
+    // Sonnet 4.5's was tracked outside this file for seven weeks while the
+    // row carried no marker at all, which is why its removal became a ticket
+    // with nothing in the code to trigger it (LAC-8948).
     pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
     pub const CLAUDE_FABLE_5: &str = "claude-fable-5";
     pub const CLAUDE_OPUS_5: &str = "claude-opus-5";
