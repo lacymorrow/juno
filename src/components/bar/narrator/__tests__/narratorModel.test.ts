@@ -24,6 +24,7 @@ import {
   type LineInput,
   type Turn,
 } from "../narratorModel";
+import { inlineMarkdownToText } from "@/lib/inlineMarkdown";
 
 const EVERY_STATE = Object.entries(UI)
   .filter(([k]) => k.startsWith("BAR_STATES_"))
@@ -180,6 +181,25 @@ describe("the answer line", () => {
     expect(firstSentence("Sent! The draft is with Maya.")).toBe("Sent!");
     expect(firstSentence("Sunny, 72 degrees")).toBe("Sunny, 72 degrees");
     expect(firstSentence("<Weather city=\"Charlotte\" />")).toBe("");
+  });
+
+  it.each([
+    ["**Saved the file. It is in Downloads.** Anything else?", "Saved the file."],
+    ["Run `git add . && git commit` now. Then push.", "Run git add . && git commit now."],
+    ["I renamed _every file. All_ done.", "I renamed every file."],
+    ["**Note: _read this. Then_ go.** Bye.", "Note: read this."],
+    ["See [the v2. notes](https://example.com) first. Then go.", "See the v2. notes first."],
+    ["![Chart. Q3](c.png) is ready. Look.", "Chart. Q3 is ready."],
+    ["1. First item. Second.", "First item."],
+    ["- **Saved. Twice** over.", "Saved."],
+  ])("never cuts %j so that a raw mark shows", (answer, shown) => {
+    expect(inlineMarkdownToText(firstSentence(answer))).toBe(shown);
+  });
+
+  it("leaves marks that are not a span alone", () => {
+    expect(firstSentence("**Done. Still going")).toBe("**Done.");
+    expect(firstSentence("Edit my_file_name. Then 2 * 3.")).toBe("Edit my_file_name.");
+    expect(firstSentence("2 * 3. Next.")).toBe("2 * 3.");
   });
 
   it("opens the sheet only when the line cannot hold the answer", () => {

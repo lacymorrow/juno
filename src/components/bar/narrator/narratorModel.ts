@@ -1,4 +1,5 @@
 import { UI } from "@/lib/constants.generated";
+import { cutInlineMarkdown, leadingBlockMarkLength } from "@/lib/inlineMarkdown";
 import type { ChatMessage } from "@/types/chat";
 
 /**
@@ -274,7 +275,8 @@ export function failedStep(turn: Turn): Step | null {
  * any closing marks that hug the punctuation kept on it (`**Done.** Next`).
  * The dot in `my_file_name.txt` is followed by a letter, so it does not end it.
  * An unclosed mark (`**Done` while streaming) is left for the renderer, which
- * prints it as plain text until it closes.
+ * prints it as plain text until it closes. A sentence end inside code or a link
+ * is passed over; one inside bold or italic ends the line, without the opener.
  */
 export function firstSentence(text: string): string {
   const prose = text
@@ -284,8 +286,14 @@ export function firstSentence(text: string): string {
     .replace(/\s+/g, " ")
     .trim();
   if (!prose) return "";
-  const match = prose.match(/^(.+?[.!?][*_~`)\]"']*)(?:\s|$)/);
-  return match ? match[1] : prose;
+  const lead = leadingBlockMarkLength(prose);
+  for (const stop of prose.matchAll(/[.!?][*_~`)\]"']*(?=\s|$)/g)) {
+    // The dot in a leading `1. ` numbers the item; it does not end a sentence.
+    if (stop.index <= lead) continue;
+    const line = cutInlineMarkdown(prose, stop.index + stop[0].length);
+    if (line !== null) return line;
+  }
+  return prose;
 }
 
 /** Whether the answer holds a component (JSX), which only the sheet can draw. */
