@@ -81,9 +81,17 @@ describe("the production build keeps what forwardLogs forwards", () => {
 		// passing while having lost the ability to detect LAC-9328 at all.
 		// This fails the moment that detection goes away.
 		const { terserOptions } = await productionBuild();
+		const compress = terserOptions?.compress;
+		// Narrowed rather than cast, so the control cannot quietly turn into a
+		// test of bare `{ drop_console: true }`: spreading a `true` or an
+		// `undefined` yields `{}`, which still passes while no longer being a
+		// control over the options the build actually sets.
+		if (typeof compress !== "object") {
+			throw new Error(`expected terserOptions.compress to be an object, got ${typeof compress}`);
+		}
 		const dropping: MinifyOptions = {
 			...terserOptions,
-			compress: { ...(terserOptions?.compress as object), drop_console: true },
+			compress: { ...compress, drop_console: true },
 		};
 		const code = await run(callSite("error"), dropping);
 		expect(code).not.toContain("KEPT_MESSAGE_error");
