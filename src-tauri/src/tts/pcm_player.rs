@@ -658,6 +658,10 @@ mod mac {
         let asked = lost.fallback_from.as_ref().unwrap_or(&lost.name);
         let mut reason = "no other output device".to_string();
         for _ in 0..REPLACEMENT_ATTEMPTS {
+            if session.is_stopped() {
+                // Escape: nothing is left to hand over.
+                break;
+            }
             let device = cpal::default_host()
                 .default_output_device()
                 .filter(|device| device_uid(device) != lost.uid);
@@ -1058,6 +1062,8 @@ mod tests {
             &self.opened_on
         }
 
+        /// Also stands in for the audio callback: `watch` asks once per
+        /// pass, so each ask is when this fake takes its samples.
         fn is_gone(&self) -> bool {
             let mut heard = self.heard.lock().unwrap();
             if heard.len() >= self.lasts {
