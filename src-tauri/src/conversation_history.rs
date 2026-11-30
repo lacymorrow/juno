@@ -342,6 +342,27 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
     Ok(messages)
 }
 
+/// `messages` as a chat export file, the shape [`parse_chat_export`] reads.
+/// System messages stay behind: they are Juno's, not the conversation.
+pub fn chat_export_json(messages: &[Message]) -> Result<String, String> {
+    let mut conversation = Vec::new();
+    for message in messages.iter().filter(|m| m.role != Role::System) {
+        for mut shown in to_ui_messages(std::slice::from_ref(message)) {
+            if let (Role::User, Some(images)) = (&message.role, &message.images) {
+                shown["images"] = serde_json::json!(images);
+            }
+            conversation.push(shown);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": "1.0",
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "metadata": { "total_messages": conversation.len(), "export_type": "filtered" },
+        "conversation": conversation,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 /// Save `messages` as a new conversation and return its id.
 pub fn create(app: &AppHandle, messages: &[Message]) -> Result<String, String> {
     let id = new_id();
@@ -577,6 +598,28 @@ mod tests {
                 (Role::Assistant, "Noted.".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_export_can_be_imported_again() {
+        let mut asked = msg(
+            Role::User,
+            "Current time: noon\n\nUser Query: what is this?",
+        );
+        asked.images = Some(vec!["data:image/png;base64,AA==".to_string()]);
+        let messages = [
+            msg(Role::System, "be brief"),
+            asked,
+            msg(Role::Assistant, "A cat."),
+        ];
+        let json = chat_export_json(&messages).unwrap();
+        assert!(!json.contains("be brief"));
+        assert!(!json.contains("Current time"));
+        let back = parse_chat_export(&json).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].content, "what is this?");
+        assert_eq!(back[0].images.as_ref().map(Vec::len), Some(1));
+        assert_eq!(back[1].content, "A cat.");
     }
 
     #[test]

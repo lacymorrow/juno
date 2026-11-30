@@ -8,6 +8,7 @@ use tauri::AppHandle;
 use tracing::info;
 
 pub mod app_menu;
+mod destinations;
 
 pub mod tray_menu;
 
