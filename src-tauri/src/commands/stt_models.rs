@@ -64,12 +64,13 @@ impl Engine {
     }
 }
 
-/// One catalog entry. Speed and accuracy are 1..=5 pips, set from published
-/// numbers, not vibes:
-/// - Word error rate (Open ASR leaderboard style average over the eight
-///   standard English sets): Parakeet TDT 0.6B v2 6.05 (its model card),
-///   large-v3 7.4, Parakeet CTC 0.6B 7.7 (its model card, greedy decoding),
-///   large-v3-turbo 7.8, small.en 8.6, tiny.en 12.8.
+/// One catalog entry. Speed and accuracy are 1..=5 pips, set from numbers,
+/// not vibes:
+/// - Accuracy: word error rate measured through Juno's own dictation path on
+///   fixed clips (`docs/dictation-accuracy.md`; the numbers are in the voice
+///   plugin's `tests/dictation/baseline.json`). A test below fails when the
+///   pips contradict them. Models within a point of each other are a tie on
+///   that set, so their order is judgement, informed by their model cards.
 /// - Speed: relative decode cost on Apple Silicon. tiny.en is about a tenth of
 ///   turbo's compute; Parakeet is one encoder pass per utterance (CTC) or one
 ///   pass plus a cheap token-skipping decoder (TDT), 3000+ RTFx on GPU per
@@ -288,8 +289,8 @@ pub const BELOW_RECOMMENDED_GRACE_SECS: u64 = 24 * 60 * 60;
 /// **The bundled tiny.en is a last resort, never a choice** (LAC-6448). It is
 /// the fastest row and the first one in the list, which is exactly why it
 /// cannot be what Juno reaches for on its own: it has the worst word error
-/// rate in the catalog by a wide margin (12.8 against 6.05 for Recommended),
-/// and the person who ends up on it is not told.
+/// rate in the catalog by a wide margin (more than twice Recommended's on the
+/// fixed clips), and the person who ends up on it is not told.
 ///
 /// Recommended wins whenever it is on disk, because it is the Mac's best
 /// *tradeoff* and not merely its highest pip count: on Intel, large-v3 scores
@@ -329,7 +330,7 @@ pub fn fallback_after_removing(
 
 /// Whether `active_id` is less accurate than this Mac's Recommended row.
 ///
-/// Accuracy pips, which come from published word error rates (see
+/// Accuracy pips, which come from measured word error rates (see
 /// [`ModelDef`]), so this compares measurements and not preferences. "Most
 /// accurate" is never below Recommended, and neither is Recommended itself.
 /// An id the catalog does not list reads as not below: saying otherwise about
@@ -1683,8 +1684,8 @@ mod tests {
 
     /// The defect this guards: the offer used to be gated on the kind of Mac,
     /// so a Mac without Parakeet was offered nothing and kept dictating on the
-    /// bundled model. 12.8 word error rate against the 7.8 of the model it can
-    /// actually run.
+    /// bundled model, which makes more than twice the errors of the one it can
+    /// actually run (`docs/dictation-accuracy.md`).
     #[test]
     fn every_mac_is_offered_the_best_model_it_can_actually_run() {
         for arch in ["aarch64", "x86_64"] {
@@ -1819,10 +1820,45 @@ mod tests {
     }
 
     #[test]
-    fn pips_are_ordered_by_the_published_numbers() {
+    fn accuracy_pips_do_not_contradict_the_measured_scores() {
+        /// Closer than this is a tie on a set of a few hundred words.
+        const TIE_POINTS: f64 = 1.0;
+        let baseline: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tauri-plugin-voice-transcription/tests/dictation/baseline.json"
+        ))
+        .expect("the dictation baseline is JSON");
+        let measured: Vec<(&ModelDef, f64)> = CATALOG
+            .iter()
+            .map(|def| {
+                let wer = baseline["rows"][def.id]["cut_wer"].as_f64();
+                (
+                    def,
+                    wer.unwrap_or_else(|| panic!("{} has no measured score", def.id)),
+                )
+            })
+            .collect();
+        for (better, better_wer) in &measured {
+            for (worse, worse_wer) in &measured {
+                if worse_wer - better_wer > TIE_POINTS {
+                    assert!(
+                        better.accuracy > worse.accuracy,
+                        "{} measures {better_wer}% and {} {worse_wer}%, but their pips are {} and {}",
+                        better.id,
+                        worse.id,
+                        better.accuracy,
+                        worse.accuracy
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pips_keep_their_order() {
         let acc = |id: &str| find_def(id).unwrap().accuracy;
         let spd = |id: &str| find_def(id).unwrap().speed;
-        // WER: parakeet tdt ~ large-v3 < parakeet ctc ~ turbo < small.en < tiny.en
+        // The ties and the order within them, which the measured set cannot
+        // decide.
         assert_eq!(acc("parakeet-tdt"), acc("large-v3"));
         assert!(acc("large-v3") > acc("parakeet-ctc"));
         assert_eq!(acc("parakeet-ctc"), acc("large-v3-turbo"));
