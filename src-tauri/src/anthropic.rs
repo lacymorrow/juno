@@ -370,9 +370,11 @@ async fn submit(
 ) -> Result<(), String> {
     info!("Received query for event-driven processing: {}", query);
 
-    // --- Validate query text ---
+    // --- Validate the message ---
     let trimmed_query = query.trim();
-    if trimmed_query.is_empty() {
+    // A picture on its own is a message ("what is this?").
+    let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
+    if trimmed_query.is_empty() && !has_images {
         warn!("Received empty or whitespace-only query, ignoring");
         return Ok(());
     }
@@ -390,10 +392,8 @@ async fn submit(
     // the Send button. A bare yes leaves it waiting and Juno says the phrase;
     // anything else said here is a correction the waiting gate hands back to
     // the agent, so nothing is sent and the message is redone.
-    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
-    match cli_approval::answer_pending_approval(&state, trimmed_query, AnswerSource::Deliberate)
-        .await
-    {
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    match approval_answer(&state, trimmed_query, has_images).await {
         PendingAnswer::NotAnAnswer => {}
         PendingAnswer::Answered => {
             info!("Query answered a pending tool approval: {}", trimmed_query);
@@ -410,6 +410,10 @@ async fn submit(
         }
     }
 
+    // A bare stop never waits: it must reach the run it is ending.
+    let waits = when_busy == WhenBusy::Wait
+        && !crate::agent::local_intents::acts_on_the_running_turn(trimmed_query);
+
     // --- Rate limiting check for AI operations ---
     // Here, as the message is sent: one that waits in the queue has already
     // passed, so it cannot be refused (and lost) when its turn comes.
@@ -421,6 +425,17 @@ async fn submit(
     {
         warn!("Rate limit exceeded for AI operations");
         let reason = e.to_user_message();
+        // A message that would have waited in line goes back to its text box.
+        // Reporting a failure here would end the turn that is still running.
+        if waits && !crate::cli::headless::is_headless_mode() && state.message_queue.is_busy() {
+            state.take_pending_ptt_screenshot().await;
+            message_queue::return_message(
+                &app_handle,
+                Message::new(trimmed_query.to_string(), images),
+            );
+            crate::commands::ui_commands::handle_dictation_finished(&app_handle, None).await;
+            return Ok(());
+        }
         if !crate::cli::headless::is_headless_mode() {
             report_submission_failure(&app_handle, trimmed_query, &reason).await;
         }
@@ -428,11 +443,8 @@ async fn submit(
     }
 
     // --- Wait in line, or start now ---
-    // After the approval answers above (they belong to the running turn) and
-    // never for a bare stop, which must reach the run it is ending.
+    // After the approval answers above: they belong to the running turn.
     let message = Message::new(trimmed_query.to_string(), images);
-    let waits = when_busy == WhenBusy::Wait
-        && !crate::agent::local_intents::acts_on_the_running_turn(trimmed_query);
     let (turn, message) = if waits {
         match state.message_queue.admit(message) {
             Admission::Run(turn, next) => (turn, next),
@@ -459,6 +471,21 @@ async fn submit(
     let result = run_turn(message, state, app_handle.clone()).await;
     hand_on(turn, app_handle);
     result
+}
+
+/// Whether this message answers a waiting approval. Only words do: a message
+/// carrying a picture is a message of its own, and answering with it would
+/// throw the picture away.
+async fn approval_answer(
+    state: &AppState,
+    text: &str,
+    has_images: bool,
+) -> crate::agent::providers::cli_approval::PendingAnswer {
+    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
+    if has_images {
+        return PendingAnswer::NotAnAnswer;
+    }
+    cli_approval::answer_pending_approval(state, text, AnswerSource::Deliberate).await
 }
 
 /// The longest a queued message waits for Juno to stop speaking. The wait
@@ -2496,5 +2523,46 @@ mod tests {
         assert!(is_substantial_user_communication("This is a longer message that provides detailed information about the task that was completed and what the user should know about the results."));
         assert!(!is_substantial_user_communication("Task completed. Done."));
         assert!(is_substantial_user_communication("Task completed. Here are the detailed results of the operation including all the files that were processed."));
+    }
+}
+
+#[cfg(test)]
+mod approval_answer_tests {
+    use super::approval_answer;
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    use crate::state::{AppState, ToolApprovalRequest};
+    use serde_json::json;
+
+    /// Empty words read as a correction to a waiting send, which denies it. A
+    /// picture sent while one waits must leave it alone (LAC-9339).
+    #[tokio::test]
+    async fn a_message_with_a_picture_never_answers_a_waiting_send() {
+        let state = AppState::new(None);
+        state
+            .add_pending_tool_approval(
+                ToolApprovalRequest::new(
+                    "send-picture".to_string(),
+                    "messages_send".to_string(),
+                    json!({ "to": "Doug", "body": "running late" }),
+                    "Text Doug Keesler: running late".to_string(),
+                )
+                .with_message(json!({ "to": "Doug Keesler", "body": "running late" })),
+            )
+            .await;
+
+        for text in ["", "send it", "make it twenty minutes"] {
+            assert_eq!(
+                approval_answer(&state, text, true).await,
+                PendingAnswer::NotAnAnswer,
+                "{text:?}"
+            );
+            assert_eq!(state.get_tool_approval_status("send-picture").await, None);
+        }
+
+        // The same words alone still answer it.
+        assert_eq!(
+            approval_answer(&state, "send it", false).await,
+            PendingAnswer::Answered
+        );
     }
 }

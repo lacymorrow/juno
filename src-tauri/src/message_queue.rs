@@ -243,6 +243,12 @@ impl MessageQueue {
         true
     }
 
+    /// A message that cannot be sent or queued goes back to a text box, so
+    /// its words and pictures are not lost.
+    pub fn give_back(&self, to: Composer, message: Message) {
+        self.lock().hand_back(to, [message]);
+    }
+
     /// The returned text, once, and only to the text box it was meant for.
     pub fn take_returned(&self, composer: Composer) -> Option<Draft> {
         let mut inner = self.lock();
@@ -330,22 +336,35 @@ pub fn publish(app_handle: &AppHandle) {
     }
 }
 
+/// The text box the person can see.
+fn visible_composer(app_handle: &AppHandle) -> Composer {
+    if crate::window_management::WindowManager::is_window_visible(app_handle, window_labels::MAIN) {
+        Composer::Main
+    } else {
+        Composer::Bar
+    }
+}
+
 /// Hand everything waiting back to the text box the person can see.
 pub fn return_to_composer(app_handle: &AppHandle) {
     let Some(state) = app_handle.try_state::<AppState>() else {
         return;
     };
-    let to = if crate::window_management::WindowManager::is_window_visible(
-        app_handle,
-        window_labels::MAIN,
-    ) {
-        Composer::Main
-    } else {
-        Composer::Bar
-    };
-    if state.message_queue.return_all(to) {
+    if state.message_queue.return_all(visible_composer(app_handle)) {
         publish(app_handle);
     }
+}
+
+/// Hand one refused message back to the text box the person can see. The
+/// queue and the running turn are left as they are.
+pub fn return_message(app_handle: &AppHandle, message: Message) {
+    let Some(state) = app_handle.try_state::<AppState>() else {
+        return;
+    };
+    state
+        .message_queue
+        .give_back(visible_composer(app_handle), message);
+    publish(app_handle);
 }
 
 #[cfg(test)]
@@ -515,6 +534,45 @@ mod tests {
         assert_eq!(
             held.and_then(Turn::finish).map(|(_, m)| m.text),
             Some("three".to_string())
+        );
+    }
+
+    #[test]
+    fn a_replaced_turn_is_not_held_while_the_newer_one_runs() {
+        let queue = queue();
+        let old = run(&queue, "one");
+        assert!(run(&queue, "two").is_none());
+        let replacement = queue.claim();
+
+        assert!(old.and_then(|(t, _)| t.finish_unless_next()).is_none());
+        assert_eq!(texts(&queue), ["two"]);
+        assert_eq!(
+            replacement.finish().map(|(_, m)| m.text),
+            Some("two".to_string())
+        );
+    }
+
+    #[test]
+    fn a_refused_message_goes_back_without_touching_the_run_or_the_line() {
+        let queue = queue();
+        let running = run(&queue, "one");
+        assert!(run(&queue, "two").is_none());
+        queue.give_back(
+            Composer::Main,
+            Message::new(
+                "three".to_string(),
+                Some(vec!["data:image/png;base64,AA==".to_string()]),
+            ),
+        );
+
+        assert!(queue.is_busy());
+        assert_eq!(texts(&queue), ["two"]);
+        let draft = queue.take_returned(Composer::Main);
+        assert_eq!(draft.as_ref().map(|d| d.text.as_str()), Some("three"));
+        assert_eq!(draft.map(|d| d.images.len()), Some(1));
+        assert_eq!(
+            running.and_then(|(t, _)| t.finish()).map(|(_, m)| m.text),
+            Some("two".to_string())
         );
     }
 

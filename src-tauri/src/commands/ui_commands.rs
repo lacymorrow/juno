@@ -686,10 +686,7 @@ impl UIManager {
             query
         );
 
-        if query.trim().is_empty() {
-            return Ok(());
-        }
-
+        // An empty query is a picture sent on its own: it starts a run too.
         if self.bar_state == BarState::Submitting && self.last_submitted_value == query {
             return Ok(());
         }
