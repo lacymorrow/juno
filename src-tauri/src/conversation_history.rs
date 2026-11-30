@@ -288,14 +288,29 @@ struct ChatExport {
 
 #[derive(Deserialize)]
 struct ExportedMessage {
-    role: String,
-    #[serde(default)]
+    role: ExportedRole,
     content: String,
+    /// Not kept, since a saved message has no time of its own. Declared so
+    /// that a value which is not a number marks the file as damaged.
+    #[serde(default, rename = "timestamp")]
+    _timestamp: Option<f64>,
     #[serde(default)]
     images: Option<Vec<String>>,
     /// Guidance the app wrote about itself, not part of the conversation.
     #[serde(default)]
     notice: bool,
+}
+
+/// Every role the chat window can write into an export.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExportedRole {
+    User,
+    Assistant,
+    System,
+    ToolCallRequest,
+    ToolCallResult,
+    Thinking,
 }
 
 /// Turn an exported chat file into messages the model can be given.
@@ -308,14 +323,24 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
     if json.len() > IMPORT_MAX_BYTES {
         return Err("That chat export is too large to import (limit 20 MB)".to_string());
     }
-    let export: ChatExport = serde_json::from_str(json)
-        .map_err(|_| "That file is not a Juno chat export".to_string())?;
+    if json.trim().is_empty() {
+        return Err("That file is empty".to_string());
+    }
+    // One bad message refuses the whole file: loading the rest would quietly
+    // give the model a different conversation from the one that was saved.
+    let export: ChatExport = serde_json::from_str(json).map_err(|e| {
+        log::warn!("[History] import refused: {e}");
+        format!(
+            "That file is not a Juno chat export, or it is damaged (line {})",
+            e.line()
+        )
+    })?;
     let said = export
         .conversation
         .into_iter()
         .filter(|m| !m.notice)
-        .filter_map(|m| match m.role.as_str() {
-            "user" => {
+        .filter_map(|m| match m.role {
+            ExportedRole::User => {
                 let mut images = m.images.unwrap_or_default();
                 images.retain(|url| is_sendable_image(url));
                 let images = (!images.is_empty()).then_some(images);
@@ -326,8 +351,11 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
                 message.images = images;
                 Some(message)
             }
-            "assistant" => reply_message(&m.content, false),
-            _ => None,
+            ExportedRole::Assistant => reply_message(&m.content, false),
+            ExportedRole::System
+            | ExportedRole::ToolCallRequest
+            | ExportedRole::ToolCallResult
+            | ExportedRole::Thinking => None,
         });
     // Dropping tool rows leaves one reply in several pieces. Providers expect
     // the two sides to take turns, so the pieces are joined.
@@ -623,6 +651,27 @@ mod tests {
     fn an_oversized_file_is_refused() {
         let json = " ".repeat(IMPORT_MAX_BYTES + 1);
         assert!(parse_chat_export(&json).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn an_empty_file_is_refused_with_a_reason() {
+        for json in ["", " \n"] {
+            assert_eq!(parse_chat_export(json).unwrap_err(), "That file is empty");
+        }
+    }
+
+    #[test]
+    fn one_bad_message_refuses_the_file() {
+        for bad in [
+            r#"{"content":"no role"}"#,
+            r#"{"role":"wizard","content":"hi"}"#,
+            r#"{"role":"user"}"#,
+            r#"{"role":"user","content":7}"#,
+            r#"{"role":"user","content":"hi","timestamp":"noon"}"#,
+        ] {
+            let json = format!(r#"{{"conversation":[{{"role":"user","content":"fine"}},{bad}]}}"#);
+            assert!(parse_chat_export(&json).is_err(), "{bad}");
+        }
     }
 
     #[test]
