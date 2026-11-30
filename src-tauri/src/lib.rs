@@ -60,6 +60,7 @@ pub mod input_control; // Background operation and consent for taking the physic
 pub mod integration; // Application integration patterns, component coordination, and event listeners
 pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
+pub mod message_queue; // Messages sent while Juno works, waiting their turn
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
@@ -354,6 +355,12 @@ pub fn run() {
             get_starters,
             check_server_status,
             submit_query,
+            commands::message_queue::get_message_queue,
+            commands::message_queue::remove_queued_message,
+            commands::message_queue::edit_queued_message,
+            commands::message_queue::move_queued_message_up,
+            commands::message_queue::send_queued_message_now,
+            commands::message_queue::take_returned_draft,
             anthropic::clear_conversation_history, // Add conversation history clearing
             commands::test_system_context,         // Test system context gathering
             // The fourteen orchestrator commands that used to sit here are gone.

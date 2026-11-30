@@ -569,6 +569,23 @@ impl UIManager {
         self.last_submission_time = Some(now);
         self.last_submission_query = Some(query.clone());
 
+        // Juno is working: this message will wait its turn, so the bar keeps
+        // showing the run that is going rather than a new one starting.
+        let waits = self
+            .app_handle
+            .try_state::<crate::state::AppState>()
+            .is_some_and(|state| state.message_queue.is_busy());
+        if waits {
+            self.input_value.clear();
+            return self
+                .app_handle
+                .emit(
+                    events::agent::QUERY_READY,
+                    serde_json::json!({ "query": query }),
+                )
+                .map_err(|e| format!("Failed to submit query: {}", e));
+        }
+
         // Set immediate submitting state for UI feedback
         self.last_submitted_value = query.clone();
         self.current_error = None;

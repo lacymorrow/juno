@@ -515,7 +515,9 @@ pub async fn handle_agent_capture_state_transition(
     if bar == CaptureBar::Follows {
         if active {
             crate::commands::ui_commands::handle_agent_started(app_handle).await;
-        } else {
+        } else if !app_state.is_agent_executing() {
+            // A capture that ends while a run is going (a spoken follow-up,
+            // cancelled) leaves the bar showing that run.
             crate::commands::ui_commands::handle_agent_stopped(app_handle).await;
         }
     }

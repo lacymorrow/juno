@@ -137,6 +137,9 @@ impl SpeechQueue {
 
 static SPEECH_QUEUE: StdMutex<SpeechQueue> = StdMutex::new(SpeechQueue::new());
 
+/// Woken each time playback ends.
+static SPEECH_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Woken on every push, so the worker can start rendering the next chunk while
 /// the current one is still playing.
 static SPEECH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -872,6 +875,24 @@ fn set_tts_playing(playing: bool) {
     // wakes on her own TTS, and unmute the instant playback ends. This is the
     // single choke point for both (start at play, stop when playback finishes).
     tauri_plugin_voice_transcription::set_capture_suppressed(playing);
+    if !playing {
+        SPEECH_ENDED.notify_waiters();
+    }
+}
+
+/// Resolves once nothing is being spoken and nothing is waiting to be. A
+/// queued message waits on this, so sending it never cuts the reply off.
+pub async fn wait_until_quiet() {
+    loop {
+        let ended = SPEECH_ENDED.notified();
+        tokio::pin!(ended);
+        // Registered before the check, so an end between the two still wakes.
+        ended.as_mut().enable();
+        if !is_tts_playing() && !with_queue(|queue| queue.is_busy()) {
+            return;
+        }
+        ended.await;
+    }
 }
 
 // Register escape key for TTS cancellation - CENTRALIZED

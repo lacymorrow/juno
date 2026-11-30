@@ -19,6 +19,7 @@ use crate::agent::tools::{
 };
 use crate::agent::traits::{AgentRunnable, MemoryManager, ToolProvider};
 use crate::constants::{agent, events};
+use crate::message_queue::{self, Admission, Message, Turn};
 use crate::persistent_memory::PersistentMemoryStore;
 use crate::state::AppState;
 use crate::utils::atomic_state::{AtomicExecutionCoordinator, StartOutcome};
@@ -328,6 +329,16 @@ fn is_substantial_user_communication(content: &str) -> bool {
 
 // --- Submit Query Function (Refactored with Orchestrator-Based Architecture) ---
 
+/// What a submission does when Juno is already working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenBusy {
+    /// The person's own message: it waits its turn (`crate::message_queue`).
+    Wait,
+    /// Automations, timers, the cloud and the CLI: the newest query replaces
+    /// the running one.
+    Replace,
+}
+
 #[tauri::command]
 pub async fn submit_query(
     query: String,
@@ -336,22 +347,28 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    info!("Received query for event-driven processing: {}", query);
+    submit(query, images, state, app_handle, WhenBusy::Replace).await
+}
 
-    // --- Rate limiting check for AI operations ---
-    if let Err(e) = state
-        .rate_limiters
-        .ai_operations
-        .check("default_user")
-        .await
-    {
-        warn!("Rate limit exceeded for AI operations");
-        let message = e.to_user_message();
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, query.trim(), &message).await;
-        }
-        return Err(message);
-    }
+/// A message the person typed or spoke. While Juno is working it is queued
+/// and sent when the turn ends; nothing is injected into the running turn.
+pub async fn submit_person_message(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    submit(query, images, state, app_handle, WhenBusy::Wait).await
+}
+
+async fn submit(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    when_busy: WhenBusy,
+) -> Result<(), String> {
+    info!("Received query for event-driven processing: {}", query);
 
     // --- Validate query text ---
     let trimmed_query = query.trim();
@@ -359,24 +376,6 @@ pub async fn submit_query(
         warn!("Received empty or whitespace-only query, ignoring");
         return Ok(());
     }
-
-    // One task, however many model requests its tool loop takes. Opened after
-    // the empty-query return so a no-op submit does not start a run, and
-    // deliberately not closed on the way out: the last turn of a task can land
-    // after this function returns, and a turn with no run still records under
-    // a run of its own.
-    crate::cost_log::begin_run(uuid::Uuid::new_v4().to_string());
-
-    // Time a typed query like a voice turn, from the submit. A spoken query
-    // arrives here too, and the voice turn already open keeps it.
-    crate::turn_timing::begin_typed();
-
-    // A new task starts on the whole screen: the last task's working window,
-    // element ids and window picture must not steer this one. Sessions with
-    // their own id start fresh by construction; this clears the shared one.
-    crate::agent::tools::ax_targeting::reset_for_new_turn(
-        crate::utils::coordinates::DEFAULT_AGENT_KEY,
-    );
 
     // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
     // Every query source funnels through here, including the push-to-talk /
@@ -410,6 +409,120 @@ pub async fn submit_query(
             return Ok(());
         }
     }
+
+    // --- Wait in line, or start now ---
+    // After the approval answers above (they belong to the running turn) and
+    // never for a bare stop, which must reach the run it is ending.
+    let message = Message::new(trimmed_query.to_string(), images);
+    let waits = when_busy == WhenBusy::Wait
+        && !crate::agent::local_intents::acts_on_the_running_turn(trimmed_query);
+    let (turn, message) = if waits {
+        match state.message_queue.admit(message) {
+            Admission::Run(turn, next) => (turn, next),
+            Admission::Queued => {
+                info!("Juno is working; the message waits its turn");
+                // A picture of the screen taken as the words were spoken
+                // would be stale by the time this runs.
+                state.take_pending_ptt_screenshot().await;
+                message_queue::publish(&app_handle);
+                if !crate::cli::headless::is_headless_mode() {
+                    // A spoken follow-up leaves the bar showing the capture;
+                    // put it back on the run that is going.
+                    crate::commands::ui_commands::handle_dictation_finished(&app_handle, None)
+                        .await;
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        (state.message_queue.claim(), message)
+    };
+    message_queue::publish(&app_handle);
+
+    let result = run_turn(message, state, app_handle.clone()).await;
+    hand_on(turn, app_handle);
+    result
+}
+
+/// End a turn and start the next queued message, if one waits. A queued
+/// message is sent once Juno has finished speaking, so it never cuts the
+/// reply off.
+fn hand_on(turn: Turn, app_handle: tauri::AppHandle) {
+    if !turn.has_next() {
+        if let Some((turn, message)) = turn.finish() {
+            spawn_queued_turns(app_handle, turn, message);
+        }
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        crate::tts::wait_until_quiet().await;
+        // A stop while she was speaking has emptied the queue by now.
+        if let Some((turn, message)) = turn.finish() {
+            spawn_queued_turns(app_handle, turn, message);
+        }
+    });
+}
+
+/// Run `message`, then whatever is queued behind it, off the caller's task.
+pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, message: Message) {
+    tauri::async_runtime::spawn(async move {
+        let mut next = Some((turn, message));
+        while let Some((turn, message)) = next {
+            message_queue::publish(&app_handle);
+            let state = app_handle.state::<AppState>();
+            // The failure has already been shown by `run_turn`.
+            if let Err(e) = run_turn(message, state, app_handle.clone()).await {
+                warn!("A queued message could not run: {}", e);
+            }
+            if turn.has_next() {
+                crate::tts::wait_until_quiet().await;
+            }
+            next = turn.finish();
+        }
+    });
+}
+
+/// One submission, from the checks before a run to the end of the run.
+async fn run_turn(
+    message: Message,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let trimmed_query = message.text.as_str();
+    let images = (!message.images.is_empty()).then_some(message.images);
+
+    // --- Rate limiting check for AI operations ---
+    if let Err(e) = state
+        .rate_limiters
+        .ai_operations
+        .check("default_user")
+        .await
+    {
+        warn!("Rate limit exceeded for AI operations");
+        let message = e.to_user_message();
+        if !crate::cli::headless::is_headless_mode() {
+            report_submission_failure(&app_handle, trimmed_query, &message).await;
+        }
+        return Err(message);
+    }
+
+    // One task, however many model requests its tool loop takes. Opened after
+    // the empty-query return so a no-op submit does not start a run, and
+    // deliberately not closed on the way out: the last turn of a task can land
+    // after this function returns, and a turn with no run still records under
+    // a run of its own.
+    crate::cost_log::begin_run(uuid::Uuid::new_v4().to_string());
+
+    // Time a typed query like a voice turn, from the submit. A spoken query
+    // arrives here too, and the voice turn already open keeps it.
+    crate::turn_timing::begin_typed();
+
+    // A new task starts on the whole screen: the last task's working window,
+    // element ids and window picture must not steer this one. Sessions with
+    // their own id start fresh by construction; this clears the shared one.
+    crate::agent::tools::ax_targeting::reset_for_new_turn(
+        crate::utils::coordinates::DEFAULT_AGENT_KEY,
+    );
 
     // Phase D analytics: fire `onboarding_first_query` exactly once per process
     // once the user has reached OnboardingPhase::Complete. The helper is a
