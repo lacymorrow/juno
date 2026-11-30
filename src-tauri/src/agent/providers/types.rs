@@ -42,12 +42,14 @@ pub mod model_ids {
     //
     // `CLAUDE_SONNET_4_5` (`claude-sonnet-4-5-20250929`): `Deprecated`
     // 2026-09-30, retirement 2026-11-30, replacement `claude-sonnet-5-5`.
-    // That date has passed, and the page still read `Deprecated` when checked
-    // on it, so the row stays. LAC-8948 carries the removal; its trigger is
-    // the page reading `Retired`, not the calendar.
+    // That date has passed and the page still read `Deprecated` on it
+    // (verified live 2026-11-30, LAC-9260), so the row stays. LAC-8948
+    // carries the removal; its trigger is the page reading `Retired`, not
+    // the calendar.
     //
     // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
-    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`.
+    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
+    // (verified live 2026-11-30, LAC-9260).
     //
     // Every other row here reads `Active`, Haiku 4.5 included.
     //
