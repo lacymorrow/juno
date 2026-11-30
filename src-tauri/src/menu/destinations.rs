@@ -110,13 +110,7 @@ async fn export_chat(app: &AppHandle) -> Result<(), String> {
         return Err("This chat has no messages yet".to_string());
     }
     let json = conversation_history::chat_export_json(&messages)?;
-    match file_panels::save_chat_export(app.clone(), json)
-        .await?
-        .error
-    {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    file_panels::save_chat_export(app.clone(), json).await
 }
 
 async fn import_chat(app: &AppHandle) -> Result<(), String> {
