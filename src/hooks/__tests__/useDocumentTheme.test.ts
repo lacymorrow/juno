@@ -1,6 +1,9 @@
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useDocumentTheme } from "../useSystemTheme";
+import {
+  useChatDocumentTheme,
+  useDocumentTheme,
+} from "../useSystemTheme";
 
 let emit: ((e: { payload: string }) => void) | undefined;
 const unlisten = vi.fn();
@@ -38,5 +41,18 @@ describe("useDocumentTheme", () => {
     unmount();
     expect(isDark()).toBe(false);
     expect(unlisten).toHaveBeenCalled();
+  });
+});
+
+describe("useChatDocumentTheme", () => {
+  it("marks <html> as the chat window, which colours the title bar", async () => {
+    const root = document.documentElement;
+    const { unmount } = renderHook(() => useChatDocumentTheme());
+
+    await waitFor(() => expect(isDark()).toBe(true));
+    expect(root.classList.contains("chat-window")).toBe(true);
+
+    unmount();
+    expect(root.classList.contains("chat-window")).toBe(false);
   });
 });

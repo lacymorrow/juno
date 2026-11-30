@@ -69,3 +69,20 @@ export function useDocumentTheme(): SystemTheme {
 
   return theme;
 }
+
+/**
+ * {@link useDocumentTheme} for the chat window, which also has a native title
+ * bar. The webview runs under that bar (Tauri's macOS default), and WebKit
+ * colours it from the `<html>` background, so a window that only paints inner
+ * elements keeps a white bar on a dark Mac. The class scopes that background
+ * (`globals.css`) to this window: the bar and overlays must stay transparent.
+ */
+export function useChatDocumentTheme(): SystemTheme {
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.classList.add("chat-window");
+    return () => root.classList.remove("chat-window");
+  }, []);
+
+  return useDocumentTheme();
+}
