@@ -24,6 +24,7 @@ import { InputControlNotices } from "@/components/input-control/InputControlNoti
 import { PermissionNotice } from "@/components/permissions/PermissionNotice";
 import { cn } from "@/lib/utils";
 import { ReplyChips } from "@/components/chat/ReplyChips";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
 // Helper function to determine if timestamp should be shown (similar to Slack/Apple Messages)
 function shouldShowTimestamp(
@@ -100,6 +101,11 @@ function hasHiddenWorkInFlight(
   return !!last && isToolRow(last) && !awaitsApproval(last);
 }
 
+/** The words of a message, for when its richer rendering fails. */
+function plainText(msg: ChatMessage): string {
+  return typeof msg.content === "string" ? msg.content : "";
+}
+
 interface ChatContainerProps {
   conversation: ChatMessage[];
   copiedMessageId: string | null;
@@ -116,7 +122,7 @@ interface ChatContainerProps {
   contentClassName?: string;
 }
 
-export const ChatContainerV2 = React.memo(function ChatContainerV2({
+const ChatPane = React.memo(function ChatPane({
   conversation,
   copiedMessageId,
   onCopyResponse,
@@ -197,27 +203,35 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
               </div>
             )}
 
-            <ChatMessageComponent
-              msg={msg}
-              index={index}
-              question={question}
-              copiedMessageId={copiedMessageId}
-              onCopyResponse={onCopyResponse}
-              onShareResponse={onShareResponse}
-              onApprovalUpdate={onApprovalUpdate}
-              onContinuationUpdate={onContinuationUpdate}
-              showToolDetails={showToolDetails}
-              // The captures this turn made. Gathered here because only the
-              // container can see the turn: the images arrive on tool rows,
-              // which the transcript does not draw, and a reply that cannot
-              // reach them is why a screenshot was never visible outside
-              // development.
-              screenshots={
-                msg.role === "assistant"
-                  ? turnScreenshots(conversation, index)
-                  : undefined
-              }
-            />
+            {/* One reply that cannot be drawn shows its words; the rest of
+                the conversation is untouched. */}
+            <RecoverableBoundary
+              surface="chat message"
+              resetKeys={[msg]}
+              fallback={<p className="whitespace-pre-wrap text-sm">{plainText(msg)}</p>}
+            >
+              <ChatMessageComponent
+                msg={msg}
+                index={index}
+                question={question}
+                copiedMessageId={copiedMessageId}
+                onCopyResponse={onCopyResponse}
+                onShareResponse={onShareResponse}
+                onApprovalUpdate={onApprovalUpdate}
+                onContinuationUpdate={onContinuationUpdate}
+                showToolDetails={showToolDetails}
+                // The captures this turn made. Gathered here because only the
+                // container can see the turn: the images arrive on tool rows,
+                // which the transcript does not draw, and a reply that cannot
+                // reach them is why a screenshot was never visible outside
+                // development.
+                screenshots={
+                  msg.role === "assistant"
+                    ? turnScreenshots(conversation, index)
+                    : undefined
+                }
+              />
+            </RecoverableBoundary>
 
             {/* What the turn cost, for turns that spent anything. A reply that
                 used no tools returns null and renders nothing, so ordinary
@@ -296,3 +310,20 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
     </div>
   );
 });
+
+/**
+ * The chat pane, contained: if it cannot be drawn, the window keeps its
+ * composer and chrome, and the next change to the conversation tries again.
+ */
+export function ChatContainerV2(props: ChatContainerProps) {
+  return (
+    <RecoverableBoundary
+      surface="chat pane"
+      resetKeys={[props.conversation]}
+      // The space the pane held, so the composer stays where it was.
+      fallback={<div className="min-h-0 flex-1" />}
+    >
+      <ChatPane {...props} />
+    </RecoverableBoundary>
+  );
+}
