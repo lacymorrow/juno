@@ -230,7 +230,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
                                     app_state,
@@ -294,7 +294,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     None,
                                     app_state,
@@ -830,7 +830,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                         "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
                                         trimmed_text
                                     );
-                                } else if let Err(e) = crate::anthropic::submit_query(
+                                } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
                                     app_state,

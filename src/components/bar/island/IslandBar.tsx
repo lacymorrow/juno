@@ -57,6 +57,9 @@ import { useBarDragging } from "@/hooks/useBarSnapWells";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { useStartupReadiness } from "@/hooks/useStartupReadiness";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
+import { useMessageQueue } from "@/hooks/useMessageQueue";
+import { QueuedMessages } from "@/components/chat/QueuedMessages";
+import { joinDrafts, queuedHeight } from "@/lib/queuedMessages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { dotLabel } from "@/lib/pillStatus";
 import { ChatContainerV2 } from "@/components/chat/ChatContainerV2";
@@ -367,6 +370,20 @@ export function IslandBar() {
   draftRef.current = draft;
   const barRef = useRef(bar);
   barRef.current = bar;
+  // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
+  // hands the text back here.
+  const queued = useMessageQueue("bar", (returned) => {
+    changeDraft(joinDrafts(returned.text, draftRef.current));
+    pasted.add(returned.images);
+    setDismissed(false);
+    setComposerHeld(true);
+  });
+  // A message joining the queue brings a put-away box back, so it is seen.
+  const queuedCountRef = useRef(0);
+  useEffect(() => {
+    if (queued.length > queuedCountRef.current) setDismissed(false);
+    queuedCountRef.current = queued.length;
+  }, [queued.length]);
 
   // A reply that arrives while the island is up opens the answer. One that was
   // already there when it mounted (history) does not.
@@ -393,6 +410,10 @@ export function IslandBar() {
   // the follow-up under the answer).
   const dictatingNow = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   const spokenTurnRef = useRef(false);
+  const workingTurnRef = useRef(chat.isProcessing);
+  useLayoutEffect(() => {
+    workingTurnRef.current = chat.isProcessing;
+  }, [chat.isProcessing]);
   useEffect(() => {
     const state = bar.barState;
     if (dictatingNow) spokenTurnRef.current = false;
@@ -401,6 +422,9 @@ export function IslandBar() {
       state === UI.BAR_STATES_TRANSCRIBING && !bar.transcriptionProvisional && spokenTurnRef.current;
     if (decodingSpokenTurn || state === UI.BAR_STATES_SUBMITTING) {
       spokenTurnRef.current = false;
+      // A spoken follow-up while Juno works is queued: the turn on screen is
+      // still the one running, so its answer stays.
+      if (decodingSpokenTurn && workingTurnRef.current) return;
       setAnswerOpen(false);
     }
   }, [bar.barState, bar.transcriptionProvisional, dictatingNow]);
@@ -411,7 +435,9 @@ export function IslandBar() {
   const componentShown = !!hero && steppedBack !== key && !turn.approval;
   const dictation = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   // A pasted picture is a draft: the box is not the small bar while one waits.
-  const composerEngaged = draft.trim() !== "" || composerFocused || pasted.images.length > 0;
+  // A queued message keeps the box up too: its card lives there.
+  const composerEngaged =
+    draft.trim() !== "" || composerFocused || pasted.images.length > 0 || queued.length > 0;
   const face: Face = faceFor({
     state: bar.barState,
     answerOpen: answerShowing,
@@ -434,7 +460,7 @@ export function IslandBar() {
     maxHeightPx: COMPOSER_MAX_TEXT_PX,
     minHeightPx: COMPOSER_LINE_PX,
   });
-  const composerH = composerHeightFor(composer.height, pasted.images.length);
+  const composerH = composerHeightFor(composer.height, pasted.images.length) + queuedHeight(queued.length);
   const skill = useSkillAutocomplete({
     value: draft,
     onAccept: setDraft,
@@ -468,12 +494,13 @@ export function IslandBar() {
     const images = imagesRef.current;
     // A turn is already on its way; Enter pressed twice must not send twice.
     // A picture on its own is a message ("what is this?").
-    if (!canSend({ draft: value, images: images.length, working })) return;
+    // While Juno works, Rust queues this and sends it after.
+    if (!canSend({ draft: value, images: images.length })) return;
     if (images.length > 0) void dispatchWithImages(value, images, "Island");
     else void sendInteraction(UI.INTERACTION_TYPES_SUBMIT, { value });
     setDraft("");
     pasted.clear();
-  }, [working, pasted]);
+  }, [pasted]);
 
   /** Back to the capsule: the answer closes and the composer goes away. */
   const [hoverHeld, setHoverHeld] = useState(false);
@@ -1251,7 +1278,7 @@ export function IslandBar() {
     void sendInteraction(UI.INTERACTION_TYPES_CLICK);
   }, []);
 
-  const sendable = canSend({ draft, images: pasted.images.length, working });
+  const sendable = canSend({ draft, images: pasted.images.length });
   const textBlockH = composerHeightFor(composer.height);
   const composerNode = (
     <motion.div
@@ -1276,11 +1303,13 @@ export function IslandBar() {
       )}
       style={{
         height: miniVoice ? shape.height : composerH,
-        paddingTop: miniVoice ? 0 : pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
+        paddingTop:
+          miniVoice ? 0 : pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
         bottom: 0,
       }}
       onClick={(e) => e.stopPropagation()}
     >
+      {!miniVoice && <QueuedMessages items={queued} className="dark shrink-0 pr-0.5" />}
       {pasted.images.length > 0 && (
         <div className="flex shrink-0 items-center gap-1.5" style={{ height: THUMB_PX, marginBottom: THUMB_GAP }} data-testid="island-thumbs">
           {pasted.images.map((src, i) => (
