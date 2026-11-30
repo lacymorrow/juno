@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.307] - 2026-11-30
+
+### Fixed
+
+- **tts:** play rendered voices on the chosen speaker (LAC-9111) (#1066) (b823af17)
+
 ## [0.8.305] - 2026-11-26
 
 ### Fixed
@@ -1959,7 +1965,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.305...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.307...HEAD
+[0.8.307]: https://github.com/lacymorrow/juno/compare/cua-v0.8.306...v0.8.307
 [0.8.305]: https://github.com/lacymorrow/juno/compare/cua-v0.8.304...v0.8.305
 [0.8.304]: https://github.com/lacymorrow/juno/compare/cua-v0.8.303...v0.8.304
 [0.8.303]: https://github.com/lacymorrow/juno/compare/cua-v0.8.302...v0.8.303
