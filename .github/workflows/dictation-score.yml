@@ -50,7 +50,8 @@ jobs:
       - name: Score
         env:
           # Through the environment, never spliced into the script.
-          ROWS: ${{ inputs.rows }}
+          # TEMPORARY: one run to measure large-v3; reverted in the next commit.
+          ROWS: ${{ inputs.rows || 'large-v3' }}
         run: |
           set -euo pipefail
           read -r -a rows <<< "${ROWS:-}"

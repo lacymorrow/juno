@@ -1,4 +1,43 @@
 {
-  "margins": { "wer_points": 0.5, "extra_breaks": 2 },
-  "rows": {}
+  "margins": {
+    "wer_points": 0.5,
+    "extra_breaks": 2
+  },
+  "rows": {
+    "large-v3-turbo": {
+      "cut_wer": 2.9,
+      "extra_breaks": 14,
+      "measured": "2026-11-30",
+      "reference_words": 621,
+      "whole_wer": 2.58
+    },
+    "parakeet-ctc": {
+      "cut_wer": 3.22,
+      "extra_breaks": 0,
+      "measured": "2026-11-30",
+      "reference_words": 621,
+      "whole_wer": 2.42
+    },
+    "parakeet-tdt": {
+      "cut_wer": 3.06,
+      "extra_breaks": 9,
+      "measured": "2026-11-30",
+      "reference_words": 621,
+      "whole_wer": 2.74
+    },
+    "small-en": {
+      "cut_wer": 5.15,
+      "extra_breaks": 11,
+      "measured": "2026-11-30",
+      "reference_words": 621,
+      "whole_wer": 3.22
+    },
+    "tiny-en": {
+      "cut_wer": 7.25,
+      "extra_breaks": 8,
+      "measured": "2026-11-30",
+      "reference_words": 621,
+      "whole_wer": 5.8
+    }
+  }
 }

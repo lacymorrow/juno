@@ -3,6 +3,9 @@
 Fixed audio for `scripts/dictation-score.sh`. How the score works and the
 current numbers are in [`docs/dictation-accuracy.md`](../../../docs/dictation-accuracy.md).
 
+The script converts the FLAC files with `afconvert` on a Mac and needs
+`ffmpeg` anywhere else.
+
 ## Source and credit
 
 Every file in `clips/` is an unmodified utterance from the `dev-clean` set of
