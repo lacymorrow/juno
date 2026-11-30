@@ -82,15 +82,17 @@ fn keyed_provider(
 }
 
 /// Whether Copilot meets the bar for the rule. Someone already on it is kept
-/// through an unreachable GitHub; moving someone onto it takes a model GitHub
-/// has said they can call.
-fn copilot_is_usable(
+/// through an unreachable GitHub; moving someone onto it takes a plan GitHub
+/// has confirmed and a model it has listed. Without the plan, a token only the
+/// models endpoint accepts could be Copilot Free, whose list looks usable and
+/// whose every query fails.
+pub(super) fn copilot_is_usable(
     status: &copilot::CopilotStatus,
     active: bool,
     last: claude_cli::SignIn,
 ) -> bool {
     if status.signed_in {
-        return active || !status.usable_models.is_empty();
+        return active || (status.plan.is_some() && !status.usable_models.is_empty());
     }
     active && status.token_found && last == claude_cli::SignIn::Unknown
 }
@@ -318,6 +320,7 @@ mod tests {
         assert!(!copilot_is_usable(&unlisted, false, SignIn::SignedIn));
         assert!(copilot_is_usable(&unlisted, true, SignIn::SignedIn));
         let listed = copilot::CopilotStatus {
+            plan: Some("business".into()),
             usable_models: vec!["claude-haiku-4.5".into()],
             ..unlisted
         };

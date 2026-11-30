@@ -151,8 +151,9 @@ pub struct CopilotStatus {
     pub copilot_cli_login: Option<String>,
     /// Why a found token cannot be used, in words a person can act on.
     pub problem: Option<String>,
-    /// The catalog models this account can call, in catalog order. Empty when
-    /// signed out, and when GitHub's model list could not be read.
+    /// The catalog models this account can call, in catalog order, as last
+    /// read. Empty when signed out, and when the list has never been read for
+    /// this token.
     pub usable_models: Vec<String>,
     /// Says so when the model picked in Settings is not one of them.
     pub model_note: Option<String>,
@@ -720,16 +721,42 @@ async fn fetch_models(client: &reqwest::Client, api_base: &str, token: &str) -> 
     }
 }
 
-fn store(found: &FoundToken, user: &CopilotUser, usable: &[String], configured: Option<&str>) {
-    if let Ok(mut guard) = VALIDATED.lock() {
-        *guard = Some(Validated {
-            token: found.token.clone(),
-            user: user.clone(),
-            usable: usable.to_vec(),
-            configured: non_empty(configured.map(str::to_string)),
-            checked_at: std::time::Instant::now(),
-        });
+/// Cache a confirmed credential, and return the model list now held for it.
+fn store(
+    found: &FoundToken,
+    user: &CopilotUser,
+    usable: Vec<String>,
+    configured: Option<&str>,
+) -> Vec<String> {
+    match VALIDATED.lock() {
+        Ok(mut guard) => remember(&mut guard, found, user, usable, configured),
+        Err(_) => usable,
     }
+}
+
+/// [`store`] on a given slot. An empty `usable` only ever means the list was
+/// not read (one read and found empty is [`Validation::NoModel`]), so the last
+/// list read for the same token stands.
+fn remember(
+    slot: &mut Option<Validated>,
+    found: &FoundToken,
+    user: &CopilotUser,
+    mut usable: Vec<String>,
+    configured: Option<&str>,
+) -> Vec<String> {
+    if usable.is_empty() {
+        if let Some(previous) = slot.take().filter(|v| v.token == found.token) {
+            usable = previous.usable;
+        }
+    }
+    *slot = Some(Validated {
+        token: found.token.clone(),
+        user: user.clone(),
+        usable: usable.clone(),
+        configured: non_empty(configured.map(str::to_string)),
+        checked_at: std::time::Instant::now(),
+    });
+    usable
 }
 
 fn status_from(found: &FoundToken, user: &CopilotUser, usable: Vec<String>) -> CopilotStatus {
@@ -784,7 +811,7 @@ pub async fn status(configured: Option<&str>) -> CopilotStatus {
     for found in &candidates {
         match validate(&client, &found.token).await {
             Validation::Ok(user, usable) => {
-                store(found, &user, &usable, configured);
+                let usable = store(found, &user, usable, configured);
                 remember_sign_in(SignIn::SignedIn);
                 LAST_NO_MODEL.store(false, Ordering::Relaxed);
                 info!(
@@ -1183,7 +1210,7 @@ mod tests {
             source: TokenSource::GhCli,
         };
         let user: CopilotUser = serde_json::from_str("{}").expect("parses");
-        store(&found, &user, &[], None);
+        store(&found, &user, Vec::new(), None);
         assert_eq!(
             cached_session(None).map(|s| s.token),
             Some("gho_cached".to_string())
@@ -1314,6 +1341,46 @@ mod tests {
             assert!(matches!(verdict, Validation::Ok(_, ref m) if m.is_empty()));
         }
         assert_eq!(pick_model("claude-opus-5.5", &[]), "claude-opus-5.5");
+    }
+
+    #[test]
+    fn a_token_with_no_confirmed_plan_is_not_newly_picked() {
+        use super::super::startup_default::copilot_is_usable;
+        // A Free account behind a token `copilot_internal/user` will not take:
+        // there is no SKU to read, and Haiku reads as usable.
+        let (_, list) = free_fixture();
+        let Validation::Ok(user, usable) = judge_token_by_models(ModelsAnswer::Listed(list)) else {
+            panic!("the list alone cannot rule a Free account out");
+        };
+        let found = FoundToken {
+            token: "github_pat_free".into(),
+            source: TokenSource::GhCli,
+        };
+        let status = status_from(&found, &user, usable);
+        assert!(!status.usable_models.is_empty());
+        assert!(!copilot_is_usable(&status, false, SignIn::SignedIn));
+        // Someone who is already on it stays.
+        assert!(copilot_is_usable(&status, true, SignIn::SignedIn));
+    }
+
+    #[test]
+    fn a_model_list_that_did_not_arrive_keeps_the_last_one() {
+        let token = |t: &str| FoundToken {
+            token: t.into(),
+            source: TokenSource::GhCli,
+        };
+        let user: CopilotUser = serde_json::from_str("{}").expect("parses");
+        let haiku = vec!["claude-haiku-4.5".to_string()];
+        let mut slot = None;
+        remember(&mut slot, &token("gho_a"), &user, haiku.clone(), None);
+        // The refresh that got a 429 from `/models`.
+        let held = remember(&mut slot, &token("gho_a"), &user, Vec::new(), None);
+        assert_eq!(held, haiku);
+        assert_eq!(slot.as_ref().map(|v| v.usable.clone()), Some(haiku));
+        // Another token's list says nothing about this one.
+        let held = remember(&mut slot, &token("gho_b"), &user, Vec::new(), None);
+        assert!(held.is_empty());
+        assert_eq!(slot.map(|v| v.usable), Some(Vec::new()));
     }
 
     #[test]
