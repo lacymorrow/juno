@@ -30,7 +30,7 @@
 //! business and enterprise plans are served from different hosts).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use super::claude_cli::SignIn;
+use super::types::Provider;
 use crate::agent::core::AgentError;
 
 /// The public Copilot API host. Used when GitHub does not name one.
@@ -70,6 +71,15 @@ const DISPLAY_TTL: Duration = Duration::from_secs(60);
 /// Long enough for a person to read the Keychain prompt and click Allow.
 #[cfg(target_os = "macos")]
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `access_type_sku` of Copilot Free. GitHub says chat is on for these
+/// accounts and lists a Claude model as enabled, yet `/v1/messages` refuses
+/// every Claude model with `model_not_supported` (measured 2026-11-30).
+const FREE_SKU: &str = "free_limited_copilot";
+
+/// Shown when the account works but there is nothing on it Juno can run.
+pub const NO_MODEL_MESSAGE: &str = "This GitHub Copilot plan has no Claude model Juno can use: \
+    turn one on or upgrade at github.com/settings/copilot, or choose another provider.";
 
 /// Where a token was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +151,11 @@ pub struct CopilotStatus {
     pub copilot_cli_login: Option<String>,
     /// Why a found token cannot be used, in words a person can act on.
     pub problem: Option<String>,
+    /// The catalog models this account can call, in catalog order. Empty when
+    /// signed out, and when GitHub's model list could not be read.
+    pub usable_models: Vec<String>,
+    /// Says so when the model picked in Settings is not one of them.
+    pub model_note: Option<String>,
 }
 
 /// The parts of `copilot_internal/user` Juno reads.
@@ -152,6 +167,9 @@ pub struct CopilotUser {
     pub chat_enabled: Option<bool>,
     #[serde(default)]
     pub endpoints: Option<CopilotEndpoints>,
+    /// Which kind of seat this is; see [`FREE_SKU`].
+    #[serde(default)]
+    pub access_type_sku: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -170,6 +188,101 @@ impl CopilotUser {
             .and_then(trusted_api_base)
             .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
     }
+}
+
+/// The parts of `GET {api}/models` Juno reads.
+#[derive(Debug, Clone, Deserialize)]
+struct ModelList {
+    data: Vec<ListedModel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ListedModel {
+    id: String,
+    #[serde(default)]
+    policy: Option<ModelPolicy>,
+    #[serde(default)]
+    supported_endpoints: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ModelPolicy {
+    state: Option<String>,
+}
+
+impl ListedModel {
+    /// Turned on for this account, and served where Juno sends requests. A
+    /// field GitHub leaves out is not held against the model.
+    fn is_callable(&self) -> bool {
+        let enabled = self
+            .policy
+            .as_ref()
+            .and_then(|p| p.state.as_deref())
+            .is_none_or(|state| state == "enabled");
+        let messages = self
+            .supported_endpoints
+            .as_ref()
+            .is_none_or(|e| e.iter().any(|path| path == "/v1/messages"));
+        enabled && messages
+    }
+}
+
+/// Juno's Copilot models that `list` says this account can call.
+fn usable_models(list: &ModelList) -> Vec<String> {
+    Provider::Copilot
+        .models()
+        .into_iter()
+        .filter(|id| list.data.iter().any(|m| &m.id == id && m.is_callable()))
+        .collect()
+}
+
+/// `wanted` if the account can call it, otherwise the first model it can.
+/// With nothing known (or nothing usable) `wanted` stands, and the API's own
+/// answer is what the person sees.
+fn pick_model(wanted: &str, usable: &[String]) -> String {
+    if usable.iter().any(|m| m == wanted) {
+        return wanted.to_string();
+    }
+    usable
+        .first()
+        .cloned()
+        .unwrap_or_else(|| wanted.to_string())
+}
+
+/// The model a request should name, going by the last model list read.
+pub fn model_for(wanted: &str) -> String {
+    let usable = VALIDATED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|v| v.usable.clone()))
+        .unwrap_or_default();
+    let model = pick_model(wanted, &usable);
+    if model != wanted {
+        info!("[Copilot] {wanted} is not available on this plan, using {model}");
+    }
+    model
+}
+
+/// One sentence for Settings when `wanted` is being replaced.
+pub fn substitution_note(wanted: &str, usable: &[String]) -> Option<String> {
+    let used = pick_model(wanted, usable);
+    if used == wanted {
+        return None;
+    }
+    let name = |id: &str| {
+        Provider::Copilot
+            .model_definitions()
+            .iter()
+            .find(|d| d.id == id)
+            .map_or(id, |d| d.name)
+            .trim_end_matches(" (via Copilot)")
+            .to_string()
+    };
+    Some(format!(
+        "{} is not available on this plan, so Juno uses {}.",
+        name(wanted),
+        name(&used)
+    ))
 }
 
 /// Hosts GitHub serves Copilot from: `api.githubcopilot.com` and its
@@ -197,8 +310,11 @@ fn trusted_api_base(api: &str) -> Option<String> {
 /// How asking GitHub about a token went.
 #[derive(Debug)]
 enum Validation {
-    /// The token has Copilot chat.
-    Ok(CopilotUser),
+    /// The token has Copilot chat. The models it can call, empty when the
+    /// list could not be read.
+    Ok(CopilotUser, Vec<String>),
+    /// The account has Copilot, and no model on it Juno can call.
+    NoModel { login: Option<String> },
     /// GitHub rejected the token outright (401).
     BadToken,
     /// The token is fine but the account cannot use Copilot chat here.
@@ -210,6 +326,7 @@ enum Validation {
 struct Validated {
     token: String,
     user: CopilotUser,
+    usable: Vec<String>,
     /// The token saved in settings when this was checked. A different one
     /// now means the person changed it, and the answer no longer applies.
     configured: Option<String>,
@@ -246,6 +363,17 @@ fn remember_sign_in(sign_in: SignIn) {
         SignIn::SignedOut => 2,
     };
     LAST_SIGN_IN.store(encoded, Ordering::Relaxed);
+}
+
+/// Whether the last [`status`] found an account with no usable model, for the
+/// same synchronous callers.
+static LAST_NO_MODEL: AtomicBool = AtomicBool::new(false);
+
+/// [`NO_MODEL_MESSAGE`] when that is why Copilot cannot be picked.
+pub fn last_known_unavailable_reason() -> Option<&'static str> {
+    LAST_NO_MODEL
+        .load(Ordering::Relaxed)
+        .then_some(NO_MODEL_MESSAGE)
 }
 
 /// What the last check said. `Unknown` until something has asked.
@@ -449,41 +577,82 @@ async fn validate(client: &reqwest::Client, token: &str) -> Validation {
     };
     let status = response.status();
     match user_answer(status) {
-        UserAnswer::BadToken => return Validation::BadToken,
-        UserAnswer::Read => {
-            return match response.json::<CopilotUser>().await {
-                Ok(user) if user.chat_enabled == Some(false) => Validation::NoCopilot(
-                    "Copilot Chat is turned off for this GitHub account.".to_string(),
-                ),
-                Ok(user) => Validation::Ok(user),
-                Err(e) => Validation::Unreachable(format!("Unreadable answer from GitHub: {e}")),
-            };
+        UserAnswer::BadToken => Validation::BadToken,
+        UserAnswer::NothingLearned => Validation::Unreachable(format!("GitHub answered {status}")),
+        UserAnswer::Read => match response.json::<CopilotUser>().await {
+            Ok(user) => {
+                // Settled by the account alone: no need to ask for models.
+                let listing = if user.chat_enabled == Some(false) || is_free(&user) {
+                    ModelsAnswer::NotAsked
+                } else {
+                    fetch_models(client, &user.api_base(), token).await
+                };
+                judge_account(user, listing)
+            }
+            Err(e) => Validation::Unreachable(format!("Unreadable answer from GitHub: {e}")),
+        },
+        // A token type `copilot_internal/user` does not accept (a fine-grained
+        // PAT with only "Copilot Requests") can still call the API. Ask the
+        // API. Best effort: this asks the public host, because without the
+        // user endpoint there is no way to learn an enterprise account's own
+        // host, so such an account may be reported as having no Copilot here.
+        UserAnswer::AskTheApi => {
+            judge_token_by_models(fetch_models(client, DEFAULT_API_BASE, token).await)
         }
-        UserAnswer::NothingLearned => {
-            return Validation::Unreachable(format!("GitHub answered {status}"));
-        }
-        UserAnswer::AskTheApi => {}
     }
+}
 
-    // A token type `copilot_internal/user` does not accept (a fine-grained
-    // PAT with only "Copilot Requests") can still call the API. Ask the API.
-    // Best effort: this asks the public host, because without the user
-    // endpoint there is no way to learn an enterprise account's own host, so
-    // such an account may be reported as having no Copilot here.
-    match probe_models(client, token).await {
-        Ok(true) => Validation::Ok(CopilotUser {
-            login: None,
-            copilot_plan: None,
-            chat_enabled: Some(true),
-            endpoints: None,
-        }),
-        Ok(false) => Validation::NoCopilot(
+fn is_free(user: &CopilotUser) -> bool {
+    user.access_type_sku.as_deref() == Some(FREE_SKU)
+}
+
+/// What an account GitHub described amounts to.
+fn judge_account(user: CopilotUser, listing: ModelsAnswer) -> Validation {
+    if user.chat_enabled == Some(false) {
+        return Validation::NoCopilot(
+            "Copilot Chat is turned off for this GitHub account.".to_string(),
+        );
+    }
+    if is_free(&user) {
+        return Validation::NoModel { login: user.login };
+    }
+    match listing {
+        ModelsAnswer::Listed(list) => {
+            let usable = usable_models(&list);
+            if usable.is_empty() {
+                Validation::NoModel { login: user.login }
+            } else {
+                Validation::Ok(user, usable)
+            }
+        }
+        // GitHub confirmed the account; a model list that did not arrive is no
+        // reason to take Copilot away from someone using it.
+        ModelsAnswer::NotAsked | ModelsAnswer::Refused | ModelsAnswer::NothingLearned(_) => {
+            Validation::Ok(user, Vec::new())
+        }
+    }
+}
+
+/// The verdict when the model list is all there is to go on.
+fn judge_token_by_models(listing: ModelsAnswer) -> Validation {
+    match listing {
+        ModelsAnswer::Listed(list) => judge_account(
+            CopilotUser {
+                login: None,
+                copilot_plan: None,
+                chat_enabled: Some(true),
+                endpoints: None,
+                access_type_sku: None,
+            },
+            ModelsAnswer::Listed(list),
+        ),
+        ModelsAnswer::NotAsked | ModelsAnswer::Refused => Validation::NoCopilot(
             "GitHub could not confirm Copilot access for this token. If the account is on a \
              Copilot Business or Enterprise plan, sign in with `gh auth login` instead of a \
              personal access token."
                 .to_string(),
         ),
-        Err(e) => Validation::Unreachable(e),
+        ModelsAnswer::NothingLearned(why) => Validation::Unreachable(why),
     }
 }
 
@@ -515,34 +684,55 @@ fn user_answer(status: reqwest::StatusCode) -> UserAnswer {
     }
 }
 
-async fn probe_models(client: &reqwest::Client, token: &str) -> Result<bool, String> {
+/// How asking the Copilot API for its models went.
+#[derive(Debug)]
+enum ModelsAnswer {
+    NotAsked,
+    Listed(ModelList),
+    /// The API would not list models for this token.
+    Refused,
+    /// Unreachable, rate limited, or an answer Juno cannot read.
+    NothingLearned(String),
+}
+
+async fn fetch_models(client: &reqwest::Client, api_base: &str, token: &str) -> ModelsAnswer {
     let response = client
-        .get(format!("{DEFAULT_API_BASE}/models"))
+        .get(format!("{}/models", api_base.trim_end_matches('/')))
         .bearer_auth(token)
         .header("Copilot-Integration-Id", INTEGRATION_ID)
         .header("User-Agent", user_agent())
         .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => return ModelsAnswer::NothingLearned(e.to_string()),
+    };
     let status = response.status();
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(format!("Copilot answered {status}"));
+        return ModelsAnswer::NothingLearned(format!("Copilot answered {status}"));
     }
-    Ok(status.is_success())
+    if !status.is_success() {
+        return ModelsAnswer::Refused;
+    }
+    match response.json::<ModelList>().await {
+        Ok(list) => ModelsAnswer::Listed(list),
+        Err(e) => ModelsAnswer::NothingLearned(format!("Unreadable model list: {e}")),
+    }
 }
 
-fn store(found: &FoundToken, user: &CopilotUser, configured: Option<&str>) {
+fn store(found: &FoundToken, user: &CopilotUser, usable: &[String], configured: Option<&str>) {
     if let Ok(mut guard) = VALIDATED.lock() {
         *guard = Some(Validated {
             token: found.token.clone(),
             user: user.clone(),
+            usable: usable.to_vec(),
             configured: non_empty(configured.map(str::to_string)),
             checked_at: std::time::Instant::now(),
         });
     }
 }
 
-fn status_from(found: &FoundToken, user: &CopilotUser) -> CopilotStatus {
+fn status_from(found: &FoundToken, user: &CopilotUser, usable: Vec<String>) -> CopilotStatus {
     CopilotStatus {
         signed_in: true,
         token_found: true,
@@ -551,6 +741,8 @@ fn status_from(found: &FoundToken, user: &CopilotUser) -> CopilotStatus {
         source: Some(found.source.describe()),
         copilot_cli_login: None,
         problem: None,
+        usable_models: usable,
+        model_note: None,
     }
 }
 
@@ -562,6 +754,7 @@ pub async fn status(configured: Option<&str>) -> CopilotStatus {
     let cli_login = copilot_cli_login().await;
     if candidates.is_empty() {
         remember_sign_in(SignIn::SignedOut);
+        LAST_NO_MODEL.store(false, Ordering::Relaxed);
         invalidate();
         return CopilotStatus {
             copilot_cli_login: cli_login,
@@ -586,18 +779,31 @@ pub async fn status(configured: Option<&str>) -> CopilotStatus {
     let mut no_copilot: Option<String> = None;
     let mut rejected = false;
     let mut unreachable = false;
+    // `Some` once an account turned out to have no usable model.
+    let mut no_model: Option<Option<String>> = None;
     for found in &candidates {
         match validate(&client, &found.token).await {
-            Validation::Ok(user) => {
-                store(found, &user, configured);
+            Validation::Ok(user, usable) => {
+                store(found, &user, &usable, configured);
                 remember_sign_in(SignIn::SignedIn);
+                LAST_NO_MODEL.store(false, Ordering::Relaxed);
                 info!(
                     "[Copilot] Signed in as {} ({} plan), token {}",
                     user.login.as_deref().unwrap_or("unknown"),
                     user.copilot_plan.as_deref().unwrap_or("unknown"),
                     found.source.describe()
                 );
-                return status_from(found, &user);
+                return status_from(found, &user, usable);
+            }
+            Validation::NoModel { login } => {
+                info!(
+                    "[Copilot] No model Juno can use on the account whose token is {}",
+                    found.source.describe()
+                );
+                if no_copilot.is_none() {
+                    no_copilot = Some(NO_MODEL_MESSAGE.to_string());
+                    no_model = Some(login);
+                }
             }
             Validation::BadToken => {
                 debug!(
@@ -631,12 +837,22 @@ pub async fn status(configured: Option<&str>) -> CopilotStatus {
     if !unreachable {
         invalidate();
     }
+    LAST_NO_MODEL.store(no_model.is_some(), Ordering::Relaxed);
     CopilotStatus {
         token_found: true,
-        copilot_cli_login: cli_login,
+        // Importing the sign-in of the account just ruled out would change
+        // nothing, so that offer is withdrawn and the reason shows instead.
+        copilot_cli_login: cli_login_worth_importing(cli_login, no_model.flatten()),
         problem: pick_problem(no_copilot, rejected, unreachable),
         ..CopilotStatus::default()
     }
+}
+
+fn cli_login_worth_importing(
+    cli_login: Option<String>,
+    no_model_login: Option<String>,
+) -> Option<String> {
+    cli_login.filter(|login| no_model_login.as_ref() != Some(login))
 }
 
 /// The one problem to show for a set of candidates none of which worked.
@@ -967,7 +1183,7 @@ mod tests {
             source: TokenSource::GhCli,
         };
         let user: CopilotUser = serde_json::from_str("{}").expect("parses");
-        store(&found, &user, None);
+        store(&found, &user, &[], None);
         assert_eq!(
             cached_session(None).map(|s| s.token),
             Some("gho_cached".to_string())
@@ -1018,6 +1234,105 @@ mod tests {
             pick_problem(None, false, true).is_some_and(|p| p.contains("Could not reach GitHub"))
         );
         assert_eq!(pick_problem(None, false, false), None);
+    }
+
+    /// `copilot_internal/user` and `/models` as a Copilot Free account got
+    /// them on 2026-11-30, cut to the fields Juno reads and a spread of rows.
+    /// No token, no login.
+    const FREE_ACCOUNT: &str = include_str!("fixtures/copilot_free_account.json");
+
+    fn free_fixture() -> (CopilotUser, ModelList) {
+        let fixture: serde_json::Value = serde_json::from_str(FREE_ACCOUNT).expect("json");
+        (
+            serde_json::from_value(fixture["user"].clone()).expect("user"),
+            serde_json::from_value(fixture["models"].clone()).expect("models"),
+        )
+    }
+
+    fn paid(user: CopilotUser) -> CopilotUser {
+        CopilotUser {
+            access_type_sku: Some("copilot_for_business_seat".into()),
+            ..user
+        }
+    }
+
+    #[test]
+    fn a_free_account_has_no_model_juno_can_use() {
+        let (user, list) = free_fixture();
+        assert_eq!(user.chat_enabled, Some(true));
+        // The list alone would offer Haiku 4.5, which the API then refuses.
+        assert_eq!(usable_models(&list), vec!["claude-haiku-4.5".to_string()]);
+        assert!(matches!(
+            judge_account(user.clone(), ModelsAnswer::Listed(list)),
+            Validation::NoModel { .. }
+        ));
+        assert!(matches!(
+            judge_account(user, ModelsAnswer::NotAsked),
+            Validation::NoModel { .. }
+        ));
+    }
+
+    #[test]
+    fn a_paid_plan_with_the_default_off_gets_an_enabled_model() {
+        let (user, list) = free_fixture();
+        let Validation::Ok(_, usable) = judge_account(paid(user), ModelsAnswer::Listed(list))
+        else {
+            panic!("an enabled model makes a paid plan usable");
+        };
+        let default = Provider::Copilot.default_model();
+        assert_eq!(pick_model(default, &usable), "claude-haiku-4.5");
+        assert_eq!(
+            substitution_note(default, &usable).as_deref(),
+            Some("Claude Opus 5.5 is not available on this plan, so Juno uses Claude Haiku 4.5.")
+        );
+        assert_eq!(substitution_note("claude-haiku-4.5", &usable), None);
+    }
+
+    #[test]
+    fn a_paid_plan_with_every_model_off_says_so() {
+        let (user, mut list) = free_fixture();
+        list.data.retain(|m| m.id != "claude-haiku-4.5");
+        assert!(matches!(
+            judge_account(paid(user.clone()), ModelsAnswer::Listed(list.clone())),
+            Validation::NoModel { .. }
+        ));
+        // The same through a token only the models endpoint accepts.
+        assert!(matches!(
+            judge_token_by_models(ModelsAnswer::Listed(list)),
+            Validation::NoModel { .. }
+        ));
+    }
+
+    #[test]
+    fn a_model_list_that_did_not_arrive_takes_nothing_away() {
+        let (user, _) = free_fixture();
+        for answer in [
+            ModelsAnswer::Refused,
+            ModelsAnswer::NothingLearned("503".into()),
+        ] {
+            let verdict = judge_account(paid(user.clone()), answer);
+            assert!(matches!(verdict, Validation::Ok(_, ref m) if m.is_empty()));
+        }
+        assert_eq!(pick_model("claude-opus-5.5", &[]), "claude-opus-5.5");
+    }
+
+    #[test]
+    fn a_model_without_the_messages_endpoint_is_not_usable() {
+        let list: ModelList = serde_json::from_str(
+            r#"{"data":[
+                {"id":"claude-opus-5.5","supported_endpoints":["/chat/completions"]},
+                {"id":"claude-sonnet-5.5"}]}"#,
+        )
+        .expect("parses");
+        assert_eq!(usable_models(&list), vec!["claude-sonnet-5.5".to_string()]);
+    }
+
+    #[test]
+    fn the_ruled_out_account_is_not_offered_for_import() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(cli_login_worth_importing(some("a"), some("a")), None);
+        assert_eq!(cli_login_worth_importing(some("b"), some("a")), some("b"));
+        assert_eq!(cli_login_worth_importing(some("b"), None), some("b"));
     }
 
     #[test]
