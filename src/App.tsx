@@ -13,6 +13,7 @@ import type { ChatMessage, ResponseExportInput } from "@/types/chat";
 import { AppHeader } from "@/components/AppHeader";
 import DevToolsPanel from "@/components/DevToolsPanel";
 import { ModalSystem } from "@/components/ModalSystem";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { PermissionsFlow } from "@/components/PermissionsFlow";
 import { HistoryView } from "@/components/HistoryView";
 import {
@@ -475,15 +476,17 @@ function App() {
   return (
     <div className="flex flex-col h-screen bg-background overflow-hidden antialiased">
       {/* Header - Fixed to include required props for model/agent selection */}
-      <AppHeader
-        currentView={appState.currentView}
-        onViewChange={appState.setCurrentView}
-        onToggleDevPanel={appState.toggleDevPanel}
-        serverStatus={appState.serverStatus}
-        isProcessing={appState.isProcessing}
-        isDevPanelOpen={appState.isDevPanelOpen}
-        onNewChat={handleNewChat}
-      />
+      <RecoverableBoundary surface="header" resetKeys={[appState.currentView, appState.serverStatus]}>
+        <AppHeader
+          currentView={appState.currentView}
+          onViewChange={appState.setCurrentView}
+          onToggleDevPanel={appState.toggleDevPanel}
+          serverStatus={appState.serverStatus}
+          isProcessing={appState.isProcessing}
+          isDevPanelOpen={appState.isDevPanelOpen}
+          onNewChat={handleNewChat}
+        />
+      </RecoverableBoundary>
 
       {/* Main Content */}
       <div className="flex-1 min-h-0">
@@ -493,55 +496,61 @@ function App() {
             <div className="flex flex-col h-full">
               {/* Content Area */}
               <div className="flex-1 min-h-0 px-0 pt-0 pb-4">
-                {appState.currentView === "chat" && (
-                  <div className="flex flex-col h-full">
-                    <ChatContainer
-                      conversation={conversation.conversation}
-                      copiedMessageId={appState.copiedMessageId}
-                      onCopyResponse={handleCopyResponse}
-                      onShareResponse={conversation.handleShareResponse}
-                      onExamplePromptSelect={handleExamplePromptSelect}
-                      backendStatus={appState.serverStatus}
-                      onApprovalUpdate={handleApprovalUpdate}
-                      onContinuationUpdate={handleContinuationUpdate}
-                    />
-
-                    <AgentSessionSwitcher
-                      sessions={agentSessions.sessions}
-                      onFocus={agentSessions.focusSession}
-                      onCancel={agentSessions.cancelSession}
-                    />
-
-                    <div className="px-3">
-                      <ChatInput
-                        query={conversation.query}
-                        isProcessing={appState.isProcessing}
-                        canSubmit={appState.canSubmit && !isOnboardingActive}
-                        onQueryChange={conversation.setQuery}
-                        onSubmit={handleSubmit}
-                        onStop={handleStop}
-                        placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                <RecoverableBoundary
+                  key={appState.currentView}
+                  surface={`view ${appState.currentView}`}
+                  resetKeys={[conversation.conversation]}
+                >
+                  {appState.currentView === "chat" && (
+                    <div className="flex flex-col h-full">
+                      <ChatContainer
+                        conversation={conversation.conversation}
+                        copiedMessageId={appState.copiedMessageId}
+                        onCopyResponse={handleCopyResponse}
+                        onShareResponse={conversation.handleShareResponse}
+                        onExamplePromptSelect={handleExamplePromptSelect}
+                        backendStatus={appState.serverStatus}
+                        onApprovalUpdate={handleApprovalUpdate}
+                        onContinuationUpdate={handleContinuationUpdate}
                       />
+
+                      <AgentSessionSwitcher
+                        sessions={agentSessions.sessions}
+                        onFocus={agentSessions.focusSession}
+                        onCancel={agentSessions.cancelSession}
+                      />
+
+                      <div className="px-3">
+                        <ChatInput
+                          query={conversation.query}
+                          isProcessing={appState.isProcessing}
+                          canSubmit={appState.canSubmit && !isOnboardingActive}
+                          onQueryChange={conversation.setQuery}
+                          onSubmit={handleSubmit}
+                          onStop={handleStop}
+                          placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {appState.currentView === "permissions" && (
-                  <div className="h-full overflow-y-auto px-4 pt-4">
-                    <PermissionsFlow />
-                  </div>
-                )}
+                  {appState.currentView === "permissions" && (
+                    <div className="h-full overflow-y-auto px-4 pt-4">
+                      <PermissionsFlow />
+                    </div>
+                  )}
 
-                {appState.currentView === "history" && (
-                  <HistoryView
-                    onLoad={(id) => {
-                      invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
-                        console.error("Failed to load conversation:", err),
-                      );
-                      appState.setCurrentView("chat");
-                    }}
-                  />
-                )}
+                  {appState.currentView === "history" && (
+                    <HistoryView
+                      onLoad={(id) => {
+                        invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
+                          console.error("Failed to load conversation:", err),
+                        );
+                        appState.setCurrentView("chat");
+                      }}
+                    />
+                  )}
+                </RecoverableBoundary>
               </div>
             </div>
           </ResizablePanel>
@@ -551,7 +560,9 @@ function App() {
             <>
               <ResizableHandle />
               <ResizablePanel defaultSize={42} minSize={25} maxSize={70}>
-                <DevToolsPanel />
+                <RecoverableBoundary surface="developer panel" resetOnFocus>
+                  <DevToolsPanel />
+                </RecoverableBoundary>
               </ResizablePanel>
             </>
           )}
@@ -559,24 +570,28 @@ function App() {
       </div>
 
       {/* Overlays */}
-      <ClickVisualizer />
-      <CommandOverlay />
-      <KeyPressOverlay />
+      <RecoverableBoundary surface="overlays" resetKeys={[conversation.conversation]}>
+        <ClickVisualizer />
+        <CommandOverlay />
+        <KeyPressOverlay />
+      </RecoverableBoundary>
       {/* Inline tool approval is now handled in ChatMessageV2 */}
 
       {/* Modal System - Fixed to match expected props */}
-      <ModalSystem
-        activeModal={appState.activeModal}
-        onClose={() => appState.setActiveModal(null)}
-        feedbackData={appState.feedbackData}
-        onFeedbackDataChange={appState.handleFeedbackDataChange}
-        conversation={conversation.conversation}
-        isExporting={false}
-        isImporting={false}
-        keyboardShortcuts={appState.keyboardShortcuts}
-        onUpdateConversation={conversation.updateConversation}
-        onAddSystemMessage={conversation.addSystemMessage}
-      />
+      <RecoverableBoundary surface="dialogs" resetKeys={[appState.activeModal]}>
+        <ModalSystem
+          activeModal={appState.activeModal}
+          onClose={() => appState.setActiveModal(null)}
+          feedbackData={appState.feedbackData}
+          onFeedbackDataChange={appState.handleFeedbackDataChange}
+          conversation={conversation.conversation}
+          isExporting={false}
+          isImporting={false}
+          keyboardShortcuts={appState.keyboardShortcuts}
+          onUpdateConversation={conversation.updateConversation}
+          onAddSystemMessage={conversation.addSystemMessage}
+        />
+      </RecoverableBoundary>
     </div>
   );
 }
