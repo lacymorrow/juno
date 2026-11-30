@@ -19,7 +19,6 @@ function renderFeedbackModal(type: FeedbackData["type"]) {
 			isExporting={false}
 			isImporting={false}
 			keyboardShortcuts={null}
-			onUpdateConversation={vi.fn()}
 			onAddSystemMessage={vi.fn()}
 		/>,
 	);
@@ -59,7 +58,6 @@ describe("the feedback modal asks only for what it sends", () => {
 					isExporting={false}
 					isImporting={false}
 					keyboardShortcuts={null}
-					onUpdateConversation={vi.fn()}
 					onAddSystemMessage={vi.fn()}
 				/>,
 			);

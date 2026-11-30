@@ -263,6 +263,109 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
     )
 }
 
+/// Most characters of earlier conversation handed to a provider that starts
+/// from nothing. The newest turns win. Also keeps a one-shot CLI spawn, which
+/// carries the query on argv, well under the OS limit.
+const EARLIER_TURNS_MAX_CHARS: usize = 60_000;
+
+/// The parts of a chat export Juno reads back.
+#[derive(Deserialize)]
+struct ChatExport {
+    conversation: Vec<ExportedMessage>,
+}
+
+#[derive(Deserialize)]
+struct ExportedMessage {
+    role: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    images: Option<Vec<String>>,
+    /// Guidance the app wrote about itself, not part of the conversation.
+    #[serde(default)]
+    notice: bool,
+}
+
+/// Turn an exported chat file into messages the model can be given.
+///
+/// Only what the person and the assistant said comes across. Tool calls are
+/// left out on purpose: a file cannot vouch that a tool ran or what it
+/// returned, and providers reject a replayed call that lacks its original
+/// result and thinking blocks.
+pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
+    let export: ChatExport = serde_json::from_str(json)
+        .map_err(|_| "That file is not a Juno chat export".to_string())?;
+    let messages: Vec<Message> = export
+        .conversation
+        .into_iter()
+        .filter(|m| !m.notice)
+        .filter_map(|m| match m.role.as_str() {
+            "user" => {
+                let images = m.images.filter(|i| !i.is_empty());
+                if m.content.trim().is_empty() && images.is_none() {
+                    return None;
+                }
+                let mut message = Message::new(Role::User, m.content);
+                message.images = images;
+                Some(message)
+            }
+            "assistant" => reply_message(&m.content, false),
+            _ => None,
+        })
+        .collect();
+    if messages.is_empty() {
+        return Err("That chat export has no messages in it".to_string());
+    }
+    Ok(messages)
+}
+
+/// Save `messages` as a new conversation and return its id.
+pub fn create(app: &AppHandle, messages: &[Message]) -> Result<String, String> {
+    let id = new_id();
+    save_conversation(app, &id, messages)?;
+    Ok(id)
+}
+
+/// `query`, preceded by what was said before it.
+///
+/// For the CLI providers, which are sent one message and keep the rest in
+/// their own session. A session that is just starting (an imported chat, one
+/// reopened after a restart) has nothing, so the earlier turns go with the
+/// first message. With no earlier turns the query comes back unchanged.
+pub(crate) fn with_earlier_turns(messages: &[Message], query: &str) -> String {
+    let Some(latest) = messages.iter().rposition(|m| m.role == Role::User) else {
+        return query.to_string();
+    };
+    let mut room = EARLIER_TURNS_MAX_CHARS;
+    let mut turns: Vec<String> = Vec::new();
+    for message in messages[..latest].iter().rev() {
+        let (speaker, text) = match message.role {
+            Role::User => ("User", visible_user_text(&message.content)),
+            Role::Assistant => ("Assistant", message.content.as_str()),
+            Role::System | Role::Tool => continue,
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let turn: String = format!("{speaker}: {text}").chars().take(room).collect();
+        room -= turn.chars().count();
+        turns.push(turn);
+        if room == 0 {
+            break;
+        }
+    }
+    if turns.is_empty() {
+        return query.to_string();
+    }
+    turns.reverse();
+    format!(
+        "Earlier in this conversation:\n\n{}\n\nEnd of the earlier conversation. \
+         Reply to this new message:\n\n{query}",
+        turns.join("\n\n")
+    )
+}
+
 /// Append one message to a conversation that is not the live one, straight
 /// to its file. For a turn Claude ran on its own in a conversation the person
 /// has since moved away from (`claude_cli_own_turn`). The live conversation
@@ -426,6 +529,82 @@ mod tests {
             name: None,
             images: None,
         }
+    }
+
+    #[test]
+    fn an_export_comes_back_as_what_was_said() {
+        let json = r#"{"version":"1.0","conversation":[
+            {"role":"user","content":"my cat is Miso","timestamp":1},
+            {"role":"assistant","content":"Welcome to Juno","notice":true},
+            {"role":"tool_call_request","content":"","tool_name":"bash"},
+            {"role":"tool_call_result","content":"done"},
+            {"role":"thinking","content":"hmm"},
+            {"role":"assistant","content":"<TTS>Noted.</TTS>"},
+            {"role":"user","content":"  "}
+        ]}"#;
+        let said: Vec<(Role, String)> = parse_chat_export(json)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Role::User, "my cat is Miso".to_string()),
+                (Role::Assistant, "Noted.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exported_picture_stays_on_its_message() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"","images":["data:image/png;base64,AA=="]}
+        ]}"#;
+        let messages = parse_chat_export(json).unwrap();
+        assert_eq!(messages[0].images.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_file_with_nothing_to_load_is_refused() {
+        assert!(parse_chat_export("not json").is_err());
+        assert!(parse_chat_export(r#"{"messages":[]}"#).is_err());
+        assert!(parse_chat_export(r#"{"conversation":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_first_message_is_sent_as_is() {
+        assert_eq!(with_earlier_turns(&[msg(Role::User, "hi")], "hi"), "hi");
+    }
+
+    #[test]
+    fn a_fresh_session_is_told_what_was_said() {
+        let messages = [
+            msg(
+                Role::User,
+                "Current time: noon\n\nUser Query: my cat is Miso",
+            ),
+            msg(Role::Assistant, "Noted."),
+            msg(Role::User, "what is my cat called?"),
+        ];
+        let sent = with_earlier_turns(&messages, "what is my cat called?");
+        assert!(sent.contains("User: my cat is Miso\n\nAssistant: Noted."));
+        assert!(!sent.contains("Current time"));
+        assert!(sent.ends_with("what is my cat called?"));
+        assert_eq!(sent.matches("what is my cat called?").count(), 1);
+    }
+
+    #[test]
+    fn a_long_history_keeps_the_newest_turns() {
+        let old = "é".repeat(EARLIER_TURNS_MAX_CHARS);
+        let messages = [
+            msg(Role::User, &old),
+            msg(Role::Assistant, "the newest reply"),
+            msg(Role::User, "next"),
+        ];
+        let sent = with_earlier_turns(&messages, "next");
+        assert!(sent.contains("the newest reply"));
+        assert!(sent.chars().count() < EARLIER_TURNS_MAX_CHARS + 200);
     }
 
     #[test]

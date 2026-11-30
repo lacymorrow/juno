@@ -776,7 +776,7 @@ export const COMMANDS = {
   CONVERSATIONS_GET_CURRENT_CONVERSATION_ID: 'get_current_conversation_id',
   CONVERSATIONS_OPEN_CLAUDE_TURN_CONVERSATION: 'open_claude_turn_conversation',
   CONVERSATIONS_SAVE_CHAT_EXPORT: 'save_chat_export',
-  CONVERSATIONS_LOAD_CHAT_IMPORT: 'load_chat_import',
+  CONVERSATIONS_IMPORT_CHAT: 'import_chat',
   DEBUG_DEBUG_REGISTERED_TOOLS: 'debug_registered_tools',
   DEBUG_DEBUG_RESET_TOOL_CONFIG: 'debug_reset_tool_config',
   DEBUG_DEBUG_TOOL_CONFIGURATION: 'debug_tool_configuration',

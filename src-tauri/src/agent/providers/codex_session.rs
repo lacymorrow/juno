@@ -951,6 +951,8 @@ pub struct TurnRequest<'a> {
     pub thread: ThreadConfig,
     pub conversation_id: &'a str,
     pub query: &'a str,
+    /// Sent instead of `query` on a thread that has no turns yet.
+    pub opening: &'a str,
     pub app_handle: &'a tauri::AppHandle,
     pub message_id: Option<String>,
     pub cancel_rx: Option<crate::state::CancelReceiver>,
@@ -989,6 +991,10 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
     // Whatever arrived while no turn was listening belongs to nobody.
     while events.try_recv().is_ok() {}
 
+    let input = match origin {
+        Origin::Warm => req.query,
+        Origin::Spare | Origin::Cold => req.opening,
+    };
     crate::turn_timing::note_llm(origin.timing_label(), &req.thread.model);
     crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
     let started = server
@@ -996,7 +1002,7 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": req.query }],
+                "input": [{ "type": "text", "text": input }],
                 "model": req.thread.model,
             }),
         )

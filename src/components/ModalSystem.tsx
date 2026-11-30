@@ -69,15 +69,13 @@ interface ModalSystemProps {
     stop_current_task: string;
     open_settings: string;
   } | null;
-  onUpdateConversation: (newMessages: ChatMessage[]) => void;
   onAddSystemMessage: (content: string) => void;
 }
 
-/** What `save_chat_export` and `load_chat_import` answer with. */
+/** What `save_chat_export` answers with. */
 interface FileChoice {
   success: boolean;
   path?: string;
-  data?: string;
   /** Absent when the person pressed Cancel in the panel. */
   error?: string;
 }
@@ -91,7 +89,6 @@ export function ModalSystem({
   isExporting,
   isImporting,
   keyboardShortcuts,
-  onUpdateConversation,
   onAddSystemMessage,
 }: ModalSystemProps) {
   const handleSubmitFeedback = async () => {
@@ -182,38 +179,11 @@ export function ModalSystem({
     }
   };
 
+  // Rust shows the panel, loads the file as the live conversation and sends
+  // it back on `conversation-loaded`, so there is nothing to apply here.
   const handleImportChat = async () => {
     try {
-      // Use backend command to handle file open dialog and reading
-      const result = await invoke<FileChoice>(
-        COMMANDS.CONVERSATIONS_LOAD_CHAT_IMPORT
-      );
-
-      if (result.error) throw new Error(result.error);
-      if (result.success && result.data) {
-        const importData: ChatExport = JSON.parse(result.data);
-
-        // Validate import format
-        if (
-          !importData.conversation ||
-          !Array.isArray(importData.conversation)
-        ) {
-          throw new Error("Invalid chat export format");
-        }
-
-        // No second confirmation: this dialog already warns that the file
-        // replaces the conversation, and `window.confirm` never shows in the
-        // macOS webview, so asking there silently refused every import.
-        const importedMessages = importData.conversation.map((msg) => ({
-          ...msg,
-          timestamp: msg.timestamp || Date.now(),
-        }));
-
-        onUpdateConversation(importedMessages);
-        onAddSystemMessage(
-          `✅ Chat imported successfully. Loaded ${importedMessages.length} messages.`
-        );
-      }
+      await invoke(COMMANDS.CONVERSATIONS_IMPORT_CHAT);
     } catch (error) {
       console.error("❌ Failed to import chat:", error);
       onAddSystemMessage(`Failed to import chat: ${error}`);

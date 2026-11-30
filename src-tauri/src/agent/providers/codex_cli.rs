@@ -32,6 +32,7 @@ use super::codex_session;
 use super::juno_mcp;
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
 use crate::agent::traits::AgentBrain;
+use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
 
 /// Codex CLI model ids, passed as `-m`. The catalog lives in
@@ -317,10 +318,9 @@ impl CodexCliBrain {
         })
     }
 
-    /// Extract the latest user query from the message history. Codex has no
-    /// in-process concept of a conversation, so each turn is sent on its own;
-    /// prior turns live in the memory the orchestrator already stitches into
-    /// its prompt.
+    /// Extract the latest user query from the message history. A warm Codex
+    /// thread holds the earlier turns; anything starting fresh is given them
+    /// by `conversation_history::with_earlier_turns`.
     fn extract_query(messages: &[Message]) -> String {
         messages
             .iter()
@@ -382,6 +382,8 @@ impl CodexCliBrain {
     async fn run_streaming(
         &self,
         query: &str,
+        // `query` with the earlier turns, for a thread or process that has none.
+        opening: &str,
         app_handle: Option<tauri::AppHandle>,
         message_id: Option<String>,
         cancel_rx: Option<crate::state::CancelReceiver>,
@@ -415,6 +417,7 @@ impl CodexCliBrain {
                     },
                     conversation_id: &conversation_id,
                     query,
+                    opening,
                     app_handle: handle,
                     message_id: message_id.clone(),
                     cancel_rx: cancel_rx.clone(),
@@ -436,7 +439,8 @@ impl CodexCliBrain {
             crate::agent::tool_logger::emit_stream_start(handle, msg_id.clone());
         }
 
-        let args = self.build_args(query, mcp.as_ref());
+        // `exec --ephemeral` remembers nothing between turns.
+        let args = self.build_args(opening, mcp.as_ref());
         info!(
             "Spawning Codex CLI: {} {}",
             self.binary_path.display(),
@@ -752,7 +756,10 @@ impl AgentBrain for CodexCliBrain {
         _available_tools: &[ToolDefinition],
     ) -> Result<AgentAction, AgentError> {
         let query = Self::extract_query(messages);
-        let result = self.run_streaming(&query, None, None, None).await?;
+        let opening = conversation_history::with_earlier_turns(messages, &query);
+        let result = self
+            .run_streaming(&query, &opening, None, None, None)
+            .await?;
         Ok(AgentAction::Finish(result))
     }
 
@@ -769,8 +776,9 @@ impl AgentBrain for CodexCliBrain {
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
         let query = Self::extract_query(messages);
+        let opening = conversation_history::with_earlier_turns(messages, &query);
         let result = self
-            .run_streaming(&query, app_handle, message_id, cancel_rx)
+            .run_streaming(&query, &opening, app_handle, message_id, cancel_rx)
             .await?;
         Ok(AgentAction::Finish(result))
     }
