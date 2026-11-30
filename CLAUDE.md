@@ -29,7 +29,9 @@ bun run build                    # Frontend build (tsc + vite)
 bun run test                     # Vitest
 
 # Logs: stdout, and ~/Library/Logs/Juno/juno-YYYY-MM-DD.log (a week kept)
+# Every window's console is in there too, release builds included, as [Web:<window>] lines
 grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
+grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev

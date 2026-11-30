@@ -18,12 +18,31 @@ export default defineConfig(async (): Promise<UserConfig> => ({
 		},
 	},
 
-	// Strip console.* and debugger statements from production builds
+	// Minify, and keep every `console.*` call in the shipped bundle.
+	//
+	// `drop_console: true` used to be here. It was added 2025-07-01, when
+	// nothing read console output and stripping it was free, and it silently
+	// defeated `src/lib/forwardLogs.ts` when that arrived 16 months later:
+	// every window forwards its console output to Rust (`frontend_log`), so
+	// ~/Library/Logs/Juno holds both halves of what happened. With the calls
+	// compiled out, a shipped Juno logged nothing from the front end but
+	// uncaught errors and unhandled rejections. 281 `console.error` and 34
+	// `console.warn` sites left no trace, for 30 releases, and the only thing
+	// that said otherwise was a comment (LAC-9328).
+	//
+	// Levels are filtered **once, at runtime**, by `RUST_LOG` (blanket `info`
+	// by default, so `console.debug` costs nothing until someone asks for it:
+	// `startup.rs::init_tracing`). A second filter here is worse than
+	// redundant: it cannot be changed on a Mac that already has the app, and
+	// a release build is the only place the log is the sole witness.
+	//
+	// A chatty page cannot flood it: `forwardLogs` batches ordinary lines once
+	// a second and caps them at `MAX_PER_FLUSH`, saying so in the log when it
+	// does, and `file_log.rs` caps the day's file at 64 MB.
 	build: {
 		minify: "terser",
 		terserOptions: {
 			compress: {
-				drop_console: true,
 				drop_debugger: true,
 			},
 		},
