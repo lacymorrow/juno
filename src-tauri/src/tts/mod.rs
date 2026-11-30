@@ -1398,6 +1398,7 @@ async fn drain_speech_queue(app_handle: AppHandle) {
 
     let Some(state) = app_handle.try_state::<AppState>() else {
         with_queue(|queue| queue.abandon());
+        SPEECH_ENDED.notify_waiters();
         return;
     };
     let app_state: AppState = (*state).clone();

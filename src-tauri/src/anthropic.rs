@@ -410,6 +410,23 @@ async fn submit(
         }
     }
 
+    // --- Rate limiting check for AI operations ---
+    // Here, as the message is sent: one that waits in the queue has already
+    // passed, so it cannot be refused (and lost) when its turn comes.
+    if let Err(e) = state
+        .rate_limiters
+        .ai_operations
+        .check("default_user")
+        .await
+    {
+        warn!("Rate limit exceeded for AI operations");
+        let reason = e.to_user_message();
+        if !crate::cli::headless::is_headless_mode() {
+            report_submission_failure(&app_handle, trimmed_query, &reason).await;
+        }
+        return Err(reason);
+    }
+
     // --- Wait in line, or start now ---
     // After the approval answers above (they belong to the running turn) and
     // never for a bare stop, which must reach the run it is ending.
@@ -444,18 +461,29 @@ async fn submit(
     result
 }
 
+/// The longest a queued message waits for Juno to stop speaking. The wait
+/// normally ends with the speech; this only stops a wedged player from holding
+/// the queue forever.
+const SPEECH_WAIT_CEILING: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn wait_for_speech_to_end() {
+    if tokio::time::timeout(SPEECH_WAIT_CEILING, crate::tts::wait_until_quiet())
+        .await
+        .is_err()
+    {
+        warn!("Speech did not end; sending the queued message anyway");
+    }
+}
+
 /// End a turn and start the next queued message, if one waits. A queued
 /// message is sent once Juno has finished speaking, so it never cuts the
 /// reply off.
 fn hand_on(turn: Turn, app_handle: tauri::AppHandle) {
-    if !turn.has_next() {
-        if let Some((turn, message)) = turn.finish() {
-            spawn_queued_turns(app_handle, turn, message);
-        }
+    let Some(turn) = turn.finish_unless_next() else {
         return;
-    }
+    };
     tauri::async_runtime::spawn(async move {
-        crate::tts::wait_until_quiet().await;
+        wait_for_speech_to_end().await;
         // A stop while she was speaking has emptied the queue by now.
         if let Some((turn, message)) = turn.finish() {
             spawn_queued_turns(app_handle, turn, message);
@@ -474,10 +502,13 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
             if let Err(e) = run_turn(message, state, app_handle.clone()).await {
                 warn!("A queued message could not run: {}", e);
             }
-            if turn.has_next() {
-                crate::tts::wait_until_quiet().await;
-            }
-            next = turn.finish();
+            next = match turn.finish_unless_next() {
+                Some(turn) => {
+                    wait_for_speech_to_end().await;
+                    turn.finish()
+                }
+                None => None,
+            };
         }
     });
 }
@@ -490,21 +521,6 @@ async fn run_turn(
 ) -> Result<(), String> {
     let trimmed_query = message.text.as_str();
     let images = (!message.images.is_empty()).then_some(message.images);
-
-    // --- Rate limiting check for AI operations ---
-    if let Err(e) = state
-        .rate_limiters
-        .ai_operations
-        .check("default_user")
-        .await
-    {
-        warn!("Rate limit exceeded for AI operations");
-        let message = e.to_user_message();
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, trimmed_query, &message).await;
-        }
-        return Err(message);
-    }
 
     // One task, however many model requests its tool loop takes. Opened after
     // the empty-query return so a no-op submit does not start a run, and

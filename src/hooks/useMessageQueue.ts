@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
@@ -26,7 +26,9 @@ export function useMessageQueue(
 ): QueuedCard[] {
   const [snapshot, setSnapshot] = useState<QueueSnapshot>(EMPTY);
   const onReturnedRef = useRef(onReturned);
-  onReturnedRef.current = onReturned;
+  useLayoutEffect(() => {
+    onReturnedRef.current = onReturned;
+  });
 
   const apply = useCallback((next: QueueSnapshot | null | undefined) => {
     if (!next || !Array.isArray(next.items)) return;

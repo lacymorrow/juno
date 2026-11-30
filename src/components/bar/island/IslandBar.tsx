@@ -411,7 +411,9 @@ export function IslandBar() {
   const dictatingNow = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   const spokenTurnRef = useRef(false);
   const workingTurnRef = useRef(chat.isProcessing);
-  workingTurnRef.current = chat.isProcessing;
+  useLayoutEffect(() => {
+    workingTurnRef.current = chat.isProcessing;
+  }, [chat.isProcessing]);
   useEffect(() => {
     const state = bar.barState;
     if (dictatingNow) spokenTurnRef.current = false;

@@ -590,7 +590,9 @@ export function composerPlaceholder(input: PlaceholderInput): Words {
       return { text: "Sending…", tone: "dim" };
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return { text: input.runningTool ? `${input.runningTool}…` : "Working…", tone: "dim" };
+      if (input.runningTool) return { text: `${input.runningTool}…`, tone: "dim" };
+      // Beside an answer the box invites the next message: it is queued.
+      return { text: input.answerShown ? "Type your next message" : "Working…", tone: "dim" };
     case UI.BAR_STATES_SPEAKING:
       return input.answerShown
         ? { text: "Follow up", tone: "dim" }

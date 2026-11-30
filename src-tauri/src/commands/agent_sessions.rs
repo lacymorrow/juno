@@ -126,7 +126,6 @@ pub async fn cancel_agent_session(
 ) -> Result<(), String> {
     let registry = state.agent_sessions();
     let id = AgentSessionId::from(session_id);
-    crate::message_queue::return_to_composer(&app);
     registry.cancel(&id).await?;
     emit_sessions_updated(&app, &state).await;
     Ok(())

@@ -279,10 +279,18 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Would ending this turn start the next message?
-    pub fn has_next(&self) -> bool {
-        let inner = self.queue.lock();
-        inner.running == 1 && !inner.waiting.is_empty()
+    /// End this turn if no message would start because of it. Otherwise
+    /// hands the claim back, so the caller can wait before calling
+    /// [`Turn::finish`]. One lock, so nothing can join the line in between.
+    pub fn finish_unless_next(mut self) -> Option<Turn> {
+        {
+            let mut inner = self.queue.lock();
+            if inner.running != 1 || inner.waiting.is_empty() {
+                inner.running = inner.running.saturating_sub(1);
+                self.open = false;
+            }
+        }
+        self.open.then_some(self)
     }
 
     /// End this turn. If it was the last one running and a message waits,
@@ -488,6 +496,26 @@ mod tests {
         // The next message runs the stranded one first.
         let next = run(&queue, "three");
         assert_eq!(next.map(|(_, m)| m.text), Some("two".to_string()));
+    }
+
+    #[test]
+    fn a_turn_is_held_only_while_a_message_waits_behind_it() {
+        let queue = queue();
+        let alone = run(&queue, "one");
+        assert!(alone.and_then(|(t, _)| t.finish_unless_next()).is_none());
+        assert!(!queue.is_busy());
+
+        let running = run(&queue, "two");
+        assert!(run(&queue, "three").is_none());
+        let held = running.and_then(|(t, _)| t.finish_unless_next());
+        assert!(
+            queue.is_busy(),
+            "still Juno's turn while she finishes speaking"
+        );
+        assert_eq!(
+            held.and_then(Turn::finish).map(|(_, m)| m.text),
+            Some("three".to_string())
+        );
     }
 
     #[test]
