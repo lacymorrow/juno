@@ -16,6 +16,7 @@ use tracing::info;
 use crate::always_listening::CaptureGuard;
 use crate::capture_failure::{self, CaptureStartFailure};
 use crate::capture_timing;
+use crate::clip_source::{self, Clip, Pacing};
 use crate::devices;
 use crate::error::{Error, Result};
 use crate::streaming_commit::{self, CommitPlanner, SegmentCommitter};
@@ -120,14 +121,23 @@ pub(crate) fn resample_for_final(
     raw: &[f32],
     actual_rate: u32,
 ) -> std::result::Result<Vec<f32>, String> {
+    sinc_resample(raw, actual_rate, WHISPER_SAMPLE_RATE)
+}
+
+/// The sinc conversion behind [`resample_for_final`], for any pair of rates.
+pub(crate) fn sinc_resample(
+    raw: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+) -> std::result::Result<Vec<f32>, String> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    if actual_rate == WHISPER_SAMPLE_RATE {
+    if from_rate == to_rate {
         return Ok(raw.to_vec());
     }
     let mut resampler = SincFixedIn::new(
-        WHISPER_SAMPLE_RATE as f64 / actual_rate as f64,
+        f64::from(to_rate) / f64::from(from_rate),
         2.0,
         sinc_resampling_params(),
         raw.len(),
@@ -218,7 +228,7 @@ enum AudioThreadMessage {
 /// keeps it open. Dropping that value is what stops capture, and parks the
 /// paused stream for the next press (see [`devices::WarmInput`]); a test hands
 /// in a token instead of a real stream.
-type CaptureOpen = Box<
+pub(crate) type CaptureOpen = Box<
     dyn FnOnce(Sender<Vec<f32>>) -> std::result::Result<Box<dyn std::any::Any>, CaptureStartFailure>
         + Send,
 >;
@@ -242,6 +252,10 @@ pub struct VoiceController {
     /// the [`CaptureGuard`] that owns the stream on the audio thread, so "is
     /// the mic still open after this turn ended" is a number a test can read.
     live_captures: Arc<AtomicUsize>,
+    /// Decode finished segments at pauses while the person is still talking
+    /// (see [`crate::streaming_commit`]). Always on in the app; the accuracy
+    /// score turns it off to measure what the cuts cost.
+    cut_at_pauses: bool,
 }
 
 /// The one switch that decides whether a partial transcript may exist.
@@ -293,6 +307,7 @@ impl VoiceController {
             initialization_error: None,
             live_partial: PartialGate::default(),
             live_captures: Arc::new(AtomicUsize::new(0)),
+            cut_at_pauses: true,
         })
     }
 
@@ -321,6 +336,7 @@ impl VoiceController {
             initialization_error: Some(error_message),
             live_partial: PartialGate::default(),
             live_captures: Arc::new(AtomicUsize::new(0)),
+            cut_at_pauses: true,
         }
     }
 
@@ -337,6 +353,12 @@ impl VoiceController {
             enabled
         );
         self.live_partial.set(enabled);
+    }
+
+    /// Turn decoding at pauses off, so the next session decodes its whole
+    /// recording at once. For measuring accuracy; the app never calls it.
+    pub fn set_cut_at_pauses(&mut self, enabled: bool) {
+        self.cut_at_pauses = enabled;
     }
 
     /// Whether live streaming partial transcription is on for the next session.
@@ -518,19 +540,18 @@ impl VoiceController {
         // when the microphone went live measures from here.
         let requested = Instant::now();
 
-        // An engine chosen while the controller was busy lands here, before
-        // anything reads it.
-        if !self.is_dictating {
-            if let Some(engine) = take_pending_engine() {
-                self.install_engine(engine);
-            }
-        }
+        self.ready_to_dictate()?;
 
-        // Check if controller is initialized before starting dictation
-        self.ensure_initialized()?;
-
-        if self.is_dictating {
-            return Err(Error::AlreadyDictating);
+        // A development or branch build told to dictate from a file never
+        // opens the microphone.
+        if let Some(path) = clip_source::env_clip_path() {
+            let clip = Clip::read_wav(&path).map_err(Error::AudioDevice)?;
+            tracing::warn!(
+                "[VoiceController] Dictating from {} instead of the microphone ({} is set)",
+                path.display(),
+                clip_source::AUDIO_FILE_ENV
+            );
+            return self.start_clip(app_handle, clip, Pacing::RealTime, requested, capture_id);
         }
 
         // Check microphone permission
@@ -561,10 +582,7 @@ impl VoiceController {
         // audio thread sends it once the device is open; the pill, the tray
         // and the start cue all wait for it.
 
-        // Clear the last processed audio buffer
-        if let Ok(mut buffer_guard) = self.last_processed_audio_buffer.lock() {
-            *buffer_guard = None;
-        }
+        self.forget_last_recording();
 
         let preferred = devices::preferred_input_device();
         // The microphone choice is read; everything after this talks to
@@ -650,6 +668,66 @@ impl VoiceController {
         )
     }
 
+    /// Dictate from a recorded clip instead of the microphone. Everything
+    /// after the device is the path a person's voice takes; end it with
+    /// [`stop_dictation`](Self::stop_dictation) as usual.
+    pub fn start_dictation_from_clip<R: Runtime + 'static>(
+        &mut self,
+        app_handle: &AppHandle<R>,
+        clip: Clip,
+        pacing: Pacing,
+    ) -> Result<()> {
+        self.ready_to_dictate()?;
+        self.start_clip(app_handle, clip, pacing, Instant::now(), None)
+    }
+
+    fn start_clip<R: Runtime + 'static>(
+        &mut self,
+        app_handle: &AppHandle<R>,
+        clip: Clip,
+        pacing: Pacing,
+        requested: Instant,
+        capture_id: Option<u64>,
+    ) -> Result<()> {
+        self.forget_last_recording();
+        let rate = clip.sample_rate;
+        self.set_recording_rate(rate);
+        self.spawn_audio_worker(
+            app_handle,
+            clip_source::open(clip, pacing),
+            rate,
+            1,
+            requested,
+            capture_id,
+        )
+    }
+
+    /// What has to hold before any recording starts, whatever feeds it.
+    fn ready_to_dictate(&mut self) -> Result<()> {
+        // An engine chosen while the controller was busy lands here, before
+        // anything reads it.
+        if !self.is_dictating {
+            if let Some(engine) = take_pending_engine() {
+                self.install_engine(engine);
+            }
+        }
+
+        // Check if controller is initialized before starting dictation
+        self.ensure_initialized()?;
+
+        if self.is_dictating {
+            return Err(Error::AlreadyDictating);
+        }
+        Ok(())
+    }
+
+    /// Clear the last processed audio buffer.
+    fn forget_last_recording(&self) {
+        if let Ok(mut buffer_guard) = self.last_processed_audio_buffer.lock() {
+            *buffer_guard = None;
+        }
+    }
+
     /// The rate the microphone records at, for the final decode to resample
     /// from.
     fn set_recording_rate(&self, rate: u32) {
@@ -682,6 +760,11 @@ impl VoiceController {
         let app_handle_for_thread = app_handle.clone();
         let live_partial_for_thread = self.live_partial.clone();
         let live_captures_for_thread = Arc::clone(&self.live_captures);
+        let planner = if self.cut_at_pauses {
+            CommitPlanner::new(actual_rate)
+        } else {
+            CommitPlanner::disabled(actual_rate)
+        };
 
         let engine = self
             .engine
@@ -704,6 +787,7 @@ impl VoiceController {
                 capture_id,
                 live_partial_for_thread,
                 live_captures_for_thread,
+                planner,
             );
         });
 
@@ -782,6 +866,7 @@ impl VoiceController {
         capture_id: Option<u64>,
         live_partial: PartialGate,
         live_captures: Arc<AtomicUsize>,
+        mut planner: CommitPlanner,
     ) {
         let engine_name = engine.name();
         info!(
@@ -876,7 +961,6 @@ impl VoiceController {
 
         // Decodes pause-delimited segments at final quality while the person is
         // still talking, so the release only waits for the tail.
-        let mut planner = CommitPlanner::new(actual_rate);
         let committer = SegmentCommitter::spawn(engine.clone(), actual_rate, resample_for_final);
 
         info!("[AudioThread] Recording at {} Hz with {} channel(s), will resample to {} Hz for Whisper.",

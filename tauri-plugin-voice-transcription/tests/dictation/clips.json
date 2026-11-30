@@ -1,0 +1,358 @@
+[
+ {
+  "id": "mid-1",
+  "kind": "pause_mid_sentence",
+  "text": "MY FATHER HAS REVEALED THE CULPRIT'S NAME MY FATHER THIRSTS FOR REVENGE AS MUCH AS YOU DO YET EVEN HE CONJURES YOU AS I DO TO KEEP THIS SECRET DO YOU NOT FATHER",
+  "parts": [
+   {
+    "file": "84-121123-0017.flac",
+    "to_ms": 7260
+   },
+   {
+    "silence_ms": 900
+   },
+   {
+    "file": "84-121123-0017.flac",
+    "from_ms": 7260
+   }
+  ]
+ },
+ {
+  "id": "mid-2",
+  "kind": "pause_mid_sentence",
+  "text": "THE MAN NO LONGER PRODUCED ON HER THE EFFECT OF BEING OLD OR POOR SHE THOUGHT JEAN VALJEAN HANDSOME JUST AS SHE THOUGHT THE HOVEL PRETTY",
+  "parts": [
+   {
+    "file": "174-168635-0007.flac",
+    "to_ms": 5160
+   },
+   {
+    "silence_ms": 1500
+   },
+   {
+    "file": "174-168635-0007.flac",
+    "from_ms": 5160
+   }
+  ]
+ },
+ {
+  "id": "mid-3",
+  "kind": "pause_mid_sentence",
+  "text": "AS YOU WELL KNOW THERE ARE TEN MEN AND TEN WOMEN WHOSE SOLE DUTY IS TO TASTE HIS FOOD AND WINE AND FIFTY ARMED WARRIORS GUARD HIS CHAMBER AS THEY GUARD IT NOW",
+  "parts": [
+   {
+    "file": "251-118436-0003.flac",
+    "to_ms": 6640
+   },
+   {
+    "silence_ms": 700
+   },
+   {
+    "file": "251-118436-0003.flac",
+    "from_ms": 6640
+   }
+  ]
+ },
+ {
+  "id": "mid-4",
+  "kind": "pause_mid_sentence",
+  "text": "PROBABLY A PESSIMISTIC SUSPICION WITH REGARD TO THE ENTIRE SITUATION OF MAN WILL FIND EXPRESSION PERHAPS A CONDEMNATION OF MAN TOGETHER WITH HIS SITUATION",
+  "parts": [
+   {
+    "file": "422-122949-0005.flac",
+    "to_ms": 5860
+   },
+   {
+    "silence_ms": 1100
+   },
+   {
+    "file": "422-122949-0005.flac",
+    "from_ms": 5860
+   }
+  ]
+ },
+ {
+  "id": "mid-5",
+  "kind": "pause_mid_sentence",
+  "text": "SALAD TWO CUPS OF APPLES CUT INTO SMALL PIECES ONE CUP CELERY CUT INTO SMALL PIECES ONE CUP ENGLISH WALNUTS",
+  "parts": [
+   {
+    "file": "652-129742-0012.flac",
+    "to_ms": 4800
+   },
+   {
+    "silence_ms": 1300
+   },
+   {
+    "file": "652-129742-0012.flac",
+    "from_ms": 4800
+   }
+  ]
+ },
+ {
+  "id": "mid-6",
+  "kind": "pause_mid_sentence",
+  "text": "MICHAELIS THE TICKET OF LEAVE APOSTLE WAS SPEAKING IN AN EVEN VOICE A VOICE THAT WHEEZED AS IF DEADENED AND OPPRESSED BY THE LAYER OF FAT ON HIS CHEST",
+  "parts": [
+   {
+    "file": "777-126732-0003.flac",
+    "to_ms": 4680
+   },
+   {
+    "silence_ms": 800
+   },
+   {
+    "file": "777-126732-0003.flac",
+    "from_ms": 4680
+   }
+  ]
+ },
+ {
+  "id": "sentences-1",
+  "kind": "pause_between_sentences",
+  "text": "MISTER QUILTER IS THE APOSTLE OF THE MIDDLE CLASSES AND WE ARE GLAD TO WELCOME HIS GOSPEL NOR IS MISTER QUILTER'S MANNER LESS INTERESTING THAN HIS MATTER",
+  "parts": [
+   {
+    "file": "1272-128104-0000.flac"
+   },
+   {
+    "silence_ms": 800
+   },
+   {
+    "file": "1272-128104-0001.flac"
+   }
+  ]
+ },
+ {
+  "id": "sentences-2",
+  "kind": "pause_between_sentences",
+  "text": "HUGH'S WRITTEN A DELIGHTFUL PART FOR HER AND SHE'S QUITE INEXPRESSIBLE I HAPPEN TO HAVE MAC CONNELL'S BOX FOR TONIGHT OR THERE'D BE NO CHANCE OF OUR GETTING PLACES",
+  "parts": [
+   {
+    "file": "1462-170138-0001.flac"
+   },
+   {
+    "silence_ms": 1200
+   },
+   {
+    "file": "1462-170138-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "sentences-3",
+  "kind": "pause_between_sentences",
+  "text": "EXTERMINATE WITH ME THE HERETICS AND WITH YOU I WILL EXTERMINATE THE PERSIANS AT THESE BLASPHEMOUS SOUNDS THE PILLARS OF THE SANCTUARY WERE SHAKEN BUT THE VATICAN RECEIVED WITH OPEN ARMS THE MESSENGERS OF EGYPT",
+  "parts": [
+   {
+    "file": "1673-143397-0007.flac"
+   },
+   {
+    "silence_ms": 700
+   },
+   {
+    "file": "1673-143397-0008.flac"
+   },
+   {
+    "silence_ms": 900
+   },
+   {
+    "file": "1673-143397-0009.flac"
+   }
+  ]
+ },
+ {
+  "id": "sentences-4",
+  "kind": "pause_between_sentences",
+  "text": "MODE PUT THE MILK IN A VERY CLEAN SAUCEPAN AND LET IT BOIL BEAT THE EGGS STIR TO THEM THE MILK AND POUNDED SUGAR AND PUT THE MIXTURE INTO A JUG",
+  "parts": [
+   {
+    "file": "1919-142785-0012.flac"
+   },
+   {
+    "silence_ms": 1000
+   },
+   {
+    "file": "1919-142785-0013.flac"
+   }
+  ]
+ },
+ {
+  "id": "sentences-5",
+  "kind": "pause_between_sentences",
+  "text": "THE FAMILY HAD BEEN LIVING ON CORNCAKES AND SORGHUM MOLASSES FOR THREE DAYS I REMEMBERED WHAT THE CONDUCTOR HAD SAID ABOUT HER EYES HER SKIN WAS BROWN TOO AND IN HER CHEEKS SHE HAD A GLOW OF RICH DARK COLOR",
+  "parts": [
+   {
+    "file": "1988-147956-0009.flac"
+   },
+   {
+    "silence_ms": 600
+   },
+   {
+    "file": "1988-147956-0010.flac"
+   },
+   {
+    "silence_ms": 1400
+   },
+   {
+    "file": "1988-147956-0011.flac"
+   }
+  ]
+ },
+ {
+  "id": "sentences-6",
+  "kind": "pause_between_sentences",
+  "text": "MARGARET MET JEM WILSON SEVERAL DAYS AFTER HIS BROTHERS WERE SERIOUSLY ILL AND HEARD FROM HIM THE STATE OF THINGS AT HIS HOME SHE STOPPED WITH HER HAND ON THE LATCH OF THE WILSONS DOOR TO STILL HER BEATING HEART AND LISTENED TO THE HUSHED QUIET WITHIN",
+  "parts": [
+   {
+    "file": "1993-147149-0004.flac"
+   },
+   {
+    "silence_ms": 900
+   },
+   {
+    "file": "1993-147149-0005.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-1",
+  "kind": "single",
+  "text": "ONE DAY WHEN I RODE OVER TO THE SHIMERDAS I FOUND ANTONIA STARTING OFF ON FOOT FOR RUSSIAN PETER'S HOUSE TO BORROW A SPADE AMBROSCH NEEDED",
+  "parts": [
+   {
+    "file": "2035-147960-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-2",
+  "kind": "single",
+  "text": "IT WILL GROW ON POOR SOILS AND IS EXTREMELY PRODUCTIVE",
+  "parts": [
+   {
+    "file": "2078-142845-0011.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-3",
+  "kind": "single",
+  "text": "IF PERMITTED BY THE HISTORICAL CONNECTION WHICH THOUGH SLIGHT WAS ESSENTIAL TO HIS PLAN THE AUTHOR WOULD VERY WILLINGLY HAVE AVOIDED ANYTHING OF THIS NATURE",
+  "parts": [
+   {
+    "file": "2086-149214-0003.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-4",
+  "kind": "single",
+  "text": "TO HIM THE PRESENCE OR ABSENCE OF HIS WIFE'S SISTER WAS A MATTER OF INDIFFERENCE",
+  "parts": [
+   {
+    "file": "2277-149874-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-5",
+  "kind": "single",
+  "text": "ON MY RETURN I PURPOSELY AVOIDED LOOKING INTO IT UNTIL I HAD SENT BACK MY LAST REVISES TO THE PRINTER",
+  "parts": [
+   {
+    "file": "2412-153947-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-6",
+  "kind": "single",
+  "text": "THE REPLY WAS WRITTEN IN A SPRAWLING FEMININE HAND IT WAS A LITTLE VAGUE",
+  "parts": [
+   {
+    "file": "2428-83699-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-7",
+  "kind": "single",
+  "text": "THEIR MINDS WERE SO DISTRACTED AT THIS CHANGE OF ROUTE AS TO BE QUITE UNHINGED",
+  "parts": [
+   {
+    "file": "2803-154320-0003.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-8",
+  "kind": "single",
+  "text": "BUT IF THE EMPERORS HAD BECOME CHRISTIAN THE EMPIRE HAD NOT",
+  "parts": [
+   {
+    "file": "2902-9006-0006.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-9",
+  "kind": "single",
+  "text": "PERHAPS THE PROFESSION OF DOING GOOD MAY BE FULL BUT EVERY BODY SHOULD BE KIND AT LEAST TO HIMSELF",
+  "parts": [
+   {
+    "file": "3000-15664-0002.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-10",
+  "kind": "single",
+  "text": "THE LADY IS NOT THE MOTHER OF THE BOYS BUT THEIR AUNT",
+  "parts": [
+   {
+    "file": "3081-166546-0003.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-11",
+  "kind": "single",
+  "text": "OUR SCANDALOUS PROCEEDINGS OFTEN EXPOSED US TO THE GREATEST DANGER",
+  "parts": [
+   {
+    "file": "3170-137482-0004.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-12",
+  "kind": "single",
+  "text": "NIGHT AFTER NIGHT HIS SLEEP HAD BEEN DISTURBED BY FEARS FOR HER WHEN ABROAD MORNING AFTER MORNING IT HAD BEEN BROKEN BY THE CLAMOUR OF HER RETURN",
+  "parts": [
+   {
+    "file": "3536-23268-0003.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-13",
+  "kind": "single",
+  "text": "DON QUIXOTE DID SO AND ASKED HIM WHAT HAD HAPPENED TO HIM AND WHAT HE WAS AFRAID OF",
+  "parts": [
+   {
+    "file": "3576-138058-0012.flac"
+   }
+  ]
+ },
+ {
+  "id": "single-14",
+  "kind": "single",
+  "text": "I'M NOT TO GO IN THERE SAYS THE EX BANK CLERK DRAWING BACK IN DISMAY FROM THE CLOUD OF FOUL FACES WHICH LOWERED UPON HIM",
+  "parts": [
+   {
+    "file": "3752-4943-0002.flac"
+   }
+  ]
+ }
+]
