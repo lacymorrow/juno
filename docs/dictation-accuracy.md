@@ -65,12 +65,13 @@ GitHub `macos-latest` (Apple Silicon), Whisper on the CPU.
 | Whisper tiny.en (bundled) | 7.25% | 5.80% | 8 |
 | Whisper small.en | 5.15% | 3.22% | 11 |
 | Whisper large-v3-turbo | 2.90% | 2.58% | 14 |
-| Whisper large-v3 | LARGE_CUT | LARGE_WHOLE | LARGE_BREAKS |
+| Whisper large-v3 | 3.22% | 2.42% | 15 |
 | Parakeet TDT 0.6B | 3.06% | 2.74% | 9 |
 | Parakeet CTC 0.6B | 3.22% | 2.42% | 0 |
 
 **Cutting at pauses costs accuracy on every model measured here.** It is worst
-for small.en (1.9 points) and tiny.en (1.5 points). Parakeet CTC writes no
+for small.en (1.9 points) and tiny.en (1.5 points). large-v3 was measured in a
+separate run; it is not in the default rows. Parakeet CTC writes no
 punctuation, so it cannot add sentence breaks.
 
 ## The accuracy pips
