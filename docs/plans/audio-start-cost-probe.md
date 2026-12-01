@@ -53,10 +53,46 @@ could not on 2026-11-10 (see that attempt below), and it can again as of
 2026-11-12. That capability has now flipped twice without anyone changing
 Juno, which is why LAC-7587 tracks it separately.
 
-## 2026-12-01: input setup hangs although access is allowed (LAC-9434)
+## Result, 2026-12-01 midday: standalone input start is 29.9 ms
 
-No new input number came out of this run. **The standalone baseline is still
-37.2 ms from 2026-11-12** (below), and the idle-time reading there still applies.
+Same Mac, same coreaudiod process as the hang described in the next section
+(never restarted, up 16 h), built-in mic at 48 kHz, load average 14-22, Juno
+running. 25 cycles per row, gap 300 ms, 11:53-12:02 ET.
+
+| factor | N | first | min | median | p90 | max | frames |
+|---|---|---|---|---|---|---|---|
+| `baseline` | 25 | 29.5 | 28.5 | **29.9** | 33.1 | 48.2 | 146944 |
+| `output-client` | 25 | 29.3 | 29.2 | **30.5** | 37.2 | 44.6 | 144384 |
+| `spawned-thread` | 25 | 29.1 | 28.6 | **29.2** | 39.4 | 50.7 | 147456 |
+| `second-input` | 25 | 0.3 | 0.3 | **0.4** | 0.6 | 0.6 | 152064 |
+| `hal-crowd` | 25 | 0.7 | 0.6 | **1.0** | 9.2 | 32.4 | 150016 |
+
+`second-input` and `hal-crowd` are fast because a second input stream already has
+the device running, as in the 2026-11-12 run below.
+
+`output-baseline` ten minutes earlier: 5.6 ms median (n=20). A first
+`baseline` run then gave 28.8 ms (n=20, p90 29.4).
+
+At a 30 s idle gap (n=8 per row):
+
+| factor | median 2026-11-12 | median 2026-12-01 | p90 today | max today |
+|---|---|---|---|---|
+| `baseline` | 72.6 | **32.9** | 33.3 | 37.3 |
+| `spawned-thread` | 75.6 | **35.2** | 45.1 | 55.8 |
+
+**The 30 s idle effect measured on 2026-11-12 did not reproduce at n=8.** Treat idle
+time as an unconfirmed explanation for Juno's 161 ms. The 120 s gap was not
+re-run. `rate-mismatch` and `all-factors` were left out because they change the
+device's sample rate under a running Juno.
+
+No standalone row is near 161 ms, so that cost is not a floor every CoreAudio
+client pays on this Mac. The probe still cannot model a signed,
+hardened-runtime bundle under its own TCC identity, so this does not show where
+inside Juno's process the time goes.
+
+## 2026-12-01 morning: input setup hung although access was allowed (LAC-9434)
+
+No input row could be timed in this run. It cleared later the same day.
 
 zero, macOS 26.6.2, built-in mic at 48 kHz, up 12 h 36 m (coreaudiod the same),
 load average 13-19, Juno running and idle. Probe launched by a Paperclip agent
@@ -71,12 +107,13 @@ run.
 
 - **Missing permission.** `AVCaptureDevice` reports `allowed`, and tccd answers
   coreaudiod's microphone check with `authValue=2` within a few milliseconds.
-- **Another client holding the device.** `kAudioDevicePropertyDeviceIsRunningSomewhere`
+- **Another client running the device.** `kAudioDevicePropertyDeviceIsRunningSomewhere`
   was 0 on the built-in mic, and on every other device, with Juno running.
   `corespeechd` appeared once in the process list as running input and was gone
   on the next three reads, with the mic still 0. The one dictation in Juno's log
   that day (06:22:34Z) also ended normally: `stop_dictation` at 06:22:40Z, tray
-  back to Idle. Quitting Juno to test this was therefore not needed.
+  back to Idle. This does not rule out a client holding a stopped stream, which
+  the property does not show.
 - **The built-in mic itself.** `AudioDeviceCreateIOProcID`, with a no-op
   callback and nothing started, one fresh process per device:
 
@@ -112,9 +149,14 @@ a correlation in two runs, not a diagnosed cause. Also untested: whether a
 client under a different TCC identity hangs the same way, and whether Juno
 could still open the mic at the time (no dictation after 01:22 ET).
 
-The cheapest next test is restarting coreaudiod (`sudo killall coreaudiod`) or
-rebooting, then re-running `--only baseline`. Both interrupt all audio on the
-Mac and are the owner's to do.
+### It cleared without restarting coreaudiod
+
+Input rows ran at 11:52 ET with the same coreaudiod process. Juno's log shows it
+was started three times between 11:29 and 11:30 ET (branch builds, then release
+0.8.316), so the process that had been running during the hang was gone. That is
+the one change observed, **not a shown cause**: nothing was measured between
+08:24 and 11:52. If the hang returns, quit Juno (with the owner's agreement) and
+re-run `--only baseline` before touching coreaudiod.
 
 ## The probe
 
