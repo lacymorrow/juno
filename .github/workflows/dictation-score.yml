@@ -1,0 +1,72 @@
+name: Dictation accuracy
+
+# Scores dictation on fixed clips with real models and fails when a model row is
+# worse than the recorded baseline (docs/dictation-accuracy.md).
+#
+# Path filtered, so it must never become a required check: a PR that does not
+# match would wait for it forever.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tauri-plugin-voice-transcription/**"
+      - "scripts/dictation-score.sh"
+      - ".github/workflows/dictation-score.yml"
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: "Model rows, space separated (empty: all but large-v3)"
+        required: false
+        default: ""
+
+concurrency:
+  group: dictation-score-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  score:
+    name: Score dictation on fixed clips
+    # Apple Silicon: Parakeet has no other build.
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: dictation-score
+          cache-on-failure: true
+
+      # The models are downloaded each run on purpose. They are about 2 GB, and
+      # keeping them in the Actions cache would push the Rust build caches out.
+      - name: Score
+        env:
+          # Through the environment, never spliced into the script.
+          ROWS: ${{ inputs.rows }}
+        run: |
+          set -euo pipefail
+          read -r -a rows <<< "${ROWS:-}"
+          scripts/dictation-score.sh ${rows[@]+"${rows[@]}"}
+
+      - name: Show the scores
+        if: always()
+        run: |
+          [ ! -f target/dictation-score/summary.md ] || cat target/dictation-score/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dictation-score
+          path: |
+            target/dictation-score/report.json
+            target/dictation-score/summary.md
+          if-no-files-found: warn

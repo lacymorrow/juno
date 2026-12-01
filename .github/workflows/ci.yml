@@ -383,7 +383,8 @@ jobs:
             scripts/__tests__/update-homebrew-formula.test.sh \
             scripts/ci-rust-relevant.sh \
             scripts/check-rust-skip-reads.sh \
-            scripts/__tests__/ci-rust-relevant.test.sh
+            scripts/__tests__/ci-rust-relevant.test.sh \
+            scripts/dictation-score.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh

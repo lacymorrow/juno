@@ -7,6 +7,7 @@ use tauri::{
 pub mod always_listening;
 pub mod capture_failure;
 pub mod capture_timing;
+pub mod clip_source;
 pub mod commands;
 pub mod config;
 pub mod constants;
@@ -24,6 +25,7 @@ pub mod engine_whisper;
 pub mod error;
 pub mod mic_permissions;
 pub mod parakeet_model;
+pub mod scoring;
 pub mod shared_whisper;
 pub mod streaming_commit;
 pub mod utils;
@@ -31,6 +33,7 @@ pub mod wake_word;
 
 pub use always_listening::AlwaysListeningController;
 pub use capture_failure::CaptureStartFailure;
+pub use clip_source::{Clip, Pacing};
 pub use config::VoiceTranscriptionConfig;
 pub use controller::VoiceController;
 pub use device_identity::{
@@ -41,7 +44,7 @@ pub use devices::{
     effective_input_device_name, list_input_devices, preferred_input_device,
     set_preferred_input_device, AudioDeviceInfo,
 };
-pub use dictionary::apply_dictionary;
+pub use dictionary::{apply_dictionary, prepare_transcript};
 pub use engine::{startup_provider, SttProvider, TranscriptionEngine, TranscriptionSession};
 pub use engine_manager::EngineManager;
 pub use error::{Error, Result};

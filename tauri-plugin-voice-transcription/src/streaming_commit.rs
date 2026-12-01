@@ -104,6 +104,17 @@ impl CommitPlanner {
         }
     }
 
+    /// A planner that never finds a cut, so the whole recording is decoded
+    /// at once. What the accuracy score compares the cuts against.
+    pub fn disabled(sample_rate: u32) -> Self {
+        Self {
+            // Longer than any recording; halved so adding a pause to it
+            // cannot overflow.
+            min_segment_frames: usize::MAX / 2,
+            ..Self::new(sample_rate)
+        }
+    }
+
     pub fn push(&mut self, samples: &[f32]) {
         let mut rest = samples;
         if !self.partial.is_empty() {
@@ -413,6 +424,15 @@ mod tests {
 
     fn cat(parts: &[Vec<f32>]) -> Vec<f32> {
         parts.concat()
+    }
+
+    #[test]
+    fn a_disabled_planner_never_cuts_where_a_normal_one_does() {
+        let audio = cat(&[speech(4_000, RATE), quiet(1_000, RATE), speech(4_000, RATE)]);
+        assert!(!feed(&mut CommitPlanner::new(RATE), &audio, 160).is_empty());
+        let mut off = CommitPlanner::disabled(RATE);
+        assert!(feed(&mut off, &audio, 160).is_empty());
+        assert_eq!(off.committed_samples(), 0);
     }
 
     /// Feeds `audio` in `chunk`-sized pieces, collecting every commit.
