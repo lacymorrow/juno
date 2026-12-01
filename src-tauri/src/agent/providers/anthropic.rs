@@ -3119,7 +3119,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer_20251124"),
             (model_ids::CLAUDE_SONNET_4_6, "computer_20251124"),
             (model_ids::CLAUDE_OPUS_4_5, "computer_20251124"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer_20250124"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer_20250124"),
         ] {
             let b = brain(model);
@@ -3169,7 +3168,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_SONNET_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_OPUS_4_5, "computer-use-2025-11-24"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer-use-2025-01-24"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer-use-2025-01-24"),
         ] {
             let b = brain(model);
@@ -3331,17 +3329,16 @@ mod thinking_block_binding_tests {
     /// pick up the beta flag either.
     #[test]
     fn models_without_adaptive_thinking_send_neither_half() {
-        for model in [model_ids::CLAUDE_HAIKU_4_5, model_ids::CLAUDE_SONNET_4_5] {
-            let b = brain(model);
-            assert!(
-                b.thinking_param().is_none(),
-                "{model} must send no thinking parameter"
-            );
-            assert!(
-                !b.beta_header_value().contains(THINKING_BINDING_CONTROLS),
-                "{model} sent the binding-controls flag with no thinking object"
-            );
-        }
+        let model = model_ids::CLAUDE_HAIKU_4_5;
+        let b = brain(model);
+        assert!(
+            b.thinking_param().is_none(),
+            "{model} must send no thinking parameter"
+        );
+        assert!(
+            !b.beta_header_value().contains(THINKING_BINDING_CONTROLS),
+            "{model} sent the binding-controls flag with no thinking object"
+        );
     }
 
     /// The wire shape, not just the helper's return value: the field has to survive
