@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::env;
 use tracing;
 
+use super::attachments;
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolCall, ToolDefinition};
 use crate::agent::traits::AgentBrain;
 
@@ -28,6 +29,7 @@ struct GeminiContent {
 #[serde(untagged)]
 enum GeminiPart {
     Text(GeminiTextPart),
+    InlineData(GeminiInlineData),
     FunctionCall(GeminiFunctionCall),
     FunctionResponse(GeminiFunctionResponse),
 }
@@ -35,6 +37,18 @@ enum GeminiPart {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct GeminiTextPart {
     text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct GeminiInlineData {
+    inline_data: GeminiBlob,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct GeminiBlob {
+    mime_type: String,
+    /// Base64, without the `data:` prefix.
+    data: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -168,6 +182,28 @@ impl From<&GeminiUsageMetadata> for crate::cost_log::TokenUsage {
 
 const GEMINI_API_BASE: &str = crate::constants::api::endpoints::GEMINI_API_BASE;
 
+/// Picture types sent inline. The image guide lists PNG, JPEG, WebP, HEIC and
+/// HEIF (<https://ai.google.dev/gemini-api/docs/image-understanding>); GIF is
+/// among the `Blob` reference's examples and `gemini-3.8-flash` accepted one
+/// (checked 2026-12-01).
+const GEMINI_IMAGE_TYPES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+];
+
+/// Most base64 picture data put in one request. The image guide caps a whole
+/// inline request at 20 MB and the file-input page says 100 MB, so this stays
+/// under the smaller one with room for the text and tools.
+const GEMINI_IMAGE_BUDGET: usize = 18 * 1024 * 1024;
+
+/// Stands in for an earlier picture that is not being sent, so the model knows
+/// there was one and the turn it was in is never empty.
+const PICTURE_LEFT_OUT: &str = "[A picture attached here was not sent.]";
+
 #[derive(Clone)]
 pub struct GeminiBrain {
     client: Client,
@@ -230,7 +266,48 @@ impl GeminiBrain {
         )
     }
 
-    fn convert_message_to_gemini(message: &Message) -> Result<GeminiContent, AgentError> {
+    /// Why this turn's pictures cannot go to Gemini, in words for the person.
+    fn picture_problem(messages: &[Message]) -> Option<String> {
+        let mut size = 0usize;
+        for url in attachments::latest_user_images(messages) {
+            let Some((_, data)) = attachments::readable(url, &GEMINI_IMAGE_TYPES) else {
+                return Some(attachments::unreadable_reply(
+                    "Gemini",
+                    "PNG, JPEG, WebP, GIF, HEIC and HEIF",
+                ));
+            };
+            size = size.saturating_add(data.len());
+        }
+        (size > GEMINI_IMAGE_BUDGET).then(|| {
+            "That's more picture than Gemini takes in one message, so I haven't seen it. \
+             Send fewer or smaller pictures and ask again."
+                .to_string()
+        })
+    }
+
+    /// The history as Gemini reads it. Every request carries all of it, so the
+    /// newest pictures claim the size budget first. A message with nothing to
+    /// say is left out: Gemini rejects a turn with no parts.
+    fn build_contents(messages: &[Message]) -> Result<Vec<GeminiContent>, AgentError> {
+        let mut image_budget = GEMINI_IMAGE_BUDGET;
+        let mut contents = Vec::new();
+        for message in messages.iter().rev() {
+            if message.role == Role::System {
+                continue;
+            }
+            let content = Self::convert_message_to_gemini(message, &mut image_budget)?;
+            if !content.parts.is_empty() {
+                contents.push(content);
+            }
+        }
+        contents.reverse();
+        Ok(contents)
+    }
+
+    fn convert_message_to_gemini(
+        message: &Message,
+        image_budget: &mut usize,
+    ) -> Result<GeminiContent, AgentError> {
         let role = match message.role {
             Role::User => "user",
             Role::Assistant => "model",
@@ -243,6 +320,25 @@ impl GeminiBrain {
         };
 
         let mut parts = Vec::new();
+
+        // Attached pictures go ahead of the words about them.
+        if message.role == Role::User {
+            for url in message.images.iter().flatten() {
+                let picture = attachments::readable(url, &GEMINI_IMAGE_TYPES)
+                    .filter(|(_, data)| data.len() <= *image_budget);
+                parts.push(match picture {
+                    Some((mime_type, data)) => {
+                        *image_budget -= data.len();
+                        GeminiPart::InlineData(GeminiInlineData {
+                            inline_data: GeminiBlob { mime_type, data },
+                        })
+                    }
+                    None => GeminiPart::Text(GeminiTextPart {
+                        text: PICTURE_LEFT_OUT.to_string(),
+                    }),
+                });
+            }
+        }
 
         // Handle regular text content
         if !message.content.is_empty() && message.role != Role::Tool {
@@ -355,14 +451,10 @@ impl AgentBrain for GeminiBrain {
         messages: &[Message],
         available_tools: &[ToolDefinition],
     ) -> Result<AgentAction, AgentError> {
-        let mut contents = Vec::new();
-
-        // Convert messages, filtering out system messages
-        for message in messages {
-            if message.role != Role::System {
-                contents.push(Self::convert_message_to_gemini(message)?);
-            }
+        if let Some(reply) = Self::picture_problem(messages) {
+            return Ok(AgentAction::Finish(reply));
         }
+        let contents = Self::build_contents(messages)?;
 
         // Prepare tools if available
         let tools = if !available_tools.is_empty() {
@@ -457,8 +549,8 @@ impl AgentBrain for GeminiBrain {
                         input: function_call.function_call.args,
                     });
                 }
-                GeminiPart::FunctionResponse(_) => {
-                    // This shouldn't appear in a response from the model
+                GeminiPart::InlineData(_) | GeminiPart::FunctionResponse(_) => {
+                    // Neither is expected from the text models Juno calls
                     continue;
                 }
             }
@@ -617,5 +709,106 @@ mod usage_metadata_tests {
         }));
 
         assert_eq!(usage.input, 0);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    const PNG: &str = "data:image/png;base64,aGk=";
+
+    fn sent(messages: &[Message]) -> Value {
+        let contents = GeminiBrain::build_contents(messages).expect("converts");
+        serde_json::to_value(contents).expect("serializes")
+    }
+
+    #[test]
+    fn an_attached_picture_is_sent_ahead_of_the_words() {
+        let message = Message::from_user("what is this?", Some(vec![PNG.to_string()]));
+
+        assert_eq!(
+            sent(&[message])[0]["parts"],
+            serde_json::json!([
+                { "inline_data": { "mime_type": "image/png", "data": "aGk=" } },
+                { "text": "what is this?" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_picture_with_no_words_is_still_a_turn_with_something_in_it() {
+        let message = Message::from_user("", Some(vec![PNG.to_string()]));
+
+        let contents = sent(&[message]);
+
+        assert_eq!(contents[0]["parts"].as_array().map(Vec::len), Some(1));
+        assert!(contents[0]["parts"][0]["inline_data"].is_object());
+    }
+
+    #[test]
+    fn a_message_with_nothing_in_it_is_left_out() {
+        let messages = [
+            Message::from_user("hello", None),
+            Message::new(Role::Assistant, ""),
+        ];
+
+        assert_eq!(sent(&messages).as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_picture_gemini_cannot_read_is_said_plainly_without_a_request() {
+        let message = Message::from_user("", Some(vec!["data:image/tiff;base64,aGk=".to_string()]));
+
+        // The default brain has no key, so reaching the API would be an error.
+        let action = GeminiBrain::default()
+            .decide_next_action(&[message], &[])
+            .await
+            .expect("a reply, not an error");
+
+        assert!(
+            matches!(action, AgentAction::Finish(ref text) if text.contains("haven't seen it")),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_unreadable_picture_does_not_block_later_turns() {
+        let messages = [
+            Message::from_user("", Some(vec!["data:image/tiff;base64,aGk=".to_string()])),
+            Message::new(Role::Assistant, "I couldn't send that."),
+            Message::from_user("never mind", None),
+        ];
+
+        assert!(GeminiBrain::picture_problem(&messages).is_none());
+        assert_eq!(sent(&messages)[0]["parts"][0]["text"], PICTURE_LEFT_OUT);
+    }
+
+    #[test]
+    fn the_newest_pictures_claim_the_size_budget() {
+        let big = format!(
+            "data:image/png;base64,{}",
+            "a".repeat(GEMINI_IMAGE_BUDGET / 2 + 1)
+        );
+        let messages = [
+            Message::from_user("first", Some(vec![big.clone()])),
+            Message::from_user("second", Some(vec![big])),
+        ];
+
+        assert!(GeminiBrain::picture_problem(&messages).is_none());
+        let contents = GeminiBrain::build_contents(&messages).expect("converts");
+        assert!(matches!(contents[0].parts[0], GeminiPart::Text(_)));
+        assert!(matches!(contents[1].parts[0], GeminiPart::InlineData(_)));
+    }
+
+    #[test]
+    fn a_turn_over_the_size_budget_is_said_plainly() {
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "a".repeat(GEMINI_IMAGE_BUDGET + 1)
+        );
+        let message = Message::from_user("look", Some(vec![huge]));
+
+        assert!(GeminiBrain::picture_problem(&[message]).is_some());
     }
 }
