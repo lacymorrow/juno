@@ -10,8 +10,11 @@
 //!   there is no in-memory cache to drift out of sync.
 //! - A background loop (started from `lib.rs` setup) checks for due automations
 //!   every `TICK_INTERVAL_SECS` and fires them sequentially through the same
-//!   orchestrator entry point the cloud connector uses (`anthropic::run_query`,
-//!   the body of `submit_query`).
+//!   orchestrator the cloud connector uses, through
+//!   `anthropic::run_unattended_query`.
+//! - While an approval is waiting, nothing fires: the run stays due and the
+//!   next tick tries again, under the same grace window as any late run. An
+//!   automation's text never answers an approval.
 //! - A run that comes due late (the computer was asleep, or Juno was closed) still
 //!   fires once if a scheduled slot falls inside the automation's grace window,
 //!   otherwise it is skipped (`late_run_decision`).
@@ -738,7 +741,10 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                 else {
                     continue;
                 };
-                fire_automation(app, &mut fired).await;
+                if !fire_automation(app, &mut fired).await {
+                    // Still due, so the next tick tries again.
+                    continue;
+                }
                 // Missed occurrences (e.g. the app was closed) collapse into the
                 // single run above; reschedule from now rather than replaying
                 // each missed slot. The cron is read from the stored record, not
@@ -778,7 +784,8 @@ struct Announcement {
 
 /// Turns how a firing ended into what is stored and what is said. `Err` is a
 /// query that was never accepted; `Failed` is one that ran and did not work.
-fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireReport {
+/// `None` means nothing ran, so there is nothing to record.
+fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> Option<FireReport> {
     let failed = |reason: &str, lead: &str| FireReport {
         last_result: format!("{ERROR_PREFIX}{reason}"),
         announcement: Some(Announcement {
@@ -786,7 +793,8 @@ fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireRepo
             notification: format!("{lead}: {reason}"),
         }),
     };
-    match result {
+    Some(match result {
+        Ok(QueryOutcome::Deferred) => return None,
         Ok(QueryOutcome::Completed) => FireReport {
             last_result: "submitted".to_string(),
             announcement: Some(Announcement {
@@ -800,13 +808,16 @@ fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireRepo
         },
         Ok(QueryOutcome::Failed(reason)) => failed(reason, "Failed"),
         Err(e) => failed(e, "Failed to start"),
-    }
+    })
 }
 
 /// Fires a single automation: runs its query through the orchestrator, records
 /// how it ended, emits a frontend event, and (optionally) shows a system
 /// notification.
-pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) {
+///
+/// Returns `false`, leaving `automation` untouched, when it could not run yet
+/// because an approval is waiting.
+pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) -> bool {
     info!(
         "Firing scheduled automation '{}' ({})",
         automation.name, automation.id
@@ -814,8 +825,14 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
 
     let state = app.state::<crate::state::AppState>();
     let result =
-        crate::anthropic::run_query(automation.query.clone(), None, state, app.clone()).await;
-    let report = report_firing(&result, &automation.query);
+        crate::anthropic::run_unattended_query(automation.query.clone(), state, app.clone()).await;
+    let Some(report) = report_firing(&result, &automation.query) else {
+        info!(
+            "Automation '{}' ({}) is waiting: an approval needs an answer first",
+            automation.name, automation.id
+        );
+        return false;
+    };
 
     automation.last_run_at = Some(now_secs());
     automation.last_result = Some(report.last_result);
@@ -825,7 +842,7 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
         notification,
     }) = report.announcement
     else {
-        return;
+        return true;
     };
 
     let payload = json!({
@@ -846,17 +863,32 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
             &notification.chars().take(200).collect::<String>(),
         );
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn reported(result: &Result<QueryOutcome, String>) -> FireReport {
+        report_firing(result, "check mail").expect("a run that happened is reported")
+    }
+
+    /// LAC-9486: a held run did not happen, so it must not be stored as
+    /// "submitted" or announced.
+    #[test]
+    fn a_run_held_for_an_approval_records_nothing() {
+        assert_eq!(
+            report_firing(&Ok(QueryOutcome::Deferred), "check mail"),
+            None
+        );
+    }
+
     /// LAC-9465: Settings shows "Last run failed" only for `error: `, so a
     /// failed run recorded as "submitted" looked healthy forever.
     #[test]
     fn a_failed_run_is_stored_and_announced_as_a_failure() {
-        let report = report_firing(&Ok(QueryOutcome::Failed("No luck.".into())), "check mail");
+        let report = reported(&Ok(QueryOutcome::Failed("No luck.".into())));
         assert_eq!(report.last_result, "error: No luck.");
         assert_eq!(
             report.announcement,
@@ -869,7 +901,7 @@ mod tests {
 
     #[test]
     fn a_rejected_run_failed_to_start() {
-        let report = report_firing(&Err("Too many requests".into()), "check mail");
+        let report = reported(&Err("Too many requests".into()));
         assert_eq!(report.last_result, "error: Too many requests");
         assert_eq!(
             report.announcement.map(|a| a.notification).as_deref(),
@@ -879,7 +911,7 @@ mod tests {
 
     #[test]
     fn a_cancelled_run_is_not_a_failure_and_says_nothing() {
-        let report = report_firing(&Ok(QueryOutcome::Cancelled), "check mail");
+        let report = reported(&Ok(QueryOutcome::Cancelled));
         assert_eq!(report.last_result, "cancelled");
         assert!(!report.last_result.starts_with("error"));
         assert_eq!(report.announcement, None);
@@ -887,7 +919,7 @@ mod tests {
 
     #[test]
     fn a_completed_run_is_stored_as_submitted() {
-        let report = report_firing(&Ok(QueryOutcome::Completed), "check mail");
+        let report = reported(&Ok(QueryOutcome::Completed));
         assert_eq!(report.last_result, "submitted");
         assert_eq!(report.announcement.and_then(|a| a.error), None);
     }

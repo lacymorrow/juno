@@ -167,7 +167,9 @@ pub async fn run_scheduled_task_now(app: AppHandle, id: String) -> Result<(), St
         .find(|a| a.id == id)
         .ok_or_else(|| format!("No scheduled automation with id '{}'", id))?;
 
-    scheduler::fire_automation(&app, &mut automation).await;
+    if !scheduler::fire_automation(&app, &mut automation).await {
+        return Err("Juno is waiting for your approval. Answer it, then run this again.".into());
+    }
     // Merge the result by id instead of saving the pre-run snapshot: the agent
     // run above can take minutes, during which the user may edit other automations.
     let (last_run_at, last_result) = (automation.last_run_at, automation.last_result);

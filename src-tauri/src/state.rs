@@ -183,6 +183,10 @@ pub struct ToolApprovalRequest {
     /// `None` for every other kind of ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<Value>,
+    /// When the wait began, on the clock the waiter's timer runs on (it stops
+    /// while the Mac sleeps, unlike `timestamp`).
+    #[serde(skip, default = "std::time::Instant::now")]
+    pub asked_at: std::time::Instant,
 }
 
 /// The conversation key for a runner with no session id of its own.
@@ -208,7 +212,17 @@ impl ToolApprovalRequest {
             conversation_key: default_conversation_key(),
             message: None,
             permission: None,
+            asked_at: std::time::Instant::now(),
         }
+    }
+
+    /// Whether something can still be waiting on this ask. A waiter removes its
+    /// request when it ends; one whose future was dropped never does, so past
+    /// its timeout (with room for the polling loop to run slow) it is dead.
+    pub fn is_live(&self) -> bool {
+        let timeout = self.timeout_seconds;
+        let limit = timeout.saturating_add(timeout / 2).saturating_add(30);
+        self.asked_at.elapsed().as_secs() < limit
     }
 
     /// Scope a "do not ask again" granted on this request to one conversation.
@@ -2359,6 +2373,13 @@ impl AppState {
     pub async fn get_pending_tool_approvals(&self) -> Vec<ToolApprovalRequest> {
         let pending_guard = self.pending_tool_approvals.lock().await;
         pending_guard.values().cloned().collect()
+    }
+
+    /// Whether a turn is waiting on the person's approval. Counts an answer its
+    /// waiter has not collected yet: that turn is about to act on it.
+    pub async fn approval_waiting(&self) -> bool {
+        let pending_guard = self.pending_tool_approvals.lock().await;
+        pending_guard.values().any(ToolApprovalRequest::is_live)
     }
 
     pub async fn clear_pending_tool_approvals(&self) {
