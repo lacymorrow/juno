@@ -285,10 +285,25 @@ jobs:
   # so repeating either would only double the slowest job in CI. Tests that do
   # differ by architecture assert against `cfg!(target_arch)` and so are checked
   # here as code even though they are not run.
+  # Pull requests only, so a merge to main costs one macOS queue draw and not
+  # three (LAC-9450). The release gate reads the whole CI run, so every macOS
+  # job on a push to main sits between a merge and its version. Measured
+  # 2026-12-01 06:00-11:20Z: the hosted pool served 1368 macOS minutes at a
+  # peak of 12 concurrent, and allocation has no age fairness - this job sat
+  # queued 3h26m on a062c325 while two newer runs were served. Three draws per
+  # merge against that queue is what starves releases; one is survivable.
+  #
+  # What this gives up, deliberately: main's x86_64 check is now the PR's,
+  # taken before any later merge interleaved with it. `rust-macos` still runs
+  # on every push, so "a release must not be cut from a tree Rust never saw"
+  # still holds - it is the arch half, not the suite, that moves to the PR. Two
+  # PRs would each have to add arch-gated code that only breaks when combined,
+  # and release-tauri's universal build catches that before promotion, on a
+  # prerelease channel whose only subscribers are the team.
   rust-intel:
     name: Rust (x86_64 check)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -434,8 +449,15 @@ jobs:
     name: Homebrew formula rewrite (macOS, release toolchain)
     # Not a required check, so it can be skipped outright. It tests scripts/,
     # which the change filter above never treats as skippable.
+    #
+    # Pull requests only, for the queue-draw reason on `rust-intel` above
+    # (LAC-9450). This one is nearly pure win: it is ~20 seconds of compute
+    # (measured 13s, 13s, 17s, 27s on 2026-12-01) yet costs a full macOS queue
+    # draw, and on a push to main it re-runs a BSD-vs-GNU script test for a
+    # merge that may not have touched scripts/ at all - the detector cannot
+    # tell, because it short-circuits to rust=true on any non-PR event.
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
