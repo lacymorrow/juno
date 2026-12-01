@@ -12,6 +12,7 @@ import { useDocumentTheme } from "@/hooks/useSystemTheme";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
+  Brain,
   Cpu,
   CalendarClock,
   Mic,
@@ -39,6 +40,7 @@ import {
   SecuritySettings,
   AdvancedSettings,
   AutomationsSettings,
+  MemorySettings,
   NetworkSettings,
   ToolsSettings,
   TriggersSettings,
@@ -121,6 +123,14 @@ export const settingsCategories: MacCategory[] = [
     tile: "bg-[#5856D6]",
     description: "Dictation models",
     keywords: "dictation whisper parakeet stt speech model fast balanced accurate download on device",
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    icon: <Brain className="h-3.5 w-3.5" />,
+    tile: "bg-[#AF52DE]",
+    description: "What Juno remembers about you",
+    keywords: "memory memories remember remembers remembered forget delete clear about you privacy",
   },
   {
     id: "tools",
@@ -237,6 +247,7 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   { sectionId: "security", rowId: "permission-mode", label: "When Juno needs permission", keywords: "permission permissions approval approve approvals confirm ask autonomy allow always risky safe tools bash terminal don't ask" },
   { sectionId: "security", rowId: "cli-ask-before-send", label: "Ask before Juno sends", keywords: "approvals approval ask confirm send email message calendar sends", advanced: true },
   // Tools
+  { sectionId: "memory", rowId: "memory-list", label: "What Juno remembers", keywords: "memory memories remember forget delete clear all about you" },
   { sectionId: "tools", rowId: "smooth-mouse-movement", label: "Enable Smooth Mouse Movement", keywords: "smooth mouse movement animation cursor" },
   // Network
   { sectionId: "network", rowId: "mcp-json-config", label: "Server Configuration (JSON)", keywords: "mcp json server configuration endpoints" },
@@ -430,6 +441,8 @@ function SettingsWindowContent() {
         return <AIProviderSettings settings={settings} />;
       case "models":
         return <ModelsSettings />;
+      case "memory":
+        return <MemorySettings />;
       case "tools":
         return <ToolsSettings settings={settings} />;
       case "automations":

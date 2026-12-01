@@ -489,6 +489,13 @@ pub mod intro {
     pub const REPLAY: &str = "replay_intro";
 }
 
+/// What Juno remembers about the person
+pub mod persistent_memory {
+    pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
+    pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
+}
+
 /// Scheduled automations
 pub mod scheduler {
     pub const LIST_SCHEDULED_TASKS: &str = "list_scheduled_tasks";

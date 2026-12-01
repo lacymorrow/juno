@@ -49,6 +49,7 @@ pub enum Pane {
     Audio,
     Providers,
     Models,
+    Memory,
     Tools,
     Automations,
     Network,
@@ -57,12 +58,13 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 10] = [
+    pub const ALL: [Pane; 11] = [
         Pane::General,
         Pane::Triggers,
         Pane::Audio,
         Pane::Providers,
         Pane::Models,
+        Pane::Memory,
         Pane::Tools,
         Pane::Automations,
         Pane::Network,
@@ -78,6 +80,7 @@ impl Pane {
             Pane::Audio => "voice",
             Pane::Providers => "ai",
             Pane::Models => "models",
+            Pane::Memory => "memory",
             Pane::Tools => "tools",
             Pane::Automations => "automations",
             Pane::Network => "network",
@@ -94,6 +97,7 @@ impl Pane {
             Pane::Audio => "Audio",
             Pane::Providers => "Providers",
             Pane::Models => "Models",
+            Pane::Memory => "Memory",
             Pane::Tools => "Tools",
             Pane::Automations => "Automations",
             Pane::Network => "Network",
