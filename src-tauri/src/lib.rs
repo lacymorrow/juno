@@ -339,7 +339,8 @@ pub fn run() {
     // --- Tauri Application Builder ---
     let builder = tauri::Builder::default();
     // Windows' half of `single_instance`. First, so a second launch exits before
-    // the other plugins set up.
+    // the other plugins set up. A restart is safe: Tauri drops the plugin's
+    // mutex in `cleanup_before_exit`, before it starts the new process.
     #[cfg(windows)]
     let builder = if single_instance::BuildKind::current() == single_instance::BuildKind::Release {
         builder.plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {

@@ -274,10 +274,14 @@ mod unix {
         match claim(&dir, BuildKind::current(), &launch, TAKEOVER_BUDGET) {
             Claim::Run(lock) => {
                 if let Some((lock, socket)) = lock {
-                    // Preflight runs once, so the slot is empty.
-                    let _ = LOCK.set(lock);
-                    if let Err(e) = listen(&socket, super::receive) {
-                        warn!("[SingleInstance] Cannot hear later launches: {e}");
+                    match listen(&socket, super::receive) {
+                        // Preflight runs once, so the slot is empty.
+                        Ok(()) => {
+                            let _ = LOCK.set(lock);
+                        }
+                        // A lock nobody answers for would stall every later
+                        // launch for the whole budget, so let it go.
+                        Err(e) => warn!("[SingleInstance] Cannot hear later launches: {e}"),
                     }
                 }
                 true
@@ -389,7 +393,8 @@ mod unix {
         Ok(flock(&file, libc::LOCK_EX)?.then_some(file))
     }
 
-    /// Look without taking: a shared lock, dropped on return.
+    /// Look without taking: a shared lock, dropped on return. A copy of that
+    /// kind starting in the same instant can miss its lock once; it retries.
     fn is_locked(path: &Path) -> bool {
         File::open(path).is_ok_and(|file| matches!(flock(&file, libc::LOCK_SH), Ok(false)))
     }
@@ -604,6 +609,26 @@ mod tests {
                 claim(&dir, Release, &launch(1, &["juno"]), Duration::ZERO),
                 Claim::Run(None)
             ));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_relaunch_is_not_handed_to_the_copy_that_started_it() {
+            let dir = scratch("relaunch");
+            let _lock = first(&dir, Release);
+            let (sent, received) = mpsc::channel();
+            listen(&dir.join("release.sock"), move |l| {
+                let _ = sent.send(l);
+            })
+            .expect("listen");
+
+            // This process holds the lock, so it is the "parent": it says wait.
+            let relaunch = launch(std::process::id(), &["juno"]);
+            assert!(matches!(
+                claim(&dir, Release, &relaunch, Duration::from_millis(300)),
+                Claim::Run(None)
+            ));
+            assert!(received.try_recv().is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
 
