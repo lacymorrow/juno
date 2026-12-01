@@ -6,7 +6,8 @@
 //! Each clip is fed to a real `VoiceController` in place of the microphone, so
 //! it is resampled, cut at pauses, decoded and filtered by the same code a
 //! dictation goes through. Every clip runs twice: cut at pauses, as the app
-//! does it, and decoded whole.
+//! does it, and decoded whole. A run that did not take its path (a failed
+//! segment decode, or a pause nothing was cut at) fails the score.
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -20,8 +21,9 @@ use tauri_plugin_voice_transcription::clip_source::room_noise;
 use tauri_plugin_voice_transcription::constants::voice_transcription as events;
 use tauri_plugin_voice_transcription::engine_whisper::WhisperEngine;
 use tauri_plugin_voice_transcription::scoring::{
-    regressions, sentence_breaks, word_errors, Margins, RowScore, WordErrors,
+    cut_path_problems, regressions, sentence_breaks, word_errors, Margins, RowScore, WordErrors,
 };
+use tauri_plugin_voice_transcription::streaming_commit::CommitOutcome;
 use tauri_plugin_voice_transcription::{
     prepare_transcript, Clip, Pacing, TranscriptionEngine, VoiceController,
 };
@@ -43,6 +45,8 @@ struct Fixture {
     id: String,
     reference: String,
     audio: Clip,
+    /// Built with an inserted pause, so cutting it must commit a segment.
+    has_pause: bool,
 }
 
 #[derive(Default)]
@@ -128,6 +132,8 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
     }
     let rate = rate.ok_or_else(|| format!("{id} has no audio"))?;
 
+    let has_pause = speech.iter().any(|(_, silence)| silence.is_some());
+
     let mut samples = room_noise(LEAD_MS, rate);
     for (audio, silence) in speech {
         match silence {
@@ -146,6 +152,7 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
         id,
         reference,
         audio,
+        has_pause,
     })
 }
 
@@ -190,13 +197,14 @@ impl Harness {
         Self { app, heard }
     }
 
-    /// One dictation of `fixture`, from press to typed text.
+    /// One dictation of `fixture`, from press to typed text, and the decode
+    /// path it took.
     fn dictate(
         &self,
         engine: &Arc<dyn TranscriptionEngine>,
         fixture: &Fixture,
         cut_at_pauses: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<CommitOutcome>), String> {
         while self.heard.try_recv().is_ok() {}
         let mut controller = VoiceController::new_with_engine("score", Arc::clone(engine))
             .map_err(|e| e.to_string())?;
@@ -212,7 +220,7 @@ impl Harness {
         // Returns once the final decode is done and its result emitted.
         controller.stop_dictation().map_err(|e| e.to_string())?;
         match self.heard.recv_timeout(Duration::from_secs(5)) {
-            Ok(Heard::Text(text)) => Ok(text),
+            Ok(Heard::Text(text)) => Ok((text, controller.last_commit_outcome())),
             Ok(Heard::Failed(why)) => Err(why),
             _ => Err("dictation ended without a result".into()),
         }
@@ -247,28 +255,45 @@ fn two_places(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// What one model made of the clip set.
+struct Scored {
+    score: RowScore,
+    /// Clips whose runs did not take the path they are meant to measure.
+    path_problems: Vec<String>,
+    transcripts: Vec<Value>,
+    seconds: f64,
+}
+
 fn score_row(
     harness: &Harness,
     id: &str,
     model: &Path,
     fixtures: &[Fixture],
-) -> Result<(RowScore, Vec<Value>, f64), String> {
+) -> Result<Scored, String> {
     let engine = load_engine(model)?;
     let dictionary: Vec<String> = DICTIONARY.iter().map(|w| w.to_string()).collect();
     let mut cut_total = WordErrors::default();
     let mut whole_total = WordErrors::default();
     let mut extra_breaks = 0;
     let mut transcripts = Vec::new();
+    let mut path_problems = Vec::new();
     let started = Instant::now();
     for fixture in fixtures {
         let run = |cut: bool| {
             harness
                 .dictate(&engine, fixture, cut)
-                .map(|text| prepare_transcript(&text, &dictionary))
+                .map(|(text, path)| (prepare_transcript(&text, &dictionary), path))
                 .map_err(|e| format!("{id} on {}: {e}", fixture.id))
         };
-        let cut = run(true)?;
-        let whole = run(false)?;
+        let (cut, cut_path) = run(true)?;
+        let (whole, whole_path) = run(false)?;
+        path_problems.extend(cut_path_problems(
+            id,
+            &fixture.id,
+            fixture.has_pause,
+            cut_path,
+            whole_path,
+        ));
         let cut_errors = word_errors(&fixture.reference, &cut);
         let whole_errors = word_errors(&fixture.reference, &whole);
         println!(
@@ -295,7 +320,12 @@ fn score_row(
         extra_breaks,
         reference_words: cut_total.reference_words,
     };
-    Ok((score, transcripts, started.elapsed().as_secs_f64()))
+    Ok(Scored {
+        score,
+        path_problems,
+        transcripts,
+        seconds: started.elapsed().as_secs_f64(),
+    })
 }
 
 fn row_json(score: &RowScore, date: &str) -> Value {
@@ -353,7 +383,12 @@ fn run() -> Result<Vec<String>, String> {
     for (id, model) in &args.rows {
         // One model failing to load or decode fails the run, but the others
         // are still measured.
-        let (score, transcripts, seconds) = match score_row(&harness, id, model, &fixtures) {
+        let Scored {
+            score,
+            path_problems,
+            transcripts,
+            seconds,
+        } = match score_row(&harness, id, model, &fixtures) {
             Ok(done) => done,
             Err(why) => {
                 summary.push_str(&format!("| {id} | failed | | | | |\n"));
@@ -370,6 +405,8 @@ fn run() -> Result<Vec<String>, String> {
             "| {id} | {:.2}% | {:.2}% | {recorded} | {} | {seconds:.0}s |\n",
             score.cut_wer, score.whole_wer, score.extra_breaks
         ));
+        // Judged when recording too: a broken path must not become a baseline.
+        failures.extend(path_problems);
         if !args.record {
             failures.extend(regressions(id, before.as_ref(), &score, margins));
         }

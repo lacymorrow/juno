@@ -302,6 +302,21 @@ pub fn decode_segment(
 /// Converts captured audio to the 16 kHz the engines take.
 pub type Resample = fn(&[f32], u32) -> Result<Vec<f32>, String>;
 
+/// Which path produced a finished recording's transcript.
+///
+/// A fallback reads exactly like a whole-utterance decode, so the text alone
+/// cannot show that the cut path broke. The accuracy score asks for this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Nothing was cut: the whole recording was decoded at once.
+    Whole,
+    /// This many segments were decoded at pauses, then the tail.
+    Committed(usize),
+    /// A cut was made but a segment could not be decoded, so the whole
+    /// recording was decoded instead.
+    FellBack,
+}
+
 /// Background worker that decodes committed segments while recording goes on.
 ///
 /// One thread, one session, segments decoded strictly in order, so each one

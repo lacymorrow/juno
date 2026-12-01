@@ -5,6 +5,8 @@
 //! dependency-free on purpose, so the arithmetic the CI gate rests on is
 //! tested without a model.
 
+use crate::streaming_commit::CommitOutcome;
+
 /// The words of `text` as they are compared: lowercase, punctuation gone,
 /// hyphens split, and the few titles the references spell out ("MISTER")
 /// matched to how the models write them ("Mr.").
@@ -137,6 +139,36 @@ pub struct RowScore {
 pub struct Margins {
     pub wer_points: f64,
     pub extra_breaks: usize,
+}
+
+/// Why one clip's two runs cannot be scored; empty when they can.
+///
+/// When a segment decode fails, dictation decodes the whole recording instead.
+/// The cut transcript then equals the whole one, so the error rate improves and
+/// no sentence break is added: a broken path would pass as a better one.
+/// `has_pause` marks a clip built with a pause long enough to be cut at.
+pub fn cut_path_problems(
+    row: &str,
+    clip: &str,
+    has_pause: bool,
+    cut: Option<CommitOutcome>,
+    whole: Option<CommitOutcome>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut fail = |why: &str| found.push(format!("{row} on {clip}: {why}"));
+    match cut {
+        None => fail("the cut run never reached a final decode"),
+        Some(CommitOutcome::FellBack) => {
+            fail("a segment decode failed and the whole recording was decoded instead")
+        }
+        Some(CommitOutcome::Committed(segments)) if segments > 0 => {}
+        Some(_) if has_pause => fail("the clip has a pause but no segment was committed at it"),
+        Some(_) => {}
+    }
+    if whole != Some(CommitOutcome::Whole) {
+        fail("the whole-utterance run did not decode the recording in one pass");
+    }
+    found
 }
 
 /// Why `current` is a failure against `baseline`; empty when it is not.
@@ -348,6 +380,39 @@ mod tests {
         let mut now = base;
         now.reference_words = 700;
         assert_eq!(regressions("r", Some(&base), &now, MARGINS).len(), 1);
+    }
+
+    fn path(has_pause: bool, cut: Option<CommitOutcome>) -> Vec<String> {
+        cut_path_problems("row", "clip", has_pause, cut, Some(CommitOutcome::Whole))
+    }
+
+    #[test]
+    fn a_pause_clip_must_commit_a_segment() {
+        assert!(path(true, Some(CommitOutcome::Committed(1))).is_empty());
+        for cut in [
+            CommitOutcome::Whole,
+            CommitOutcome::Committed(0),
+            CommitOutcome::FellBack,
+        ] {
+            assert_eq!(path(true, Some(cut)).len(), 1, "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_with_no_pause_may_be_decoded_whole_but_not_fall_back() {
+        assert!(path(false, Some(CommitOutcome::Whole)).is_empty());
+        assert!(path(false, Some(CommitOutcome::Committed(2))).is_empty());
+        assert_eq!(path(false, Some(CommitOutcome::FellBack)).len(), 1);
+        assert_eq!(path(false, None).len(), 1);
+    }
+
+    #[test]
+    fn the_whole_run_must_not_be_cut() {
+        let cut = Some(CommitOutcome::Committed(1));
+        for whole in [None, cut, Some(CommitOutcome::FellBack)] {
+            let found = cut_path_problems("row", "clip", true, cut, whole);
+            assert_eq!(found.len(), 1, "{whole:?}");
+        }
     }
 
     #[test]

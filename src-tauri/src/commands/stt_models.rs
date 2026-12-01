@@ -1821,7 +1821,10 @@ mod tests {
 
     #[test]
     fn accuracy_pips_do_not_contradict_the_measured_scores() {
-        /// Closer than this is a tie on a set of a few hundred words.
+        /// Closer than this is a tie. On the set's 621 words, one model at 3%
+        /// word error has a standard error of about 0.7 points
+        /// (sqrt(0.03 * 0.97 / 621)), and the difference between two models,
+        /// treated as unpaired, about 1.0.
         const TIE_POINTS: f64 = 1.0;
         let baseline: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tauri-plugin-voice-transcription/tests/dictation/baseline.json"
