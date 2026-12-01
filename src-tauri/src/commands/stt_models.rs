@@ -401,8 +401,33 @@ pub enum Choice {
     /// A tap on Use, a press of Download on a row, or accepting the setup
     /// offer. Settles the setup offer and is never overridden.
     ByHand,
-    /// Juno worked it out: a fallback, a removal, or the self-heal below.
+    /// Juno had to move dictation because the model it was on went away: a
+    /// deletion, or a saved path with nothing behind it. Records no choice,
+    /// and is written even over a hand pick, because the alternative is
+    /// settings naming a model that is not on the Mac.
     Automatic,
+    /// The self-heal: Juno moving dictation *up*, unprompted, from a model
+    /// that still works perfectly well.
+    ///
+    /// The only write that yields. Nothing is lost by skipping it — the
+    /// person's model is on disk and running — so it is refused outright if a
+    /// hand pick landed first, rather than merged. See [`heal_write_wanted`].
+    Heal,
+}
+
+/// Whether a `persist_choice` write should go ahead, asked *inside* the
+/// settings turn.
+///
+/// A heal download is 661 MB and a Whisper load is seconds, and a tap on Use
+/// can land in either window. Asking this before the switch only narrows the
+/// gap; asking it here, in the closure the settings manager runs inside its
+/// own turn, closes it — the read and the write cannot be split.
+///
+/// [`Choice::Automatic`] deliberately does not yield: it is only ever written
+/// when the model the person picked has gone, and refusing it would leave
+/// `model_path` pointing at a file that is not there.
+pub fn heal_write_wanted(choice: Choice, chosen_by_hand: bool) -> bool {
+    !(choice == Choice::Heal && chosen_by_hand)
 }
 
 /// Why [`self_heal_decision`] is leaving dictation where it is.
@@ -1419,14 +1444,25 @@ async fn switch_engine_to(app: &AppHandle, model_id: &str) -> Result<(), String>
 /// `load` then `save`: the self-heal, the quality clock and a tap on Use can
 /// all land at once, and two callers that each read the old copy lose one of
 /// the two writes (`src-tauri/CLAUDE.md`, "Shared Settings").
-async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Result<(), String> {
+///
+/// Returns whether it wrote. `false` is not a failure: it means this was a
+/// [`Choice::Heal`] and a hand pick got there first, so the write was
+/// refused by [`heal_write_wanted`] inside the turn. The caller has usually
+/// already loaded its model by then and has an engine to put back.
+async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Result<bool, String> {
     let manager = SettingsManager::new(app.clone())
         .map_err(|e| format!("Failed to create settings manager: {}", e))?;
     let engine = def.engine;
     let filename = def.filename;
     let parakeet_dir = parakeet_dir_setting(def);
+    let wrote = Arc::new(AtomicBool::new(false));
+    let wrote_inner = wrote.clone();
     manager
         .update_voice_transcription_settings(move |settings| {
+            if !heal_write_wanted(choice, settings.stt_model_chosen_by_hand) {
+                return;
+            }
+            wrote_inner.store(true, Ordering::SeqCst);
             match engine {
                 Engine::Whisper => {
                     settings.stt_provider = "whisper".to_string();
@@ -1443,8 +1479,31 @@ async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Resu
             }
         })
         .await
-        .map(|_| ())
-        .map_err(|e| format!("Failed to save voice settings: {}", e))
+        .map_err(|e| format!("Failed to save voice settings: {}", e))?;
+    Ok(wrote.load(Ordering::SeqCst))
+}
+
+/// Put the live engine back on whatever the settings now name.
+///
+/// Called when a heal's write was refused: the person tapped Use while the
+/// heal's model was loading, so their choice is already saved but the engine
+/// the heal loaded is the one running. One more load, only in that race,
+/// and the engine and the saved choice agree again.
+async fn restore_saved_engine(app: &AppHandle, instead_of: &str) {
+    let Ok(settings) = load_voice_settings(app).await else {
+        return;
+    };
+    let saved = active_model_id(app, &settings);
+    if saved == instead_of {
+        return;
+    }
+    info!(
+        "[SttModels] A pick landed while {} was loading; putting {} back",
+        instead_of, saved
+    );
+    if let Err(e) = switch_engine_to(app, &saved).await {
+        warn!("[SttModels] Could not put {} back: {}", saved, e);
+    }
 }
 
 /// Make `model_id` the active dictation model: load it, hand it to the
@@ -1494,7 +1553,7 @@ async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice
         .as_ref()
         .map(|settings| active_model_id(app, settings));
 
-    if choice == Choice::Automatic {
+    if choice == Choice::Heal {
         // The model is on disk (it just landed) and the network plainly
         // worked, so the only input that can have changed is the marker.
         let chosen_by_hand = settings.is_some_and(|s| s.stt_model_chosen_by_hand);
@@ -1522,8 +1581,16 @@ async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice
 
     match switch_engine_to(app, model_id).await {
         Ok(()) => {
-            if let Err(e) = persist_choice(app, def, choice).await {
-                warn!("[SttModels] Could not persist model choice: {}", e);
+            match persist_choice(app, def, choice).await {
+                // A tap on Use landed while this model was loading. The
+                // re-ask above could not see it, because it ran before the
+                // load. Their choice is saved; put their engine back.
+                Ok(false) => {
+                    restore_saved_engine(app, model_id).await;
+                    return false;
+                }
+                Ok(true) => {}
+                Err(e) => warn!("[SttModels] Could not persist model choice: {}", e),
             }
             let _ = app.emit(
                 events::CHANGED,
@@ -1745,8 +1812,16 @@ async fn clear_stale_parakeet_dir(app: &AppHandle) {
             return;
         }
     };
+    // Only if it is still the value this decision was made about. The
+    // decision rests on that directory holding nothing, and a tap on Use or
+    // a Parakeet download landing in between makes it hold something.
+    let stale = settings.parakeet_model_dir.clone();
     if let Err(e) = manager
-        .update_voice_transcription_settings(move |s| s.parakeet_model_dir = wanted)
+        .update_voice_transcription_settings(move |s| {
+            if s.parakeet_model_dir == stale {
+                s.parakeet_model_dir = wanted;
+            }
+        })
         .await
     {
         warn!("[SttModels] Could not clear the Parakeet directory: {}", e);
@@ -1876,9 +1951,20 @@ pub async fn heal_to_recommended(app: &AppHandle) {
                 warn!("[SttModels] Could not move dictation to {}: {}", target, e);
                 return;
             }
+            // The marker was read before the load, and a Whisper load is
+            // seconds. `persist_choice` asks again inside the settings turn,
+            // which is the only place the question cannot be split by a tap
+            // on Use, and refuses the write if one landed.
             if let Some(def) = find_def(target) {
-                if let Err(e) = persist_choice(app, def, Choice::Automatic).await {
-                    warn!("[SttModels] Could not record the move to {}: {}", target, e);
+                match persist_choice(app, def, Choice::Heal).await {
+                    Ok(false) => {
+                        restore_saved_engine(app, target).await;
+                        return;
+                    }
+                    Ok(true) => {}
+                    Err(e) => {
+                        warn!("[SttModels] Could not record the move to {}: {}", target, e);
+                    }
                 }
             }
             let _ = app.emit(
@@ -1895,10 +1981,11 @@ pub async fn heal_to_recommended(app: &AppHandle) {
                 );
                 return;
             }
-            // `Automatic`: Juno started this, so finishing it must not record
-            // a choice the person never made. The switch happens in
+            // `Heal`: Juno started this, so finishing it must not record a
+            // choice the person never made, and must not overrule one they
+            // make while it runs. The switch happens in
             // `activate_after_download`, which logs the move.
-            match start_download(app, target, Some(Choice::Automatic)) {
+            match start_download(app, target, Some(Choice::Heal)) {
                 Ok(()) => {
                     // Counted only once it is really queued. A refusal because
                     // the person is downloading something else is not an
@@ -2728,6 +2815,36 @@ mod tests {
             self_heal_decision("aarch64", "large-v3", true, true, true),
             SelfHeal::Stay(StayReason::ChosenByHand)
         );
+    }
+
+    #[test]
+    fn a_hand_pick_landing_inside_the_switch_refuses_the_heal_write() {
+        // The window the download re-check above cannot see: the heal has
+        // already decided and is loading its model, and the tap on Use lands
+        // during the load. Only the settings turn is late enough to notice,
+        // so this is the question `persist_choice`'s closure asks.
+        assert!(!heal_write_wanted(Choice::Heal, true));
+        assert!(heal_write_wanted(Choice::Heal, false));
+    }
+
+    #[test]
+    fn a_pick_never_blocks_the_write_that_says_their_model_is_gone() {
+        // `Automatic` is only written when the model the person chose has
+        // gone: they deleted it, or the saved path holds nothing. Refusing
+        // that write would leave `model_path` naming a file that is not on
+        // the Mac, which is worse than the move it records. So it is the one
+        // automatic write that does not yield.
+        assert!(heal_write_wanted(Choice::Automatic, true));
+        assert!(heal_write_wanted(Choice::Automatic, false));
+    }
+
+    #[test]
+    fn a_tap_on_use_is_never_refused() {
+        // The marker is already true after the first hand pick, and every
+        // later one has to land anyway or the second model someone chooses
+        // would be ignored.
+        assert!(heal_write_wanted(Choice::ByHand, true));
+        assert!(heal_write_wanted(Choice::ByHand, false));
     }
 
     #[test]
