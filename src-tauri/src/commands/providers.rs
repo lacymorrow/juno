@@ -644,6 +644,11 @@ fn says_account_cannot_spend(status: u16, body: &str) -> bool {
     }
     // Some of these answers carry no code of their own, only the sentence. A
     // spend limit the account owner set is a plain `invalid_request_error`.
+    // Only a client error can be about the account: a 5xx body is the provider's
+    // own trouble, whatever words it carries.
+    if !(400..500).contains(&status) {
+        return false;
+    }
     let body = body.to_ascii_lowercase();
     body.contains("credit balance")
         || body.contains("reached your specified api usage limits")
@@ -852,6 +857,14 @@ mod key_check_tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_error_is_not_no_credit_whatever_it_says() {
+        assert_eq!(
+            classify_key_response(500, "upstream: your credit balance lookup failed"),
+            KeyCheck::Unknown
+        );
     }
 
     #[test]
