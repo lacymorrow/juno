@@ -24,7 +24,10 @@ if ! grep -qx 'latest.json' <<<"$assets"; then
   exit 0
 fi
 
-floor="$("$PLISTBUDDY" -c 'Print :LSMinimumSystemVersion' "$plist")"
+if ! floor="$("$PLISTBUDDY" -c 'Print :LSMinimumSystemVersion' "$plist")"; then
+  echo "::error::could not read LSMinimumSystemVersion from $plist."
+  exit 1
+fi
 if ! [[ "$floor" =~ ^[1-9][0-9]*(\.[0-9]+){0,2}$ ]]; then
   echo "::error::LSMinimumSystemVersion in $plist is '$floor', not a macOS version."
   exit 1

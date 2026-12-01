@@ -84,6 +84,7 @@ check "a failed download of a listed manifest fails" '[ "$status" != 0 ] && [ ! 
 
 setup; run STUB_FLOOR=
 check "a plist with no floor fails" '[ "$status" != 0 ] && [ ! -e "$state/uploaded.json" ]'
+check "and says why" 'grep -q "::error::could not read LSMinimumSystemVersion" "$work/out"'
 
 setup; run STUB_FLOOR=sonoma
 check "a floor the app could not read fails" '[ "$status" != 0 ] && [ ! -e "$state/uploaded.json" ]'
