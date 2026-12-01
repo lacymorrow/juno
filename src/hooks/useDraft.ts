@@ -87,16 +87,22 @@ export function useDraft(
 
   const show = useCallback((draft: Draft) => {
     conversation.current = draft.conversationId;
-    const next = {
+    const before = stored.current;
+    stored.current = {
       text: draft.text,
-      images: draft.images ?? stored.current.images,
+      images: draft.images ?? before.images,
     };
-    stored.current = next;
-    if (next.text !== box.current.text) {
-      handlers.current.setText(next.text);
-      handlers.current.onRestore?.(next.text);
+    // A second update can land before the first has rendered, so the box is
+    // compared with what was last put in it as well as with what it shows.
+    if (draft.text !== box.current.text || draft.text !== before.text) {
+      handlers.current.setText(draft.text);
+      handlers.current.onRestore?.(draft.text);
     }
-    if (draft.images && !samePictures(draft.images, box.current.images)) {
+    if (
+      draft.images &&
+      (!samePictures(draft.images, box.current.images) ||
+        !samePictures(draft.images, before.images))
+    ) {
       handlers.current.replace?.(draft.images);
     }
   }, []);

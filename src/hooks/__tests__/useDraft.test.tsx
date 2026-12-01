@@ -132,6 +132,19 @@ describe("useDraft", () => {
     expect(saves()).toEqual([]);
   });
 
+  it("ends on the newest of two updates that arrive together", async () => {
+    const { result } = box();
+    await give(draft());
+    await act(async () => {
+      const handler = handlers.get(EVENTS.MESSAGES_DRAFT_CHANGED);
+      if (!handler) throw new Error("not listening for drafts");
+      handler(draft({ text: "x", images: null, source: "floating-bar" }));
+      handler(draft({ text: "", images: null, source: "floating-bar" }));
+    });
+    expect(result.current.text).toBe("");
+    expect(saves()).toEqual([]);
+  });
+
   it("leaves the box alone when the answer is not a draft", async () => {
     const { result } = box();
     await give({ success: true });
