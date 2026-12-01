@@ -10,12 +10,16 @@
 //!   there is no in-memory cache to drift out of sync.
 //! - A background loop (started from `lib.rs` setup) checks for due automations
 //!   every `TICK_INTERVAL_SECS` and fires them sequentially through the same
-//!   orchestrator entry point the cloud connector uses (`anthropic::submit_query`).
+//!   orchestrator entry point the cloud connector uses (`anthropic::run_query`,
+//!   the body of `submit_query`).
 //! - A run that comes due late (the computer was asleep, or Juno was closed) still
 //!   fires once if a scheduled slot falls inside the automation's grace window,
 //!   otherwise it is skipped (`late_run_decision`).
 //! - A schedule that has run out (a year-limited cron) disables the automation
 //!   and leaves `last_result` alone: finishing is not failing.
+//! - `last_result` records how the run ended, not that it was submitted: a
+//!   failed run is `error: ...`, a stopped or replaced one `cancelled`
+//!   ([`report_firing`]).
 //! - Cron parsing uses the `cron` crate (6/7-field expressions with seconds).
 //!   Standard 5-field expressions are accepted and normalized by prepending `0 `.
 //! - Every "next run" is an instant strictly later than the moment it was
@@ -42,6 +46,7 @@ use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
+use crate::anthropic::QueryOutcome;
 use crate::constants::events;
 
 /// Store file holding all scheduled automations.
@@ -58,6 +63,10 @@ pub const MIN_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_MISSED_RUN_GRACE_SECS: u64 = 12 * 60 * 60;
 /// `last_result` of an automation whose missed run was skipped.
 const SKIPPED_RESULT: &str = "skipped: too late to run after a missed schedule";
+/// Starts every failed `last_result`; Settings reads it for its failure badge.
+pub const ERROR_PREFIX: &str = "error: ";
+/// `last_result` of a run that was stopped or replaced by a newer query.
+const CANCELLED_RESULT: &str = "cancelled";
 
 /// Serializes every load→mutate→save cycle on the automations store so
 /// concurrent writers (CRUD commands, agent tools, the tick loop) cannot
@@ -569,8 +578,9 @@ impl MissingNextRun {
 fn heal_missing_next_run<Z: TimeZone>(cron: &str, now: u64, zone: &Z) -> MissingNextRun {
     match next_run_after(cron, now, zone) {
         Ok(next) => MissingNextRun::Reschedule(next),
-        // The `error: ` prefix is what Settings reads for its failure badge.
-        Err(NoNextRun::Unparseable(e)) => MissingNextRun::Disable(Some(format!("error: {}", e))),
+        Err(NoNextRun::Unparseable(e)) => {
+            MissingNextRun::Disable(Some(format!("{ERROR_PREFIX}{e}")))
+        }
         Err(NoNextRun::Finished) => MissingNextRun::Disable(None),
     }
 }
@@ -750,8 +760,52 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Fires a single automation: submits its query to the orchestrator, records the
-/// outcome, emits a frontend event, and (optionally) shows a system notification.
+/// What one firing leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FireReport {
+    last_result: String,
+    /// `None` for a stopped or replaced run: there is nothing to announce.
+    announcement: Option<Announcement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Announcement {
+    /// Why the run failed, if it did.
+    error: Option<String>,
+    /// Body of the system notification for a `notify` automation.
+    notification: String,
+}
+
+/// Turns how a firing ended into what is stored and what is said. `Err` is a
+/// query that was never accepted; `Failed` is one that ran and did not work.
+fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireReport {
+    let failed = |reason: &str, lead: &str| FireReport {
+        last_result: format!("{ERROR_PREFIX}{reason}"),
+        announcement: Some(Announcement {
+            error: Some(reason.to_string()),
+            notification: format!("{lead}: {reason}"),
+        }),
+    };
+    match result {
+        Ok(QueryOutcome::Completed) => FireReport {
+            last_result: "submitted".to_string(),
+            announcement: Some(Announcement {
+                error: None,
+                notification: format!("Running: {query}"),
+            }),
+        },
+        Ok(QueryOutcome::Cancelled) => FireReport {
+            last_result: CANCELLED_RESULT.to_string(),
+            announcement: None,
+        },
+        Ok(QueryOutcome::Failed(reason)) => failed(reason, "Failed"),
+        Err(e) => failed(e, "Failed to start"),
+    }
+}
+
+/// Fires a single automation: runs its query through the orchestrator, records
+/// how it ended, emits a frontend event, and (optionally) shows a system
+/// notification.
 pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) {
     info!(
         "Firing scheduled automation '{}' ({})",
@@ -760,34 +814,36 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
 
     let state = app.state::<crate::state::AppState>();
     let result =
-        crate::anthropic::submit_query(automation.query.clone(), None, state, app.clone()).await;
+        crate::anthropic::run_query(automation.query.clone(), None, state, app.clone()).await;
+    let report = report_firing(&result, &automation.query);
 
     automation.last_run_at = Some(now_secs());
-    automation.last_result = Some(match &result {
-        Ok(()) => "submitted".to_string(),
-        Err(e) => format!("error: {}", e),
-    });
+    automation.last_result = Some(report.last_result);
+
+    let Some(Announcement {
+        error,
+        notification,
+    }) = report.announcement
+    else {
+        return;
+    };
 
     let payload = json!({
         "id": automation.id,
         "name": automation.name,
         "query": automation.query,
-        "success": result.is_ok(),
-        "error": result.as_ref().err(),
+        "success": error.is_none(),
+        "error": error,
     });
     if let Err(e) = app.emit(events::scheduler::AUTOMATION_FIRED, payload) {
         warn!("Failed to emit automation-fired event: {}", e);
     }
 
     if automation.notify {
-        let body = match &result {
-            Ok(()) => format!("Running: {}", automation.query),
-            Err(e) => format!("Failed to start: {}", e),
-        };
         crate::commands::notifications::notify(
             app,
             &format!("Juno automation: {}", automation.name),
-            &body.chars().take(200).collect::<String>(),
+            &notification.chars().take(200).collect::<String>(),
         );
     }
 }
@@ -795,6 +851,46 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LAC-9465: Settings shows "Last run failed" only for `error: `, so a
+    /// failed run recorded as "submitted" looked healthy forever.
+    #[test]
+    fn a_failed_run_is_stored_and_announced_as_a_failure() {
+        let report = report_firing(&Ok(QueryOutcome::Failed("No luck.".into())), "check mail");
+        assert_eq!(report.last_result, "error: No luck.");
+        assert_eq!(
+            report.announcement,
+            Some(Announcement {
+                error: Some("No luck.".into()),
+                notification: "Failed: No luck.".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_rejected_run_failed_to_start() {
+        let report = report_firing(&Err("Too many requests".into()), "check mail");
+        assert_eq!(report.last_result, "error: Too many requests");
+        assert_eq!(
+            report.announcement.map(|a| a.notification).as_deref(),
+            Some("Failed to start: Too many requests")
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_is_not_a_failure_and_says_nothing() {
+        let report = report_firing(&Ok(QueryOutcome::Cancelled), "check mail");
+        assert_eq!(report.last_result, "cancelled");
+        assert!(!report.last_result.starts_with("error"));
+        assert_eq!(report.announcement, None);
+    }
+
+    #[test]
+    fn a_completed_run_is_stored_as_submitted() {
+        let report = report_firing(&Ok(QueryOutcome::Completed), "check mail");
+        assert_eq!(report.last_result, "submitted");
+        assert_eq!(report.announcement.and_then(|a| a.error), None);
+    }
 
     #[test]
     fn normalizes_five_field_cron() {
