@@ -265,10 +265,9 @@ jobs:
     # never true, and nothing in CI could have said so. Measured 2026-11-05,
     # ~40 minutes after that merge: the `release` environment holds exactly one
     # secret, APPLE_TEAM_ID (the one value this comment says stays behind),
-    # while the updater
-    # signing key (TAURI_SIGNING_PRIVATE_KEY,
-    # TAURI_SIGNING_PRIVATE_KEY_PASSWORD) is
-    # still repository-scoped and readable by any workflow on any branch. An
+    # while the updater signing key (TAURI_SIGNING_PRIVATE_KEY,
+    # TAURI_SIGNING_PRIVATE_KEY_PASSWORD) is still repository-scoped and
+    # readable by any workflow on any branch. An
     # Environment ADDS a resolution scope, it does not SUBTRACT the repository
     # one, so this job resolves all of them from repo scope, the build behaves
     # identically, and nothing fails or warns. Do NOT read the `environment:`

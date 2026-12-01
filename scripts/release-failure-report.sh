@@ -237,13 +237,13 @@ EOF
 )
 
 # The advice depends on the streak, because the right first move and
-# the right twelfth move are opposites. Re-dispatching is correct once
-# (a 401 really can be reachability) and wrong every time after.
+# the right twelfth move are opposites. Re-dispatching is worth one try
+# (Apple can have a passing fault) and wrong every time after.
 if [ "$streak" -le 1 ]; then
   advice=$(cat <<EOF
-A notarization "HTTP status code: 401" does not on its own mean the App Store Connect API key is wrong. A runner that cannot reach Apple can answer with a 401 rather than a network error, and the same unchanged credential has succeeded within hours of a 401.
+On a notarization "HTTP status code: 401", check the App Store Connect API key before re-dispatching. The release signs a JWT with that key on the runner and never calls notary/v2/asp, so a reachability fault is not the explanation. APPLE_API_ISSUER must be the issuer UUID for the same key as APPLE_API_KEY, and the key must not be revoked in App Store Connect.
 
-But if the signing step failed on APPLE_API_KEY_P8_B64 (could not be decoded, or did not decode to a private key), the failure is already explained and re-dispatching will not clear it. Re-encode and replace the secret.
+If the signing step failed on APPLE_API_KEY_P8_B64 (could not be decoded, or did not decode to a private key), the failure is already explained and re-dispatching will not clear it. Re-encode and replace the secret.
 
 Otherwise re-dispatch the tag once:
 
