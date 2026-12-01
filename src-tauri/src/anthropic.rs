@@ -127,6 +127,7 @@ impl AgentExecutionQueue {
             query.query.clone(),
             query.images.clone(),
             query.route.clone(),
+            query.ticket,
             state,
             query.app_handle.clone(),
         )
@@ -823,6 +824,8 @@ async fn execute_agent_internal(
     query: String,
     images: Option<Vec<String>>,
     route: Option<crate::agent::router::RoutePlan>,
+    // This run's place in `AgentExecutionQueue`.
+    ticket: u64,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -1892,7 +1895,8 @@ async fn execute_agent_internal(
     }
 
     // --- Emit agent error event for main chat interface ---
-    if final_response.agent_state == "Failed" || final_response.agent_state == "Cancelled" {
+    let replaced = get_agent_execution_queue().coordinator.is_replaced(ticket);
+    if ends_with_a_notice(&final_response.agent_state, replaced) {
         let error_event_handle = app_handle.clone();
         let error_state = final_response.agent_state.clone();
         let error_text = final_response.text.clone();
@@ -1918,6 +1922,19 @@ async fn execute_agent_internal(
     info!("Final response text: \"{}\"", final_response.text);
 
     Ok(())
+}
+
+/// Whether a run that just ended adds a notice to the chat.
+///
+/// A run cancelled to make way for a newer query ("Stop and send now") adds
+/// none: that query's message is already in the chat, so the notice would land
+/// under it and read as its answer. The cancelled reply is marked on its own.
+fn ends_with_a_notice(agent_state: &str, replaced: bool) -> bool {
+    match agent_state {
+        "Failed" => true,
+        "Cancelled" => !replaced,
+        _ => false,
+    }
 }
 
 /// Register delegation tools that allow the orchestrator to communicate with specialized agents
@@ -2523,6 +2540,20 @@ mod tests {
         assert!(is_substantial_user_communication("This is a longer message that provides detailed information about the task that was completed and what the user should know about the results."));
         assert!(!is_substantial_user_communication("Task completed. Done."));
         assert!(is_substantial_user_communication("Task completed. Here are the detailed results of the operation including all the files that were processed."));
+    }
+}
+
+#[cfg(test)]
+mod end_notice_tests {
+    use super::ends_with_a_notice;
+
+    #[test]
+    fn only_a_run_nothing_replaced_says_it_was_cancelled() {
+        assert!(ends_with_a_notice("Cancelled", false));
+        assert!(!ends_with_a_notice("Cancelled", true));
+        assert!(ends_with_a_notice("Failed", false));
+        assert!(ends_with_a_notice("Failed", true));
+        assert!(!ends_with_a_notice("Finished", false));
     }
 }
 

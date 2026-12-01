@@ -26,7 +26,11 @@ export function queuedHeight(count: number): number {
   return QUEUE_CAPTION_PX + Math.min(count, QUEUE_VISIBLE_ROWS) * QUEUE_ROW_PX + QUEUE_GAP_PX;
 }
 
-/** Returned text goes ahead of what is in the box: it was written first. */
+/**
+ * Returned text goes ahead of what is in the box: it was written first. One
+ * line each, as `message_queue.rs` joins them: a blank line between would push
+ * the third message out of the Island's four line box.
+ */
 export function joinDrafts(returned: string, current: string): string {
-  return [returned, current].filter((part) => part !== "").join("\n\n");
+  return [returned, current].filter((part) => part !== "").join("\n");
 }

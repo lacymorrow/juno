@@ -58,6 +58,7 @@ import { useConnectivity } from "@/hooks/useConnectivity";
 import { useStartupReadiness } from "@/hooks/useStartupReadiness";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
 import { useMessageQueue } from "@/hooks/useMessageQueue";
+import { useScrollFade } from "@/hooks/useScrollFade";
 import { QueuedMessages } from "@/components/chat/QueuedMessages";
 import { joinDrafts, queuedHeight } from "@/lib/queuedMessages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
@@ -372,7 +373,9 @@ export function IslandBar() {
   barRef.current = bar;
   // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
   // hands the text back here.
+  const showReturnedEndRef = useRef(false);
   const queued = useMessageQueue("bar", (returned) => {
+    showReturnedEndRef.current = true;
     changeDraft(joinDrafts(returned.text, draftRef.current));
     pasted.add(returned.images);
     setDismissed(false);
@@ -461,6 +464,18 @@ export function IslandBar() {
     minHeightPx: COMPOSER_LINE_PX,
   });
   const composerH = composerHeightFor(composer.height, pasted.images.length) + queuedHeight(queued.length);
+  // Returned text taller than the box opens at its end, where the caret is.
+  useLayoutEffect(() => {
+    const el = composer.ref.current;
+    if (!el || !showReturnedEndRef.current) return;
+    showReturnedEndRef.current = false;
+    el.scrollTop = el.scrollHeight;
+  }, [draft, composer.ref]);
+  // After the scroll above, so the fade reads where the box ended up.
+  const composerFade = useScrollFade(composer.ref, {
+    value: draft,
+    canScroll: composer.height >= COMPOSER_MAX_TEXT_PX,
+  });
   const skill = useSkillAutocomplete({
     value: draft,
     onAccept: setDraft,
@@ -1348,6 +1363,8 @@ export function IslandBar() {
             ref={composer.attach}
             rows={1}
             value={draft}
+            onScroll={composerFade.onScroll}
+            style={composerFade.style}
             tabIndex={idle || miniVoice ? -1 : 0}
             onChange={(e) => {
               engage();

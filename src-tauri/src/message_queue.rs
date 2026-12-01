@@ -94,7 +94,7 @@ impl Draft {
     fn add(&mut self, message: Message) {
         if !message.text.is_empty() {
             if !self.text.is_empty() {
-                self.text.push_str("\n\n");
+                self.text.push('\n');
             }
             self.text.push_str(&message.text);
         }
@@ -480,10 +480,7 @@ mod tests {
         assert_eq!(queue.take_returned(Composer::Main), None);
 
         let draft = queue.take_returned(Composer::Bar);
-        assert_eq!(
-            draft.as_ref().map(|d| d.text.as_str()),
-            Some("two\n\nthree")
-        );
+        assert_eq!(draft.as_ref().map(|d| d.text.as_str()), Some("two\nthree"));
         assert_eq!(draft.map(|d| d.images.len()), Some(1));
         assert_eq!(queue.take_returned(Composer::Bar), None, "taken once");
         assert!(!queue.return_all(Composer::Bar), "nothing left");

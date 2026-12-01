@@ -105,7 +105,7 @@ describe("queue helpers", () => {
   });
 
   it("puts returned text ahead of what is being typed", () => {
-    expect(joinDrafts("queued", "draft")).toBe("queued\n\ndraft");
+    expect(joinDrafts("queued", "draft")).toBe("queued\ndraft");
     expect(joinDrafts("queued", "")).toBe("queued");
   });
 
