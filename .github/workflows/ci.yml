@@ -385,6 +385,8 @@ jobs:
             scripts/__tests__/notarize-dmg.test.sh \
             scripts/update-homebrew-formula.sh \
             scripts/__tests__/update-homebrew-formula.test.sh \
+            scripts/stamp-macos-floor.sh \
+            scripts/__tests__/stamp-macos-floor.test.sh \
             scripts/ci-rust-relevant.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
@@ -407,6 +409,12 @@ jobs:
       # instead, including the reformattings that make each pattern miss.
       - name: Rewrite the Homebrew formula against fixture formulas
         run: scripts/__tests__/update-homebrew-formula.test.sh
+
+      # The macOS floor the updater reads from latest.json. A release writes it
+      # once, and a wrong or missing value only shows on a Mac too old to open
+      # the build, which no runner here is.
+      - name: Stamp the macOS floor against stubbed gh
+        run: scripts/__tests__/stamp-macos-floor.test.sh
 
       # The skip list in "Detect Rust-relevant changes" is safe only while no
       # Rust code reads a skipped directory (LAC-8445), and its case arms must

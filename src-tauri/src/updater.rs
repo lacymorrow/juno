@@ -37,6 +37,14 @@
 //! until relaunch. Nothing restarts on its own: Juno is a dictation tool, and
 //! a relaunch it chose itself would land mid-sentence.
 //!
+//! # Why some updates are not taken
+//!
+//! A release can require a newer macOS than this Mac runs, and neither the
+//! plugin nor macOS says so until the swapped bundle refuses to open. The
+//! release workflow writes the build's floor into `latest.json`
+//! ([`FEED_MACOS_FLOOR_KEY`]), and a build this Mac cannot be shown to meet is
+//! never downloaded ([`macos_hold_line`]), so it can never be installed.
+//!
 //! A build that is not a published release (a CI branch build installed with
 //! `juno-build <branch>`) is never replaced by the schedule at all; see
 //! [`is_branch_build`].
@@ -77,6 +85,10 @@ const CHECK_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// The UI hears about download progress at most this often, in bytes. Chunks
 /// are small; one event per chunk is thousands of events for one download.
 const PROGRESS_STEP: u64 = 512 * 1024;
+
+/// The `latest.json` field naming the oldest macOS the offered build opens on.
+/// Written by `scripts/stamp-macos-floor.sh` from the built app's Info.plist.
+const FEED_MACOS_FLOOR_KEY: &str = "macosMinimumSystemVersion";
 
 /// Which builds this install accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +147,8 @@ pub enum UpdateStage {
     Checking,
     /// Checked, and this is the newest build on the channel.
     UpToDate,
+    /// A newer build exists and this Mac must not take it. `detail` says why.
+    Held,
     /// A newer build exists and is coming down.
     Downloading,
     /// Downloaded and verified, waiting in memory. It installs when Juno
@@ -253,6 +267,83 @@ pub fn ready_line(version: Option<&str>) -> String {
         Some(v) => format!("Juno {v} is downloaded. It installs when Juno quits."),
         None => "An update is downloaded. It installs when Juno quits.".to_string(),
     }
+}
+
+/// `major[.minor[.patch]]` as numbers, missing parts zero. `None` for anything
+/// else, major version 0 included: no macOS is numbered that.
+fn parse_macos_version(text: &str) -> Option<[u32; 3]> {
+    let mut parsed = [0u32; 3];
+    let mut parts = text.trim().split('.');
+    for (slot, part) in parsed.iter_mut().zip(parts.by_ref()) {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    (parts.next().is_none() && parsed[0] > 0).then_some(parsed)
+}
+
+/// Why this Mac must not take build `version`, or `None` when it may.
+///
+/// `floor` is what the feed declares, `host` what this Mac reports. A feed with
+/// no floor (every release before the field existed) holds nothing. Once a
+/// floor is declared it has to be proven met: if either side cannot be read the
+/// build is held, because a wrong hold is undone by a later check and a wrong
+/// install leaves an app that will not open.
+pub fn macos_hold_line(version: &str, floor: Option<&str>, host: Option<&str>) -> Option<String> {
+    let floor = floor?.trim();
+    let Some(required) = parse_macos_version(floor) else {
+        return Some(format!(
+            "Juno {version} is available, but Juno couldn't tell which macOS it needs, so it was not downloaded."
+        ));
+    };
+    let host = host.and_then(|text| Some((text.trim(), parse_macos_version(text)?)));
+    match host {
+        Some((_, running)) if running >= required => None,
+        Some((running, _)) => Some(format!(
+            "Juno {version} needs macOS {floor} or later. This Mac has macOS {running}."
+        )),
+        None => Some(format!(
+            "Juno {version} needs macOS {floor} or later. Juno couldn't read this Mac's version."
+        )),
+    }
+}
+
+/// [`macos_hold_line`] for an offered update on this machine. The floor is a
+/// macOS one, so other platforms hold nothing.
+fn hold_for_this_mac(update: &Update) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // A field that is present but not a string reads as unreadable, not absent.
+    let floor = update
+        .raw_json
+        .get(FEED_MACOS_FLOOR_KEY)
+        .map(|value| value.as_str().unwrap_or_default());
+    let host = crate::commands::issue_report::macos_version();
+    macos_hold_line(&update.version, floor, host.as_deref())
+}
+
+/// Report a build that will not be downloaded. An earlier build already waiting
+/// for quit stays waiting, and the status keeps offering it.
+fn announce_hold(app: &AppHandle, version: String, notes: Option<String>, line: String) {
+    let waiting = pending_slot()
+        .as_ref()
+        .map(|p| (p.update.version.clone(), p.update.body.clone()));
+    update_status(app, |status| match waiting {
+        Some((ready, ready_notes)) => {
+            status.stage = UpdateStage::ReadyToRestart;
+            status.detail = Some(format!("{} {line}", ready_line(Some(&ready))));
+            status.available_version = Some(ready);
+            status.notes = ready_notes;
+        }
+        None => {
+            status.stage = UpdateStage::Held;
+            status.available_version = Some(version);
+            status.notes = notes;
+            status.detail = Some(line);
+        }
+    });
 }
 
 /// Install the waiting update, if any. Called when Juno quits, and before a
@@ -426,6 +517,13 @@ async fn run_check(app: &AppHandle, channel: UpdateChannel) -> Result<(), String
             status.notes = notes;
             status.detail = Some(ready_line(Some(&version)));
         });
+        return Ok(());
+    }
+
+    // Before the download: what is never downloaded can never be installed.
+    if let Some(line) = hold_for_this_mac(&update) {
+        warn!("[Updater] holding {version}: {line}");
+        announce_hold(app, version, notes, line);
         return Ok(());
     }
 
@@ -676,6 +774,63 @@ mod tests {
     fn a_hung_check_is_bounded() {
         assert!(FEED_TIMEOUT < CHECK_DEADLINE);
         assert!(CHECK_DEADLINE < CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn a_mac_below_the_declared_floor_is_held_and_told_which_macos() {
+        let line = macos_hold_line("0.9.0", Some("14.0"), Some("12.7.6")).unwrap_or_default();
+        assert!(line.contains("0.9.0"), "{line}");
+        assert!(line.contains("macOS 14.0 or later"), "{line}");
+        assert!(line.contains("12.7.6"), "{line}");
+        assert!(!line.contains('\u{2014}'), "{line}");
+    }
+
+    #[test]
+    fn a_mac_at_or_above_the_floor_takes_the_update() {
+        for host in ["14", "14.0", "14.0.0", "14.6.1", "15.0", "26.1"] {
+            assert_eq!(
+                macos_hold_line("0.9.0", Some("14.0"), Some(host)),
+                None,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_compare_as_numbers_not_text() {
+        assert!(macos_hold_line("0.9.0", Some("12.3"), Some("12.10")).is_none());
+        assert!(macos_hold_line("0.9.0", Some("12.10"), Some("12.3")).is_some());
+        assert!(macos_hold_line("0.9.0", Some("10.15"), Some("9.0")).is_some());
+        assert!(macos_hold_line("0.9.0", Some("14.0.1"), Some("14.0")).is_some());
+    }
+
+    /// Every release published before the floor was written into the feed.
+    #[test]
+    fn a_feed_that_declares_no_floor_holds_nothing() {
+        assert_eq!(macos_hold_line("0.9.0", None, Some("12.0")), None);
+        assert_eq!(macos_hold_line("0.9.0", None, None), None);
+    }
+
+    /// A wrong hold is undone by the next check; a wrong install leaves an app
+    /// that will not open. So a declared floor has to be proven met.
+    #[test]
+    fn an_unreadable_host_version_holds_when_a_floor_is_declared() {
+        for host in [None, Some(""), Some("sonoma"), Some("0.0")] {
+            let line = macos_hold_line("0.9.0", Some("14.0"), host).unwrap_or_default();
+            assert!(line.contains("macOS 14.0 or later"), "{host:?}: {line}");
+            assert!(line.contains("couldn't read"), "{host:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_floor_holds_and_is_not_repeated_to_the_person() {
+        for floor in ["", "14.x", "14..0", "14.0.0.1", "+14", "latest"] {
+            let line = macos_hold_line("0.9.0", Some(floor), Some("26.0")).unwrap_or_default();
+            assert!(
+                line.contains("couldn't tell which macOS"),
+                "{floor:?}: {line}"
+            );
+        }
     }
 
     #[test]
