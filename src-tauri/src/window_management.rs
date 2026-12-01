@@ -1027,6 +1027,18 @@ mod tests {
     }
 
     #[test]
+    fn the_floating_panel_declares_its_own_window_flags() {
+        // The panel's page used to set these over IPC, which its capability
+        // refused (LAC-9349). The declared config is the only place now.
+        let windows = declared_windows();
+        let panel = find_declared_window(&windows, window_labels::FLOATING_PANEL)
+            .expect("floating panel should be declared");
+        assert!(panel.always_on_top);
+        assert!(panel.skip_taskbar);
+        assert!(!panel.resizable);
+    }
+
+    #[test]
     fn onboarding_is_not_always_on_top() {
         // It would cover System Settings while a permission is being granted.
         // Juno joins the Dock instead, and comes forward when spoken to.

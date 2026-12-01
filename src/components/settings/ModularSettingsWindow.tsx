@@ -24,12 +24,13 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { revealRow } from "./revealRow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import {
   GeneralSettings,
   VoiceSettings,
@@ -267,6 +268,14 @@ export function searchRows(query: string, showAdvanced = true): SettingsRowEntry
     const haystack = `${r.label} ${r.keywords}`.toLowerCase();
     return terms.every((t) => haystack.includes(t));
   });
+}
+
+/**
+ * Calls the section's render inside the boundary, so a throw while building
+ * its element is contained like a throw inside it.
+ */
+function SettingsPane({ render }: { render: () => ReactNode }) {
+  return <>{render()}</>;
 }
 
 export default function ModularSettingsWindow() {
@@ -565,7 +574,15 @@ function SettingsWindowContent() {
               <h1 className="pb-4 pt-1 text-[22px] font-bold tracking-tight">
                 {current?.name}
               </h1>
-              <Fragment key={paneVersion}>{renderCategoryContent()}</Fragment>
+              {/* Keyed by section, so leaving a broken one and coming back
+                  starts it fresh; new values from Rust try it again too. */}
+              <RecoverableBoundary
+                key={selectedCategory}
+                surface={`settings ${selectedCategory}`}
+                resetKeys={[paneVersion, settings]}
+              >
+                <SettingsPane key={paneVersion} render={renderCategoryContent} />
+              </RecoverableBoundary>
             </div>
           </div>
         </main>

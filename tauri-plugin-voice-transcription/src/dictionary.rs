@@ -38,6 +38,13 @@ struct Heard {
     key: String,
 }
 
+/// What dictation does to a transcript before typing it, short of the
+/// optional grammar pass: pause ellipses removed, then the personal
+/// dictionary. The app and the accuracy score both call this.
+pub fn prepare_transcript(text: &str, entries: &[String]) -> String {
+    apply_dictionary(crate::utils::strip_pause_ellipses(text).trim(), entries)
+}
+
 /// Rewrite every sound-alike of a dictionary entry in `text` to the entry's
 /// own spelling. Returns the text unchanged when there is nothing to do.
 pub fn apply_dictionary(text: &str, entries: &[String]) -> String {

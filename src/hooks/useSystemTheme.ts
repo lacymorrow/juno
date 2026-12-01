@@ -28,12 +28,17 @@ export function useSystemTheme(): SystemTheme {
         const w = getCurrentWindow();
         const current = await w.theme();
         if (active && current) setTheme(current === "dark" ? "dark" : "light");
-        unlisten = await w.onThemeChanged(({ payload }) => {
+        const stop = await w.onThemeChanged(({ payload }) => {
           setTheme(payload === "dark" ? "dark" : "light");
         });
+        // Unmounted while registering: cleanup has already run, so stop it here.
+        if (active) unlisten = stop;
+        else stop();
       } catch {
         // Not running under Tauri — fall back to the media query when present.
-        if (typeof window === "undefined" || !window.matchMedia) return;
+        if (!active || typeof window === "undefined" || !window.matchMedia) {
+          return;
+        }
         const mq = window.matchMedia("(prefers-color-scheme: dark)");
         const onChange = (e: MediaQueryListEvent) =>
           setTheme(e.matches ? "dark" : "light");
