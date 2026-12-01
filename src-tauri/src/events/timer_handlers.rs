@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
 
 // Helper function for error formatting - properly handles template substitution
@@ -28,7 +28,7 @@ fn format_error(template: &str, context: &str, error: impl std::fmt::Display) ->
         .replacen("{}", &error.to_string(), 1)
 }
 
-/// How often an expired timer looks again while an approval is waiting.
+/// How often a held timer looks again.
 const APPROVAL_RECHECK: Duration = Duration::from_secs(1);
 
 /// Agent system states for determining restart eligibility
@@ -257,13 +257,14 @@ impl TimerEventHandler {
             self.validate_timer_context(&timer_data).await?;
         }
 
-        // A waiting approval comes first. Waiting here, before a strategy is
-        // picked, also keeps an interrupting timer from cancelling the turn
-        // that is asking.
-        let app_state = self.app_handle.state::<AppState>();
-        while app_state.approval_waiting().await {
-            tokio::time::sleep(APPROVAL_RECHECK).await;
-        }
+        // A run that needs approval comes first. Waiting here, before a
+        // strategy is picked, keeps an interrupting timer from cancelling it.
+        // `lane` stays held to the end, so held timers run one at a time.
+        let mut lane = None;
+        self.app_handle
+            .state::<AppState>()
+            .wait_unattended_turn(&mut lane, APPROVAL_RECHECK)
+            .await;
 
         // 2. Check agent system state
         let agent_state = self.detect_agent_system_state().await?;
@@ -278,19 +279,27 @@ impl TimerEventHandler {
         // 4. Execute based on strategy
         match strategy {
             TimerHandlingStrategy::ExecuteImmediately => {
-                self.restart_agent_with_context(&timer_data.context, &timer_data.description)
-                    .await?;
+                self.restart_agent_with_context(
+                    &timer_data.context,
+                    &timer_data.description,
+                    &mut lane,
+                )
+                .await?;
             }
             TimerHandlingStrategy::QueueForLater | TimerHandlingStrategy::QueueWithPriority => {
                 self.queue_timer_for_later(timer_data).await?;
             }
             TimerHandlingStrategy::InterruptCurrent => {
-                self.interrupt_and_restart(&timer_data).await?;
+                self.interrupt_and_restart(&timer_data, &mut lane).await?;
             }
             TimerHandlingStrategy::EvaluateContext => {
                 // Additional context evaluation logic would go here
-                self.restart_agent_with_context(&timer_data.context, &timer_data.description)
-                    .await?;
+                self.restart_agent_with_context(
+                    &timer_data.context,
+                    &timer_data.description,
+                    &mut lane,
+                )
+                .await?;
             }
             TimerHandlingStrategy::DiscardExpired => {
                 warn!("Discarding expired/invalid timer: {}", timer_data.id);
@@ -419,6 +428,7 @@ impl TimerEventHandler {
         &self,
         context: &Value,
         description: &str,
+        lane: &mut Option<OwnedMutexGuard<()>>,
     ) -> Result<(), TimerEventError> {
         info!("Restarting agent with timer context: {}", description);
 
@@ -429,7 +439,7 @@ impl TimerEventHandler {
             .unwrap_or(description);
 
         // Nobody is behind this text (the model wrote it when it set the
-        // timer), so it goes in as unattended and waits out any approval that
+        // timer), so it goes in as unattended, and waits again if an approval
         // appeared since the check above.
         loop {
             match crate::anthropic::run_unattended_query(
@@ -439,7 +449,13 @@ impl TimerEventHandler {
             )
             .await
             {
-                Ok(QueryOutcome::Deferred) => tokio::time::sleep(APPROVAL_RECHECK).await,
+                Ok(QueryOutcome::Deferred) => {
+                    tokio::time::sleep(APPROVAL_RECHECK).await;
+                    self.app_handle
+                        .state::<AppState>()
+                        .wait_unattended_turn(lane, APPROVAL_RECHECK)
+                        .await;
+                }
                 Ok(_) => break,
                 Err(e) => {
                     return Err(TimerEventError::AgentUnavailable(format_error(
@@ -478,7 +494,11 @@ impl TimerEventHandler {
     }
 
     /// Interrupt current execution and restart with timer context
-    async fn interrupt_and_restart(&self, timer_data: &TimerTask) -> Result<(), TimerEventError> {
+    async fn interrupt_and_restart(
+        &self,
+        timer_data: &TimerTask,
+        lane: &mut Option<OwnedMutexGuard<()>>,
+    ) -> Result<(), TimerEventError> {
         info!(
             "Interrupting current execution for high-priority timer: {}",
             timer_data.id
@@ -512,7 +532,7 @@ impl TimerEventHandler {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Restart with timer context
-        self.restart_agent_with_context(&timer_data.context, &timer_data.description)
+        self.restart_agent_with_context(&timer_data.context, &timer_data.description, lane)
             .await
     }
 

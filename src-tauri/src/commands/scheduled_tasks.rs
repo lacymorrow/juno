@@ -168,7 +168,9 @@ pub async fn run_scheduled_task_now(app: AppHandle, id: String) -> Result<(), St
         .ok_or_else(|| format!("No scheduled automation with id '{}'", id))?;
 
     if !scheduler::fire_automation(&app, &mut automation).await {
-        return Err("Juno is waiting for your approval. Answer it, then run this again.".into());
+        return Err(
+            "Juno is on a task that needs your approval. Run this again when it's done.".into(),
+        );
     }
     // Merge the result by id instead of saving the pre-run snapshot: the agent
     // run above can take minutes, during which the user may edit other automations.
