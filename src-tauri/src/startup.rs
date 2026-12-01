@@ -6,6 +6,7 @@
 use clap::Parser;
 use computer_use_ai_sdk::Desktop;
 use std::env;
+use std::ffi::OsString;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
@@ -14,6 +15,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+use crate::single_instance::{self, Request};
 use crate::{agent, cli, commands, state};
 
 /// Whether ONNX Runtime's own logging should be turned down.
@@ -302,11 +304,35 @@ pub fn clear_permission_cache() {
     }
 }
 
+/// Read the command line. `Ok(None)`: this launch carries a `juno://` link, so
+/// there is no command to read and the app starts.
+///
+/// Windows hands links over as arguments, and [`cli::Cli`] takes no positional,
+/// so parsing one would end the launch before the link reached anyone.
+fn parse_command_line(args: Vec<OsString>) -> Result<Option<cli::Cli>, clap::Error> {
+    let text: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if matches!(single_instance::request(&text), Request::Follow(_)) {
+        return Ok(None);
+    }
+    cli::Cli::try_parse_from(args).map(Some)
+}
+
 /// Handle CLI command processing and determine if app should continue
 pub fn handle_cli_processing(
     desktop_arc: &Option<Arc<Desktop>>,
 ) -> Result<bool, crate::error_handling::JunoError> {
-    let cli = cli::Cli::parse();
+    let cli = match parse_command_line(env::args_os().collect()) {
+        Ok(Some(cli)) => cli,
+        Ok(None) => {
+            info!("Launched with a juno:// link, launching GUI application...");
+            return Ok(true);
+        }
+        // Prints help, the version or the mistake, and exits.
+        Err(e) => e.exit(),
+    };
 
     // Check if this is a headless operation
     if cli.is_headless() {
@@ -579,6 +605,30 @@ mod tests {
             !cli_gui.is_headless(),
             "Should not detect headless mode for GUI"
         );
+    }
+
+    fn command_line(args: &[&str]) -> Result<Option<cli::Cli>, clap::Error> {
+        parse_command_line(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn a_link_launch_starts_the_app() {
+        // What Windows runs for a clicked link: `"<exe>" "%1"`.
+        for link in ["juno://settings", "juno://settings/voice?highlight=voice"] {
+            let parsed = command_line(&["juno.exe", link]);
+            assert!(matches!(parsed, Ok(None)), "{link} should start the app");
+        }
+    }
+
+    #[test]
+    fn a_launch_without_a_link_is_still_parsed() {
+        assert!(matches!(command_line(&["juno"]), Ok(Some(_))));
+        assert!(matches!(
+            command_line(&["juno", "agent", "status"]),
+            Ok(Some(cli)) if cli.is_headless()
+        ));
+        assert!(command_line(&["juno", "https://example.com"]).is_err());
+        assert!(command_line(&["juno", "--no-such-flag"]).is_err());
     }
 
     #[test]
