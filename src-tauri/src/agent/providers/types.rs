@@ -93,7 +93,6 @@ pub mod model_ids {
     pub const GEMINI_3_5_FLASH: &str = "gemini-3.5-flash";
     pub const GEMINI_3_5_FLASH_LITE: &str = "gemini-3.5-flash-lite";
     pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
-    pub const GEMINI_2_5_COMPUTER_USE_PREVIEW: &str = "gemini-2.5-computer-use-preview-10-2025";
 }
 
 /// USD per million tokens, by token category.
@@ -1029,20 +1028,6 @@ impl Provider {
                         is_recommended: false,
                         router_role: None,
                     },
-                    // Google labels this one "Legacy Preview".
-                    ModelDefinition {
-                        id: model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
-                        name: "Gemini 2.5 Computer Use (Legacy Preview)",
-                        price: Price::Unpublished,
-                        computer_use: ComputerUse::FunctionTools,
-                        availability: Availability::Legacy,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
-                        server_side_fallback: false,
-                        is_recommended: false,
-                        router_role: None,
-                    },
                 ];
                 MODELS
             }
@@ -1343,7 +1328,7 @@ impl Provider {
                     Provider::Anthropic => model_ids::CLAUDE_OPUS_5_5,
                     Provider::OpenAI => model_ids::OPENAI_SOL_5_6,
                     Provider::Rig => model_ids::OPENAI_SOL_5_6,
-                    Provider::Gemini => model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
+                    Provider::Gemini => model_ids::GEMINI_3_8_FLASH,
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
                     Provider::Copilot => "claude-opus-5.5",
@@ -1406,6 +1391,17 @@ impl Provider {
             .find(|def| def.router_role == Some(role))
     }
 }
+
+/// Gemini ids Google has shut down (aistudio deprecations page, read
+/// 2026-12-01, LAC-9556). Nothing Juno ships may name one: not a catalog row,
+/// not a default, not the image tool. Add an id here the day Google lists a
+/// shutdown date for it.
+pub const RETIRED_GEMINI_IDS: &[&str] = &[
+    "gemini-3.1-flash-image-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image-preview",
+    "gemini-2.5-computer-use-preview-10-2025",
+];
 
 #[cfg(test)]
 mod tests {
@@ -2775,14 +2771,25 @@ mod tests {
                 provider.id()
             );
         }
+    }
 
-        // Google labels the 2.5 preview legacy, so it is advanced-only.
-        let gemini_25 = Provider::Gemini
+    /// LAC-9556: a catalog row or default that names a shut-down Gemini id
+    /// fails every call the user makes with it.
+    #[test]
+    fn gemini_catalog_and_default_name_no_retired_id() {
+        for def in Provider::Gemini.model_definitions() {
+            assert!(
+                !RETIRED_GEMINI_IDS.contains(&def.id),
+                "{} is shut down by Google; remove it from the Gemini catalog",
+                def.id
+            );
+        }
+        let default = Provider::Gemini.default_model();
+        assert!(!RETIRED_GEMINI_IDS.contains(&default), "{default} is retired");
+        assert!(Provider::Gemini
             .model_definitions()
             .iter()
-            .find(|def| def.id == model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW)
-            .expect("legacy Gemini preview still selectable");
-        assert_eq!(gemini_25.availability, Availability::Legacy);
+            .any(|d| d.id == default));
     }
 
     /// Haiku 4.5 drives the computer through the oldest tool version Juno
