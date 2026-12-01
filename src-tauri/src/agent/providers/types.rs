@@ -35,16 +35,29 @@ pub mod model_ids {
     // deprecations page before adding an ID back:
     // https://platform.claude.com/docs/en/about-claude/model-deprecations
     //
-    // Sonnet 4.5 is the ONE deprecated model in this catalog. Re-verified live
-    // 2026-11-16 (LAC-8375): the deprecations page reads `Deprecated`,
-    // retirement 2026-11-30, replacement `claude-sonnet-5-5`. It stays until
-    // that page reads `Retired`, because a saved choice still answers requests
-    // until then and removing it early breaks working function. Every other
-    // row here reads `Active`, Haiku 4.5 included.
+    // TWO rows in this catalog are deprecated rather than Active. Both stay
+    // until the deprecations page reads `Retired`, because a saved choice
+    // still answers requests until then, so removing one early breaks
+    // working function rather than tidying up after it.
     //
-    // Retirement is 14 days out as of that check, so the weekly check that
-    // runs after 2026-11-30 should expect to delete this row. Verify the page
-    // reads `Retired` first; do not act on the announced date alone.
+    // `CLAUDE_SONNET_4_5` (`claude-sonnet-4-5-20250929`): `Deprecated`
+    // 2026-09-30, retirement 2026-11-30, replacement `claude-sonnet-5-5`.
+    // That date has passed and the page still read `Deprecated` on it
+    // (verified live 2026-11-30, LAC-9260), so the row stays. LAC-8948
+    // carries the removal; its trigger is the page reading `Retired`, not
+    // the calendar.
+    //
+    // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
+    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
+    // (verified live 2026-11-30, LAC-9260).
+    //
+    // Every other row here reads `Active`, Haiku 4.5 included.
+    //
+    // Do not act on an announced retirement date alone: verify the page says
+    // `Retired`. Keep each date here rather than in notes elsewhere, because
+    // Sonnet 4.5's was tracked outside this file for seven weeks while the
+    // row carried no marker at all, which is why its removal became a ticket
+    // with nothing in the code to trigger it (LAC-8948).
     pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
     pub const CLAUDE_FABLE_5: &str = "claude-fable-5";
     pub const CLAUDE_OPUS_5: &str = "claude-opus-5";
