@@ -611,7 +611,11 @@ pub struct VoiceTranscriptionSettings {
     /// (LAC-9296 item 3: "saved tiny-en ... counts as not chosen"). A `None`
     /// on any other model is read as a choice and left alone.
     ///
-    /// Every write puts a `Some` here, so a Mac is ambiguous at most once.
+    /// Only a write that *is* a choice records one: a tap on Use writes
+    /// `Some(true)`, a heal writes `Some(false)`, and housekeeping
+    /// (`Choice::Automatic` — a deletion, a missing path) leaves this field
+    /// exactly as it was. Housekeeping erasing a choice is the same bug as
+    /// LAC-6448's housekeeping inventing one.
     #[serde(default)]
     pub stt_model_chosen_by_hand: Option<bool>,
     /// Which Parakeet model `stt_provider = "parakeet"` means, as the

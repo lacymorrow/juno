@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use tauri_plugin_voice_transcription::{
     downloaded_models_dir, resolve_model_path, resolve_parakeet_model_dir,
@@ -426,6 +426,26 @@ pub enum Choice {
 /// [`Choice::Automatic`] deliberately does not yield: it is only ever written
 /// when the model the person picked has gone, and refusing it would leave
 /// `model_path` pointing at a file that is not there.
+/// What the marker should read after a switch recorded as `choice`.
+///
+/// Only a write that *is* a choice records one. `Choice::Automatic` is
+/// housekeeping — a deletion, a saved path with nothing behind it — and
+/// returns `current` untouched.
+///
+/// LAC-6448's bug was housekeeping recording a choice nobody made. Writing
+/// `Some(false)` on a fallback is that bug mirrored: housekeeping erasing a
+/// choice somebody did make. Someone who picked `small-en` by hand and then
+/// deleted it would have had their marker cleared and been healed upward, and
+/// people delete a 466 MB model to free disk — so the answer to that must not
+/// be fetching 661 MB.
+pub fn marker_after(choice: Choice, current: Option<bool>) -> Option<bool> {
+    match choice {
+        Choice::ByHand => Some(true),
+        Choice::Heal => Some(false),
+        Choice::Automatic => current,
+    }
+}
+
 pub fn heal_write_wanted(choice: Choice, chosen_by_hand: Option<bool>) -> bool {
     // Only a recorded `Some(true)` refuses. `None` is a file that predates
     // the marker: `self_heal_decision` has already decided whether that
@@ -1493,9 +1513,18 @@ async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Resu
                     settings.parakeet_model_dir = parakeet_dir;
                 }
             }
-            // Always a `Some`, so a Mac is ambiguous at most once: after any
-            // switch at all, the file records who chose.
-            settings.stt_model_chosen_by_hand = Some(choice == Choice::ByHand);
+            // Only a write that *is* a choice records one. `Automatic`
+            // deliberately leaves the marker exactly as it was.
+            //
+            // LAC-6448's bug was housekeeping recording a choice nobody
+            // made. Writing `Some(false)` on a fallback is the same bug
+            // mirrored: housekeeping erasing a choice somebody did make.
+            // Someone who picked small.en by hand and then deleted it would
+            // have had their marker cleared and been healed upward — and
+            // people delete a 466 MB model to free disk, so the answer to
+            // that must not be fetching 661 MB.
+            settings.stt_model_chosen_by_hand =
+                marker_after(choice, settings.stt_model_chosen_by_hand);
             if choice == Choice::ByHand {
                 settings.parakeet_download_declined = true;
             }
@@ -1899,7 +1928,13 @@ fn dictation_in_progress(app: &AppHandle) -> bool {
     match app.try_state::<Arc<Mutex<VoiceController>>>() {
         Some(controller) => match controller.try_lock() {
             Ok(guard) => guard.is_dictating(),
-            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Read as busy, which is the safe default. Logged because a
+                // lock held for good would otherwise switch Whisper-target
+                // heals off for the rest of the run with no trace.
+                debug!("[SttModels] Controller is locked; treating dictation as in progress");
+                true
+            }
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_dictating(),
         },
         None => false,
@@ -2004,8 +2039,12 @@ pub async fn heal_to_recommended(app: &AppHandle) {
         }
         SelfHeal::Download(target) => {
             if HEAL_DOWNLOADS.load(Ordering::SeqCst) >= MAX_HEAL_DOWNLOADS {
+                // Not "have not stuck": an attempt is spent when a fetch is
+                // queued, so this counts fetches started, whatever became of
+                // them. Three is the point at which Juno stops trying by
+                // itself for the rest of the run.
                 info!(
-                    "[SttModels] {} fetches of {} have not stuck; leaving dictation alone this run",
+                    "[SttModels] {} fetches of {} started this run; leaving dictation alone until relaunch",
                     MAX_HEAL_DOWNLOADS, target
                 );
                 return;
@@ -2938,6 +2977,52 @@ mod tests {
                 "{id} with no marker should not be moved, got {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn deleting_a_hand_picked_model_does_not_erase_the_hand_pick() {
+        // Reviews 6 and 7 both found this, and both read it as "probably what
+        // you want". It is not.
+        //
+        // Someone picks small.en by hand (466 MB, accuracy 3) to save disk or
+        // CPU, then deletes it — most likely *to free disk*. `delete_stt_model`
+        // moves dictation to the fallback and records the move. If that write
+        // cleared the marker, the next launch would heal them up and fetch
+        // 661 MB, which is the worst possible answer to someone freeing space.
+        //
+        // So housekeeping leaves the marker alone and they stay put.
+        assert_eq!(marker_after(Choice::Automatic, Some(true)), Some(true));
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, Some(true), true, true),
+            SelfHeal::Stay(StayReason::ChosenByHand)
+        );
+    }
+
+    #[test]
+    fn housekeeping_invents_no_choice_either() {
+        // The other half, and the LAC-6448 bug itself: a fallback must not
+        // record a choice that was never made. A pre-marker Mac that falls
+        // back stays `None`, so the bundled-model rule still decides, and a
+        // Mac Juno already owned stays `Some(false)`.
+        assert_eq!(marker_after(Choice::Automatic, None), None);
+        assert_eq!(marker_after(Choice::Automatic, Some(false)), Some(false));
+    }
+
+    #[test]
+    fn a_tap_on_use_and_a_heal_each_record_themselves() {
+        // Whatever was there before.
+        for before in [None, Some(false), Some(true)] {
+            assert_eq!(marker_after(Choice::ByHand, before), Some(true));
+        }
+        // A heal records that Juno chose, so a later heal needs no appeal to
+        // the bundled-model rule.
+        assert_eq!(marker_after(Choice::Heal, None), Some(false));
+        assert_eq!(marker_after(Choice::Heal, Some(false)), Some(false));
+        // A heal can never run over a hand pick anyway (`heal_write_wanted`
+        // refuses the write), so this case is unreachable in practice and
+        // pinned only so the table is total.
+        assert_eq!(marker_after(Choice::Heal, Some(true)), Some(false));
+        assert!(!heal_write_wanted(Choice::Heal, Some(true)));
     }
 
     #[test]
