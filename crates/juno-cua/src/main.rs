@@ -258,6 +258,8 @@ fn output(format: &OutputFormat, value: Value) {
 }
 
 fn main() {
+    // PLANTED (LAC-8449 negative control): revert once CI goes red on it.
+    let _planted = std::env::var("LAC_8449_PLANT").unwrap();
     if let Err(e) = run() {
         let err = json!({ "error": format!("{:#}", e) });
         eprintln!(
