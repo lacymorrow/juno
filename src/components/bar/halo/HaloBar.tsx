@@ -9,6 +9,7 @@ import { EVENTS, UI, COMMANDS, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
@@ -355,13 +356,11 @@ export function HaloBar() {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composerOpen = isInputState(state) && !approval;
   const skill = useSkillAutocomplete({ value: input, onAccept: setInput, enabled: composerOpen });
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(state)) setInput("");
-  }, [bar.inputValue, state]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });

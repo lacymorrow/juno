@@ -417,6 +417,12 @@ pub mod conversations {
     pub const LOAD_CHAT_IMPORT: &str = "load_chat_import";
 }
 
+/// What is typed in a message box and not sent yet
+pub mod drafts {
+    pub const GET_DRAFT: &str = "get_draft";
+    pub const SAVE_DRAFT: &str = "save_draft";
+}
+
 /// Developer tools panel
 pub mod debug {
     pub const DEBUG_REGISTERED_TOOLS: &str = "debug_registered_tools";
