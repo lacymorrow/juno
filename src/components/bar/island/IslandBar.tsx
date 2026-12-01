@@ -371,10 +371,8 @@ export function IslandBar() {
   // The draft is Rust's to keep, so it outlives this page. One put back (after
   // a restart, or from another window) waits out of sight like a put-away one,
   // unless the person is at the box.
-  const composerFocusedRef = useRef(composerFocused);
-  composerFocusedRef.current = composerFocused;
   useDraft(draft, setDraft, pasted, (restored) => {
-    if (restored !== "" && !composerFocusedRef.current) setDismissed(true);
+    if (restored !== "" && !composerFocused) setDismissed(true);
   });
 
   // A reply that arrives while the island is up opens the answer. One that was

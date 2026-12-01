@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
@@ -57,11 +57,13 @@ export function useDraft(
 ): void {
   const images = pictures?.images ?? NO_PICTURES;
 
-  // The box as last rendered, read by callbacks.
+  // The box as last rendered, and what to call, read by callbacks.
   const box = useRef({ text, images });
-  box.current = { text, images };
   const handlers = useRef({ setText, replace: pictures?.replace, onRestore });
-  handlers.current = { setText, replace: pictures?.replace, onRestore };
+  useLayoutEffect(() => {
+    box.current = { text, images };
+    handlers.current = { setText, replace: pictures?.replace, onRestore };
+  });
 
   /** The conversation the box belongs to; `null` until Rust has said. */
   const conversation = useRef<string | null>(null);
