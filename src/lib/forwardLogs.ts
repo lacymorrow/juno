@@ -14,6 +14,16 @@ import { COMMANDS } from "@/lib/constants.generated";
  * Ordinary lines are batched, so a chatty page costs one IPC call a second,
  * not one per line, and a runaway page is capped rather than flooding the log.
  * An error goes at once, taking whatever was queued before it.
+ *
+ * All of that depends on the shipped bundle still containing the `console.*`
+ * calls, which is a build setting, not a local decision. Terser's
+ * `drop_console` had been on since 2025-07-01, 16 months before this module
+ * existed and back when nothing read console output, so it was never wrong
+ * until this was written on top of it. For the 30 releases that followed, a
+ * shipped Juno forwarded nothing but uncaught errors and unhandled
+ * rejections, and the only thing that said otherwise was the paragraph above
+ * (LAC-9328). `vite.config.ts` says why it stays off now, and
+ * `__tests__/forwardLogs.build.test.ts` is what fails if it comes back.
  */
 
 type Level = "error" | "warn" | "info" | "log" | "debug";

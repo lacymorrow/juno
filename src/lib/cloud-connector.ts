@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { COMMANDS, EVENTS } from './constants.generated';
+import { shapeOf } from './logShape';
 
 /**
  * Production Cloud Connector Frontend Integration
@@ -122,7 +123,7 @@ export class ProductionCloudConnector {
 	private async setupEventListeners(): Promise<void> {
 		// Listen for connection state changes
 		this.unlistenFns.push(await listen(EVENTS.CLOUD_CONNECTOR_STATE, (event) => {
-			console.log('[CloudConnector] State changed:', event.payload);
+			console.log('[CloudConnector] State changed:', shapeOf(event.payload));
 			this.notifyStatusListeners();
 		}));
 

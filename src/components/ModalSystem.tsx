@@ -101,7 +101,9 @@ export function ModalSystem({
     }
 
     try {
-      console.log("📝 Submitting feedback:", feedbackData);
+      console.log(
+        `📝 Submitting feedback: type=${feedbackData.type}, ${feedbackData.title.length}-char title, ${feedbackData.description.length}-char description`,
+      );
 
       // A bug or a feature goes to the matching GitHub issue form, named by
       // template so the prefills survive, with the version and the OS filled
