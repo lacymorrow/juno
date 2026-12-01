@@ -19,6 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+humansize = "2" # DEMO LAC-9371: no lock entry on purpose, reverted next commit
 tauri = { version = "2", features = [
 	"macos-private-api",
 	"tray-icon",
