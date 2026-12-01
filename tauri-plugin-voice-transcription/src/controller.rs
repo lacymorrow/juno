@@ -1068,7 +1068,7 @@ impl VoiceController {
                         "[AudioThread] Stop tail {} ms: {} chunk(s), {} sample(s) kept after the release",
                         STOP_TAIL.as_millis(),
                         tail_chunks,
-                        raw_full_session_audio.len() - held_samples
+                        raw_full_session_audio.len().saturating_sub(held_samples)
                     );
                     info!(
                         "[AudioThread] Live window: {} samples",
