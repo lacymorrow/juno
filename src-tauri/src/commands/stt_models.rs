@@ -1904,9 +1904,31 @@ fn watch_for_heal_opportunities(app: &AppHandle) {
     if HEAL_WATCHING.swap(true, Ordering::SeqCst) {
         return;
     }
+    // **Both spellings of the stop, on purpose.** Dictation ending is
+    // announced twice under two names, and the difference is the one that
+    // matters here:
+    //
+    // - `voice-transcription:dictation-stopped` comes off the audio thread
+    //   (`process_final_audio`, the `Discard` arm, `give_up_on_capture`), so
+    //   it covers a normal end, a cancel and a capture that never opened —
+    //   but it can land while `end_dictation` is still unwinding, and
+    //   `dictation_in_progress` then reads the controller as busy and defers.
+    // - `plugin:voice-transcription:dictation-stopped` is emitted by
+    //   `cancel_dictation` / `stop_dictation` / `toggle_dictation` *after*
+    //   `end_dictation(...).await` has returned, so the lock is released and
+    //   `is_dictating` is false by then.
+    //
+    // Listening to the first alone is what made "the next trigger is the only
+    // retry" lean on a race (raised on #1107 twice). The second is a strictly
+    // later trigger for the same stop, so a Whisper move deferred by the
+    // first is picked up by the second rather than waiting for a
+    // connectivity change or a relaunch. `heal_to_recommended` is safe to
+    // call repeatedly and `HEAL_RUNNING` drops the overlap, so the duplicate
+    // costs one settings read.
     for event in [
         crate::constants::events::system::CONNECTIVITY_CHANGED,
         crate::constants::events::voice_transcription::DICTATION_STOPPED,
+        crate::constants::events::plugin::VOICE_TRANSCRIPTION_DICTATION_STOPPED,
     ] {
         let listener_app = app.clone();
         app.listen_any(event, move |_| {
