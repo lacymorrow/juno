@@ -901,7 +901,7 @@ mod tests {
 
     impl std::fmt::Display for EasternOffset {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            self.0.fmt(f)
+            write!(f, "{}", self.0)
         }
     }
 
@@ -921,7 +921,7 @@ mod tests {
     struct Eastern2026;
 
     /// A UTC wall clock as a `NaiveDateTime`, for the transition instants.
-    fn naive_utc(year: i32, month: u32, day: u32, hour: u32) -> chrono::NaiveDateTime {
+    fn utc_naive(year: i32, month: u32, day: u32, hour: u32) -> chrono::NaiveDateTime {
         chrono::NaiveDate::from_ymd_opt(year, month, day)
             .and_then(|date| date.and_hms_opt(hour, 0, 0))
             .expect("a real date")
@@ -930,12 +930,12 @@ mod tests {
     impl Eastern2026 {
         /// 2026-03-08 02:00 EST (07:00 UTC), when clocks jump to 03:00 EDT.
         fn spring_forward() -> chrono::NaiveDateTime {
-            naive_utc(2026, 3, 8, 7)
+            utc_naive(2026, 3, 8, 7)
         }
 
         /// 2026-11-01 02:00 EDT (06:00 UTC), when clocks fall back to 01:00 EST.
         fn fall_back() -> chrono::NaiveDateTime {
-            naive_utc(2026, 11, 1, 6)
+            utc_naive(2026, 11, 1, 6)
         }
     }
 
