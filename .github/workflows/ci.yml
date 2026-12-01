@@ -262,6 +262,9 @@ jobs:
       - name: Clippy the audio start probe
         run: cargo clippy -p audio-start-probe --all-targets -- -D warnings
 
+      - name: Test the audio start probe
+        run: cargo test -p audio-start-probe
+
   # The required check. Ruleset 25966443 requires the context
   # "Rust (fmt + clippy + test)", and a job that is skipped never posts a
   # context, which leaves the PR BLOCKED forever. So the name lives on this

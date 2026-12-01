@@ -53,6 +53,69 @@ could not on 2026-11-10 (see that attempt below), and it can again as of
 2026-11-12. That capability has now flipped twice without anyone changing
 Juno, which is why LAC-7587 tracks it separately.
 
+## 2026-12-01: input setup hangs although access is allowed (LAC-9434)
+
+No new input number came out of this run. **The standalone baseline is still
+37.2 ms from 2026-11-12** (below), and the idle-time reading there still applies.
+
+zero, macOS 26.6.2, built-in mic at 48 kHz, up 12 h 36 m (coreaudiod the same),
+load average 13-19, Juno running and idle. Probe launched by a Paperclip agent
+run.
+
+| factor | N | min | median | p90 | max |
+|---|---|---|---|---|---|
+| `output-baseline` (control, output unit) | 20 | 4.6 | **5.2** | 5.8 | 6.5 |
+| every input row | 0 | - | **unmeasurable** | - | - |
+
+### What was ruled out
+
+- **Missing permission.** `AVCaptureDevice` reports `allowed`, and tccd answers
+  coreaudiod's microphone check with `authValue=2` within a few milliseconds.
+- **Another client holding the device.** `kAudioDevicePropertyDeviceIsRunningSomewhere`
+  was 0 on the built-in mic, and on every other device, with Juno running.
+  `corespeechd` appeared once in the process list as running input and was gone
+  on the next three reads, with the mic still 0. The one dictation in Juno's log
+  that day (06:22:34Z) also ended normally: `stop_dictation` at 06:22:40Z, tray
+  back to Idle. Quitting Juno to test this was therefore not needed.
+- **The built-in mic itself.** `AudioDeviceCreateIOProcID`, with a no-op
+  callback and nothing started, one fresh process per device:
+
+| device | result |
+|---|---|
+| MacBook Air Speakers (output) | returned in 61-67 ms |
+| external monitor (output) | returned in 55 ms |
+| BlackHole 2ch (virtual, has inputs) | no answer in 45 s |
+| MacBook Air Microphone | no answer in 45 s |
+
+So the stall is at stream setup for devices with inputs, before any start.
+
+### Where it stops
+
+Unified log for one hung registration on the built-in mic
+(`log show --info --debug`, client pid 99527):
+
+| time | event |
+|---|---|
+| 08:20:59.238 | coreaudiod asks tccd: Microphone. Allowed at .241 |
+| 08:20:59.241 | coreaudiod asks tccd: ScreenCapture. Allowed at .243 |
+| 08:20:59.281 | coreaudiod's IO-context thread logs a third `TCCAccessRequest() IPC` |
+| 08:21:29.281 | client: `got an error from the server, 0x10004003` (receive timed out) |
+
+For the third call the captured log has no `SEND` line, no tccd receipt and no
+reply, and that thread logs nothing more in the window. A second hung run
+(08:20:07) showed a third call at the same point. An output device makes the
+first two calls and no third, and returns.
+
+**What this does not establish:** which service the third call asks about, or
+why it does not complete. Sampling coreaudiod needs root and was not done. It is
+a correlation in two runs, not a diagnosed cause. Also untested: whether a
+client under a different TCC identity hangs the same way, and whether Juno
+could still open the mic at the time (no dictation after 01:22 ET).
+
+The cheapest next test is restarting coreaudiod (`sudo killall coreaudiod`) or
+rebooting, then re-running `--only baseline`. Both interrupt all audio on the
+Mac and are the owner's to do.
+
 ## The probe
 
 `crates/audio-start-probe` — a workspace member, binary only, nothing depends
@@ -219,9 +282,9 @@ the reason is macOS TCC, not CoreAudio:
   cpal's `default_input_config` → `audio_unit_from_device` →
   `AudioUnitSetProperty`.
 
-The probe now detects this in one preflight call and prints the diagnosis plus
-the `log show` command that confirms it, instead of hanging silently for
-minutes. `--only output-baseline` still runs, because an output unit needs no
+The probe detects the hang in one preflight call instead of hanging silently
+for minutes. Since LAC-9434 it also reads the permission status and the
+device's running state, and names which case it is. `--only output-baseline` still runs, because an output unit needs no
 grant.
 
 ### What the control does establish
