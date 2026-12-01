@@ -117,6 +117,10 @@ pub fn room_noise(ms: u32, sample_rate: u32) -> Vec<f32> {
 pub enum Pacing {
     /// All at once, for scoring. The pause cuts depend only on the audio, so
     /// they land where they would have in real time.
+    ///
+    /// Wait for the dictation-started event before stopping. A stop that gets
+    /// there first ends the session before the clip is opened, and the result
+    /// is empty.
     Instant,
     /// At the speed it was recorded, then a quiet room until dictation ends,
     /// as a microphone would.

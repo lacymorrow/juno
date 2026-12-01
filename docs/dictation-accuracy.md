@@ -17,7 +17,8 @@ need Apple Silicon. Agents do not compile Rust on the shared Mac, so they read
 the numbers from CI.
 
 In CI the **Dictation accuracy** workflow runs on every pull request that
-touches `tauri-plugin-voice-transcription/` or the scorer, and on demand from
+touches `tauri-plugin-voice-transcription/`, the scorer, `Cargo.lock` or the
+root `Cargo.toml` (a dependency bump can change transcripts), and on demand from
 the Actions tab, where you can name the rows. The table is in the run summary
 and the full transcripts are in the `dictation-score` artifact. The workflow is
 path filtered, so it must not be made a required check.
@@ -50,7 +51,10 @@ holds the recorded numbers and the margins. A run fails when, for any row,
 
 - either error rate is more than **0.5 points** over the baseline (about 3 words),
 - or the cuts add more than **2** sentence breaks over the baseline,
-- or the row has no baseline, or the baseline was measured on a different clip set.
+- or the row has no baseline, or the baseline was measured on a different clip set,
+- or a run did not take the path it measures: a segment decode failed and the
+  whole recording was decoded instead, a clip with a pause committed no segment,
+  or the whole-utterance run was cut. This fails `--record` too.
 
 When a change makes a row better, or changes the clips, record a new baseline in
 the same pull request: copy the `rows` from the run's `report.json` into
@@ -76,11 +80,14 @@ punctuation, so it cannot add sentence breaks.
 
 ## The accuracy pips
 
-The pips in Settings come from these measurements. A test in
+These measurements constrain the pips in Settings. A test in
 `src-tauri/src/commands/stt_models.rs` reads `baseline.json` and fails if a
 model that measures more than 1 point better than another does not have more
 pips. Models closer than that are a tie on a set this size (1 point is about 6
 words), and their relative pips are a judgement this score does not settle.
+
+A model added to the catalog in that file needs its row in `baseline.json` in
+the same pull request, or the test panics with "has no measured score".
 
 These replace the published Open ASR figures (6.05 for Parakeet TDT, 12.8 for
 tiny.en) that the pips were first set from. The two are not comparable: those
@@ -100,7 +107,13 @@ open -a Juno --env JUNO_DICTATION_AUDIO_FILE=/tmp/quiet-room.wav
 ```
 
 Each dictation press now plays the file in real time instead of opening the
-microphone, followed by quiet until you release. The log says
+microphone, followed by quiet until you release. This covers Talk to Juno as
+well as dictation (they start recording through the same plugin command), so the
+file's words reach the agent, which can act on them. Set the variable with
+`open --env`, which lasts for that launch only. `launchctl setenv` would carry
+it into every later launch.
+
+The log says
 `Dictating from /tmp/quiet-room.wav instead of the microphone`. Use a 16-bit or
 32-bit float WAV. Wake word listening still uses the real microphone.
 
@@ -109,6 +122,9 @@ microphone, followed by quiet until you release. The log says
 - Read speech from audiobooks, mostly clean. It says little about noisy rooms,
   accents outside this set, or technical vocabulary.
 - English only.
+- The wait at release is not measured. All the audio, ending in 300 ms of
+  quiet, has arrived before the stop, so a clipped last word (LAC-9298) cannot
+  show up here.
 - Pauses in the mid-sentence clips are inserted, so they are cleaner than a
   real hesitation.
 - The optional grammar pass (Apple Intelligence) is not run; CI cannot run it.

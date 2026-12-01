@@ -10,6 +10,10 @@ on:
     branches: [main]
     paths:
       - "tauri-plugin-voice-transcription/**"
+      # A dependency bump (whisper-rs, ort) can change the transcripts without
+      # touching the plugin.
+      - "Cargo.lock"
+      - "Cargo.toml"
       - "scripts/dictation-score.sh"
       - ".github/workflows/dictation-score.yml"
   workflow_dispatch:
