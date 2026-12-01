@@ -75,6 +75,7 @@ pub mod secrets; // API keys and the cloud device key, in the OS credential stor
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
+pub mod single_instance; // a second launch brings the running Juno forward
 pub mod startup; // Application startup, initialization, and bootstrapping
 pub mod startup_timing; // [Startup] log lines: milliseconds to each launch milestone
 pub mod startup_windows; // Which windows are built at launch, in what order, and the rest after
@@ -312,6 +313,13 @@ pub fn run() {
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();
+    startup::init_logging();
+    let context = get_tauri_context();
+    // Only one Juno runs. A second launch hands itself over and stops here,
+    // before it touches the Keychain, the hotkeys or the microphone.
+    if !single_instance::preflight(&context.config().identifier) {
+        return;
+    }
     // Every saved key, read out of the credential store once, here on the main
     // thread before any async work, so no request ever waits on the Keychain.
     secrets::load();
@@ -329,7 +337,21 @@ pub fn run() {
     crash_marker::start(env!("CARGO_PKG_VERSION"));
 
     // --- Tauri Application Builder ---
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows' half of `single_instance`. First, so a second launch exits before
+    // the other plugins set up.
+    #[cfg(windows)]
+    let builder = if single_instance::BuildKind::current() == single_instance::BuildKind::Release {
+        builder.plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
+            single_instance::receive(single_instance::Launch {
+                parent_pid: 0,
+                args,
+            });
+        }))
+    } else {
+        builder
+    };
+    let builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -991,6 +1013,9 @@ pub fn run() {
             if let Err(e) = startup_windows::create_bar(&app_handle) {
                 tracing::error!("Could not build the floating bar: {}", e);
             }
+            // There is a window to bring forward now: take any launch that
+            // arrived while this one was starting.
+            single_instance::open(&app_handle);
 
             // Juno's speaking level goes to every window from here on.
             tts::speech_level::bind(app_handle.clone());
@@ -1281,24 +1306,17 @@ pub fn run() {
     });
 
     // Build the app, then run with event callback for dock click (RunEvent::Reopen) support
-    match builder.build(get_tauri_context()) {
+    match builder.build(context) {
         Ok(app) => {
             // Run with callback to handle macOS dock icon click and window lifecycle events
             app.run(|app_handle, event| {
                 match event {
                     tauri::RunEvent::Reopen { .. } => {
-                        // macOS: the Dock icon climbs the same ladder as the
-                        // tray icon, one rung per click. From hidden, Juno
-                        // comes back as the bar's text input.
+                        // macOS: a Dock click.
                         let app = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            let surface = window_management::active_chat_surface(&app);
-                            window_management::climb_chat_ladder(&app, surface).await;
+                            window_management::answer_reopen(&app).await;
                         });
-                        // In menu-bar-only mode this click is usually someone
-                        // hunting for an app they cannot see. Count it, and
-                        // say where Juno went.
-                        commands::dock_icon::handle_reopen(app_handle);
                     }
                     // The red X on the chat window means "put it away", not
                     // "destroy it". Destroying loses its React state and its
@@ -1381,6 +1399,8 @@ pub fn run() {
                     // survive via their session ids on disk).
                     tauri::RunEvent::Exit => {
                         crash_marker::breadcrumb("quitting");
+                        // A launch from here on waits for this process to go.
+                        single_instance::quitting();
                         // Bounded, like the cleanup below it and for the same
                         // reason: this runs on the main thread inside AppKit's
                         // terminate, so an await here that is never woken (the

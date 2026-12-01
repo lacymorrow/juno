@@ -1,0 +1,620 @@
+//! # Only one Juno runs
+//!
+//! Two copies fight over the global hotkeys and the microphone, so a second
+//! launch hands itself to the copy already running and exits.
+//!
+//! Each kind of build has its own key. A second launch of a release build goes
+//! to the running release. A branch build (`JUNO_BUILD_KIND=branch`) has its
+//! own, so a tester's build still runs beside the installed app, and a second
+//! launch of it goes to the running branch build. Debug builds take no lock
+//! (`tauri:dev:multi` runs several on purpose). Whoever starts beside a copy of
+//! another kind logs one line saying so.
+//!
+//! macOS and Linux: [`preflight`] runs before anything else is set up. It takes
+//! an `flock` on `<app data>/<key>.lock`, which the kernel drops when the
+//! process dies, and listens on `<key>.sock` beside it. A second launch sends
+//! its arguments there and returns. Windows uses `tauri-plugin-single-instance`
+//! (registered in `lib.rs`, release builds only) and feeds [`receive`].
+//!
+//! A launch that arrives before the bar window exists is held until [`open`].
+//!
+//! Everything fails open: if the lock cannot be taken for any reason other than
+//! another copy holding it, Juno starts as before.
+
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+
+/// Which lock a build takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildKind {
+    Release,
+    Branch,
+    /// A debug build: no lock.
+    Dev,
+}
+
+impl BuildKind {
+    pub fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Dev
+        } else if crate::updater::is_branch_build() {
+            Self::Branch
+        } else {
+            Self::Release
+        }
+    }
+
+    /// The name of this kind's lock. `None`: it is not limited to one copy.
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Self::Release => Some("release"),
+            Self::Branch => Some("branch"),
+            Self::Dev => None,
+        }
+    }
+}
+
+/// What a launch does, given the kinds of build already holding a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Start. `beside_another` is true when a copy of another kind is running.
+    Run { beside_another: bool },
+    /// A copy of this kind is running: give it the launch and exit.
+    HandOff,
+}
+
+pub fn decide(own: BuildKind, running: &[BuildKind]) -> Decision {
+    if own.key().is_some() && running.contains(&own) {
+        Decision::HandOff
+    } else {
+        Decision::Run {
+            beside_another: !running.is_empty(),
+        }
+    }
+}
+
+/// What a second launch sends to the copy already running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launch {
+    /// So a copy can tell its own relaunch from a person opening Juno again.
+    pub parent_pid: u32,
+    /// The command line, program path first.
+    pub args: Vec<String>,
+}
+
+/// The running copy's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// "I have it." The second launch exits.
+    Accept,
+    /// "I am on my way out." The second launch waits for the lock.
+    Wait,
+}
+
+/// Restart (an update, a permission grant) starts the new process while the old
+/// one is still alive. Accepting that launch would leave no Juno at all.
+pub fn answer(quitting: bool, own_pid: u32, launch: &Launch) -> Answer {
+    if quitting || launch.parent_pid == own_pid {
+        Answer::Wait
+    } else {
+        Answer::Accept
+    }
+}
+
+/// Follow the `juno://` links a launch carried, or else bring Juno forward.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    Follow(Vec<&'a str>),
+    ComeForward,
+}
+
+pub fn request(args: &[String]) -> Request<'_> {
+    let links: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|arg| crate::deep_link::parse(arg).is_some())
+        .collect();
+    if links.is_empty() {
+        Request::ComeForward
+    } else {
+        Request::Follow(links)
+    }
+}
+
+/// Launches waiting for somewhere to go.
+pub struct Inbox<T> {
+    target: Option<T>,
+    held: Vec<Launch>,
+}
+
+impl<T: Clone> Inbox<T> {
+    pub const fn new() -> Self {
+        Self {
+            target: None,
+            held: Vec::new(),
+        }
+    }
+
+    /// The launch and where to send it, or `None` if it is being held.
+    pub fn receive(&mut self, launch: Launch) -> Option<(T, Launch)> {
+        match &self.target {
+            Some(target) => Some((target.clone(), launch)),
+            None => {
+                self.held.push(launch);
+                None
+            }
+        }
+    }
+
+    /// There is somewhere to go now. Returns what was held.
+    pub fn open(&mut self, target: T) -> Vec<Launch> {
+        self.target = Some(target);
+        std::mem::take(&mut self.held)
+    }
+}
+
+impl<T: Clone> Default for Inbox<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static INBOX: Mutex<Inbox<AppHandle>> = Mutex::new(Inbox::new());
+
+fn inbox() -> std::sync::MutexGuard<'static, Inbox<AppHandle>> {
+    INBOX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Another launch of this build arrived.
+pub fn receive(launch: Launch) {
+    let ready = inbox().receive(launch);
+    if let Some((app, launch)) = ready {
+        deliver(&app, &launch, 0);
+    }
+}
+
+/// The bar window exists: deliver what arrived while Juno was starting, and
+/// everything after it as it comes. Call from setup.
+pub fn open(app: &AppHandle) {
+    let held = inbox().open(app.clone());
+    for launch in held {
+        deliver(app, &launch, crate::deep_link::COLD_LAUNCH_SETTLE_MS);
+    }
+}
+
+fn deliver(app: &AppHandle, launch: &Launch, settle_ms: u64) {
+    match request(&launch.args) {
+        Request::Follow(links) => {
+            for link in links {
+                crate::deep_link::handle_url(app, link, settle_ms);
+            }
+        }
+        Request::ComeForward => crate::window_management::come_forward(app),
+    }
+}
+
+/// The running copy is quitting: later launches wait for it to be gone. The
+/// lock itself is left for the kernel to drop at process exit, so nothing starts
+/// while the exit cleanup and a pending update install are still running.
+pub fn quitting() {
+    #[cfg(unix)]
+    unix::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether to carry on starting. `false`: a running copy took this launch.
+///
+/// Call after logging is up and before anything touches the Keychain, the
+/// hotkeys or the microphone.
+pub fn preflight(identifier: &str) -> bool {
+    #[cfg(unix)]
+    {
+        unix::preflight(identifier)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = identifier;
+        true
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use clap::Parser;
+    use tracing::{info, warn};
+
+    use super::{answer, decide, Answer, BuildKind, Decision, Launch};
+
+    pub(super) static QUITTING: AtomicBool = AtomicBool::new(false);
+
+    /// Held for the life of the process.
+    static LOCK: OnceLock<File> = OnceLock::new();
+
+    const ACCEPTED: &str = "ok";
+    const WAIT: &str = "wait";
+    /// One exchange over the socket.
+    const IO_TIMEOUT: Duration = Duration::from_secs(2);
+    /// How long to wait for a copy that holds the lock but will not take the
+    /// launch: longer than a quit's cleanup. After it, that copy is stuck and a
+    /// working Juno matters more than a single one.
+    const TAKEOVER_BUDGET: Duration = Duration::from_secs(15);
+    const RETRY_EVERY: Duration = Duration::from_millis(100);
+    const MAX_MESSAGE: u64 = 64 * 1024;
+
+    pub(super) fn preflight(identifier: &str) -> bool {
+        let args: Vec<String> = std::env::args_os()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if !is_app_launch(&args) {
+            return true;
+        }
+        let Some(dir) = dirs::data_dir().map(|d| d.join(identifier)) else {
+            return true;
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            warn!("[SingleInstance] No place for the lock ({e}); starting anyway");
+            return true;
+        }
+        let launch = Launch {
+            parent_pid: std::os::unix::process::parent_id(),
+            args,
+        };
+        match claim(&dir, BuildKind::current(), &launch, TAKEOVER_BUDGET) {
+            Claim::Run(lock) => {
+                if let Some((lock, socket)) = lock {
+                    // Preflight runs once, so the slot is empty.
+                    let _ = LOCK.set(lock);
+                    if let Err(e) = listen(&socket, super::receive) {
+                        warn!("[SingleInstance] Cannot hear later launches: {e}");
+                    }
+                }
+                true
+            }
+            Claim::HandedOff => false,
+        }
+    }
+
+    /// A launch of the app itself. Command-line use (`juno query ...`,
+    /// `--help`, a mistyped flag) runs beside a running Juno as it always has.
+    pub(super) fn is_app_launch(args: &[String]) -> bool {
+        if matches!(super::request(args), super::Request::Follow(_)) {
+            return true;
+        }
+        crate::cli::Cli::try_parse_from(args)
+            .is_ok_and(|cli| !cli.is_headless() && !cli.has_legacy_flags())
+    }
+
+    pub(super) enum Claim {
+        /// Start, holding this lock and listening on this socket. `None` for a
+        /// build that takes no lock, or when locking failed.
+        Run(Option<(File, std::path::PathBuf)>),
+        HandedOff,
+    }
+
+    pub(super) fn claim(dir: &Path, own: BuildKind, launch: &Launch, budget: Duration) -> Claim {
+        let others: Vec<BuildKind> = [BuildKind::Release, BuildKind::Branch]
+            .into_iter()
+            .filter(|kind| *kind != own)
+            .filter(|kind| {
+                kind.key()
+                    .is_some_and(|key| is_locked(&lock_path(dir, key)))
+            })
+            .collect();
+        let Some(key) = own.key() else {
+            log_beside(decide(own, &others));
+            return Claim::Run(None);
+        };
+        let socket = dir.join(format!("{key}.sock"));
+        let deadline = Instant::now() + budget;
+        loop {
+            let lock = match try_lock(&lock_path(dir, key)) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    warn!("[SingleInstance] Cannot lock ({e}); starting anyway");
+                    return Claim::Run(None);
+                }
+            };
+            let mut running = others.clone();
+            if lock.is_none() {
+                running.push(own);
+            }
+            let decision = decide(own, &running);
+            if decision == Decision::HandOff {
+                if hand_off(&socket, launch) {
+                    info!("[SingleInstance] Another copy of Juno is running; handed this launch to it");
+                    return Claim::HandedOff;
+                }
+                if Instant::now() >= deadline {
+                    warn!(
+                        "[SingleInstance] Another copy of Juno is not answering; starting anyway"
+                    );
+                    return Claim::Run(None);
+                }
+                std::thread::sleep(RETRY_EVERY);
+                continue;
+            }
+            log_beside(decision);
+            return Claim::Run(lock.map(|lock| (lock, socket)));
+        }
+    }
+
+    fn log_beside(decision: Decision) {
+        if decision
+            == (Decision::Run {
+                beside_another: true,
+            })
+        {
+            info!("[SingleInstance] Another copy of Juno is running beside this one");
+        }
+    }
+
+    fn lock_path(dir: &Path, key: &str) -> std::path::PathBuf {
+        dir.join(format!("{key}.lock"))
+    }
+
+    fn flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
+        // SAFETY: the descriptor belongs to `file`, which outlives the call.
+        if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// `Ok(None)`: someone else holds it.
+    fn try_lock(path: &Path) -> io::Result<Option<File>> {
+        // std opens close-on-exec, so processes Juno spawns do not keep the lock.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(flock(&file, libc::LOCK_EX)?.then_some(file))
+    }
+
+    /// Look without taking: a shared lock, dropped on return.
+    fn is_locked(path: &Path) -> bool {
+        File::open(path).is_ok_and(|file| matches!(flock(&file, libc::LOCK_SH), Ok(false)))
+    }
+
+    /// Whether the running copy took the launch.
+    fn hand_off(socket: &Path, launch: &Launch) -> bool {
+        let exchange = || -> io::Result<String> {
+            let mut stream = UnixStream::connect(socket)?;
+            stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            stream.set_write_timeout(Some(IO_TIMEOUT))?;
+            stream.write_all(&serde_json::to_vec(launch)?)?;
+            stream.shutdown(Shutdown::Write)?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok(reply)
+        };
+        exchange().is_ok_and(|reply| reply == ACCEPTED)
+    }
+
+    /// Take later launches on a thread of their own: it has to answer while the
+    /// app is still being built.
+    pub(super) fn listen(
+        socket: &Path,
+        deliver: impl Fn(Launch) + Send + 'static,
+    ) -> io::Result<()> {
+        // Only the lock holder gets here, so a socket left behind is dead.
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)?;
+        std::thread::Builder::new()
+            .name("juno-single-instance".into())
+            .spawn(move || {
+                for connection in listener.incoming() {
+                    let served = connection.and_then(|stream| serve(stream, &deliver));
+                    if let Err(e) = served {
+                        warn!("[SingleInstance] A later launch could not be read: {e}");
+                        std::thread::sleep(RETRY_EVERY);
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    fn serve(mut stream: UnixStream, deliver: &impl Fn(Launch)) -> io::Result<()> {
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        let mut message = Vec::new();
+        (&mut stream).take(MAX_MESSAGE).read_to_end(&mut message)?;
+        let launch: Launch = serde_json::from_slice(&message)?;
+        let quitting = QUITTING.load(Ordering::SeqCst);
+        match answer(quitting, std::process::id(), &launch) {
+            Answer::Accept => {
+                stream.write_all(ACCEPTED.as_bytes())?;
+                drop(stream);
+                deliver(launch);
+            }
+            Answer::Wait => stream.write_all(WAIT.as_bytes())?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use BuildKind::{Branch, Dev, Release};
+
+    const ALONE: Decision = Decision::Run {
+        beside_another: false,
+    };
+    const BESIDE: Decision = Decision::Run {
+        beside_another: true,
+    };
+
+    fn launch(parent_pid: u32, args: &[&str]) -> Launch {
+        Launch {
+            parent_pid,
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn release_beside_release_hands_off() {
+        assert_eq!(decide(Release, &[Release]), Decision::HandOff);
+        assert_eq!(decide(Release, &[Branch, Release]), Decision::HandOff);
+    }
+
+    #[test]
+    fn branch_and_release_run_beside_each_other() {
+        assert_eq!(decide(Branch, &[Release]), BESIDE);
+        assert_eq!(decide(Release, &[Branch]), BESIDE);
+        assert_eq!(decide(Branch, &[Branch]), Decision::HandOff);
+        assert_ne!(Branch.key(), Release.key());
+    }
+
+    #[test]
+    fn nothing_running_starts_quietly() {
+        assert_eq!(decide(Release, &[]), ALONE);
+        assert_eq!(decide(Branch, &[]), ALONE);
+    }
+
+    #[test]
+    fn a_debug_build_always_starts() {
+        assert_eq!(Dev.key(), None);
+        assert_eq!(decide(Dev, &[Release, Branch]), BESIDE);
+    }
+
+    #[test]
+    fn a_relaunch_or_a_quitting_copy_says_wait() {
+        let person = launch(1, &["juno"]);
+        assert_eq!(answer(false, 500, &person), Answer::Accept);
+        assert_eq!(answer(true, 500, &person), Answer::Wait);
+        assert_eq!(answer(false, 500, &launch(500, &["juno"])), Answer::Wait);
+    }
+
+    #[test]
+    fn a_launch_with_a_link_follows_it() {
+        let args = launch(1, &["/Applications/Juno", "juno://settings/voice"]).args;
+        assert_eq!(
+            request(&args),
+            Request::Follow(vec!["juno://settings/voice"])
+        );
+    }
+
+    #[test]
+    fn a_plain_or_login_launch_comes_forward() {
+        assert_eq!(request(&launch(1, &["juno"]).args), Request::ComeForward);
+        assert_eq!(
+            request(&launch(1, &["juno", "https://example.com"]).args),
+            Request::ComeForward
+        );
+        assert_eq!(request(&[]), Request::ComeForward);
+    }
+
+    #[test]
+    fn launches_are_held_until_there_is_a_window() {
+        let mut inbox: Inbox<u8> = Inbox::new();
+        let early = launch(1, &["juno"]);
+        assert_eq!(inbox.receive(early.clone()), None);
+        assert_eq!(inbox.open(7), vec![early.clone()]);
+        assert_eq!(inbox.receive(early.clone()), Some((7, early)));
+        assert!(inbox.open(7).is_empty());
+    }
+
+    #[cfg(unix)]
+    mod over_the_socket {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::super::unix::{claim, is_app_launch, listen, Claim};
+        use super::*;
+
+        /// Short, because a socket path has about 100 bytes to live in.
+        fn scratch(name: &str) -> PathBuf {
+            let dir = PathBuf::from(format!("/tmp/juno-si-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            dir
+        }
+
+        fn first(dir: &std::path::Path, kind: BuildKind) -> std::fs::File {
+            // A budget, not zero: another test forking a process holds a just
+            // dropped lock until its `exec`.
+            let budget = Duration::from_secs(5);
+            match claim(dir, kind, &launch(1, &["juno"]), budget) {
+                Claim::Run(Some((lock, _))) => lock,
+                _ => panic!("the first {kind:?} copy should take its lock"),
+            }
+        }
+
+        #[test]
+        fn a_second_release_reaches_the_first() {
+            let dir = scratch("second");
+            let _lock = first(&dir, Release);
+            let (sent, received) = mpsc::channel();
+            listen(&dir.join("release.sock"), move |l| {
+                let _ = sent.send(l);
+            })
+            .expect("listen");
+
+            let second = launch(1, &["juno", "juno://settings"]);
+            assert!(matches!(
+                claim(&dir, Release, &second, Duration::from_secs(5)),
+                Claim::HandedOff
+            ));
+            assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(second));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_branch_build_starts_beside_a_release() {
+            let dir = scratch("beside");
+            let _release = first(&dir, Release);
+            let _branch = first(&dir, Branch);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_lock_let_go_is_taken_by_the_next_launch() {
+            let dir = scratch("freed");
+            drop(first(&dir, Release));
+            let _again = first(&dir, Release);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_copy_that_never_answers_does_not_block_forever() {
+            let dir = scratch("stuck");
+            let _lock = first(&dir, Release);
+            assert!(matches!(
+                claim(&dir, Release, &launch(1, &["juno"]), Duration::ZERO),
+                Claim::Run(None)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn command_line_use_is_not_an_app_launch() {
+            let app = |args: &[&str]| is_app_launch(&launch(1, args).args);
+            assert!(app(&["juno"]));
+            assert!(app(&["juno", "juno://settings"]));
+            assert!(!app(&["juno", "agent", "status"]));
+            assert!(!app(&["juno", "--help"]));
+            assert!(!app(&["juno", "--check-accessibility"]));
+        }
+    }
+}
