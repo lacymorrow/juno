@@ -94,6 +94,19 @@ describe("AutomationsSettings: a skipped missed run", () => {
     expect(screen.queryByText("Run skipped")).not.toBeInTheDocument();
   });
 
+  it("falls back to a bare sentence when the skip carries no reason", async () => {
+    await renderWith("skipped");
+
+    expect(screen.getByText("Run skipped")).toBeInTheDocument();
+    expect(screen.getByText("The scheduled run was skipped.")).toBeInTheDocument();
+  });
+
+  it("does not read an unrelated result that merely starts with the word", async () => {
+    await renderWith("skippedfoo");
+
+    expect(screen.queryByText("Run skipped")).not.toBeInTheDocument();
+  });
+
   it("says nothing extra when the last run was submitted", async () => {
     await renderWith("submitted");
 

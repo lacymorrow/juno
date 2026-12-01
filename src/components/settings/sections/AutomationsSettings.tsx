@@ -62,7 +62,10 @@ const formatTime = (unixSeconds?: number | null) =>
  * the reason for the row, so a new reason there needs no change here.
  */
 const skipReason = (lastResult?: string | null): string | null => {
-  if (!lastResult?.startsWith("skipped")) return null;
+  if (!lastResult) return null;
+  // Exactly the two shapes the backend writes, so an unrelated result that
+  // merely starts with the word ("skippedfoo") is not read as a skip.
+  if (lastResult !== "skipped" && !lastResult.startsWith("skipped:")) return null;
   const reason = lastResult.slice("skipped".length).replace(/^:/, "").trim();
   if (!reason) return "The scheduled run was skipped.";
   const sentence = reason.charAt(0).toUpperCase() + reason.slice(1);
