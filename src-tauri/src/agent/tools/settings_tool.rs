@@ -35,6 +35,7 @@ use crate::constants::ui::window_labels;
 use crate::settings::manager::SettingsManager;
 use crate::settings::registry::{
     self, all_specs, AuthorizedChange, McpChange, NewValue, Refusal, SettingKey, SettingSpec,
+    Suggestion,
 };
 use crate::state::AppState;
 use crate::triggers::{Binding, Gesture, TriggerTarget};
@@ -48,6 +49,9 @@ pub struct Navigation {
     pub row: Option<&'static str>,
     /// Re-read every setting from Rust before drawing: the agent changed one.
     pub reload: bool,
+    /// An offer for the pane to draw, from a `juno://` suggest link. Display
+    /// state only: the person's press is what changes the setting.
+    pub suggest: Option<Suggestion>,
 }
 
 /// A navigation asked for while the window did not exist. The window takes it
@@ -77,7 +81,9 @@ pub fn definition() -> ToolDefinition {
             provider, model, API key, system prompt) cannot be changed by you: highlight \
             them and tell the person to change them. Call `list` first if unsure of a key. `open` and `highlight` return a `link` \
             (juno://settings...): put it in your reply as a markdown link, for example \
-            [Voice settings](juno://settings/voice), and the person can click it to jump there."
+            [Voice settings](juno://settings/voice), and the person can click it to jump there. \
+            To offer a better dictation model, link [Use Balanced dictation](juno://settings/models?suggest=balanced) \
+            (or suggest=accurate): it shows the offer and the person decides."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -240,6 +246,7 @@ async fn set(app: &AppHandle, key: SettingKey, raw: &Value) -> Result<Value, Str
                 pane: row_visible.then_some(spec.pane.id()),
                 row: row_visible.then_some(spec.row),
                 reload: true,
+                suggest: None,
             },
         );
     }
@@ -279,6 +286,7 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
             pane: pane.map(registry::Pane::id),
             row: None,
             reload: false,
+            suggest: None,
         },
     )
     .await?;
@@ -330,6 +338,7 @@ pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String
             pane: Some(spec.pane.id()),
             row: Some(spec.row),
             reload: false,
+            suggest: None,
         },
     )
     .await?;
@@ -340,6 +349,24 @@ pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String
         "protected": spec.protected,
         "turned_on_advanced_settings": turned_on_advanced,
     }))
+}
+
+/// Open the window on a suggestion's pane and hand it the offer to draw. The
+/// path for `juno://settings/<pane>?suggest=` links. It changes no setting, and
+/// no suggestible pane is behind "Show advanced settings" (a test pins that).
+pub async fn suggest(app: &AppHandle, suggestion: Suggestion) -> Result<Value, String> {
+    let pane = suggestion.setting.pane();
+    show(
+        app,
+        Navigation {
+            pane: Some(pane.id()),
+            row: None,
+            reload: false,
+            suggest: Some(suggestion),
+        },
+    )
+    .await?;
+    Ok(json!({ "opened": pane.name(), "suggested": suggestion.option }))
 }
 
 /// The sidebar switch's own write path, which also tells an open window.
@@ -952,10 +979,27 @@ mod tests {
                 pane: Some("voice"),
                 row: Some("juno-voice"),
                 reload: false,
+                suggest: None,
             });
         }
         assert!(take_pending_navigation().is_some());
         assert!(take_pending_navigation().is_none());
+    }
+
+    /// The links the tool teaches the model really do carry an offer.
+    #[test]
+    fn the_suggest_link_in_the_description_is_a_real_offer() {
+        let description = definition().description;
+        let link = "juno://settings/models?suggest=balanced";
+        assert!(description.contains(link));
+        assert!(matches!(
+            crate::deep_link::parse(link),
+            Some(crate::deep_link::JunoLink::Settings(
+                crate::deep_link::SettingsTarget::Suggest(_)
+            ))
+        ));
+        assert!(description.contains("suggest=accurate"));
+        assert!(registry::resolve_suggestion(registry::Pane::Models, "accurate").is_some());
     }
 
     #[test]

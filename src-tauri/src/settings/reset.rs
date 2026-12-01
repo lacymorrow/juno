@@ -215,6 +215,7 @@ pub async fn refresh_running_app(app: &AppHandle, before: &Before) {
         pane: None,
         row: None,
         reload: true,
+        suggest: None,
     };
     if let Err(e) = app.emit(events::SETTINGS_NAVIGATE, &redraw) {
         warn!("[Settings] Reset could not reach the Settings window: {e}");

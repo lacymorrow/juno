@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 
@@ -96,6 +96,9 @@ export function useSttModels() {
 	const [actionError, setActionError] = useState<{ modelId: string; error: string } | null>(null);
 	const [lastChange, setLastChange] = useState<SttModelChanged | null>(null);
 	const [online, setOnline] = useState(readOnline);
+	// The model whose download was asked to take over, so "Try again" after a
+	// failure keeps that promise.
+	const useWhenDone = useRef<string | null>(null);
 
 	const reload = useCallback(async () => {
 		try {
@@ -141,6 +144,7 @@ export function useSttModels() {
 	useEventListener<{ model_id: string; error: string; cancelled: boolean }>(
 		EVENTS.STT_MODELS_DOWNLOAD_ERROR,
 		(payload) => {
+			if (payload.cancelled) useWhenDone.current = null;
 			setProgress(null);
 			setDownloadError({
 				modelId: payload.model_id,
@@ -156,12 +160,17 @@ export function useSttModels() {
 		reload();
 	});
 
+	/**
+	 * `activate` makes the model take over as soon as it lands; without it the
+	 * row waits at Use.
+	 */
 	const download = useCallback(
-		async (modelId: string) => {
+		async (modelId: string, activate = useWhenDone.current === modelId) => {
+			useWhenDone.current = activate ? modelId : null;
 			setDownloadError(null);
 			setActionError(null);
 			try {
-				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate: false });
+				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
@@ -181,6 +190,7 @@ export function useSttModels() {
 
 	const use = useCallback(
 		async (modelId: string) => {
+			useWhenDone.current = null;
 			setActionError(null);
 			try {
 				await invoke(COMMANDS.STT_MODELS_USE, { modelId });

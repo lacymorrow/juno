@@ -24,7 +24,7 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
@@ -47,7 +47,7 @@ import {
   AdvancedSettingsProvider,
   useAdvancedSettings,
 } from "./AdvancedSettingsContext";
-import { SettingsCategory } from "./types";
+import { SettingsCategory, type SettingSuggestion } from "./types";
 
 /**
  * Where the agent's `settings` tool wants the window (Rust:
@@ -59,6 +59,8 @@ export interface SettingsNavigation {
   pane: string | null;
   row: string | null;
   reload: boolean;
+  /** An offer from a `juno://` suggest link, for the pane to draw. */
+  suggest?: SettingSuggestion | null;
 }
 
 /**
@@ -298,6 +300,9 @@ function SettingsWindowContent() {
   // Bumped when the agent changes a setting: the pane remounts and reads
   // every value back from Rust, as if it had just been opened.
   const [paneVersion, setPaneVersion] = useState(0);
+  // A link's offer. It lasts until it is answered or its pane is left.
+  const [suggestion, setSuggestion] = useState<SettingSuggestion | null>(null);
+  const clearSuggestion = useCallback(() => setSuggestion(null), []);
   const settings = useSettingsContext();
   // Open and in front of the person, Settings is the top of the Escape stack:
   // the first press closes it, and nothing else (the stop key stands aside
@@ -389,6 +394,7 @@ function SettingsWindowContent() {
     if (!navigation?.pane || advancedLoading) return;
     if (!categories.some((c) => c.id === navigation.pane)) return;
     setSelectedCategory(navigation.pane);
+    setSuggestion(navigation.suggest ?? null);
     if (navigation.row) setRevealTarget({ row: navigation.row });
     setNavigation(null);
   }, [navigation, categories, advancedLoading]);
@@ -406,6 +412,10 @@ function SettingsWindowContent() {
       setRevealTarget({ row: revealTarget.row, retried: true });
     });
   }, [revealTarget, setAdvanced]);
+
+  useEffect(() => {
+    if (selectedCategory !== "models") clearSuggestion();
+  }, [selectedCategory, clearSuggestion]);
 
   // Scroll the content pane back to the top whenever the section changes.
   // Skip when a row is deep-linked — that effect scrolls to the row instead.
@@ -429,7 +439,9 @@ function SettingsWindowContent() {
       case "ai":
         return <AIProviderSettings settings={settings} />;
       case "models":
-        return <ModelsSettings />;
+        return (
+          <ModelsSettings suggestion={suggestion} onSuggestionDone={clearSuggestion} />
+        );
       case "tools":
         return <ToolsSettings settings={settings} />;
       case "automations":

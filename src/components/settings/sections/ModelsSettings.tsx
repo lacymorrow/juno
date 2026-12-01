@@ -1,8 +1,10 @@
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { cn } from "@/lib/utils";
 import { Check, Download, Loader2, Trash2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAdvancedSettings } from "../AdvancedSettingsContext";
+import type { SettingSuggestion } from "../types";
 import { SettingsGroup, SettingsRow } from "../ui";
 import {
   DOWNLOAD_WAITING_FOR_NETWORK,
@@ -26,6 +28,10 @@ import {
  * engine is really running, what is on disk, which model takes over when the
  * active one is removed, and whether dictation has been below the Recommended
  * row long enough to say so. This file only draws that.
+ *
+ * A `juno://settings/models?suggest=` link can offer one tier: its row is
+ * outlined and its action becomes the one primary button. Pressing it, or
+ * picking any other row, ends the offer.
  */
 
 const MB = 1024 * 1024;
@@ -64,6 +70,12 @@ interface RowProps {
   stt: SttModelsController;
   /** Advanced is on, so the model's own name and its engine may be shown. */
   advanced: boolean;
+  /** A link is offering this row. */
+  offered: boolean;
+  /** A link is offering some row, so no other button competes with it. */
+  offering: boolean;
+  /** The person chose a model, this one or another. */
+  onPick: () => void;
 }
 
 function DownloadingAction({
@@ -106,7 +118,7 @@ function DownloadingAction({
   );
 }
 
-function ModelRow({ model, stt, advanced }: RowProps) {
+function ModelRow({ model, stt, advanced, offered, offering, onPick }: RowProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState<"use" | "delete" | null>(null);
 
@@ -127,13 +139,24 @@ function ModelRow({ model, stt, advanced }: RowProps) {
     if (!model.downloaded || model.bundled || downloading) setConfirmDelete(false);
   }, [model.downloaded, model.bundled, downloading]);
 
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (offered) rowRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [offered]);
+
   const runUse = async () => {
+    onPick();
     setBusy("use");
     try {
       await stt.use(model.id);
     } finally {
       setBusy(null);
     }
+  };
+
+  const runDownload = (activate?: boolean) => {
+    onPick();
+    void stt.download(model.id, activate);
   };
 
   const runDelete = async () => {
@@ -162,21 +185,22 @@ function ModelRow({ model, stt, advanced }: RowProps) {
     action = (
       <Button
         size="sm"
-        variant="outline"
+        variant={offered ? "default" : "outline"}
         onClick={runUse}
         disabled={busy !== null}
         aria-label={`Use ${title}`}
       >
         {busy === "use" ? <Loader2 className="animate-spin" aria-hidden /> : null}
-        Use
+        {offered ? `Use ${title}` : "Use"}
       </Button>
     );
   } else {
-    const label = failed ? "Try again" : "Download";
+    const label = offered ? "Download and use" : failed ? "Try again" : "Download";
     action = (
       <Button
         size="sm"
-        onClick={() => stt.download(model.id)}
+        variant={offering && !offered ? "outline" : "default"}
+        onClick={() => runDownload(offered ? true : undefined)}
         disabled={!stt.online || anotherDownloading}
         aria-label={`${label}: ${title}`}
         title={
@@ -201,8 +225,16 @@ function ModelRow({ model, stt, advanced }: RowProps) {
 
   return (
     <div
-      className="flex items-start justify-between gap-4 px-4 py-3"
+      ref={rowRef}
+      className={cn(
+        "flex items-start justify-between gap-4 px-4 py-3",
+        // The same flat blue mark Juno uses to point at a row, held for as
+        // long as the offer stands.
+        offered &&
+          "bg-[#007AFF]/10 outline-2 -outline-offset-2 outline-solid outline-[#007AFF] dark:bg-[#0A84FF]/20 dark:outline-[#0A84FF]",
+      )}
       data-testid={`model-row-${model.id}`}
+      data-offered={offered || undefined}
     >
       <div className="min-w-0 space-y-1.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -286,7 +318,13 @@ function ModelRow({ model, stt, advanced }: RowProps) {
   );
 }
 
-export default function ModelsSettings() {
+interface ModelsSettingsProps {
+  suggestion?: SettingSuggestion | null;
+  /** The offer is over: taken, passed over, or already true. */
+  onSuggestionDone?: () => void;
+}
+
+export default function ModelsSettings({ suggestion, onSuggestionDone }: ModelsSettingsProps) {
   const stt = useSttModels();
   const { advanced } = useAdvancedSettings();
 
@@ -302,6 +340,16 @@ export default function ModelsSettings() {
   // it. No popup and no badge: the row it points at is already in the list
   // below with its own Download button.
   const notice = stt.status?.quality_notice ?? null;
+  const suggested =
+    suggestion?.setting === "dictation-model"
+      ? models.find((m) => m.tier === suggestion.option)
+      : undefined;
+  const offeredId = suggested && !suggested.active ? suggested.id : null;
+  // Already in use: there is nothing to offer, now or after a later switch.
+  const alreadyCurrent = suggested?.active === true;
+  useEffect(() => {
+    if (alreadyCurrent) onSuggestionDone?.();
+  }, [alreadyCurrent, suggestion, onSuggestionDone]);
 
   return (
     <div className="space-y-6">
@@ -352,7 +400,15 @@ export default function ModelsSettings() {
           />
         ) : (
           visible.map((model) => (
-            <ModelRow key={model.id} model={model} stt={stt} advanced={advanced} />
+            <ModelRow
+              key={model.id}
+              model={model}
+              stt={stt}
+              advanced={advanced}
+              offered={model.id === offeredId}
+              offering={offeredId !== null}
+              onPick={() => onSuggestionDone?.()}
+            />
           ))
         )}
       </SettingsGroup>

@@ -2,14 +2,20 @@
 //!
 //! A link takes the person somewhere in Juno. It never changes anything.
 //! Any web page, message or app can fire a `juno://` URL at this Mac, so the
-//! grammar has no way to say "set": [`JunoLink`] has no value in it, and the
-//! only code that runs for a link is navigation. A test pins both.
+//! grammar has no way to say "set", and the only code that runs for a link is
+//! navigation. A test pins both.
+//!
+//! A link may *suggest* one of a short allowlist of options
+//! ([`crate::settings::registry::Suggestible`]). That is still navigation: the
+//! window draws the offer, and nothing changes unless the person presses it.
+//! [`JunoLink`] never carries text from the URL.
 //!
 //! ```text
 //! juno://settings                           open Settings
 //! juno://settings/<pane>                    open it on a pane (voice, ai, security ...)
 //! juno://settings/<pane>?highlight=<id>     the pane that owns <id>, scrolled to it and flashed
 //! juno://settings?highlight=<id>            the same, without naming the pane
+//! juno://settings/<pane>?suggest=<option>   the pane, with an offer to use <option>
 //! ```
 //!
 //! Pane and setting ids come from [`crate::settings::registry`]. A highlight
@@ -21,6 +27,9 @@
 //! A link runs through the same functions the `settings` tool's `open` and
 //! `highlight` actions use (`settings_tool::open_pane`, `settings_tool::highlight`),
 //! including turning "Show advanced settings" on when the target needs it.
+//!
+//! `suggest` needs the pane in the path, and `highlight` wins over it. An option
+//! nothing on that pane opted in to is ignored: the pane opens as usual.
 //!
 //! ## Where links arrive
 //!
@@ -36,7 +45,9 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC
 use tauri::AppHandle;
 use tracing::{info, warn};
 
-use crate::settings::registry::{resolve_target, Pane, Resolved, SettingKey};
+use crate::settings::registry::{
+    resolve_suggestion, resolve_target, Pane, Resolved, SettingKey, Suggestion,
+};
 
 const SCHEME: &str = "juno";
 
@@ -47,7 +58,8 @@ const MAX_LINK_LEN: usize = 2048;
 /// store are up before a window is asked for.
 const COLD_LAUNCH_SETTLE_MS: u64 = 1500;
 
-/// Where a link goes. Navigation only: there is deliberately no value here.
+/// Where a link goes. Navigation only: nothing here is written anywhere, and
+/// nothing here is free text from the link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JunoLink {
     Settings(SettingsTarget),
@@ -61,6 +73,8 @@ pub enum SettingsTarget {
     Pane(Pane),
     /// The pane that owns the setting, scrolled to its row and flashed.
     Setting(SettingKey),
+    /// The pane, showing an offer the person can accept or ignore.
+    Suggest(Suggestion),
 }
 
 /// The link that opens Settings at `pane`, or at the pane that owns `key`
@@ -118,15 +132,8 @@ pub fn parse(url: &str) -> Option<JunoLink> {
 fn parse_settings(pane: Option<&str>, query: &str) -> SettingsTarget {
     let general = SettingsTarget::Pane(Pane::General);
 
-    // Only `highlight` means anything. `set`, `value` and the rest are not read.
-    let highlight = query
-        .split('&')
-        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-        .find(|(name, _)| decode(name).is_some_and(|n| n.eq_ignore_ascii_case("highlight")))
-        .map(|(_, value)| value)
-        .filter(|value| !value.is_empty());
-
-    if let Some(value) = highlight {
+    // Only `highlight` and `suggest` are read. `set`, `value` and the rest are not.
+    if let Some(value) = query_value(query, "highlight") {
         // Lenient: an exact id, then an id's last segment or alias ("voice" is
         // `audio.voice`), then a pane, otherwise General. Still navigation only.
         return match decode(value).and_then(|name| resolve_target(&name)) {
@@ -137,11 +144,24 @@ fn parse_settings(pane: Option<&str>, query: &str) -> SettingsTarget {
     }
     match pane {
         Some(name) => match decode(name).and_then(|n| Pane::from_name(&n)) {
-            Some(pane) => SettingsTarget::Pane(pane),
+            Some(pane) => query_value(query, "suggest")
+                .and_then(decode)
+                .and_then(|option| resolve_suggestion(pane, &option))
+                .map_or(SettingsTarget::Pane(pane), SettingsTarget::Suggest),
             None => general,
         },
         None => SettingsTarget::Window,
     }
+}
+
+/// The first non-empty value of the query parameter `wanted`, still encoded.
+fn query_value<'a>(query: &'a str, wanted: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .find(|(name, _)| decode(name).is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
 }
 
 /// Go where the link says. Navigation through the settings tool's own paths.
@@ -152,6 +172,7 @@ pub async fn handle(app: &AppHandle, link: JunoLink) {
         SettingsTarget::Window => settings_tool::open_pane(app, None).await,
         SettingsTarget::Pane(pane) => settings_tool::open_pane(app, Some(pane)).await,
         SettingsTarget::Setting(key) => settings_tool::highlight(app, key).await,
+        SettingsTarget::Suggest(suggestion) => settings_tool::suggest(app, suggestion).await,
     };
     if let Err(e) = outcome {
         // Nothing to tell the person: a link that cannot be followed does nothing.
@@ -202,7 +223,7 @@ pub fn register(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::registry::all_specs;
+    use crate::settings::registry::{all_specs, Suggestible};
 
     fn settings(url: &str) -> SettingsTarget {
         match parse(url) {
@@ -464,6 +485,107 @@ mod tests {
             assert_eq!(
                 settings(&settings_link(None, Some(key))),
                 SettingsTarget::Setting(key)
+            );
+        }
+    }
+
+    fn suggestion(option: &'static str) -> SettingsTarget {
+        SettingsTarget::Suggest(Suggestion {
+            setting: Suggestible::DictationModel,
+            option,
+        })
+    }
+
+    #[test]
+    fn a_suggest_link_offers_an_allowlisted_option() {
+        assert_eq!(
+            settings("juno://settings/models?suggest=balanced"),
+            suggestion("balanced")
+        );
+        assert_eq!(
+            settings("juno://settings/models?suggest=accurate"),
+            suggestion("accurate")
+        );
+        // Case and percent encoding resolve to the table's own spelling.
+        assert_eq!(
+            settings("JUNO://settings/Models?Suggest=BAL%41NCED"),
+            suggestion("balanced")
+        );
+    }
+
+    #[test]
+    fn an_unknown_option_only_opens_the_pane() {
+        let models = SettingsTarget::Pane(Pane::Models);
+        for url in [
+            "juno://settings/models?suggest=fast",
+            "juno://settings/models?suggest=large-v3",
+            "juno://settings/models?suggest=nope",
+            "juno://settings/models?suggest=",
+            "juno://settings/models?suggest",
+            "juno://settings/models?suggest=%FF%FE",
+            "juno://settings/models?suggest=balanced%26set%3Dtrue",
+        ] {
+            assert_eq!(settings(url), models, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_opted_nothing_in_only_navigates() {
+        for pane in Pane::ALL.into_iter().filter(|p| *p != Pane::Models) {
+            for option in ["balanced", "accurate", "dont-ask", "false", "anthropic"] {
+                let url = format!("juno://settings/{}?suggest={option}", pane.id());
+                assert_eq!(settings(&url), SettingsTarget::Pane(pane), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_suggestion_needs_a_pane_and_loses_to_highlight() {
+        assert_eq!(
+            settings("juno://settings?suggest=balanced"),
+            SettingsTarget::Window
+        );
+        assert_eq!(settings("juno://settings/nope?suggest=balanced"), GENERAL);
+        assert_eq!(
+            settings("juno://settings/models?suggest=balanced&highlight=voice"),
+            SettingsTarget::Setting(SettingKey::JunoVoice)
+        );
+    }
+
+    /// `set` and `value` still mean nothing beside a suggestion.
+    #[test]
+    fn extra_keys_do_not_change_a_suggestion() {
+        assert_eq!(
+            settings("juno://settings/models?set=true&suggest=balanced&value=fast"),
+            suggestion("balanced")
+        );
+    }
+
+    /// Following a suggest link reaches `settings_tool::suggest`, which lives
+    /// outside this file, so it gets the same source check: it shows the
+    /// window and writes nothing. Parsing needs no check; it is handed no app.
+    #[test]
+    fn following_a_suggest_link_writes_nothing() {
+        let source = include_str!("agent/tools/settings_tool.rs");
+        let body = source
+            .split("pub async fn suggest(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or("");
+        assert!(body.contains("show("), "suggest() was not found");
+        for forbidden in [
+            "authorize_set",
+            "apply(",
+            "set_advanced",
+            "set(",
+            "SettingsManager",
+            "manager(",
+            "use_stt_model",
+            "download",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "settings_tool::suggest must only navigate, but mentions {forbidden}"
             );
         }
     }
