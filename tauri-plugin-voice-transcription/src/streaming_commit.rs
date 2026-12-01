@@ -247,6 +247,7 @@ const NON_BINDING_PHRASES: &[(&str, &str)] = &[("of", "course"), ("of", "late"),
 /// question mark (`Should Juno` + `close it?`) has neither signal and binds.
 /// It needs the audio to settle, and the result reads as a statement rather
 /// than nonsense, so it is accepted rather than guessed at.
+///
 /// Deliberately excludes `had`, `did`, `does` and `am`. Each is common as a
 /// whole fragment with no subject of its own and no question mark -- `Had
 /// enough.`, `Did nothing.` -- where binding would read as one sentence that
@@ -307,26 +308,38 @@ fn binds_to_previous(text: &str) -> bool {
     !SUBJECT_PRONOUNS.contains(&second.as_str())
 }
 
+/// `s` with any closing quotes and brackets at its end looked past.
+fn without_closers(s: &str) -> &str {
+    s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}'])
+}
+
 /// A question mark or an exclamation ends the sentence for real, whatever
 /// opens the next segment. Closing quotes and brackets are looked past, so
 /// `he asked, "why?"` and `(stop!)` count.
 fn ends_a_question_or_exclamation(s: &str) -> bool {
-    let end = s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
+    let end = without_closers(s);
     matches!(end.trim_end().chars().last(), Some('?') | Some('!'))
 }
 
-/// Whether the text already joined ends with a mark the speaker meant as an
-/// ending, so nothing after it is a continuation to repair.
+/// Whether the text already joined ends in a way no seam repair may touch.
 ///
-/// A full stop is not one of them: that is the artefact this whole module is
-/// about. A question mark, an exclamation, a colon or a semicolon are, and
-/// none of the three decoders writes them to end a mid-sentence pause.
+/// A bare full stop is not one: that is the artefact this repair is about. A
+/// question mark, an exclamation, a colon or a semicolon are, and none of the
+/// three decoders writes them to end a mid-sentence pause. So is a full stop
+/// inside a closing quote or bracket (`"stop."`): it cannot be dropped, and
+/// lowercasing the word after a stop that stays would be worse than leaving
+/// the seam alone.
 fn ends_the_sentence_outright(s: &str) -> bool {
     if ends_a_question_or_exclamation(s) {
         return true;
     }
-    let end = s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
-    matches!(end.trim_end().chars().last(), Some(':') | Some(';'))
+    let end = without_closers(s);
+    let enclosed = end.len() < s.len();
+    match end.trim_end().chars().last() {
+        Some(':') | Some(';') => true,
+        Some('.') => enclosed,
+        _ => false,
+    }
 }
 
 /// Abbreviations whose full stop is part of the word. Dictation produces
@@ -880,15 +893,38 @@ mod tests {
             join_segments(&["I never asked.", "Had I known, I would have."]),
             "I never asked. Had I known, I would have."
         );
-        // The mark still ends the sentence behind a curly closing quote.
+        // The mark still ends the sentence behind a closing quote, curly or
+        // straight.
         assert_eq!(
             join_segments(&["She asked, \u{201c}why?\u{201d}", "Of my agenda."]),
             "She asked, \u{201c}why?\u{201d} Of my agenda."
         );
-        // The mark still ends the sentence behind a closing quote or bracket.
         assert_eq!(
             join_segments(&["He asked, \"why?\"", "Of my agenda."]),
             "He asked, \"why?\" Of my agenda."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_seam_whose_full_stop_is_inside_a_quote_or_bracket() {
+        // That stop cannot be dropped without reaching into the quote, so
+        // the next word must not be lowercased behind it either.
+        assert_eq!(
+            join_segments(&["He said \"stop.\"", "Of the two, pick one."]),
+            "He said \"stop.\" Of the two, pick one."
+        );
+        assert_eq!(
+            join_segments(&["(See above.)", "Should be filed."]),
+            "(See above.) Should be filed."
+        );
+    }
+
+    #[test]
+    fn join_treats_a_number_before_a_lowercase_carry_on_as_mid_sentence() {
+        // A digit is not an initial: the carry-on outweighs it.
+        assert_eq!(
+            join_segments(&["I have 3.", "and a spare."]),
+            "I have 3 and a spare."
         );
     }
 
@@ -1001,7 +1037,10 @@ mod tests {
     fn join_leaves_a_first_segment_that_opens_with_a_binding_word() {
         // Nothing precedes it, so there is no seam and nothing to repair.
         assert_eq!(join_segments(&["Of my agenda."]), "Of my agenda.");
-        assert_eq!(join_segments(&["", "   ", "Of my agenda."]), "Of my agenda.");
+        assert_eq!(
+            join_segments(&["", "   ", "Of my agenda."]),
+            "Of my agenda."
+        );
     }
 
     #[test]
