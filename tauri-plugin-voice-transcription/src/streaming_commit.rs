@@ -407,6 +407,11 @@ fn drop_trailing_full_stop(s: &mut String) {
 /// is lowercased. Every word in [`BINDING_WORDS`] and
 /// [`BINDING_UNLESS_QUESTION`] is a closed-class function word, never a
 /// proper noun, so that is safe by construction.
+///
+/// The word lists assume English, which is all either engine writes here:
+/// Whisper is never told a language and defaults to `en`, and Parakeet TDT v2
+/// is English only. A language setting has to gate the binding repair (`was`
+/// and `of` are ordinary sentence openers in German and Dutch).
 pub fn join_segments<S: AsRef<str>>(parts: &[S]) -> String {
     let mut out = String::new();
     for part in parts {
@@ -1187,7 +1192,9 @@ mod tests {
         assert_eq!(calls.len(), 3, "the silent segment was never decoded");
         assert_eq!(calls[0], (48_000, None));
         assert_eq!(calls[1], (49_600, Some("seg0.".to_string())));
-        assert_eq!(calls[2], (51_200, Some("seg0. seg1.".to_string())));
+        // The context is the joined transcript, seam repair included: `seg1.`
+        // opens lowercase, so the full stop before it is dropped.
+        assert_eq!(calls[2], (51_200, Some("seg0 seg1.".to_string())));
     }
 
     #[test]
