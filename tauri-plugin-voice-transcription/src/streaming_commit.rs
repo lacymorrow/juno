@@ -247,9 +247,15 @@ const NON_BINDING_PHRASES: &[(&str, &str)] = &[("of", "course"), ("of", "late"),
 /// question mark (`Should Juno` + `close it?`) has neither signal and binds.
 /// It needs the audio to settle, and the result reads as a statement rather
 /// than nonsense, so it is accepted rather than guessed at.
+/// Deliberately excludes `had`, `did`, `does` and `am`. Each is common as a
+/// whole fragment with no subject of its own and no question mark -- `Had
+/// enough.`, `Did nothing.` -- where binding would read as one sentence that
+/// says something else (`I tried. Had enough.` -> `I tried had enough.`).
+/// They are far rarer as subjectless continuations than the auxiliaries kept
+/// here, so the trade goes the other way. Same class of error as `Of course.`
 const BINDING_UNLESS_QUESTION: &[&str] = &[
     "should", "would", "could", "must", "might", "shall", "ought", "is", "are", "was", "were",
-    "has", "had", "does", "did", "am", "whom", "whose",
+    "has", "whom", "whose",
 ];
 
 /// Subjects that mark an auxiliary-initial segment as a question or an
@@ -309,9 +315,64 @@ fn ends_a_question_or_exclamation(s: &str) -> bool {
     matches!(end.trim_end().chars().last(), Some('?') | Some('!'))
 }
 
-/// Drops one trailing full stop, leaving an ellipsis (handled separately) and
+/// Whether the text already joined ends with a mark the speaker meant as an
+/// ending, so nothing after it is a continuation to repair.
+///
+/// A full stop is not one of them: that is the artefact this whole module is
+/// about. A question mark, an exclamation, a colon or a semicolon are, and
+/// none of the three decoders writes them to end a mid-sentence pause.
+fn ends_the_sentence_outright(s: &str) -> bool {
+    if ends_a_question_or_exclamation(s) {
+        return true;
+    }
+    let end = s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
+    matches!(end.trim_end().chars().last(), Some(':') | Some(';'))
+}
+
+/// Abbreviations whose full stop is part of the word. Dictation produces
+/// these often enough to matter, and the old join never touched their period.
+const ABBREVIATIONS: &[&str] = &[
+    "al", "approx", "dept", "dr", "est", "etc", "fig", "inc", "jr", "ltd", "max", "min", "mr",
+    "mrs", "ms", "prof", "sr", "st", "vol", "vs",
+];
+
+/// Whether the full stop ending `s` belongs to the word in front of it rather
+/// than to the sentence.
+///
+/// Three shapes: a dotted abbreviation, where the dots are the word's own
+/// (`U.S.`, `e.g.`, `Ph.D.`); a single letter, which is an initial (`J.`);
+/// and the plain [abbreviations](ABBREVIATIONS) (`etc.`, `Dr.`). Dropping any
+/// of these damages the word -- `See Dr.` + `smith said` must not become
+/// `See Dr smith said` -- and a kept full stop is the conservative error
+/// everywhere else in this module, so an unknown abbreviation costs nothing
+/// worse than the artefact this repair exists to remove.
+fn trailing_full_stop_is_part_of_the_word(s: &str) -> bool {
+    let Some(before) = s.trim_end().strip_suffix('.') else {
+        return false;
+    };
+    let token = before.split_whitespace().next_back().unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    if token.contains('.') {
+        return true;
+    }
+    let mut chars = token.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_alphabetic() {
+            return true;
+        }
+    }
+    ABBREVIATIONS.contains(&token.to_lowercase().as_str())
+}
+
+/// Drops one trailing full stop, leaving an ellipsis (handled separately),
+/// an [abbreviation's own period](trailing_full_stop_is_part_of_the_word) and
 /// every other mark alone.
 fn drop_trailing_full_stop(s: &mut String) {
+    if trailing_full_stop_is_part_of_the_word(s) {
+        return;
+    }
     let trimmed = s.trim_end();
     let keep = match trimmed.strip_suffix('.') {
         Some(rest) if !rest.ends_with('.') => rest.len(),
@@ -361,7 +422,7 @@ pub fn join_segments<S: AsRef<str>>(parts: &[S]) -> String {
             continue;
         }
         let first = text.chars().next().unwrap_or(' ');
-        let binds = !ends_a_question_or_exclamation(&out) && binds_to_previous(text);
+        let binds = !ends_the_sentence_outright(&out) && binds_to_previous(text);
         let carries_on = continues || first.is_lowercase() || binds;
         if carries_on {
             strip_trailing_ellipsis(&mut out);
@@ -808,10 +869,21 @@ mod tests {
             join_segments(&["I filed it.", "Should I close it?"]),
             "I filed it. Should I close it?"
         );
-        // An inversion is a sentence, not a subjectless carry-on.
+        // An inversion is a sentence, not a subjectless carry-on. `were` is
+        // still a binding candidate, so the subject pronoun after it is what
+        // keeps this split; `had` is no longer one at all.
+        assert_eq!(
+            join_segments(&["I never asked.", "Were I to guess, I would say yes."]),
+            "I never asked. Were I to guess, I would say yes."
+        );
         assert_eq!(
             join_segments(&["I never asked.", "Had I known, I would have."]),
             "I never asked. Had I known, I would have."
+        );
+        // The mark still ends the sentence behind a curly closing quote.
+        assert_eq!(
+            join_segments(&["She asked, \u{201c}why?\u{201d}", "Of my agenda."]),
+            "She asked, \u{201c}why?\u{201d} Of my agenda."
         );
         // The mark still ends the sentence behind a closing quote or bracket.
         assert_eq!(
@@ -851,6 +923,85 @@ mod tests {
             join_segments(&["I went to the store.", "and bought milk."]),
             "I went to the store and bought milk."
         );
+    }
+
+    #[test]
+    fn join_keeps_an_abbreviations_own_full_stop() {
+        // The period is part of the word, so the carry-on repair must not
+        // take it. The join before this change never touched these.
+        assert_eq!(
+            join_segments(&["See Dr.", "smith said so."]),
+            "See Dr. smith said so."
+        );
+        assert_eq!(
+            join_segments(&["I bought milk, eggs, etc.", "and then left."]),
+            "I bought milk, eggs, etc. and then left."
+        );
+        // A dotted abbreviation: the dots are its own.
+        assert_eq!(
+            join_segments(&["He lives in the U.S.", "and visits often."]),
+            "He lives in the U.S. and visits often."
+        );
+        // A single letter is an initial.
+        assert_eq!(
+            join_segments(&["The memo from J.", "smith arrived."]),
+            "The memo from J. smith arrived."
+        );
+        // The guard holds on the binding path too, not just the lowercase one.
+        assert_eq!(
+            join_segments(&["I asked Dr.", "Of the clinic."]),
+            "I asked Dr. of the clinic."
+        );
+        // A plain word still loses the decoder's full stop.
+        assert_eq!(
+            join_segments(&["I went to the store.", "and bought milk."]),
+            "I went to the store and bought milk."
+        );
+    }
+
+    #[test]
+    fn join_leaves_an_auxiliary_fragment_that_is_its_own_sentence() {
+        // `Had enough.` has no subject and no question mark, so the
+        // subjectless-continuation rule would have bound it and said
+        // something else. Same class as `Of course.`
+        assert_eq!(
+            join_segments(&["I tried.", "Had enough."]),
+            "I tried. Had enough."
+        );
+        assert_eq!(
+            join_segments(&["He asked for help.", "Did nothing."]),
+            "He asked for help. Did nothing."
+        );
+        assert_eq!(
+            join_segments(&["It is broken.", "Does nothing."]),
+            "It is broken. Does nothing."
+        );
+        // The auxiliaries that are common as real continuations still bind.
+        assert_eq!(
+            join_segments(&["the issues with dictation.", "Should be filed."]),
+            "the issues with dictation should be filed."
+        );
+    }
+
+    #[test]
+    fn join_keeps_a_sentence_the_speaker_ended_with_a_colon_or_semicolon() {
+        // A colon is as deliberate an ending as a question mark. No decoder
+        // writes one to end a mid-sentence pause.
+        assert_eq!(
+            join_segments(&["The list was:", "Of the three options."]),
+            "The list was: Of the three options."
+        );
+        assert_eq!(
+            join_segments(&["He paid the price;", "Of his own accord."]),
+            "He paid the price; Of his own accord."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_first_segment_that_opens_with_a_binding_word() {
+        // Nothing precedes it, so there is no seam and nothing to repair.
+        assert_eq!(join_segments(&["Of my agenda."]), "Of my agenda.");
+        assert_eq!(join_segments(&["", "   ", "Of my agenda."]), "Of my agenda.");
     }
 
     #[test]
