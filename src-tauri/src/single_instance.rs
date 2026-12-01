@@ -199,9 +199,15 @@ fn deliver(app: &AppHandle, launch: &Launch, settle_ms: u64) {
 /// The running copy is quitting: later launches wait for it to be gone. The
 /// lock itself is left for the kernel to drop at process exit, so nothing starts
 /// while the exit cleanup and a pending update install are still running.
+///
+/// Call it at the START of every way out, not at `RunEvent::Exit`: a launch that
+/// arrives between the quit beginning and `Exit` would otherwise be accepted,
+/// exit, and leave no Juno running (LAC-9538, 3 of 4 trials at a 0-0.15s gap).
+/// Safe to call twice. Nothing in Juno prevents an exit once requested; if that
+/// ever changes, the code that prevents it must undo this.
 pub fn quitting() {
     #[cfg(unix)]
-    unix::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    unix::mark_quitting(&unix::QUITTING);
 }
 
 /// Whether to carry on starting. `false`: a running copy took this launch.
@@ -239,6 +245,10 @@ mod unix {
 
     pub(super) static QUITTING: AtomicBool = AtomicBool::new(false);
 
+    pub(super) fn mark_quitting(flag: &AtomicBool) {
+        flag.store(true, Ordering::SeqCst);
+    }
+
     /// Held for the life of the process.
     static LOCK: OnceLock<File> = OnceLock::new();
 
@@ -274,7 +284,7 @@ mod unix {
         match claim(&dir, BuildKind::current(), &launch, TAKEOVER_BUDGET) {
             Claim::Run(lock) => {
                 if let Some((lock, socket)) = lock {
-                    match listen(&socket, super::receive) {
+                    match listen(&socket, &QUITTING, super::receive) {
                         // Preflight runs once, so the slot is empty.
                         Ok(()) => {
                             let _ = LOCK.set(lock);
@@ -417,6 +427,7 @@ mod unix {
     /// app is still being built.
     pub(super) fn listen(
         socket: &Path,
+        quitting: &'static AtomicBool,
         deliver: impl Fn(Launch) + Send + 'static,
     ) -> io::Result<()> {
         // Only the lock holder gets here, so a socket left behind is dead.
@@ -426,7 +437,7 @@ mod unix {
             .name("juno-single-instance".into())
             .spawn(move || {
                 for connection in listener.incoming() {
-                    let served = connection.and_then(|stream| serve(stream, &deliver));
+                    let served = connection.and_then(|stream| serve(stream, quitting, &deliver));
                     if let Err(e) = served {
                         warn!("[SingleInstance] A later launch could not be read: {e}");
                         std::thread::sleep(RETRY_EVERY);
@@ -436,14 +447,17 @@ mod unix {
         Ok(())
     }
 
-    fn serve(mut stream: UnixStream, deliver: &impl Fn(Launch)) -> io::Result<()> {
+    fn serve(
+        mut stream: UnixStream,
+        quitting: &AtomicBool,
+        deliver: &impl Fn(Launch),
+    ) -> io::Result<()> {
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let mut message = Vec::new();
         (&mut stream).take(MAX_MESSAGE).read_to_end(&mut message)?;
         let launch: Launch = serde_json::from_slice(&message)?;
-        let quitting = QUITTING.load(Ordering::SeqCst);
-        match answer(quitting, std::process::id(), &launch) {
+        match answer(quitting.load(Ordering::SeqCst), std::process::id(), &launch) {
             Answer::Accept => {
                 stream.write_all(ACCEPTED.as_bytes())?;
                 drop(stream);
@@ -544,8 +558,13 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        use super::super::unix::{claim, is_app_launch, listen, Claim};
+        use std::sync::atomic::AtomicBool;
+
+        use super::super::unix::{claim, is_app_launch, listen, mark_quitting, Claim};
         use super::*;
+
+        /// A flag no test sets, so the ones that do not care stay unaffected.
+        static NEVER: AtomicBool = AtomicBool::new(false);
 
         /// Short, because a socket path has about 100 bytes to live in.
         fn scratch(name: &str) -> PathBuf {
@@ -570,7 +589,7 @@ mod tests {
             let dir = scratch("second");
             let _lock = first(&dir, Release);
             let (sent, received) = mpsc::channel();
-            listen(&dir.join("release.sock"), move |l| {
+            listen(&dir.join("release.sock"), &NEVER, move |l| {
                 let _ = sent.send(l);
             })
             .expect("listen");
@@ -616,7 +635,7 @@ mod tests {
             let dir = scratch("relaunch");
             let _lock = first(&dir, Release);
             let (sent, received) = mpsc::channel();
-            listen(&dir.join("release.sock"), move |l| {
+            listen(&dir.join("release.sock"), &NEVER, move |l| {
                 let _ = sent.send(l);
             })
             .expect("listen");
@@ -625,6 +644,37 @@ mod tests {
             let relaunch = launch(std::process::id(), &["juno"]);
             assert!(matches!(
                 claim(&dir, Release, &relaunch, Duration::from_millis(300)),
+                Claim::Run(None)
+            ));
+            assert!(received.try_recv().is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// LAC-9538: the marker, once set at the start of a quit, makes the
+        /// running copy tell an ordinary second launch to wait. Before it was
+        /// set the copy answered Accept, the launch exited, and Juno was gone.
+        #[test]
+        fn a_launch_during_a_quit_waits_instead_of_being_taken() {
+            static QUIT: AtomicBool = AtomicBool::new(false);
+            let dir = scratch("quit");
+            let _lock = first(&dir, Release);
+            let (sent, received) = mpsc::channel();
+            listen(&dir.join("release.sock"), &QUIT, move |l| {
+                let _ = sent.send(l);
+            })
+            .expect("listen");
+
+            // A person's launch: a foreign parent pid, not a relaunch.
+            let person = launch(1, &["juno"]);
+            assert!(matches!(
+                claim(&dir, Release, &person, Duration::from_millis(300)),
+                Claim::HandedOff
+            ));
+            assert!(received.recv_timeout(Duration::from_secs(5)).is_ok());
+
+            mark_quitting(&QUIT);
+            assert!(matches!(
+                claim(&dir, Release, &person, Duration::from_millis(300)),
                 Claim::Run(None)
             ));
             assert!(received.try_recv().is_err());

@@ -1406,9 +1406,16 @@ pub fn run() {
                     // `kill_on_drop` covers a drop on a live runtime, not the app
                     // being torn down around the children (their conversations
                     // survive via their session ids on disk).
+                    // The quit has begun, well before `Exit`. A launch that
+                    // arrives in between must wait for this process rather
+                    // than be accepted by a copy that is about to go (LAC-9538).
+                    // Nothing in Juno calls `prevent_exit`, so this is final.
+                    tauri::RunEvent::ExitRequested { .. } => {
+                        single_instance::quitting();
+                    }
                     tauri::RunEvent::Exit => {
                         crash_marker::breadcrumb("quitting");
-                        // A launch from here on waits for this process to go.
+                        // Again, for an exit that skipped `ExitRequested`.
                         single_instance::quitting();
                         // Bounded, like the cleanup below it and for the same
                         // reason: this runs on the main thread inside AppKit's
