@@ -494,7 +494,7 @@ impl CodexCliBrain {
         let image_paths = super::claude_cli::save_attachment_files(images);
         if image_paths.len() < images.len() {
             let reply = "I couldn't save that picture to send it to Codex, so I haven't seen it. \
-                         Check that your disk has room and ask again.";
+                         Attach it once more and resend your message.";
             return Ok(Self::reply_without_running(
                 app_handle.as_ref(),
                 msg_id,
