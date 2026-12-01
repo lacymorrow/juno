@@ -17,7 +17,7 @@ one is listed here with its licence and what was taken.
 ```
 MIT License
 
-Copyright (c) Stably AI
+Copyright (c) 2026 Lovecast Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
