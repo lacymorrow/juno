@@ -280,6 +280,26 @@ fn is_sendable_image(url: &str) -> bool {
         .any(|kind| url.starts_with(&format!("data:image/{kind};base64,")))
 }
 
+/// Most pictures an import keeps, newest first. Providers limit how many one
+/// request may carry, and every later turn sends them all again.
+const IMPORT_MAX_IMAGES: usize = 20;
+
+/// Drop all but the newest [`IMPORT_MAX_IMAGES`] pictures.
+fn keep_newest_images(messages: &mut [Message]) {
+    let mut room = IMPORT_MAX_IMAGES;
+    for message in messages.iter_mut().rev() {
+        let Some(images) = message.images.as_mut() else {
+            continue;
+        };
+        let extra = images.len().saturating_sub(room);
+        images.drain(..extra);
+        room -= images.len();
+        if images.is_empty() {
+            message.images = None;
+        }
+    }
+}
+
 /// The parts of a chat export Juno reads back.
 #[derive(Deserialize)]
 struct ChatExport {
@@ -289,7 +309,10 @@ struct ChatExport {
 #[derive(Deserialize)]
 struct ExportedMessage {
     role: ExportedRole,
-    content: String,
+    /// Required of what the person and the assistant said. The rows that are
+    /// not imported are not held to it.
+    #[serde(default)]
+    content: Option<String>,
     /// Not kept, since a saved message has no time of its own. Declared so
     /// that a value which is not a number marks the file as damaged.
     #[serde(default, rename = "timestamp")]
@@ -335,6 +358,15 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
             e.line()
         )
     })?;
+    let damaged = export.conversation.iter().position(|m| {
+        matches!(m.role, ExportedRole::User | ExportedRole::Assistant) && m.content.is_none()
+    });
+    if let Some(index) = damaged {
+        return Err(format!(
+            "That chat export is damaged: message {} has no text",
+            index + 1
+        ));
+    }
     let said = export
         .conversation
         .into_iter()
@@ -344,14 +376,15 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
                 let mut images = m.images.unwrap_or_default();
                 images.retain(|url| is_sendable_image(url));
                 let images = (!images.is_empty()).then_some(images);
-                if m.content.trim().is_empty() && images.is_none() {
+                let content = m.content.unwrap_or_default();
+                if content.trim().is_empty() && images.is_none() {
                     return None;
                 }
-                let mut message = Message::new(Role::User, m.content);
+                let mut message = Message::new(Role::User, content);
                 message.images = images;
                 Some(message)
             }
-            ExportedRole::Assistant => reply_message(&m.content, false),
+            ExportedRole::Assistant => reply_message(&m.content.unwrap_or_default(), false),
             ExportedRole::System
             | ExportedRole::ToolCallRequest
             | ExportedRole::ToolCallResult
@@ -374,6 +407,9 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
             _ => messages.push(next),
         }
     }
+    keep_newest_images(&mut messages);
+    // A message that was only a picture may have just lost it.
+    messages.retain(|m| !m.content.trim().is_empty() || m.images.is_some());
     if messages.is_empty() {
         return Err("That chat export has no messages in it".to_string());
     }
@@ -430,6 +466,7 @@ pub(crate) fn with_earlier_turns(messages: &[Message], query: &str) -> String {
         if text.is_empty() {
             continue;
         }
+        // The turn that no longer fits keeps its beginning.
         let turn: String = format!("{speaker}: {text}").chars().take(room).collect();
         room -= turn.chars().count();
         turns.push(turn);
@@ -669,6 +706,37 @@ mod tests {
         ]}"#;
         let messages = parse_chat_export(json).unwrap();
         assert_eq!(messages[0].images.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn only_the_newest_pictures_are_kept() {
+        let picture = |n: usize| format!("data:image/png;base64,{n}");
+        let turns: Vec<String> = (0..IMPORT_MAX_IMAGES + 2)
+            .map(|n| {
+                format!(
+                    r#"{{"role":"user","content":"q{n}","images":["{}"]}},{{"role":"assistant","content":"a"}}"#,
+                    picture(n)
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"conversation":[{}]}}"#, turns.join(","));
+        let kept: Vec<String> = parse_chat_export(&json)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| m.images)
+            .flatten()
+            .collect();
+        assert_eq!(kept.len(), IMPORT_MAX_IMAGES);
+        assert_eq!(kept.first(), Some(&picture(2)));
+    }
+
+    #[test]
+    fn a_tool_row_without_text_does_not_refuse_the_file() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"hi"},
+            {"role":"tool_call_result"}
+        ]}"#;
+        assert_eq!(parse_chat_export(json).unwrap().len(), 1);
     }
 
     #[test]

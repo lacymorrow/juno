@@ -1,0 +1,137 @@
+# Dictation accuracy
+
+Juno scores its dictation on 26 fixed English clips (621 words). The score
+answers one question about a change: did it make dictation better or worse?
+
+## Run it
+
+```bash
+scripts/dictation-score.sh                    # every model but large-v3
+scripts/dictation-score.sh tiny-en large-v3   # chosen rows
+scripts/dictation-score.sh --record           # write the baseline instead of judging
+```
+
+The script downloads each model once at a pinned revision (about 2 GB for the
+default rows, 3.1 GB more for large-v3) and checks its SHA-256. Parakeet rows
+need Apple Silicon. Agents do not compile Rust on the shared Mac, so they read
+the numbers from CI.
+
+In CI the **Dictation accuracy** workflow runs on every pull request that
+touches `tauri-plugin-voice-transcription/`, the scorer, `Cargo.lock` or the
+root `Cargo.toml` (a dependency bump can change transcripts), and on demand from
+the Actions tab, where you can name the rows. The table is in the run summary
+and the full transcripts are in the `dictation-score` artifact. The workflow is
+path filtered, so it must not be made a required check.
+
+## What is measured
+
+Each clip is resampled to 48 kHz and handed to a real `VoiceController` in
+place of the microphone. From there it takes the path a person's voice takes:
+the pause planner, the segment worker, the resampler to 16 kHz, the engine and
+its filters, then `prepare_transcript` (pause ellipses and the default personal
+dictionary).
+
+Each clip runs twice:
+
+- **cut at pauses**, which is what the app does;
+- **whole utterance**, with the cuts turned off.
+
+Three numbers come out per model:
+
+| Number | Meaning |
+|---|---|
+| WER, cut at pauses | Wrong, missing and invented words per 100 words spoken. Case and punctuation do not count. |
+| WER, whole utterance | The same, decoding each recording in one pass. |
+| Extra sentence breaks | Sentences the cut transcript ends that the whole one does not. This is the "full stop at every pause" bug, which word error rate cannot see. |
+
+## When it fails
+
+[`baseline.json`](../tauri-plugin-voice-transcription/tests/dictation/baseline.json)
+holds the recorded numbers and the margins. A run fails when, for any row,
+
+- either error rate is more than **0.5 points** over the baseline (about 3 words),
+- or the cuts add more than **2** sentence breaks over the baseline,
+- or the row has no baseline, or the baseline was measured on a different clip set,
+- or a run did not take the path it measures: a segment decode failed and the
+  whole recording was decoded instead, a clip with a pause committed no segment,
+  or the whole-utterance run was cut. This fails `--record` too.
+
+When a change makes a row better, or changes the clips, record a new baseline in
+the same pull request: copy the `rows` from the run's `report.json` into
+`baseline.json`. A worse baseline needs a reason in the pull request.
+
+## First measurements, 2026-11-30
+
+GitHub `macos-latest` (Apple Silicon), Whisper on the CPU.
+
+| Model | WER, cut at pauses | WER, whole utterance | Extra sentence breaks |
+|---|---|---|---|
+| Whisper tiny.en (bundled) | 7.25% | 5.80% | 8 |
+| Whisper small.en | 5.15% | 3.22% | 11 |
+| Whisper large-v3-turbo | 2.90% | 2.58% | 14 |
+| Whisper large-v3 | 3.22% | 2.42% | 15 |
+| Parakeet TDT 0.6B | 3.06% | 2.74% | 9 |
+| Parakeet CTC 0.6B | 3.22% | 2.42% | 0 |
+
+**Cutting at pauses costs accuracy on every model measured here.** It is worst
+for small.en (1.9 points) and tiny.en (1.5 points). large-v3 was measured in a
+separate run; it is not in the default rows. Parakeet CTC writes no
+punctuation, so it cannot add sentence breaks.
+
+## The accuracy pips
+
+These measurements constrain the pips in Settings. A test in
+`src-tauri/src/commands/stt_models.rs` reads `baseline.json` and fails if a
+model that measures more than 1 point better than another does not have more
+pips. Models closer than that are a tie on a set this size (1 point is about 6
+words), and their relative pips are a judgement this score does not settle.
+
+A model added to the catalog in that file needs its row in `baseline.json` in
+the same pull request, or the test panics with "has no measured score".
+
+These replace the published Open ASR figures (6.05 for Parakeet TDT, 12.8 for
+tiny.en) that the pips were first set from. The two are not comparable: those
+average eight harder test sets.
+
+## Check a dictation fix without a microphone
+
+A development or branch build can take its audio from a file. Release builds
+ignore the variable.
+
+```bash
+scripts/juno-build.sh                      # branch build of your change
+# ten seconds of a quiet room
+ffmpeg -f lavfi -i anoisesrc=r=48000:a=0.001 -t 10 -ac 1 -c:a pcm_s16le /tmp/quiet-room.wav
+# quit Juno, then
+open -a Juno --env JUNO_DICTATION_AUDIO_FILE=/tmp/quiet-room.wav
+```
+
+Each dictation press now plays the file in real time instead of opening the
+microphone, followed by quiet until you release. This covers Talk to Juno as
+well as dictation (they start recording through the same plugin command), so the
+file's words reach the agent, which can act on them. Set the variable with
+`open --env`, which lasts for that launch only. `launchctl setenv` would carry
+it into every later launch.
+
+The log says
+`Dictating from /tmp/quiet-room.wav instead of the microphone`. Use a 16-bit or
+32-bit float WAV. Wake word listening still uses the real microphone.
+
+## Limits
+
+- Read speech from audiobooks, mostly clean. It says little about noisy rooms,
+  accents outside this set, or technical vocabulary.
+- English only.
+- The wait at release is not measured. All the audio, ending in 300 ms of
+  quiet, has arrived before the stop, so a clipped last word (LAC-9298) cannot
+  show up here.
+- Pauses in the mid-sentence clips are inserted, so they are cleaner than a
+  real hesitation.
+- The optional grammar pass (Apple Intelligence) is not run; CI cannot run it.
+- Whisper decodes on the CPU here. The app uses the GPU for the larger models,
+  which can differ by a word.
+
+Clips are from LibriSpeech (CC BY 4.0); see the
+[clip notes](../tauri-plugin-voice-transcription/tests/dictation/README.md).
+The idea of scoring on a fixed set comes from Orca and whisper-flow; no code was
+taken from either.

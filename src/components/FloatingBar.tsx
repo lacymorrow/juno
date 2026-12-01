@@ -97,6 +97,7 @@ function warmChatPane() {
   void loadChatPane().catch((error) => console.debug("FloatingBar: pane preload failed:", error));
 }
 import type { BarAppearance } from "@/components/bar/barAppearance";
+import { shapeOf } from "@/lib/logShape";
 
 /**
  * UI State enumeration — values emitted by the backend UIManager in
@@ -779,7 +780,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       if (payload && typeof payload === "object" && "barState" in payload) {
         setBarState(payload);
       } else {
-        console.error("❌ FloatingBar: Invalid state data received:", payload);
+        // The shape is the diagnostic here; the value is unknown bar state and
+        // an error flushes to disk at once (LAC-9338).
+        console.error(
+          "❌ FloatingBar: Invalid state data received:",
+          shapeOf(payload),
+        );
       }
     };
 

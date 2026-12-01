@@ -34,10 +34,9 @@ name: Demo build
 #   APPLE_API_KEY                the 10-character Key ID
 #   APPLE_API_KEY_P8_B64         base64 of the AuthKey_<KeyID>.p8 itself
 #
-# Same reasoning as release-tauri.yml: a password-backed notary profile
-# authenticates through appstoreconnect.apple.com/notary/v2/asp, which answers
-# 401 for a runner that cannot reach it and is indistinguishable in the log
-# from a bad secret. An API-key profile signs a JWT locally (LAC-6333).
+# As in release-tauri.yml, the notary profile is backed by the API key, which
+# signs a JWT on the runner and never calls
+# appstoreconnect.apple.com/notary/v2/asp (LAC-6333).
 #
 # Unlike release-tauri.yml, this workflow does NOT go through tauri-action.
 # The demo build runs scripts/tauri-build.sh directly (bun run tauri:build

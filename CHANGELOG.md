@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.316] - 2026-12-01
+
+### Fixed
+
+- **scheduler:** skip a missed automation run that is past its grace window (LAC-9326) (#1088) (59099e23)
+
+## [0.8.313] - 2026-12-01
+
+### Fixed
+
+- **panel:** set floating panel window flags in config, not from the page (LAC-9349) (#1085) (e7d194e7)
+
+## [0.8.312] - 2026-12-01
+
+### Fixed
+
+- **logs:** keep console.* in release builds so forwardLogs has something to forward (LAC-9328) (#1081) (a7ff4f4c)
+- **ui:** keep the error in the log line, let dialogs and toasts retry (LAC-9330) (#1082) (94e653e5)
+- **ui:** a rendering error no longer leaves a window blank (LAC-9315) (#1079) (e6c8ee70)
+
 ## [0.8.311] - 2026-11-30
 
 ### Fixed
@@ -1995,7 +2015,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.311...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.316...HEAD
+[0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
+[0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
+[0.8.312]: https://github.com/lacymorrow/juno/compare/cua-v0.8.311...v0.8.312
 [0.8.311]: https://github.com/lacymorrow/juno/compare/cua-v0.8.310...v0.8.311
 [0.8.310]: https://github.com/lacymorrow/juno/compare/cua-v0.8.309...v0.8.310
 [0.8.309]: https://github.com/lacymorrow/juno/compare/cua-v0.8.308...v0.8.309

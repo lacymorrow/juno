@@ -11,13 +11,16 @@
 //! - A background loop (started from `lib.rs` setup) checks for due automations
 //!   every `TICK_INTERVAL_SECS` and fires them sequentially through the same
 //!   orchestrator entry point the cloud connector uses (`anthropic::submit_query`).
+//! - A run that comes due late (the computer was asleep, or Juno was closed) still
+//!   fires once if a scheduled slot falls inside the automation's grace window,
+//!   otherwise it is skipped (`late_run_decision`).
 //! - Cron parsing uses the `cron` crate (6/7-field expressions with seconds).
 //!   Standard 5-field expressions are accepted and normalized by prepending `0 `.
 //!
 //! Used by: `commands/scheduled_tasks.rs` (user CRUD), `agent/tools/schedule_tools.rs`
 //! (agent self-scheduling from natural language).
 
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,6 +45,10 @@ const TICK_INTERVAL_SECS: u64 = 30;
 /// is a full unattended agent run, so per-second cron schedules would burn
 /// tokens continuously.
 pub const MIN_INTERVAL_SECS: u64 = 60;
+/// How late a missed run may still start, unless the automation says otherwise.
+pub const DEFAULT_MISSED_RUN_GRACE_SECS: u64 = 12 * 60 * 60;
+/// `last_result` of an automation whose missed run was skipped.
+const SKIPPED_RESULT: &str = "skipped: too late to run after a missed schedule";
 
 /// Serializes every load→mutate→save cycle on the automations store so
 /// concurrent writers (CRUD commands, agent tools, the tick loop) cannot
@@ -103,9 +110,17 @@ pub struct ScheduledAutomation {
     /// Unix timestamp of the next scheduled run
     #[serde(default)]
     pub next_run_at: Option<u64>,
-    /// Outcome of the most recent run ("submitted" or "error: ...")
+    /// Outcome of the most recent due run ("submitted", "error: ..." or
+    /// "skipped: ...")
     #[serde(default)]
     pub last_result: Option<String>,
+    /// How many seconds late a missed run may still start
+    #[serde(default = "default_missed_run_grace_secs")]
+    pub missed_run_grace_secs: u64,
+}
+
+fn default_missed_run_grace_secs() -> u64 {
+    DEFAULT_MISSED_RUN_GRACE_SECS
 }
 
 fn now_secs() -> u64 {
@@ -272,7 +287,79 @@ fn is_due(automation: &ScheduledAutomation, now: u64) -> bool {
     automation.enabled && automation.next_run_at.is_some_and(|t| t <= now)
 }
 
-/// One scheduler cycle: fire every enabled, due automation and reschedule it.
+/// What to do with a run that has come due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DueRun {
+    Fire,
+    Skip,
+}
+
+/// Decides whether a due run is still worth starting at `now`.
+///
+/// `next_run_at` is the oldest slot not yet handled. After a long sleep, newer
+/// slots may have passed since, and they all collapse into one run, so lateness
+/// is measured from the newest of them: the run fires if any slot falls within
+/// the last `grace_secs`. Cron slots are read in `zone`.
+fn late_run_decision<Z: TimeZone>(
+    cron: &str,
+    next_run_at: u64,
+    grace_secs: u64,
+    now: u64,
+    zone: &Z,
+) -> DueRun {
+    let window_start = now.saturating_sub(grace_secs);
+    if next_run_at >= window_start {
+        return DueRun::Fire;
+    }
+    // `after` is exclusive; step back a second so a slot exactly `grace_secs`
+    // old still counts.
+    let newer_slot_in_window = parse_cron(cron).ok().is_some_and(|schedule| {
+        zone.timestamp_opt(window_start.saturating_sub(1) as i64, 0)
+            .single()
+            .and_then(|from| schedule.after(&from).next())
+            .is_some_and(|slot| slot.timestamp() <= now as i64)
+    });
+    if newer_slot_in_window {
+        DueRun::Fire
+    } else {
+        DueRun::Skip
+    }
+}
+
+/// Skips `automation`'s due run if it is too late to start: notes that in
+/// `last_result` and moves on to the next slot, leaving `last_run_at` alone
+/// because nothing ran. Returns whether it skipped.
+fn skip_if_too_late<Z: TimeZone>(automation: &mut ScheduledAutomation, now: u64, zone: &Z) -> bool {
+    let Some(next_run) = automation.next_run_at else {
+        return false;
+    };
+    if !is_due(automation, now) {
+        return false;
+    }
+    let decision = late_run_decision(
+        &automation.cron,
+        next_run,
+        automation.missed_run_grace_secs,
+        now,
+        zone,
+    );
+    if decision == DueRun::Fire {
+        return false;
+    }
+    info!(
+        "Skipping missed run of automation '{}' ({}): due {}s ago, grace is {}s",
+        automation.name,
+        automation.id,
+        now.saturating_sub(next_run),
+        automation.missed_run_grace_secs
+    );
+    automation.last_result = Some(SKIPPED_RESULT.to_string());
+    automation.next_run_at = compute_next_run(&automation.cron).ok();
+    true
+}
+
+/// One scheduler cycle: fire every enabled, due automation and reschedule it,
+/// skipping runs that are past their grace window.
 ///
 /// Automations fire sequentially on purpose — the orchestrator processes one
 /// query at a time, and concurrent submissions would race on shared agent state.
@@ -317,6 +404,19 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                 let Some(_claim) = try_claim_firing(&automation.id) else {
                     continue;
                 };
+                // Decided on the stored record under the store lock, so an
+                // edit made since the top of the tick is respected.
+                let skipped = with_automations(app, |automations| {
+                    let skipped = automations
+                        .iter_mut()
+                        .find(|a| a.id == automation.id)
+                        .is_some_and(|a| skip_if_too_late(a, now_secs(), &Local));
+                    Ok((skipped, skipped))
+                })
+                .await?;
+                if skipped {
+                    continue;
+                }
                 // The snapshot at the top of the tick can be minutes old: an
                 // earlier automation in this loop may have run the whole time.
                 // Fire what is stored now, and only if it is still enabled and
@@ -449,7 +549,90 @@ mod tests {
             last_run_at: None,
             next_run_at,
             last_result: None,
+            missed_run_grace_secs: DEFAULT_MISSED_RUN_GRACE_SECS,
         }
+    }
+
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 24 * HOUR;
+    /// 2026-01-05 09:00:00 UTC, a slot of the daily "0 9 * * *" schedule.
+    const NINE_AM: u64 = 1_767_603_600;
+
+    fn decide_daily(now: u64) -> DueRun {
+        late_run_decision(
+            "0 9 * * *",
+            NINE_AM,
+            DEFAULT_MISSED_RUN_GRACE_SECS,
+            now,
+            &chrono::Utc,
+        )
+    }
+
+    #[test]
+    fn on_time_run_fires() {
+        assert_eq!(decide_daily(NINE_AM), DueRun::Fire);
+        assert_eq!(decide_daily(NINE_AM + 30), DueRun::Fire);
+    }
+
+    #[test]
+    fn late_run_inside_grace_fires() {
+        assert_eq!(decide_daily(NINE_AM + 11 * HOUR), DueRun::Fire);
+        assert_eq!(decide_daily(NINE_AM + 12 * HOUR), DueRun::Fire);
+    }
+
+    #[test]
+    fn late_run_outside_grace_is_skipped() {
+        assert_eq!(decide_daily(NINE_AM + 12 * HOUR + 1), DueRun::Skip);
+        // Several slots missed, and even the newest is too old.
+        assert_eq!(decide_daily(NINE_AM + 3 * DAY + 13 * HOUR), DueRun::Skip);
+    }
+
+    /// Lateness counts from the newest missed slot: three days asleep and awake
+    /// at 10:00 is one hour late for that day's run.
+    #[test]
+    fn several_missed_slots_fire_if_the_newest_is_inside_grace() {
+        assert_eq!(decide_daily(NINE_AM + 3 * DAY + HOUR), DueRun::Fire);
+        assert_eq!(decide_daily(NINE_AM + 3 * DAY + 12 * HOUR), DueRun::Fire);
+        // Just before 9:00: the newest slot is yesterday's, 23 hours old.
+        assert_eq!(decide_daily(NINE_AM + 3 * DAY - HOUR), DueRun::Skip);
+    }
+
+    #[test]
+    fn skipping_notes_the_result_and_reschedules_without_recording_a_run() {
+        let mut a = automation(true, Some(NINE_AM));
+        a.last_run_at = Some(NINE_AM - DAY);
+
+        assert!(skip_if_too_late(&mut a, NINE_AM + 13 * HOUR, &chrono::Utc));
+        assert_eq!(a.last_result.as_deref(), Some(SKIPPED_RESULT));
+        assert_eq!(a.last_run_at, Some(NINE_AM - DAY));
+        assert!(a.next_run_at.is_some_and(|t| t > now_secs()));
+    }
+
+    #[test]
+    fn nothing_is_skipped_when_the_run_should_fire_or_is_not_due() {
+        let late = NINE_AM + 13 * HOUR;
+        for mut a in [
+            automation(false, Some(NINE_AM)),
+            automation(true, Some(late + 1)),
+            automation(true, None),
+        ] {
+            assert!(!skip_if_too_late(&mut a, late, &chrono::Utc));
+            assert_eq!(a.last_result, None);
+        }
+        let mut a = automation(true, Some(NINE_AM));
+        assert!(!skip_if_too_late(&mut a, NINE_AM + HOUR, &chrono::Utc));
+        assert_eq!(a.next_run_at, Some(NINE_AM));
+    }
+
+    /// Records written before the grace window existed get the default.
+    #[test]
+    fn stored_automation_without_grace_defaults_to_twelve_hours() {
+        let stored = json!({
+            "id": "a", "name": "n", "query": "q", "cron": "0 9 * * *",
+            "enabled": true, "notify": false, "created_at": 0,
+        });
+        let a: ScheduledAutomation = serde_json::from_value(stored).expect("valid record");
+        assert_eq!(a.missed_run_grace_secs, 12 * HOUR);
     }
 
     /// Re-checked against the stored record just before firing: a pause or a

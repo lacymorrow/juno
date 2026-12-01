@@ -201,6 +201,33 @@ const BOUNDARY_RULES = {
       message:
         "Banned on macOS transparent/undecorated windows — it silently drops the drag. Use the useDragWindow hook (startDragging()) instead.",
     },
+    // A console line is a line in ~/Library/Logs/Juno: `forwardLogs` sends
+    // every `console.*` call to Rust's `frontend_log`, which redacts nothing
+    // and keeps the file for a week. A Tauri event payload is the shape most
+    // likely to carry something that must not be there — an MCP server config
+    // holds tokens in `environment_variables` and `args`, a tool approval
+    // holds file content and shell commands, a submitted message holds what
+    // the user said. All of it was compiled out by `drop_console` until
+    // LAC-9328 turned the calls back on, which made 26 dead lines live.
+    //
+    // This catches the whole-payload form only: a bare `payload` argument, or
+    // `event.payload`. It cannot see `console.log("x", feedbackData)` or any
+    // other object under a name of its own, because telling an object
+    // argument from a safe one needs types, and a denylist of likely names
+    // fails open. `payload` is the form that produced every one of the 26, so
+    // it is the one worth a gate rather than a convention.
+    {
+      selector:
+        "CallExpression[callee.object.name='console'] > Identifier.arguments[name='payload']",
+      message:
+        "This goes to ~/Library/Logs/Juno unredacted (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(payload) from @/lib/logShape (LAC-9338).",
+    },
+    {
+      selector:
+        "CallExpression[callee.object.name='console'] > MemberExpression.arguments[property.name='payload']",
+      message:
+        "This goes to ~/Library/Logs/Juno unredacted (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(event.payload) from @/lib/logShape (LAC-9338).",
+    },
   ],
 };
 

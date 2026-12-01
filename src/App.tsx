@@ -231,7 +231,9 @@ function App() {
   useShortcutEvents({
     onAgentModeShortcut: useCallback(
       (payload: any) => {
-        console.log("Agent mode shortcut event received:", payload);
+        console.log(
+          `Agent mode shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+        );
         if (payload.state === "pressed" && !payload.test_mode) {
           // The press edge can arrive more than once for a single key gesture:
           // the backend emits one event per enabled trigger bound to the combo,
@@ -251,7 +253,9 @@ function App() {
       [setIsAgentModeActive],
     ),
     onDictationInputShortcut: useCallback((payload: any) => {
-      console.log("Dictation input shortcut event received:", payload);
+      console.log(
+        `Dictation input shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+      );
       if (payload.state === "pressed" && !payload.test_mode) {
         // Don't toggle local state - the backend will handle it and emit events
         // The frontend will update based on those events

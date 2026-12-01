@@ -170,10 +170,19 @@ pub async fn start_dictation<R: tauri::Runtime + 'static>(
     // their own. See `capture_timing`.
     capture_timing::mark_for(capture, capture_timing::Stage::StartCmd);
 
-    // Check microphone permissions first
-    match crate::mic_permissions::ensure_microphone_ready().await {
+    // Check microphone permissions first. A test build dictating from a file
+    // opens no microphone, so it needs none.
+    let permission = match crate::clip_source::env_clip_path() {
+        Some(_) => {
+            info!("[Plugin] Microphone permission not checked: dictating from a file");
+            Ok(())
+        }
+        None => crate::mic_permissions::ensure_microphone_ready()
+            .await
+            .inspect(|()| info!("[Plugin] Microphone permissions verified")),
+    };
+    match permission {
         Ok(()) => {
-            info!("[Plugin] Microphone permissions verified");
             capture_timing::mark_for(capture, capture_timing::Stage::MicReady);
         }
         Err(e) => {
