@@ -564,6 +564,7 @@ mod tests {
     /// Following a suggest link reaches `settings_tool::suggest`, which lives
     /// outside this file, so it gets the same source check: it shows the
     /// window and writes nothing. Parsing needs no check; it is handed no app.
+    /// A tripwire for the obvious write calls, not proof that none exists.
     #[test]
     fn following_a_suggest_link_writes_nothing() {
         let source = include_str!("agent/tools/settings_tool.rs");

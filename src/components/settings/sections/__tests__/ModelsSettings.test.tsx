@@ -594,4 +594,34 @@ describe("a link's offer", () => {
     await waitFor(() => expect(writes()).toHaveLength(2));
     expect(writes()[1]).toEqual(writes()[0]);
   });
+
+  it("forgets that promise once the download lands", async () => {
+    mockBackend(() => status(arm64Models()));
+    function Window() {
+      const [suggestion, setSuggestion] = useState<SettingSuggestion | null>(offer);
+      return (
+        <AdvancedSettingsProvider>
+          <ModelsSettings suggestion={suggestion} onSuggestionDone={() => setSuggestion(null)} />
+        </AdvancedSettingsProvider>
+      );
+    }
+    render(<Window />);
+    fireEvent.click(await screen.findByRole("button", { name: "Download and use: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+
+    const completeListener = () =>
+      vi.mocked(listen).mock.calls.find(([name]) => name === EVENTS.STT_MODELS_DOWNLOAD_COMPLETE);
+    await waitFor(() => expect(completeListener()).toBeDefined());
+    act(() => {
+      completeListener()?.[1]({
+        event: EVENTS.STT_MODELS_DOWNLOAD_COMPLETE,
+        id: 1,
+        payload: { model_id: "parakeet-ctc", activated: true },
+      });
+    });
+    // Removed afterwards and downloaded again by hand: no switch this time.
+    fireEvent.click(await screen.findByRole("button", { name: "Download: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(2));
+    expect(writes()[1][1]).toEqual({ modelId: "parakeet-ctc", activate: false });
+  });
 });

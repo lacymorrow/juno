@@ -154,7 +154,7 @@ function ModelRow({ model, stt, advanced, offered, offering, onPick }: RowProps)
     }
   };
 
-  const runDownload = (activate?: boolean) => {
+  const runDownload = (activate: boolean) => {
     onPick();
     void stt.download(model.id, activate);
   };
@@ -200,7 +200,9 @@ function ModelRow({ model, stt, advanced, offered, offering, onPick }: RowProps)
       <Button
         size="sm"
         variant={offering && !offered ? "outline" : "default"}
-        onClick={() => runDownload(offered ? true : undefined)}
+        onClick={() =>
+          runDownload(offered || (failed && stt.downloadError?.activate === true))
+        }
         disabled={!stt.online || anotherDownloading}
         aria-label={`${label}: ${title}`}
         title={
