@@ -47,13 +47,14 @@ function windowLabel(): string | null {
  * closing: that is saved too, and the message is gone. Failures are silent,
  * and the box works as it did without them.
  *
- * `onRestore` runs when saved text is put into the box, as opposed to typed.
+ * `onRestore` runs when saved text or pictures are put into the box, as
+ * opposed to typed or pasted.
  */
 export function useDraft(
   text: string,
   setText: (text: string) => void,
   pictures?: DraftPictures,
-  onRestore?: (text: string) => void,
+  onRestore?: () => void,
 ): void {
   const images = pictures?.images ?? NO_PICTURES;
 
@@ -79,7 +80,7 @@ export function useDraft(
     void Promise.resolve(
       invoke(COMMANDS.DRAFTS_SAVE_DRAFT, {
         conversationId: conversation.current,
-        text: box.current.text,
+        text: changed.text ?? box.current.text,
         images: changed.images ?? null,
       }),
     ).catch(() => {});
@@ -92,18 +93,19 @@ export function useDraft(
       text: draft.text,
       images: draft.images ?? before.images,
     };
+    const newText = draft.text !== box.current.text;
+    const newPictures =
+      draft.images !== null && !samePictures(draft.images, box.current.images);
     // A second update can land before the first has rendered, so the box is
     // compared with what was last put in it as well as with what it shows.
-    if (draft.text !== box.current.text || draft.text !== before.text) {
+    if (newText || draft.text !== before.text) {
       handlers.current.setText(draft.text);
-      handlers.current.onRestore?.(draft.text);
     }
-    if (
-      draft.images &&
-      (!samePictures(draft.images, box.current.images) ||
-        !samePictures(draft.images, before.images))
-    ) {
+    if (draft.images && (newPictures || !samePictures(draft.images, before.images))) {
       handlers.current.replace?.(draft.images);
+    }
+    if ((newText && draft.text !== "") || (newPictures && draft.images?.length)) {
+      handlers.current.onRestore?.();
     }
   }, []);
 
@@ -113,16 +115,14 @@ export function useDraft(
       .then((draft) => {
         // An event that arrived first is newer than this answer.
         if (!mounted || !isDraft(draft) || conversation.current !== null) return;
+        // What the person already changed wins. The rest of the saved draft
+        // still comes back around it.
         const typed = touched.current;
-        if (!typed.text && !typed.images) {
-          show(draft);
-          return;
+        const text = typed.text ? box.current.text : draft.text;
+        show({ ...draft, text, images: typed.images ? null : draft.images });
+        if (typed.text || typed.images) {
+          save({ text, ...(typed.images ? { images: box.current.images } : {}) });
         }
-        conversation.current = draft.conversationId;
-        save({
-          text: box.current.text,
-          ...(typed.images ? { images: box.current.images } : {}),
-        });
       })
       .catch(() => {});
     return () => {
@@ -139,16 +139,6 @@ export function useDraft(
     }
     show(draft);
   });
-
-  // Sending removes the draft, whoever sends: Cmd+Enter has Rust send its own
-  // copy of the box's text, so the box learns it went from the announcement.
-  useEventListener<{ content?: unknown }>(
-    EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED,
-    (message) => {
-      const sent = typeof message?.content === "string" ? message.content.trim() : "";
-      if (sent !== "" && sent === box.current.text.trim()) handlers.current.setText("");
-    },
-  );
 
   useEffect(() => {
     if (text === seen.current.text) return;

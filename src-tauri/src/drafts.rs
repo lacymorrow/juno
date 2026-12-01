@@ -35,8 +35,8 @@ const MAX_DRAFTS: usize = 50;
 /// Drafts that keep their pictures, most recently typed first. Bounds what the
 /// pictures file can grow to.
 const MAX_PICTURE_DRAFTS: usize = 5;
-/// Pictures kept for one draft, as data URL bytes. Past this the text is still
-/// saved and the pictures are not.
+/// Pictures kept for one draft, as data URL bytes. A picture that would pass
+/// this is left out; the text and the other pictures are still saved.
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Every change is a read, edit and write of the two files.
@@ -136,11 +136,29 @@ fn put(
     dropped
 }
 
+/// The pictures that fit under the cap, in order.
+fn fitting(images: &[String]) -> Vec<String> {
+    let mut bytes = 0;
+    let mut kept = Vec::new();
+    for url in images {
+        if bytes + url.len() <= MAX_IMAGE_BYTES {
+            bytes += url.len();
+            kept.push(url.clone());
+        }
+    }
+    kept
+}
+
+/// The new chat's draft was typed in this conversation.
+fn owns_new_draft(entries: &Entries, id: &str) -> bool {
+    entries.get(NEW_SLOT).is_some_and(|entry| entry.owner == id)
+}
+
 /// Move the new chat's draft to the id it now has in history. Only the chat the
 /// draft was typed in takes it. A draft already under the id was saved after
 /// the chat reached history, so it is newer and wins.
 fn adopt(entries: &mut Entries, images: &mut Images, id: &str) -> bool {
-    if entries.get(NEW_SLOT).is_none_or(|entry| entry.owner != id) {
+    if !owns_new_draft(entries, id) {
         return false;
     }
     let Some(entry) = entries.remove(NEW_SLOT) else {
@@ -177,12 +195,32 @@ fn is_saved(app: &AppHandle, id: &str) -> bool {
         .any(|meta| meta.id == id)
 }
 
+/// [`adopt`], on disk, if it is still owed. Everything that touches a saved
+/// conversation's draft does this first: between the history write and
+/// [`conversation_saved`], clearing the box would otherwise leave the new
+/// chat's older draft behind to come back.
+fn move_new_draft(app: &AppHandle, entries: &mut Entries, id: &str) -> Result<(), String> {
+    if !owns_new_draft(entries, id) {
+        return Ok(());
+    }
+    let mut images: Images = read(app, IMAGES_FILE);
+    adopt(entries, &mut images, id);
+    write(app, IMAGES_FILE, &images)?;
+    write(app, DRAFTS_FILE, entries)
+}
+
 /// The draft belonging to a conversation. Showing the new chat's draft makes
 /// this conversation its owner, so the draft follows it into history.
 fn load(app: &AppHandle, id: &str) -> Draft {
     let _guard = lock();
-    let slot = slot_for(id, is_saved(app, id));
+    let saved = is_saved(app, id);
+    let slot = slot_for(id, saved);
     let mut entries: Entries = read(app, DRAFTS_FILE);
+    if saved {
+        if let Err(e) = move_new_draft(app, &mut entries, id) {
+            log::warn!("[Drafts] could not move a draft to its conversation: {e}");
+        }
+    }
     let mut text = String::new();
     let mut has_images = false;
     let mut claimed = false;
@@ -219,12 +257,17 @@ fn store_draft(
     images: Option<&[String]>,
 ) -> Result<(), String> {
     let _guard = lock();
-    let slot = slot_for(id, is_saved(app, id));
+    let saved = is_saved(app, id);
+    let slot = slot_for(id, saved);
     let mut entries: Entries = read(app, DRAFTS_FILE);
-    let kept = images.map(|list| {
-        let bytes: usize = list.iter().map(String::len).sum();
-        !list.is_empty() && bytes <= MAX_IMAGE_BYTES
-    });
+    if saved {
+        move_new_draft(app, &mut entries, id)?;
+    }
+    let fitted = images.map(fitting);
+    if images.map(<[String]>::len) != fitted.as_ref().map(Vec::len) {
+        log::warn!("[Drafts] some pictures are too large to keep; the rest is saved");
+    }
+    let kept = fitted.as_ref().map(|list| !list.is_empty());
     let had_images: Vec<String> = entries
         .iter()
         .filter(|(_, entry)| entry.has_images)
@@ -232,10 +275,7 @@ fn store_draft(
         .collect();
     let mut dropped = put(&mut entries, &slot, id, text, kept);
     dropped.retain(|slot| had_images.contains(slot));
-    if kept == Some(false) && images.is_some_and(|list| !list.is_empty()) {
-        log::warn!("[Drafts] pictures are too large to keep; the text is saved");
-    }
-    let new_images = images.filter(|_| kept == Some(true));
+    let new_images = fitted.filter(|list| !list.is_empty());
     // The pictures file is only opened when pictures are involved.
     if new_images.is_some() || !dropped.is_empty() {
         let mut pictures: Images = read(app, IMAGES_FILE);
@@ -243,7 +283,7 @@ fn store_draft(
             pictures.remove(slot);
         }
         if let Some(list) = new_images {
-            pictures.insert(slot, list.to_vec());
+            pictures.insert(slot, list);
         }
         write(app, IMAGES_FILE, &pictures)?;
     }
@@ -254,13 +294,7 @@ fn store_draft(
 pub(crate) fn conversation_saved(app: &AppHandle, id: &str) {
     let _guard = lock();
     let mut entries: Entries = read(app, DRAFTS_FILE);
-    let mut images: Images = read(app, IMAGES_FILE);
-    if !adopt(&mut entries, &mut images, id) {
-        return;
-    }
-    if let Err(e) =
-        write(app, IMAGES_FILE, &images).and_then(|()| write(app, DRAFTS_FILE, &entries))
-    {
+    if let Err(e) = move_new_draft(app, &mut entries, id) {
         log::warn!("[Drafts] could not move a draft to its conversation: {e}");
     }
 }
@@ -385,6 +419,29 @@ mod tests {
         assert!(adopt(&mut entries, &mut Images::new(), "abc"));
         assert_eq!(entries["abc"].text, "newer");
         assert!(!entries.contains_key(NEW_SLOT));
+    }
+
+    #[test]
+    fn a_picture_over_the_cap_does_not_cost_the_others() {
+        let small = "a".to_string();
+        let huge = "b".repeat(MAX_IMAGE_BYTES);
+        assert_eq!(
+            fitting(&[small.clone(), huge.clone(), small.clone()]),
+            vec![small.clone(), small]
+        );
+        assert_eq!(fitting(std::slice::from_ref(&huge)), vec![huge.clone()]);
+        assert!(fitting(&[format!("{huge}b")]).is_empty());
+    }
+
+    #[test]
+    fn clearing_the_box_after_the_move_leaves_no_older_draft() {
+        let mut entries = Entries::new();
+        let mut images = Images::new();
+        typed(&mut entries, NEW_SLOT, "abc", "older");
+        assert!(adopt(&mut entries, &mut images, "abc"));
+        put(&mut entries, "abc", "abc", "", None);
+        assert!(!adopt(&mut entries, &mut images, "abc"));
+        assert!(entries.is_empty());
     }
 
     #[test]

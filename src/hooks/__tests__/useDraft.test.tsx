@@ -47,7 +47,7 @@ beforeEach(() => {
   );
 });
 
-function box(onRestore?: (text: string) => void) {
+function box(onRestore?: () => void) {
   return renderHook(() => {
     const [text, setText] = useState("");
     const [images, setImages] = useState<string[]>([]);
@@ -71,7 +71,7 @@ describe("useDraft", () => {
     await give(draft({ text: "half a thought", images: ["data:image/png;base64,AA=="] }));
     expect(result.current.text).toBe("half a thought");
     expect(result.current.images).toEqual(["data:image/png;base64,AA=="]);
-    expect(onRestore).toHaveBeenCalledWith("half a thought");
+    expect(onRestore).toHaveBeenCalled();
     expect(saves()).toEqual([]);
   });
 
@@ -145,20 +145,39 @@ describe("useDraft", () => {
     expect(saves()).toEqual([]);
   });
 
-  it("empties the box when its text is sent from somewhere else", async () => {
+  it("keeps the saved text when a picture is pasted before Rust answers", async () => {
     const { result } = box();
-    await give(draft({ text: "send me " }));
-    const submitted = (content: string) =>
-      act(async () => {
-        const handler = handlers.get(EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED);
-        if (!handler) throw new Error("not listening for sent messages");
-        handler({ content });
-      });
-    await submitted("something said aloud");
-    expect(result.current.text).toBe("send me ");
-    await submitted("send me");
-    expect(result.current.text).toBe("");
-    expect(saves()).toEqual([{ conversationId: "one", text: "", images: null }]);
+    act(() => result.current.setImages(["data:image/png;base64,AA=="]));
+    await give(draft({ text: "older words", images: [] }));
+    expect(result.current.text).toBe("older words");
+    expect(result.current.images).toEqual(["data:image/png;base64,AA=="]);
+    expect(saves()).toEqual([
+      { conversationId: "one", text: "older words", images: ["data:image/png;base64,AA=="] },
+    ]);
+  });
+
+  it("brings saved pictures back around text typed before Rust answers", async () => {
+    const onRestore = vi.fn();
+    const { result } = box(onRestore);
+    act(() => result.current.setText("quick"));
+    await give(draft({ text: "older", images: ["data:image/png;base64,AA=="] }));
+    expect(result.current.text).toBe("quick");
+    expect(result.current.images).toEqual(["data:image/png;base64,AA=="]);
+    expect(saves()).toEqual([{ conversationId: "one", text: "quick", images: null }]);
+  });
+
+  it("reports a restored draft that is only pictures", async () => {
+    const onRestore = vi.fn();
+    box(onRestore);
+    await give(draft({ images: ["data:image/png;base64,AA=="] }));
+    expect(onRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report an empty draft", async () => {
+    const onRestore = vi.fn();
+    box(onRestore);
+    await give(draft());
+    expect(onRestore).not.toHaveBeenCalled();
   });
 
   it("leaves the box alone when the answer is not a draft", async () => {

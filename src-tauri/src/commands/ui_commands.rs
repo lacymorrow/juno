@@ -1554,16 +1554,6 @@ pub async fn ui_handle_interaction(
                     debug!("Initialized bar component: {}", element_id);
                     Ok(())
                 }
-                ui::interaction_types::ENTER => {
-                    // Handle enter key - submit current input if any
-                    debug!("Enter key pressed on bar component: {}", element_id);
-                    if manager.input_value.trim().is_empty() {
-                        Ok(())
-                    } else {
-                        let input_value = manager.input_value.clone();
-                        manager.handle_bar_submit(input_value).await
-                    }
-                }
                 _ => {
                     warn!(
                         "Unknown interaction type for bar component: {}",

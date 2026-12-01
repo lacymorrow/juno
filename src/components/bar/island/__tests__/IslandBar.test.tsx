@@ -182,6 +182,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { IslandBar } from "../IslandBar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -1711,4 +1712,11 @@ describe("IslandBar: out of the way when the person goes elsewhere", () => {
     expect(sentInteraction(UI.INTERACTION_TYPES_ESCAPE)).toBe(false);
     expect(hid()).toBe(false);
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<IslandBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

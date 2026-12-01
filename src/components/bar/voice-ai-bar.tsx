@@ -17,6 +17,7 @@ import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
@@ -350,8 +351,6 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     onAccept: setInput,
     enabled: typeOpen || scriptOpen,
   });
-  // Rust clears its copy when it shrinks; follow it. It is never followed
-  // while typing, so a slow echo cannot clobber a fast typist.
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -415,15 +414,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(typeInputRef) || isOnScreen(followUpRef));
 
   const idle = isIdleState(bar.barState) && !scriptOpen;
   const onDeckClick = useCallback(() => {
