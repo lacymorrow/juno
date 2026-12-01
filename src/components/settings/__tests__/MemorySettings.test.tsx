@@ -69,6 +69,25 @@ describe("MemorySettings", () => {
     expect(invoke).toHaveBeenCalledWith(CLEAR);
   });
 
+  it("says a delete failed until one succeeds", async () => {
+    render(<MemorySettings />);
+    const button = await screen.findByRole("button", {
+      name: 'Delete "Prefers short answers"',
+    });
+    vi.mocked(invoke).mockRejectedValueOnce("disk full");
+    fireEvent.click(button);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Juno couldn't delete that. Try again.",
+    );
+    expect(screen.getByText("Prefers short answers")).toBeTruthy();
+
+    fireEvent.click(button);
+
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.queryByText("Prefers short answers")).toBeNull();
+  });
+
   it("offers another try when memory cannot be read", async () => {
     vi.mocked(invoke).mockRejectedValueOnce("broken");
     render(<MemorySettings />);

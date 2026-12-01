@@ -31,6 +31,7 @@ interface RememberedLine {
 export default function MemorySettings() {
   const [lines, setLines] = useState<RememberedLine[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [deleteFailed, setDeleteFailed] = useState(false);
   // Only the newest read may land: an older one can still list a deleted line.
   const latestRead = useRef(0);
 
@@ -58,12 +59,14 @@ export default function MemorySettings() {
     void load();
   });
 
-  // A failed delete says nothing: the list is read again and shows the truth.
+  // Rust leaves the list unchanged when a save fails, so say so and read again.
   const remove = async (id: string) => {
     try {
       await invoke(COMMANDS.PERSISTENT_MEMORY_DELETE_PERSISTENT_MEMORY, { id });
+      setDeleteFailed(false);
     } catch {
       console.error("Memory settings: could not delete a line");
+      setDeleteFailed(true);
     }
     await load();
   };
@@ -71,8 +74,10 @@ export default function MemorySettings() {
   const clearAll = async () => {
     try {
       await invoke(COMMANDS.PERSISTENT_MEMORY_CLEAR_PERSISTENT_MEMORY);
+      setDeleteFailed(false);
     } catch {
       console.error("Memory settings: could not clear memory");
+      setDeleteFailed(true);
     }
     await load();
   };
@@ -90,7 +95,7 @@ export default function MemorySettings() {
         title="What Juno remembers"
         footer={
           hasLines
-            ? "A deleted line is left out of new conversations and is not saved again."
+            ? "A deleted line is left out of new conversations."
             : undefined
         }
       >
@@ -132,6 +137,12 @@ export default function MemorySettings() {
         )}
       </SettingsGroup>
 
+      {deleteFailed && (
+        <p role="alert" className="px-4 text-[12px] text-destructive">
+          Juno couldn't delete that. Try again.
+        </p>
+      )}
+
       {hasLines && (
         <div className="flex justify-end">
           <AlertDialog>
@@ -146,8 +157,7 @@ export default function MemorySettings() {
                   Clear everything Juno remembers?
                 </AlertDialogTitle>
                 <AlertDialogDescription>
-                  Every line in this list is deleted and is not saved again. You
-                  can't undo this.
+                  Every line in this list is deleted. You can't undo this.
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -115,7 +116,45 @@ struct MemoryData {
     deleted: Vec<String>,
 }
 
+fn parse_entries(stored: Option<Value>) -> Result<Vec<PersistentMemoryEntry>, String> {
+    match stored {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|e| format!("Failed to parse memory entries: {}", e)),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// An unreadable list starts over empty. Failing here would block every write,
+/// so the person could no longer delete anything.
+fn parse_deleted(stored: Option<Value>) -> Vec<String> {
+    let Some(value) = stored else {
+        return Vec::new();
+    };
+    serde_json::from_value(value).unwrap_or_else(|_| {
+        // The parse error can quote a stored value, so it is not logged.
+        tracing::warn!("Persistent memory: deleted list is unreadable, starting a new one");
+        Vec::new()
+    })
+}
+
 impl MemoryData {
+    /// Read from the store's values, looked up by key.
+    fn from_stored(get: impl Fn(&str) -> Option<Value>) -> Result<Self, String> {
+        Ok(Self {
+            entries: parse_entries(get(MEMORY_STORE_KEY))?,
+            deleted: parse_deleted(get(MEMORY_DELETED_KEY)),
+        })
+    }
+
+    /// Every key a write puts in the store, with its value.
+    fn to_stored(&self) -> Result<[(&'static str, Value); 2], String> {
+        let entries = serde_json::to_value(&self.entries)
+            .map_err(|e| format!("Failed to serialize memory entries: {}", e))?;
+        let deleted = serde_json::to_value(&self.deleted)
+            .map_err(|e| format!("Failed to serialize deleted memory list: {}", e))?;
+        Ok([(MEMORY_STORE_KEY, entries), (MEMORY_DELETED_KEY, deleted)])
+    }
+
     fn refuse_deleted(&self, content: &str) -> Result<(), String> {
         if self.deleted.contains(&fingerprint(content)) {
             return Err(DELETED_LINE_ERROR.to_string());
@@ -219,11 +258,7 @@ impl PersistentMemoryStore {
             .store(MEMORY_STORE_FILE)
             .map_err(|e| format!("Failed to open memory store: {}", e))?;
 
-        match store.get(MEMORY_STORE_KEY) {
-            Some(value) => serde_json::from_value(value)
-                .map_err(|e| format!("Failed to parse memory entries: {}", e)),
-            None => Ok(Vec::new()),
-        }
+        parse_entries(store.get(MEMORY_STORE_KEY))
     }
 
     /// The only way to write: load, change and save under one lock.
@@ -238,26 +273,27 @@ impl PersistentMemoryStore {
             .store(MEMORY_STORE_FILE)
             .map_err(|e| format!("Failed to open memory store: {}", e))?;
 
-        let deleted = match store.get(MEMORY_DELETED_KEY) {
-            Some(value) => serde_json::from_value(value)
-                .map_err(|e| format!("Failed to parse deleted memory list: {}", e))?,
-            None => Vec::new(),
-        };
-        let mut data = MemoryData {
-            entries: self.load_entries()?,
-            deleted,
-        };
+        let mut data = MemoryData::from_stored(|key| store.get(key))?;
         let result = change(&mut data)?;
 
-        let entries = serde_json::to_value(&data.entries)
-            .map_err(|e| format!("Failed to serialize memory entries: {}", e))?;
-        let deleted = serde_json::to_value(&data.deleted)
-            .map_err(|e| format!("Failed to serialize deleted memory list: {}", e))?;
-        store.set(MEMORY_STORE_KEY, entries);
-        store.set(MEMORY_DELETED_KEY, deleted);
-        store
-            .save()
-            .map_err(|e| format!("Failed to save memory store: {}", e))?;
+        let next = data.to_stored()?;
+        let prior = next.each_ref().map(|(key, _)| (*key, store.get(key)));
+        for (key, value) in next {
+            store.set(key, value);
+        }
+        if let Err(e) = store.save() {
+            // `set` already changed what readers see. Put it back, or the list
+            // would show a change that never reached the disk.
+            for (key, value) in prior {
+                match value {
+                    Some(value) => store.set(key, value),
+                    None => {
+                        store.delete(key);
+                    }
+                }
+            }
+            return Err(format!("Failed to save memory store: {}", e));
+        }
 
         Ok(result)
     }
@@ -426,6 +462,37 @@ mod tests {
         assert!(data.entries.is_empty());
         assert!(data.add(line("one")).is_err());
         assert!(data.add(line("two")).is_err());
+    }
+
+    #[test]
+    fn a_delete_survives_being_saved_and_read_back() -> Result<(), String> {
+        let mut data = data_with(&["Lives in Harmony", "Prefers dark mode"]);
+        let id = data.entries[0].id.clone();
+        data.delete(&id)?;
+
+        let stored = std::collections::HashMap::from(data.to_stored()?);
+        let mut read = MemoryData::from_stored(|key| stored.get(key).cloned())?;
+
+        assert_eq!(read.entries.len(), 1);
+        assert!(read.add(line("Lives in Harmony")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_deleted_list_starts_empty() {
+        let wrong = serde_json::json!({ "not": "a list" });
+        assert!(parse_deleted(Some(wrong)).is_empty());
+        assert!(parse_deleted(Some(serde_json::json!([1, 2]))).is_empty());
+        assert!(parse_deleted(None).is_empty());
+    }
+
+    #[test]
+    fn marking_a_line_twice_keeps_one_fingerprint() {
+        let mut data = MemoryData::default();
+        data.mark_deleted("Lives in Harmony");
+        data.mark_deleted("lives in  harmony");
+
+        assert_eq!(data.deleted.len(), 1);
     }
 
     #[test]
