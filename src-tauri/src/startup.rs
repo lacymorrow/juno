@@ -65,6 +65,9 @@ pub fn init_tracing() {
         .with(stdout_layer)
         .with(file_layer)
         .init();
+
+    // As soon as there is a log for a panic to go to.
+    crate::crash_marker::install_panic_hook();
 }
 
 /// Enhanced environment variable loading for both development and production builds

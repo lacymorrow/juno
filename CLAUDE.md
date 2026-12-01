@@ -32,6 +32,8 @@ bun run test                     # Vitest
 # Every window's console is in there too, release builds included, as [Web:<window>] lines
 grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
 grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
+# Panics (with backtrace), and runs that ended without quitting (crash_marker.rs)
+grep -A40 '\[Crash\]' ~/Library/Logs/Juno/juno-$(date +%F).log
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev
