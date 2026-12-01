@@ -191,15 +191,10 @@ pub mod utils {
         // Stop TTS if running
         crate::tts::stop_speech();
 
-        // Stop agent execution. Clearing the flag and announcing it are one
-        // call: doing them separately is how the two drifted apart elsewhere
-        // in this lifecycle, and an error path is the worst place to leave the
-        // menu bar showing an agent that has already failed.
-        if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-            app_handle, false, None, None,
-        )
-        .await
-        {
+        // Every caller failed before starting a run, so this must not end one
+        // that is already going. With none going, the menu bar must not be left
+        // showing an agent that has already failed.
+        if let Err(e) = crate::state_management::announce_idle_unless_running(app_handle).await {
             error!(
                 "{}",
                 format_error(

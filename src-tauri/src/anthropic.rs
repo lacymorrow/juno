@@ -536,19 +536,13 @@ async fn run_query(
         // interpretation.
         if crate::agent::local_intents::try_handle_local_intent(&app_handle, trimmed_query).await {
             info!("Query handled locally as a local intent: {}", trimmed_query);
-            // No agent run will start, so nothing further will ever say this
-            // ended, and every surface that switched to a working state when
-            // the query was accepted would sit there. The flag is already
-            // false here, so this only closes the announcement. Capture closes
-            // itself when the microphone shuts, which has already happened by
-            // the time a spoken command reaches this line.
-            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-                &app_handle,
-                false,
-                None,
-                None,
-            )
-            .await
+            // This query starts no agent run, so with nothing else running
+            // nothing further will ever say it ended, and every surface that
+            // switched to a working state when the query was accepted would
+            // sit there. A run already in progress keeps going and says so
+            // itself. Capture closes itself when the microphone shuts, which
+            // has already happened by the time a spoken command reaches here.
+            if let Err(e) = crate::state_management::announce_idle_unless_running(&app_handle).await
             {
                 warn!(
                     "Failed to announce that a locally handled query is done: {}",

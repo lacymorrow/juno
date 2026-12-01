@@ -591,6 +591,19 @@ pub async fn handle_agent_execution_state_transition(
     Ok(())
 }
 
+/// Announce that nothing is running, for a path that started no run of its own:
+/// a query answered in-process, or one that failed before its turn.
+///
+/// Does nothing while a run is in progress. Clearing its flag would release
+/// held unattended work into it (see `AppState::unattended_must_wait`); only
+/// that run, or a stop, may end it.
+pub async fn announce_idle_unless_running(app_handle: &AppHandle) -> Result<(), String> {
+    if app_handle.state::<AppState>().is_agent_executing() {
+        return Ok(());
+    }
+    handle_agent_execution_state_transition(app_handle, false, None, None).await
+}
+
 /// Handle state cleanup for emergency stop situations
 /// Now integrates with the stop coordinator to prevent redundant cleanup operations
 pub async fn handle_emergency_state_cleanup(app_handle: &AppHandle) -> Result<(), String> {
