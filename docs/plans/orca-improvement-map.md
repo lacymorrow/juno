@@ -1,10 +1,10 @@
 # Orca improvement map for Juno (2026-11-30)
 
-**One line:** 263 improvements read out of Orca and four dictation projects. 172 change behaviour with no new setting, 6 add one visible control, 45 sit behind the Advanced toggle or the Beta switch, and 40 are skipped on purpose. Dictation accuracy has one dominant cause on Lacy's Mac, and it is the model in use, not the engine.
+**One line:** 263 improvements read out of Orca and four dictation projects. 171 change behaviour with no new setting, 6 add one visible control, 45 sit behind the Advanced toggle or the Beta switch, and 41 are skipped on purpose. Dictation accuracy has one dominant cause on Lacy's Mac, and it is the model in use, not the engine.
 
 - Interactive view (private page, filters and search): https://claude.ai/artifact/LBJR9C6pFokHpkALxPeGs7
 - Data: `docs/plans/orca-improvement-map.json`, one object per row. Read one row with `jq '.[] | select(.id=="V-08")' docs/plans/orca-improvement-map.json`.
-- **Filed 2026-11-30, on Lacy's word ("yes to all three, file the do first rows").** The 38 do-first rows and the three approved decisions are in Paperclip: 30 new tickets under tracker LAC-9297 and dictation tracker LAC-6447, plus LAC-9296 filed earlier that day and three tickets that already existed. Six started that day; the rest wait in backlog in ship order. Ticket numbers are in the tables below and in the JSON (`ticket`).
+- **Filed 2026-11-30, on Lacy's word ("yes to all three, file the do first rows").** The 38 do-first rows and the three approved decisions are in Paperclip: 30 new tickets under tracker LAC-9297 and dictation tracker LAC-6447, plus LAC-9296 filed earlier that day and three tickets that already existed. Six started that day and six more were released later that day; the rest wait in backlog in ship order. Ticket numbers are in the tables below and in the JSON (`ticket`).
 - This replaces the ranked list in `docs/audits/open-source-port-map-2026-11-30.md`. The license gate and engine facts there still stand. Two corrections: words appearing as you speak are display only and Beta (V-33), per the 2026-10-09 rule that partials are never acted on; and Juno already has settings search, so that item shrinks to ranking, a match list and a focus shortcut (SH-01 to SH-07).
 
 ## 1. Why dictation misses words
@@ -57,7 +57,6 @@ Why it stayed broken: LAC-6448 closed on 2026-11-11 after PR #930. That fix stop
 | 8 | Pauses found by voice detection | V-28 | M | Needs V-01 |
 | 9 | Spacing and capitals fit where the text lands | V-35 | M | Teardown item D5 |
 | 10 | Learn a word when the person corrects it | V-36 | M | Beta. Accessibility change events, no polling |
-| 11 | Prefer the built-in microphone over a Bluetooth headset | V-23 | M | Related: LAC-7169 |
 
 One lead, not a finding: 3 of 8 `[CaptureTiming]` lines show more than half a second from press to first sample (worst 2416 ms). Those logs mix QA builds with the installed app, so it belongs with LAC-5281.
 
@@ -65,7 +64,7 @@ One lead, not a finding: 3 of 8 `[CaptureTiming]` lines show more than half a se
 
 | Project | License | Worth taking | Rows |
 |---|---|---|---|
-| OpenWhispr | MIT | Dictionary words boosted inside the Parakeet decoder with the bonus measured per model (`src/utils/sherpaHotwords.js`). Learning from corrections (`src/utils/correctionLearner.js`). Guard against Whisper reciting its prompt. Whisper's own no-speech rule. Cuts at the quietest stretch. Built-in microphone preference. | V-27, V-36, V-30, V-29, V-26, V-23 |
+| OpenWhispr | MIT | Dictionary words boosted inside the Parakeet decoder with the bonus measured per model (`src/utils/sherpaHotwords.js`). Learning from corrections (`src/utils/correctionLearner.js`). Guard against Whisper reciting its prompt. Whisper's own no-speech rule. Cuts at the quietest stretch. | V-27, V-36, V-30, V-29, V-26 |
 | whisper-flow | MIT | Commit a word only when two passes agree, carry 200 characters of context, a word-error and latency benchmark. Its default model is tiny.en, so its accuracy is not a reference. | V-33, V-32 |
 | Handy | MIT | Clips of 40 s or less in one run, voice detection with smoothing, extra recording buffer after release, thinking sounds removed by default, engine in its own process. | V-26, V-28, V-19, V-39, V-15 |
 | transcribe.cpp | MIT | The engine under Orca and Handy: vocabulary inside the decoder (`docs/prompting.md`), measured error table per model, committed and tentative text, end-of-turn model. | V-01, V-27, V-02, V-33, V-34 |
@@ -108,31 +107,31 @@ Rows a person would feel daily that take three days or less.
 | CU-12 | Hit-test the click point so a covered control is never clicked | Invisible | Partial | M | LAC-9304 | Filed, waiting its turn |
 | CU-19 | Read back typed text and report landed, mismatch or unsure | Invisible | Partial | M | LAC-9305 | Filed, waiting its turn |
 | CU-23 | Tell the agent exactly how sure each action result is | Invisible | Partial | M | LAC-9305 | Filed, waiting its turn |
-| CU-25 | Keep an element's number the same across snapshots | Invisible | Missing | M | LAC-9306 | Filed, waiting its turn |
-| CU-26 | Send only what changed after an action | Invisible | Missing | M | LAC-9306 | Filed, waiting its turn |
+| CU-25 | Keep an element's number the same across snapshots | Invisible | Missing | M | LAC-9306 | Started 30 November, second batch |
+| CU-26 | Send only what changed after an action | Invisible | Missing | M | LAC-9306 | Started 30 November, second batch |
 | CU-29 | Wait for a change instead of sleeping | Invisible | Missing | M | LAC-9307 | Filed, waiting its turn |
-| CU-30 | Skip empty wrapper groups in the tree sent to the model | Invisible | Missing | M | LAC-9308 | Filed, waiting its turn |
-| CU-32 | Collapse a browser's open tabs to the active one | Invisible | Missing | S | LAC-9308 | Filed, waiting its turn |
+| CU-30 | Skip empty wrapper groups in the tree sent to the model | Invisible | Missing | M | LAC-9308 | Started 30 November, second batch |
+| CU-32 | Collapse a browser's open tabs to the active one | Invisible | Missing | S | LAC-9308 | Started 30 November, second batch |
 | CU-38 | Tell a locked screen apart from a missing permission | Invisible | Missing | S | LAC-9311 | Filed, waiting its turn |
 | CU-40 | Key chords that quit, log out, lock or force quit ask first | Invisible | Missing | S | LAC-9312 | Filed, waiting its turn |
 | CU-44 | Launch apps without bringing them forward, and leave running ones alone | Invisible | Missing | M | LAC-9310 | Filed, waiting its turn |
 | SH-16 | Tell me when a background task finishes or needs me | Invisible | Partial | M | LAC-9313 | Filed, waiting its turn |
 | SH-24 | Getting-started checklist that ticks itself from real use | Beta | Missing | M | LAC-9314 | Filed, waiting its turn |
 | SH-35 | A broken panel shows a small fallback, not a white screen | Invisible | Partial | S | LAC-9315 | Started 30 November |
-| SH-36 | Panic hook and an 'ended unexpectedly' marker for the next launch | Invisible | Missing | S | LAC-9316 | Filed, waiting its turn |
+| SH-36 | Panic hook and an 'ended unexpectedly' marker for the next launch | Invisible | Missing | S | LAC-9316 | Started 30 November, second batch |
 | SH-41 | Repair after sleep: re-check mic, hotkey and connection on wake | Invisible | Missing | M | LAC-9317 | Filed, waiting its turn |
 | SH-43 | Only one Juno runs; a second launch brings the first forward | Invisible | Partial | S | LAC-9318 | Started 30 November |
 | SH-48 | One plain switch: share anonymous usage data | New control | Partial | S | LAC-7620 | Fix is built. Waiting on LAC-8594, about ten minutes of Lacy's time |
 | CH-01 | Type your next message while Juno is still working; it waits and sends after | Invisible | Missing | M | LAC-9319 | Started 30 November |
 | CH-15 | A 'New' line marks what arrived while you were away | Invisible | Missing | M | LAC-9320 | Filed, waiting its turn |
-| CH-20 | Your half-typed message survives closing, switching chats and restarts | Invisible | Partial | M | LAC-9321 | Filed, waiting its turn |
+| CH-20 | Your half-typed message survives closing, switching chats and restarts | Invisible | Partial | M | LAC-9321 | Started 30 November, second batch |
 | CH-42 | Search across all past chats | Invisible | Missing | M | LAC-9322 | Filed, waiting its turn |
 | AG-02 | When the plan runs out, say when it resets, not an error | Invisible | Partial | M | LAC-9323 | Filed, waiting its turn |
 | AG-09 | One button to sign back in when the AI tool is signed out | Invisible | Partial | M | LAC-9324 | Filed, waiting its turn |
 | AG-11 | Offer to install the AI tool when it is missing | Invisible | Partial | M | LAC-9324 | Filed, waiting its turn |
 | AG-30 | Start from a ready-made automation instead of a blank form | Invisible | Missing | S | LAC-9325 | Filed, waiting its turn |
-| AG-31 | Skip a run that is too late after the computer was asleep | Invisible | Partial | S | LAC-9326 | Filed, waiting its turn |
-| AG-48 | Let the person see and edit what Juno remembers | New control | Missing | M | LAC-9327 | Filed, waiting its turn |
+| AG-31 | Skip a run that is too late after the computer was asleep | Invisible | Partial | S | LAC-9326 | Started 30 November, second batch |
+| AG-48 | Let the person see and edit what Juno remembers | New control | Missing | M | LAC-9327 | Started 30 November, second batch |
 
 How the rest get released: when a map ticket reaches review or done, its owner's next one moves to todo. At most two active per engineer and three waiting on Lacy's QA. The order is in tracker LAC-9297.
 
@@ -183,7 +182,7 @@ Size is effort then how often a person would feel it (3 is daily). Wave is ship 
 | V-20 | Nothing you say is lost while the model is still loading | Invisible | Partial | S2 | 2 |  | `orca:src/renderer/src/components/dictation/use-audio-capture.ts` |
 | V-21 | Test your microphone and hear what Juno heard | New control | Missing | M2 | 3 |  | `orca:src/renderer/src/components/settings/voice/VoiceMicrophoneTestPanel.tsx` |
 | V-22 | A too-loud microphone is visible | Invisible | Missing | S1 | 3 |  | `orca:src/shared/speech/dictation/dictation-audio-meter.ts` |
-| V-23 | A Bluetooth headset does not quietly make dictation worse | Invisible | Missing | M2 | 3 |  | `openwhispr:src/helpers/microphoneSelection.js` |
+| V-23 | Switching to the built-in microphone when a Bluetooth headset is the input | Skipped | Missing | M2 | 0 |  | `openwhispr:src/helpers/microphoneSelection.js` |
 | V-24 | Other sound can pause while you dictate | Advanced | Missing | S1 | 4 |  | `handy:src-tauri/src/settings.rs` |
 | V-25 | Microphone choice survives real hardware | Skipped | Has | S1 | 0 |  | `orca:src/renderer/src/components/dictation/microphone-devices.ts` |
 
@@ -663,10 +662,11 @@ Size is effort then how often a person would feel it (3 is daily). Wave is ship 
 | AG-60 | Coding items: worktrees, git hosts, issue trackers, SSH machines, terminals, WSL | Skipped | Missing | S1 | 0 |  | `orca:src/main/github` |
 | AG-61 | Status-bar pet, caffeinate menu, star prompt, chat prompt-cache timer | Skipped | Missing | S1 | 0 |  | `orca:src/renderer/src/components/status-bar/PetStatusSegment.tsx` |
 
-## 6. Skipped on purpose (40)
+## 6. Skipped on purpose (41)
 
 | ID | What it was | Why not |
 |---|---|---|
+| V-23 | Switching to the built-in microphone when a Bluetooth headset is the input | Ruled out by Lacy on 2026-11-30: Juno uses whatever microphone the person has selected. |
 | V-14 | Model list basics: progress, cancel, delete, one active row | Juno already does this. |
 | V-25 | Microphone choice survives real hardware | Juno already does this. |
 | V-41 | Rewrite pass through the person's own AI with a consent step | Cut on 2026-10-13: no cloud rewrite, no prompt editor. A failure notice breaks the fail-silently rule. |
