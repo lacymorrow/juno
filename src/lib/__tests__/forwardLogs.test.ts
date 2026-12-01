@@ -7,6 +7,7 @@ import {
   MAX_PER_FLUSH,
   MAX_URGENT_PER_WINDOW,
   REFILL_CHARS_PER_SECOND,
+  SYNTAX_ERROR_NOTE,
   formatArg,
   installForwardLogs,
   scrubSecrets,
@@ -159,6 +160,39 @@ describe("forwardLogs", () => {
     expect(text).toContain("header Bearer [redacted]");
   });
 
+  it("never writes what a SyntaxError quotes", () => {
+    // WebKit's message for `{"env":{"K": <unquoted token>}}`; no known shape.
+    const sentinel = "Zq81secretTOKENvalue99";
+    const error = new SyntaxError(`JSON Parse error: Unexpected identifier "${sentinel}"`);
+    console.error("Error adding MCP server:", error);
+    window.dispatchEvent(new ErrorEvent("error", { message: String(error), error, filename: "bar.js" }));
+    const rejection = new Event("unhandledrejection") as PromiseRejectionEvent;
+    Object.defineProperty(rejection, "reason", { value: error });
+    window.dispatchEvent(rejection);
+    vi.advanceTimersByTime(FLUSH_MS);
+    const text = JSON.stringify(sent);
+    expect(text).not.toContain(sentinel);
+    expect(text).toContain(`Error adding MCP server: ${SYNTAX_ERROR_NOTE}`);
+    expect(text).toContain(`Uncaught ${SYNTAX_ERROR_NOTE} (bar.js:`);
+    expect(text).toContain(`Unhandled rejection: ${SYNTAX_ERROR_NOTE}`);
+  });
+
+  it("charges repeat notes to the budget", () => {
+    const seconds = 3000;
+    const filler = "x".repeat(120);
+    for (let s = 0; s < seconds; s++) {
+      for (let i = 0; i < 10; i++) {
+        console.log(`${s}:${i} ${filler}`);
+        console.log(`${s}:${i} ${filler}`);
+      }
+      vi.advanceTimersByTime(FLUSH_MS);
+    }
+    const lines = sent.flat().filter((e) => e.message.includes(filler.slice(0, 50)));
+    expect(lines.some((e) => e.message.startsWith("Last line repeated"))).toBe(true);
+    const written = lines.reduce((total, e) => total + e.message.length + LINE_OVERHEAD_CHARS, 0);
+    expect(written).toBeLessThanOrEqual(BUDGET_CHARS + seconds * REFILL_CHARS_PER_SECOND);
+  });
+
   it("flushes what is left when the page goes away", () => {
     console.log("last words");
     window.dispatchEvent(new Event("pagehide"));
@@ -175,6 +209,27 @@ describe("formatArg", () => {
     expect(formatArg(loop)).toBe("[object Object]");
     expect(formatArg(undefined)).toBe("undefined");
   });
+
+  it.each([
+    ["a newline before a GitHub token", "token:\nghp_0123456789abcdefghij"],
+    ["a tab before an sk- key", "key:\tsk-proj-0123456789abcdefghij"],
+    ["a newline before Bearer", "header:\nBearer 0123456789abcdefghij"],
+    ["a newline after Bearer", "Bearer\n0123456789abcdefghij"],
+    ["an underscore before a key", "env_sk-proj-0123456789abcdefghij"],
+    ["an encoded = before a key", "key%3Dsk-proj-0123456789abcdefghij"],
+    ["an underscore before a Google key", "k_AIzaSyA0123456789abcdefghijklmnopqrstu"],
+  ])("scrubs a serialized object with %s", (_, out) => {
+    const text = formatArg({ out });
+    expect(text).not.toContain("0123456789");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("scrubs before it cuts, so a key across the cut leaves nothing", () => {
+    const key = "AIzaSyA0123456789abcdefghijklmnopqrstu";
+    // 23 characters of the key would fit: too few to be recognised afterwards.
+    const text = formatArg(`${" ".repeat(2000 - 23)}${key}`);
+    expect(text).not.toContain("AIza");
+  });
 });
 
 describe("scrubSecrets", () => {
@@ -186,6 +241,8 @@ describe("scrubSecrets", () => {
     "sk-proj-0123456789abcdefghij",
     "sk-ant-api03-0123456789-abcdefghij",
     "AIzaSyA0123456789abcdefghijklmnopqrstu",
+    "sk_0123456789abcdef0123456789abcdef0123456789abcdef",
+    "ghs_123456_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.c2lnbmF0dXJl-_",
   ])("removes %s", (token) => {
     expect(scrubSecrets(`{"token":"${token}"}`)).toBe('{"token":"[redacted]"}');
   });

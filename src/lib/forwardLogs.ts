@@ -20,9 +20,11 @@ import { COMMANDS } from "@/lib/constants.generated";
  * what stops a loop whose text keeps changing from filling the day's log file
  * and silencing Rust's own lines.
  *
- * Token shapes are scrubbed before a line leaves the page (`scrubSecrets`).
- * That is a net under the logging rule, not a replacement for it: it knows a
- * few key formats and nothing about what the person typed or said.
+ * Token shapes are scrubbed before a line leaves the page (`scrubSecrets`),
+ * and a `SyntaxError` is written without its message or stack, because a JSON
+ * parse error quotes the text it choked on. Both are a net under the logging
+ * rule, not a replacement for it: the scrubber knows a few key formats and
+ * nothing about what the person typed or said.
  *
  * All of that depends on the shipped bundle still containing the `console.*`
  * calls, which is a build setting, not a local decision. Terser's
@@ -68,14 +70,25 @@ export const LINE_OVERHEAD_CHARS = 100;
 /** How much of a repeated line the repeat note quotes. */
 const REPEAT_QUOTE_CHARS = 120;
 
+/**
+ * What may come right before `sk-` or `Bearer`. Not `\b`: serialized text
+ * writes a newline as backslash + `n`, and `_` or `%3D` can run straight into a
+ * key. A captured group, not a lookbehind, which older WebKit cannot parse.
+ */
+const BEFORE = String.raw`(^|[^A-Za-z0-9]|\\[nrtfb]|%[0-9A-Fa-f]{2})`;
+
 const SECRET_SHAPES: [RegExp, string][] = [
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]"],
-  // GitHub: classic, OAuth, app and refresh tokens, then fine-grained ones.
-  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, "[redacted]"],
+  [new RegExp(String.raw`${BEFORE}Bearer(?:\s|\\[nrt])+[A-Za-z0-9._~+/=-]{8,}`, "gi"), "$1Bearer [redacted]"],
+  // GitHub: classic, OAuth, app and refresh tokens, then fine-grained ones. An
+  // app token can carry a JWT, so the dotted parts go with it. No boundary: the
+  // prefix is distinctive enough on its own.
+  [/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*/g, "[redacted]"],
   // OpenAI and Anthropic. The boundary keeps "task-…" and "disk-…" intact.
-  [/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]"],
+  [new RegExp(String.raw`${BEFORE}sk-[A-Za-z0-9_-]{8,}`, "g"), "$1[redacted]"],
+  // ElevenLabs.
+  [/sk_[A-Fa-f0-9]{32,}/g, "[redacted]"],
   // Google API keys.
-  [/\bAIza[A-Za-z0-9_-]{20,}/g, "[redacted]"],
+  [/AIza[A-Za-z0-9_-]{20,}/g, "[redacted]"],
 ];
 
 /** Replace anything shaped like a credential. */
@@ -83,10 +96,14 @@ export function scrubSecrets(text: string): string {
   return SECRET_SHAPES.reduce((out, [shape, mask]) => out.replace(shape, mask), text);
 }
 
+/** Stands in for a `SyntaxError`, whose message can quote a pasted token. */
+export const SYNTAX_ERROR_NOTE = "SyntaxError (message withheld: it can quote the text that failed to parse)";
+
 /** One console argument as text: strings as they are, errors with their stack. */
 export function formatArg(arg: unknown): string {
   let text: string;
   if (typeof arg === "string") text = arg;
+  else if (arg instanceof SyntaxError) text = SYNTAX_ERROR_NOTE;
   else if (arg instanceof Error) text = arg.stack ? `${arg.name}: ${arg.message} ${arg.stack}` : `${arg.name}: ${arg.message}`;
   else if (arg === undefined) text = "undefined";
   else if (typeof arg === "function") text = `[function ${arg.name || "anonymous"}]`;
@@ -97,6 +114,8 @@ export function formatArg(arg: unknown): string {
       text = String(arg);
     }
   }
+  // Scrub first: a cut through a key leaves a piece too short to be recognised.
+  text = scrubSecrets(text);
   return text.length > MAX_ARG_CHARS ? `${text.slice(0, MAX_ARG_CHARS)}…` : text;
 }
 
@@ -132,13 +151,6 @@ export function installForwardLogs(send: Send = defaultSend, force = false): () 
   let urgentWindowAt = 0;
   let urgentSent = 0;
 
-  /** Say how often the last line came again, ahead of whatever follows it. */
-  const noteRepeats = () => {
-    if (!last || repeats === 0) return;
-    const quote = last.message.slice(0, REPEAT_QUOTE_CHARS);
-    queue.push({ level: last.level, message: `Last line repeated ${repeats} more times: ${quote}` });
-    repeats = 0;
-  };
   const spend = (chars: number): boolean => {
     const now = Date.now();
     // A clock set backwards must not take budget away.
@@ -148,6 +160,16 @@ export function installForwardLogs(send: Send = defaultSend, force = false): () 
     if (chars > budget) return false;
     budget -= chars;
     return true;
+  };
+  /** Say how often the last line came again, ahead of whatever follows it. */
+  const noteRepeats = () => {
+    if (!last || repeats === 0) return;
+    const quote = last.message.slice(0, REPEAT_QUOTE_CHARS);
+    const message = `Last line repeated ${repeats} more times: ${quote}`;
+    repeats = 0;
+    // The note is written to the file like any line, so it is paid for too.
+    if (spend(message.length + LINE_OVERHEAD_CHARS)) queue.push({ level: last.level, message });
+    else dropped += 1;
   };
   const mayJumpQueue = (): boolean => {
     const now = Date.now();
@@ -206,6 +228,7 @@ export function installForwardLogs(send: Send = defaultSend, force = false): () 
 
   const onError = (event: ErrorEvent) => {
     const where = event.filename ? ` (${event.filename}:${event.lineno}:${event.colno})` : "";
+    if (event.error instanceof SyntaxError) return enqueue("error", `Uncaught ${SYNTAX_ERROR_NOTE}${where}`);
     const stack = event.error instanceof Error && event.error.stack ? ` ${event.error.stack}` : "";
     enqueue("error", `Uncaught ${event.message}${where}${stack}`);
   };
