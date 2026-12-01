@@ -143,7 +143,7 @@ pub fn worth_listing(ax_role: &str, name: Option<&str>, value: Option<&str>) -> 
 /// Whether an app is a web browser, by bundle identifier. Only a browser's
 /// tabs are collapsed: an editor's or a terminal's tabs stay listed.
 pub fn is_browser_bundle(bundle_id: &str) -> bool {
-    const FAMILIES: [&str; 10] = [
+    const FAMILIES: [&str; 11] = [
         "com.apple.safari",
         "com.google.chrome",
         "org.chromium.chromium",
@@ -151,7 +151,8 @@ pub fn is_browser_bundle(bundle_id: &str) -> bool {
         "com.brave.browser",
         "com.operasoftware.opera",
         "com.vivaldi.vivaldi",
-        "org.mozilla.",
+        "org.mozilla.firefox",
+        "org.mozilla.nightly",
         "company.thebrowser.",
         "app.zen-browser.zen",
     ];
@@ -190,8 +191,12 @@ fn collapse_tabs<N: TreeNode>(children: &mut Vec<N>) -> Option<(usize, usize)> {
         return None;
     }
     let active = tabs.iter().position(|tab| *tab == Some(true))?;
-    let marked = &children[active];
-    marked.describe(&marked.role())?;
+    // The same two questions `walk` asks before it lists a node.
+    let role = children[active].role();
+    if !is_listed_role(&role) {
+        return None;
+    }
+    children[active].describe(&role)?;
     let omitted = tabs.iter().filter(|tab| **tab == Some(false)).count();
     if omitted == 0 {
         return None;
@@ -436,13 +441,8 @@ mod macos_impl {
         }
 
         fn is_tab(&self) -> bool {
-            match TreeNode::role(self).as_str() {
-                "AXTab" => true,
-                "AXRadioButton" => {
-                    string_attr(self, AXAttribute::subrole()).as_deref() == Some("AXTabButton")
-                }
-                _ => false,
-            }
+            TreeNode::role(self) == "AXRadioButton"
+                && string_attr(self, AXAttribute::subrole()).as_deref() == Some("AXTabButton")
         }
 
         fn is_selected(&self) -> bool {
@@ -797,6 +797,15 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_whose_active_tab_has_an_unlisted_role_stays_whole() {
+        let mut odd = strip(12, Some(3));
+        odd.children[3].role = "AXTab";
+        let listed = walk(window(vec![odd]), 200, true);
+        // Every listed tab is still there; only the unlisted one is absent.
+        assert_eq!(listed.len(), 12);
+    }
+
+    #[test]
     fn tabs_outside_a_browser_or_inside_a_web_page_stay_listed() {
         assert_eq!(walk(window(vec![strip(12, Some(0))]), 200, false).len(), 13);
         let page = node(
@@ -818,7 +827,11 @@ mod tests {
         ] {
             assert!(is_browser_bundle(id), "{id}");
         }
-        for id in ["com.apple.Terminal", "com.apple.finder", "dev.zed.Zed"] {
+        for id in [
+            "com.apple.Terminal",
+            "com.apple.finder",
+            "org.mozilla.thunderbird",
+        ] {
             assert!(!is_browser_bundle(id), "{id}");
         }
     }
