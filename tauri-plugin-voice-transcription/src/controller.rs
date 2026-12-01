@@ -1070,6 +1070,10 @@ impl VoiceController {
                         tail_chunks,
                         raw_full_session_audio.len().saturating_sub(held_samples)
                     );
+                    // As of the release, not including the tail: the tail is
+                    // deliberately not pushed into this window. It only feeds
+                    // partial decodes, which are display-only and cannot be
+                    // emitted once the release has been read.
                     info!(
                         "[AudioThread] Live window: {} samples",
                         live_window.samples().len()
@@ -2346,6 +2350,42 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_closes_mid_tail_ends_the_tail_rather_than_waiting_it_out() {
+        // The other half of `Err(_) => break`. A microphone that is gone is
+        // not going to deliver the rest of the word, and the release should
+        // not sit on a deadline waiting for audio that cannot come.
+        let engine: Arc<dyn TranscriptionEngine> = Arc::new(SilentEngine);
+        let (tx, rx) = channel::<Vec<f32>>();
+        let mut raw: Vec<f32> = Vec::new();
+        let mut planner = CommitPlanner::new(WHISPER_SAMPLE_RATE);
+        let committer = SegmentCommitter::spawn(engine, WHISPER_SAMPLE_RATE, resample_for_final);
+
+        // One last chunk, then the device is gone.
+        let _ = tx.send(vec![LAST_WORD; 160]);
+        drop(tx);
+
+        let started = Instant::now();
+        let taken = VoiceController::ingest_tail(
+            &rx,
+            &mut raw,
+            &mut planner,
+            &committer,
+            started + STOP_TAIL,
+        );
+        let waited = started.elapsed();
+
+        assert_eq!(
+            taken, 1,
+            "the chunk already sent is still the person's word"
+        );
+        assert_eq!(raw.len(), 160);
+        assert!(
+            waited < STOP_TAIL,
+            "the tail waited out a device that had already closed ({waited:?})"
+        );
+    }
+
+    #[test]
     fn the_tail_cannot_make_a_tap_long_enough_to_transcribe() {
         // The regression the tail could have introduced. A recording under
         // `MIN_TRANSCRIBE_MS` is not decoded, because Whisper answers a
@@ -2355,7 +2395,12 @@ mod tests {
         let app = tauri::test::mock_app();
         let final_rx = final_result_of(app.handle());
 
-        // 350 ms of speech, then a room that keeps being delivered.
+        // 350 ms of speech, then a room that keeps being delivered. The
+        // speech goes out as one chunk rather than the 10 ms a real callback
+        // delivers, so how much of it is in the recording at the release is
+        // not a matter of timing: all of it is, and `held_samples` is 350 ms
+        // plus however little room noise got in behind it. Under 500 ms with
+        // 150 ms to spare, and over it the moment the tail is counted too.
         let tap: CaptureOpen = Box::new(|tx: Sender<Vec<f32>>| -> OpenResult {
             let held = (WHISPER_SAMPLE_RATE as usize / 1000) * 350;
             let _ = tx.send(vec![BEFORE_RELEASE; held]);
