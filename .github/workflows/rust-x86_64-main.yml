@@ -50,6 +50,21 @@ concurrency:
   group: x86-main
   cancel-in-progress: false
 
+# Nothing gates on this workflow, by design and as the whole point of it, so
+# say out loud how a failure is meant to be noticed: a red run here is the
+# alarm. GitHub emails the people who watch Actions failures and the run list
+# shows it, which is the same arrangement `release-freshness.yml` documents for
+# the same reason. It is worth stating because moving this check off the release
+# path also moved it out of anyone's way, and an unwatched check degrades
+# quietly, which is the failure shape LAC-9450 was about in the first place.
+#
+# Two things make the arrangement survivable rather than merely cheap. A break
+# this job would catch, beyond a test-only one, also fails `release-tauri`'s
+# universal build, loudly and on the release itself. And a red run here does not
+# poison pull requests through the cache: `Swatinem/rust-cache` saves the
+# registry and target directory, so a compile failure leaves fewer artifacts
+# behind, never wrong ones.
+
 permissions:
   contents: read
 
