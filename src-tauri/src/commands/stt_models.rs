@@ -1960,6 +1960,13 @@ pub async fn heal_to_recommended(app: &AppHandle) {
             // Every end of dictation re-runs this, so waiting costs at most
             // one recording, and reading a merely-locked controller as busy
             // delays the move rather than skipping it.
+            //
+            // **The next trigger is the only retry.** Nothing is scheduled
+            // here: returning early means the move waits for the next
+            // `DICTATION_STOPPED`, connectivity change, or launch. That is
+            // deliberate (no polling, LAC-9296 item 5) and it is why the
+            // triggers are the three commonest events in a dictation
+            // session rather than one narrow hook.
             if find_def(target).is_some_and(|def| def.engine == Engine::Whisper)
                 && dictation_in_progress(app)
             {
