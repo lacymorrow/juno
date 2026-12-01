@@ -67,17 +67,20 @@ running. 25 cycles per row, gap 300 ms, 11:53-12:02 ET.
 | `second-input` | 25 | 0.3 | 0.3 | **0.4** | 0.6 | 0.6 | 152064 |
 | `hal-crowd` | 25 | 0.7 | 0.6 | **1.0** | 9.2 | 32.4 | 150016 |
 
+`second-input` and `hal-crowd` are fast because a second input stream already has
+the device running, as in the 2026-11-12 run below.
+
 `output-baseline` ten minutes earlier: 5.6 ms median (n=20). A first
 `baseline` run then gave 28.8 ms (n=20, p90 29.4).
 
 At a 30 s idle gap (n=8 per row):
 
-| factor | median 11-12 | median today | p90 today | max today |
+| factor | median 2026-11-12 | median 2026-12-01 | p90 today | max today |
 |---|---|---|---|---|
 | `baseline` | 72.6 | **32.9** | 33.3 | 37.3 |
 | `spawned-thread` | 75.6 | **35.2** | 45.1 | 55.8 |
 
-**The 30 s idle effect measured on 2026-11-12 did not reproduce.** Treat idle
+**The 30 s idle effect measured on 2026-11-12 did not reproduce at n=8.** Treat idle
 time as an unconfirmed explanation for Juno's 161 ms. The 120 s gap was not
 re-run. `rate-mismatch` and `all-factors` were left out because they change the
 device's sample rate under a running Juno.
