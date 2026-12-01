@@ -42,10 +42,12 @@
 //! conversation is worse than one that misses. A dictionary is the opposite
 //! trade, and with the real-word guard in front of it it can afford more:
 //!
-//! - a key of four or five symbols may now be one **sound** out, as long as
-//!   it is not also a sound **short** ("Lacey" for "Lacy": `lAsA` for
-//!   `lAsI`). A length change at that size is a different word, which is
-//!   what keeps "june" and "jane" away from "Juno";
+//! - a key of four or five symbols may now differ in its **last** sound, and
+//!   only when both sounds there are vowels ("Lacey" for "Lacy": `lAsA` for
+//!   `lAsI`). That is how a model respells one name. A change anywhere else,
+//!   or a change of length, is a different word or a different person:
+//!   "june" is not "Juno", "Devin" is not "Kevin", "Lucia" is not "Lacy".
+//!   The word list cannot make that call, because it holds no proper nouns;
 //! - a key of three or fewer is left alone entirely. There is not enough of
 //!   it to be sure of ("Vite" is `fIt` and "vote" is `fOt`), which is the
 //!   ticket's "very short entries are exempt";
@@ -213,13 +215,26 @@ fn near_enough(heard_key: &str, key: &str) -> bool {
         return false;
     }
     let heard_len = heard_key.chars().count();
-    // At four or five symbols the sounds have to line up one for one: a key
-    // that is a sound shorter is a different word ("jUn", june, against
-    // "jUnO", Juno). Longer keys keep the wake word's old allowance.
-    if heard_len != key_len && key_len < FORGIVING_KEY_SYMBOLS {
-        return false;
+    // At four or five symbols only the final vowel may differ. Anything else
+    // reaches other people's names, which the word list does not hold
+    // ("Devin" for "Kevin", "Mario" for "Marc"). Longer keys keep the wake
+    // word's old allowance.
+    if key_len < FORGIVING_KEY_SYMBOLS {
+        return heard_len == key_len && only_the_final_vowel_differs(heard_key, key);
     }
     heard_len.abs_diff(key_len) <= 1 && edit_distance(heard_key, key) <= 1
+}
+
+/// Whether two keys of one length are alike up to their last symbol, and end
+/// in vowel sounds.
+fn only_the_final_vowel_differs(a: &str, b: &str) -> bool {
+    // The vowel classes [`phonetic_key`] writes.
+    let is_vowel = |c: char| matches!(c, 'A' | 'E' | 'I' | 'O' | 'U');
+    let (mut a, mut b) = (a.chars(), b.chars());
+    match (a.next_back(), b.next_back()) {
+        (Some(x), Some(y)) => is_vowel(x) && is_vowel(y) && a.eq(b),
+        _ => false,
+    }
 }
 
 /// Split the text into words the same way the matcher does (runs of letters
@@ -388,6 +403,25 @@ mod tests {
             apply_dictionary("Lacey was being lazy", &lacy),
             "Lacy was being lazy"
         );
+    }
+
+    /// Names are not in the word list, so the guard lets every one of them
+    /// through and the matcher alone has to leave them be. Each of these was
+    /// typed as the entry when any one sound could differ.
+    #[test]
+    fn an_entry_never_replaces_someone_elses_name() {
+        for (entry, text) in [
+            ("Marc", "ask Mario about it"),
+            ("Marc", "ask Marie about it"),
+            ("Kevin", "ask Devin about it"),
+            ("Lacy", "ask Lucia about it"),
+        ] {
+            assert_eq!(
+                apply_dictionary(text, &[entry.to_string()]),
+                text,
+                "{entry} should not have eaten a name in {text:?}"
+            );
+        }
     }
 
     /// A word already spelled like the entry is a question of capitals, not a
