@@ -43,6 +43,22 @@
 //! A sentence that began with the sound hands its capital to the next word:
 //! "Um, yes" becomes "Yes", not "yes".
 //!
+//! ## Why an English table is safe to run for everyone
+//!
+//! Because Juno only transcribes English, and not by assumption: whisper.cpp's
+//! `whisper_full_default_params` sets `language = "en"` with `detect_language`
+//! false, Juno never calls `set_language` or `set_detect_language`, and the
+//! other engine is Parakeet TDT 0.6B v2, which is English only. So the English
+//! table is the right table for every decode Juno makes.
+//!
+//! That matters because these sounds are words elsewhere: "um" is Portuguese
+//! for "a", "er" is German for "he". Orca, which can be told the language,
+//! keeps a set per language and a deliberately narrower one for "unknown"
+//! (it drops bare "um" and bare "er", keeping only "umm" and "uhm"). The day
+//! Juno detects the language is the day this pass needs the same, and
+//! `juno_transcribes_english_so_this_table_is_the_right_one` below is here to
+//! make that day noisy rather than quiet.
+//!
 //! Ported from Orca's `dictation-filler-words.ts` (MIT); the shape table and
 //! the punctuation rules are theirs. Rewritten as a scanner rather than a
 //! regex because Rust's `regex` crate has no lookbehind, which is what the
@@ -446,6 +462,32 @@ mod tests {
 
     /// A model writes an interruption with dashes. The sound goes and the
     /// sentence keeps the dash that was holding its two halves apart.
+    /// The table above is English, and it may run for everyone only while
+    /// Juno's transcription is English. whisper.cpp defaults `language` to
+    /// "en" with `detect_language` false and Juno overrides neither, so if
+    /// that ever changes this fails and sends whoever changed it to the
+    /// module docs above. Raised in review of LAC-9301.
+    #[test]
+    fn juno_transcribes_english_so_this_table_is_the_right_one() {
+        let engine = include_str!("engine_whisper.rs");
+        // A tripwire: a scan of the wrong file, or of a file that moved,
+        // would otherwise pass by finding nothing.
+        assert!(
+            engine.contains("fn apply_common_params"),
+            "scanned the wrong file: the whisper parameters moved"
+        );
+        assert!(
+            !engine.contains("set_detect_language"),
+            "Juno now detects the transcription language, so the thinking \
+             sounds need a table per language: see this module's docs"
+        );
+        assert!(
+            !engine.contains("set_language"),
+            "Juno now sets the transcription language, so the thinking \
+             sounds need a table per language: see this module's docs"
+        );
+    }
+
     #[test]
     fn a_dash_around_the_sound_does_not_leave_a_gap() {
         assert_eq!(

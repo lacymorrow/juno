@@ -234,17 +234,19 @@ fn is_inflection_of_a_word(filter: &WordFilter, word: &str) -> bool {
 /// Whether `word` is an ordinary English word, or [`None`] when this machine
 /// has no word list to ask.
 ///
-/// **English only, deliberately.** The word is expected lowercase, and
-/// anything holding a character outside `a`-`z` answers [`Some(false)`]: no
-/// English word is spelled that way, and this is the only language Juno's
-/// dictation has a list for. The consequence is that an accented real word in
-/// another language is not protected by the guard, which can only matter if
-/// it also sounds like one of the person's own terms. Giving another language
-/// its own list is a separate piece of work.
+/// **English only, deliberately.** The word is expected lowercase. Anything
+/// holding a character outside `a`-`z` answers [`None`], not
+/// [`Some(false)`]: "not in the list" and "not a word this list can rule on"
+/// are different answers, and only the first of them should let a repair
+/// through. An accented word is usually a real word in a language this has no
+/// list for, so it falls back to the same-sound-only tier along with the
+/// no-word-list case. Raised in review of LAC-9301. Giving another language
+/// its own list is separate work; today Juno transcribes English only (see
+/// [`crate::fillers`] for why).
 pub fn is_ordinary_english_word(word: &str) -> Option<bool> {
     let filter = system_filter()?;
     if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
-        return Some(false);
+        return None;
     }
     Some(filter.contains(word) || is_inflection_of_a_word(filter, word))
 }
@@ -396,11 +398,14 @@ mod tests {
         }
     }
 
+    /// A word outside `a`-`z` is one this list cannot rule on, which is not
+    /// the same as a word it does not hold: the first must not let a repair
+    /// through.
     #[cfg(target_os = "macos")]
     #[test]
-    fn anything_not_plain_lowercase_letters_is_not_a_word() {
-        for word in ["", "Vote", "vote-ish", "v\u{f6}te", "123"] {
-            assert_eq!(is_ordinary_english_word(word), Some(false), "{word:?}");
+    fn a_word_this_list_cannot_judge_answers_neither_way() {
+        for word in ["", "Vote", "vote-ish", "v\u{f6}te", "123", "caf\u{e9}"] {
+            assert_eq!(is_ordinary_english_word(word), None, "{word:?}");
         }
     }
 }
