@@ -303,6 +303,10 @@ fn partial_event(gate: &PartialGate, text: &str, provisional: bool) -> Option<se
     if !gate.is_open() {
         return None;
     }
+    // Live text is a preview of what is about to be typed, so the thinking
+    // sounds go here too (see [`crate::fillers`]). A partial that shows "um"
+    // and a final that does not reads as Juno changing its mind.
+    let text = crate::fillers::strip_fillers(text);
     Some(serde_json::json!({ "text": text, "provisional": provisional }))
 }
 
@@ -1744,6 +1748,19 @@ mod tests {
 
         gate.set(false);
         assert!(partial_event(&gate, "hello", true).is_none());
+    }
+
+    /// A live partial shows what is about to be typed, and what is about to
+    /// be typed has no thinking sounds in it.
+    #[test]
+    fn a_live_partial_has_the_thinking_sounds_taken_out() {
+        let gate = PartialGate::default();
+        gate.set(true);
+        let event = partial_event(&gate, "um, so I think", true).expect("a partial is built");
+        assert_eq!(event["text"], "so I think");
+        // A word with meaning is not a thinking sound, here as anywhere.
+        let kept = partial_event(&gate, "so I think", true).expect("a partial is built");
+        assert_eq!(kept["text"], "so I think");
     }
 
     #[test]
