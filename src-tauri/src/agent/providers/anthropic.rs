@@ -827,7 +827,9 @@ impl AnthropicBrain {
         // 30-day data retention with a 400 `invalid_request_error`. Key off the
         // provider's own message, not a model ID, so a future Covered Model
         // needs no change here. The message is Anthropic's documented text.
-        if status == reqwest::StatusCode::BAD_REQUEST
+        // Not for Copilot: its account settings are not Anthropic's.
+        if service != "GitHub Copilot"
+            && status == reqwest::StatusCode::BAD_REQUEST
             && Self::is_data_retention_refusal(trimmed)
         {
             return "This model needs 30-day data retention, and your Anthropic organization or \
@@ -3493,6 +3495,18 @@ mod tests {
         );
         assert!(msg.contains("30-day data retention"));
         assert!(msg.contains("#model-specific-data-retention-requirements"));
+    }
+
+    #[test]
+    fn copilot_data_retention_400_gets_no_anthropic_advice() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"data retention required"}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "GitHub Copilot",
+        );
+        assert!(!msg.contains("platform.claude.com"));
     }
 
     #[test]
