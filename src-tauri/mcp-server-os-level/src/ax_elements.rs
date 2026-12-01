@@ -9,10 +9,17 @@
 //! Text is listed too, read-only, so a result (a calculator's display, a
 //! status line) can be read without a screenshot.
 //!
+//! Only controls and text are listed: wrapper groups are walked through, never
+//! sent, and no per-element action list is sent either. A browser's long tab
+//! strip is collapsed to the tab being read (rule ported from orca, see
+//! `THIRD_PARTY_NOTICES.md`).
+//!
 //! Nothing here raises the window or moves the pointer: reading attributes and
 //! `AXPress` both work on a window that is behind others.
 
 use serde::Serialize;
+#[cfg(any(test, target_os = "macos"))]
+use std::collections::VecDeque;
 
 /// Hard ceilings on one walk, so a huge tree (a long web page, a table with
 /// thousands of rows) costs a bounded amount of time and tokens.
@@ -23,6 +30,9 @@ const MAX_VALUE_CHARS: usize = 200;
 /// Nodes read for one window fingerprint. Smaller than a full listing: it runs
 /// twice around every background click.
 const FINGERPRINT_MAX_NODES: usize = 1_500;
+/// A browser tab strip with at least this many tabs lists only the active one.
+#[cfg(any(test, target_os = "macos"))]
+const MIN_TABS_TO_COLLAPSE: usize = 10;
 
 /// Roles whose value changes by itself (a playback position, a progress bar),
 /// which would make an ignored click look like it did something.
@@ -50,6 +60,10 @@ pub struct ElementInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub enabled: bool,
+    /// On a browser's active tab: how many other tabs of its strip were left
+    /// out of the listing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inactive_tabs_omitted: Option<usize>,
     /// x, y, width, height in screen points.
     #[serde(skip)]
     pub frame: (f64, f64, f64, f64),
@@ -126,6 +140,114 @@ pub fn worth_listing(ax_role: &str, name: Option<&str>, value: Option<&str>) -> 
     true
 }
 
+/// Whether an app is a web browser, by bundle identifier. Only a browser's
+/// tabs are collapsed: an editor's or a terminal's tabs stay listed.
+pub fn is_browser_bundle(bundle_id: &str) -> bool {
+    const FAMILIES: [&str; 10] = [
+        "com.apple.safari",
+        "com.google.chrome",
+        "org.chromium.chromium",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "org.mozilla.",
+        "company.thebrowser.",
+        "app.zen-browser.zen",
+    ];
+    let bundle_id = bundle_id.to_ascii_lowercase();
+    FAMILIES.iter().any(|family| bundle_id.starts_with(family))
+}
+
+/// What the listing walk reads from one node of a window's tree.
+#[cfg(any(test, target_os = "macos"))]
+trait TreeNode: Sized {
+    fn role(&self) -> String;
+    fn children(&self) -> Vec<Self>;
+    /// The entry to list for this node, whose role is `role`, if any.
+    fn describe(&self, role: &str) -> Option<ElementInfo>;
+    /// Whether this node is one tab of a tab strip.
+    fn is_tab(&self) -> bool;
+    /// For a tab: whether it is the one showing.
+    fn is_selected(&self) -> bool;
+}
+
+/// Drop the inactive tabs from `children` when they form a long tab strip,
+/// and say where the first active tab now sits and how many were dropped.
+/// A strip is left whole unless the active tab is known and will be listed, so
+/// the count always has an entry to appear on.
+#[cfg(any(test, target_os = "macos"))]
+fn collapse_tabs<N: TreeNode>(children: &mut Vec<N>) -> Option<(usize, usize)> {
+    if children.len() < MIN_TABS_TO_COLLAPSE {
+        return None;
+    }
+    // Per child: `None` for something else, else whether it is the active tab.
+    let tabs: Vec<Option<bool>> = children
+        .iter()
+        .map(|child| child.is_tab().then(|| child.is_selected()))
+        .collect();
+    if tabs.iter().flatten().count() < MIN_TABS_TO_COLLAPSE {
+        return None;
+    }
+    let active = tabs.iter().position(|tab| *tab == Some(true))?;
+    let marked = &children[active];
+    marked.describe(&marked.role())?;
+    let omitted = tabs.iter().filter(|tab| **tab == Some(false)).count();
+    if omitted == 0 {
+        return None;
+    }
+    let kept_before = tabs[..active]
+        .iter()
+        .filter(|tab| **tab != Some(false))
+        .count();
+    let mut state = tabs.iter();
+    children.retain(|_| state.next() != Some(&Some(false)));
+    Some((kept_before, omitted))
+}
+
+/// The listed elements under `root`, breadth first, at most `limit` of them.
+/// Inactive tabs of a collapsed strip are never visited, so they count
+/// against neither limit. A tab list inside a web page is page content and is
+/// never collapsed.
+#[cfg(any(test, target_os = "macos"))]
+fn walk<N: TreeNode>(root: N, limit: usize, in_browser: bool) -> Vec<(ElementInfo, N)> {
+    let mut found = Vec::new();
+    // node, depth, inside a web page, tabs omitted beside it
+    let mut queue = VecDeque::from([(root, 0usize, false, None)]);
+    let mut visited = 0usize;
+
+    while let Some((node, depth, in_web_page, omitted)) = queue.pop_front() {
+        visited += 1;
+        if visited > MAX_NODES_VISITED || found.len() >= limit {
+            break;
+        }
+        let role = node.role();
+        let info = if is_listed_role(&role) {
+            node.describe(&role)
+        } else {
+            None
+        };
+        if depth < MAX_DEPTH {
+            let in_web_page = in_web_page || role == "AXWebArea";
+            let mut children = node.children();
+            let collapsed = if in_browser && !in_web_page {
+                collapse_tabs(&mut children)
+            } else {
+                None
+            };
+            for (i, child) in children.into_iter().enumerate() {
+                let omitted = collapsed.and_then(|(at, count)| (at == i).then_some(count));
+                queue.push_back((child, depth + 1, in_web_page, omitted));
+            }
+        }
+        if let Some(mut info) = info {
+            info.inactive_tabs_omitted = omitted;
+            found.push((info, node));
+        }
+    }
+    found
+}
+
 #[cfg(target_os = "macos")]
 pub use macos_impl::{
     focus, live_frame, press, press_nearest, show_menu, window_elements, window_fingerprint,
@@ -188,7 +310,6 @@ mod macos_impl {
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
     use core_graphics::geometry::{CGPoint, CGSize};
-    use std::collections::VecDeque;
     use std::os::raw::c_void;
 
     /// A live handle on one element, kept so it can be pressed later.
@@ -269,68 +390,87 @@ mod macos_impl {
             .ok_or_else(|| format!("Window {window_id} is not one of the app's accessible windows"))
     }
 
+    impl TreeNode for AXUIElement {
+        fn role(&self) -> String {
+            string_attr(self, AXAttribute::role()).unwrap_or_default()
+        }
+
+        fn children(&self) -> Vec<Self> {
+            self.attribute(&AXAttribute::children())
+                .map(|children| children.iter().map(|child| (*child).clone()).collect())
+                .unwrap_or_default()
+        }
+
+        fn describe(&self, role: &str) -> Option<ElementInfo> {
+            let frame = frame(self).filter(|f| f.2 > 0.0 && f.3 > 0.0)?;
+            let title = string_attr(self, AXAttribute::title());
+            let description = string_attr(self, AXAttribute::description());
+            let identifier = string_attr(self, AXAttribute::identifier());
+            let name = element_name(
+                title.as_deref(),
+                description.as_deref(),
+                identifier.as_deref(),
+            );
+            let value = if role == "AXSecureTextField" {
+                None
+            } else {
+                value_text(self)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| clip_value(&v))
+            };
+            if !worth_listing(role, name.as_deref(), value.as_deref()) {
+                return None;
+            }
+            let enabled = self
+                .attribute(&AXAttribute::enabled())
+                .map(bool::from)
+                .unwrap_or(true);
+            Some(ElementInfo {
+                role: short_role(role),
+                name,
+                value,
+                enabled,
+                inactive_tabs_omitted: None,
+                frame,
+            })
+        }
+
+        fn is_tab(&self) -> bool {
+            match TreeNode::role(self).as_str() {
+                "AXTab" => true,
+                "AXRadioButton" => {
+                    string_attr(self, AXAttribute::subrole()).as_deref() == Some("AXTabButton")
+                }
+                _ => false,
+            }
+        }
+
+        fn is_selected(&self) -> bool {
+            let selected = AXAttribute::<CFType>::new(&CFString::new("AXSelected"));
+            value_text(self).as_deref() == Some("1")
+                || self
+                    .attribute(&selected)
+                    .ok()
+                    .and_then(|v| v.downcast::<CFBoolean>())
+                    .is_some_and(bool::from)
+        }
+    }
+
     /// The listed elements of one window, in reading order (breadth first),
-    /// at most `limit` of them.
+    /// at most `limit` of them. In a browser, a long tab strip lists only the
+    /// active tab (see [`ElementInfo::inactive_tabs_omitted`]).
     pub fn window_elements(
         pid: i32,
         window_id: u32,
         limit: usize,
     ) -> Result<Vec<(ElementInfo, ElementRef)>, String> {
         let window = find_window(pid, window_id)?;
-        let mut found = Vec::new();
-        let mut queue = VecDeque::from([(window, 0usize)]);
-        let mut visited = 0usize;
-
-        while let Some((element, depth)) = queue.pop_front() {
-            visited += 1;
-            if visited > MAX_NODES_VISITED || found.len() >= limit {
-                break;
-            }
-            let role = string_attr(&element, AXAttribute::role()).unwrap_or_default();
-            if is_listed_role(&role) {
-                if let Some(frame) = frame(&element).filter(|f| f.2 > 0.0 && f.3 > 0.0) {
-                    let title = string_attr(&element, AXAttribute::title());
-                    let description = string_attr(&element, AXAttribute::description());
-                    let identifier = string_attr(&element, AXAttribute::identifier());
-                    let name = element_name(
-                        title.as_deref(),
-                        description.as_deref(),
-                        identifier.as_deref(),
-                    );
-                    let value = if role == "AXSecureTextField" {
-                        None
-                    } else {
-                        value_text(&element)
-                            .filter(|v| !v.is_empty())
-                            .map(|v| clip_value(&v))
-                    };
-                    if worth_listing(&role, name.as_deref(), value.as_deref()) {
-                        let enabled = element
-                            .attribute(&AXAttribute::enabled())
-                            .map(bool::from)
-                            .unwrap_or(true);
-                        found.push((
-                            ElementInfo {
-                                role: short_role(&role),
-                                name,
-                                value,
-                                enabled,
-                                frame,
-                            },
-                            ElementRef(element.clone()),
-                        ));
-                    }
-                }
-            }
-            if depth < MAX_DEPTH {
-                if let Ok(children) = element.attribute(&AXAttribute::children()) {
-                    for child in children.iter() {
-                        queue.push_back(((*child).clone(), depth + 1));
-                    }
-                }
-            }
-        }
-        Ok(found)
+        let in_browser =
+            crate::ax_text::bundle_id_for_pid(pid).is_some_and(|id| is_browser_bundle(&id));
+        Ok(walk(window, limit, in_browser)
+            .into_iter()
+            .map(|(info, element)| (info, ElementRef(element)))
+            .collect())
     }
 
     /// Press an element with `AXPress`: no pointer, no focus change.
@@ -527,11 +667,168 @@ mod tests {
         assert_eq!(clip_value("short"), "short");
     }
 
+    /// A fake window tree. `id` identifies a node across the two walks.
+    #[derive(Clone, Default)]
+    struct Node {
+        id: String,
+        role: &'static str,
+        tab: bool,
+        selected: bool,
+        /// Zero-sized, so it is never listed.
+        hidden: bool,
+        children: Vec<Node>,
+    }
+
+    impl TreeNode for Node {
+        fn role(&self) -> String {
+            self.role.to_string()
+        }
+        fn children(&self) -> Vec<Self> {
+            self.children.clone()
+        }
+        fn describe(&self, role: &str) -> Option<ElementInfo> {
+            (!self.hidden).then(|| ElementInfo {
+                role: short_role(role),
+                name: Some(self.id.clone()),
+                value: None,
+                enabled: true,
+                inactive_tabs_omitted: None,
+                frame: (0.0, 0.0, 1.0, 1.0),
+            })
+        }
+        fn is_tab(&self) -> bool {
+            self.tab
+        }
+        fn is_selected(&self) -> bool {
+            self.selected
+        }
+    }
+
+    fn node(id: &str, role: &'static str, children: Vec<Node>) -> Node {
+        Node {
+            id: id.to_string(),
+            role,
+            children,
+            ..Node::default()
+        }
+    }
+
+    /// `count` tabs named `tab0`.., then a new-tab button.
+    fn strip(count: usize, active: Option<usize>) -> Node {
+        let mut children: Vec<Node> = (0..count)
+            .map(|i| Node {
+                tab: true,
+                selected: active == Some(i),
+                ..node(&format!("tab{i}"), "AXRadioButton", vec![])
+            })
+            .collect();
+        children.push(node("new-tab", "AXButton", vec![]));
+        node("strip", "AXTabGroup", children)
+    }
+
+    fn window(children: Vec<Node>) -> Node {
+        node("window", "AXWindow", children)
+    }
+
+    fn names(listed: &[(ElementInfo, Node)]) -> Vec<&str> {
+        listed.iter().map(|(_, n)| n.id.as_str()).collect()
+    }
+
+    #[test]
+    fn wrapper_groups_are_walked_through_and_never_listed() {
+        let tree = window(vec![node(
+            "outer",
+            "AXGroup",
+            vec![node(
+                "inner",
+                "AXUnknown",
+                vec![node("save", "AXButton", vec![])],
+            )],
+        )]);
+        assert_eq!(names(&walk(tree, 200, false)), ["save"]);
+    }
+
+    #[test]
+    fn a_long_tab_strip_lists_the_active_tab_and_how_many_it_left_out() {
+        let listed = walk(window(vec![strip(30, Some(7))]), 200, true);
+        assert_eq!(names(&listed), ["tab7", "new-tab"]);
+        assert_eq!(listed[0].0.inactive_tabs_omitted, Some(29));
+        assert_eq!(listed[1].0.inactive_tabs_omitted, None);
+    }
+
+    #[test]
+    fn only_inactive_tabs_leave_the_set_of_elements_to_act_on() {
+        let tree = window(vec![
+            strip(12, Some(11)),
+            node(
+                "toolbar",
+                "AXGroup",
+                vec![
+                    node("back", "AXButton", vec![]),
+                    node("address", "AXTextField", vec![]),
+                ],
+            ),
+        ]);
+        let before = walk(tree.clone(), 200, false);
+        let after = walk(tree, 200, true);
+        let expected: Vec<&str> = names(&before)
+            .into_iter()
+            .filter(|id| !id.starts_with("tab") || *id == "tab11")
+            .collect();
+        assert_eq!(names(&after), expected);
+    }
+
+    #[test]
+    fn the_limit_counts_what_is_kept() {
+        let tree = window(vec![
+            strip(30, Some(0)),
+            node("page", "AXGroup", vec![node("link", "AXLink", vec![])]),
+        ]);
+        assert_eq!(names(&walk(tree, 3, true)), ["tab0", "new-tab", "link"]);
+    }
+
+    #[test]
+    fn a_short_strip_or_one_with_no_known_active_tab_stays_whole() {
+        assert_eq!(walk(window(vec![strip(9, Some(0))]), 200, true).len(), 10);
+        assert_eq!(walk(window(vec![strip(12, None)]), 200, true).len(), 13);
+        let mut unlisted = strip(12, Some(3));
+        unlisted.children[3].hidden = true;
+        assert_eq!(walk(window(vec![unlisted]), 200, true).len(), 12);
+    }
+
+    #[test]
+    fn tabs_outside_a_browser_or_inside_a_web_page_stay_listed() {
+        assert_eq!(walk(window(vec![strip(12, Some(0))]), 200, false).len(), 13);
+        let page = node(
+            "page",
+            "AXWebArea",
+            vec![node("wrap", "AXGroup", vec![strip(12, Some(0))])],
+        );
+        assert_eq!(walk(window(vec![page]), 200, true).len(), 13);
+    }
+
+    #[test]
+    fn browsers_are_known_by_bundle_id() {
+        for id in [
+            "com.apple.Safari",
+            "com.apple.SafariTechnologyPreview",
+            "com.google.Chrome.canary",
+            "org.mozilla.firefox",
+            "company.thebrowser.Browser",
+        ] {
+            assert!(is_browser_bundle(id), "{id}");
+        }
+        for id in ["com.apple.Terminal", "com.apple.finder", "dev.zed.Zed"] {
+            assert!(!is_browser_bundle(id), "{id}");
+        }
+    }
+
     #[test]
     fn listed_roles_cover_controls_and_text_but_not_containers() {
         assert!(is_listed_role("AXButton"));
         assert!(is_listed_role("AXStaticText"));
         assert!(!is_listed_role("AXGroup"));
+        assert!(!is_listed_role("AXUnknown"));
         assert!(!is_listed_role("AXWindow"));
     }
 }
