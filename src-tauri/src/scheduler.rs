@@ -12,9 +12,11 @@
 //!   every `TICK_INTERVAL_SECS` and fires them sequentially through the same
 //!   orchestrator the cloud connector uses, through
 //!   `anthropic::run_unattended_query`.
-//! - While an approval is waiting, nothing fires: the run stays due and the
-//!   next tick tries again, under the same grace window as any late run. An
-//!   automation's text never answers an approval.
+//! - While an approval is waiting, or the run that asked for one is still
+//!   going, nothing fires: the run stays due and the next tick tries again,
+//!   under the same grace window as any late run. It also stays due while a
+//!   held timer is taking its turn. An automation's text never answers an
+//!   approval.
 //! - A run that comes due late (the computer was asleep, or Juno was closed) still
 //!   fires once if a scheduled slot falls inside the automation's grace window,
 //!   otherwise it is skipped (`late_run_decision`).
@@ -741,6 +743,11 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                 else {
                     continue;
                 };
+                // Held timers go one at a time; so does this.
+                let Some(_lane) = app.state::<crate::state::AppState>().try_unattended_lane()
+                else {
+                    continue;
+                };
                 if !fire_automation(app, &mut fired).await {
                     // Still due, so the next tick tries again.
                     continue;
@@ -816,7 +823,7 @@ fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> Option<F
 /// notification.
 ///
 /// Returns `false`, leaving `automation` untouched, when it could not run yet
-/// because an approval is waiting.
+/// because of an approval.
 pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) -> bool {
     info!(
         "Firing scheduled automation '{}' ({})",
@@ -828,7 +835,7 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
         crate::anthropic::run_unattended_query(automation.query.clone(), state, app.clone()).await;
     let Some(report) = report_firing(&result, &automation.query) else {
         info!(
-            "Automation '{}' ({}) is waiting: an approval needs an answer first",
+            "Automation '{}' ({}) is waiting for an approval and its task to finish",
             automation.name, automation.id
         );
         return false;

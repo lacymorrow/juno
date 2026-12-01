@@ -10,7 +10,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use std::time::Duration;
 use tauri::Emitter;
-use tokio::sync::{watch, Mutex as TokioMutex};
+use tokio::sync::{watch, Mutex as TokioMutex, OwnedMutexGuard};
 use tracing::{debug, error, info, warn};
 
 pub mod desktop_wrapper;
@@ -360,6 +360,8 @@ pub struct AgentExecutionState {
     pub execution_id: Option<String>,
     pub current_step: Option<u32>,
     pub max_steps: Option<u32>,
+    /// Whether this run has asked the person to approve something.
+    pub asked_approval: bool,
 }
 
 /// UI and display settings grouped together
@@ -446,6 +448,10 @@ pub struct AppState {
     pub mcp_manager: Arc<TokioMutex<MCPManager>>,
     pub tool_provider_registry: Arc<TokioMutex<Vec<Weak<TokioMutex<LocalToolProvider>>>>>,
     pub pending_tool_approvals: Arc<TokioMutex<HashMap<String, ToolApprovalRequest>>>,
+    /// Held by one piece of unattended work at a time while it runs, so work
+    /// released together does not replace itself. See
+    /// [`AppState::wait_unattended_turn`].
+    unattended_lane: Arc<TokioMutex<()>>,
     /// Standing "do not ask again" grants: conversation key to tool names.
     /// In memory only, so a restart forgets them. See
     /// [`AppState::grant_tool_for_conversation`].
@@ -555,6 +561,7 @@ impl AppState {
             mcp_manager: Arc::new(TokioMutex::new(MCPManager::new())),
             tool_provider_registry: Arc::new(TokioMutex::new(Vec::new())),
             pending_tool_approvals: Arc::new(TokioMutex::new(HashMap::new())),
+            unattended_lane: Arc::new(TokioMutex::new(())),
             session_tool_grants: Arc::new(TokioMutex::new(HashMap::new())),
             pending_ptt_screenshot: Arc::new(TokioMutex::new(None)),
 
@@ -1182,6 +1189,7 @@ impl AppState {
             .lock()
             .map_err(|e| format_error(templates::FAILED_TO_ACCESS, "agent_execution lock", e))?;
         execution_state.execution_active = true;
+        execution_state.asked_approval = false;
         execution_state.execution_id = Some(execution_id.clone());
         info!(
             "[AppState] Agent execution started with ID: {}",
@@ -1201,6 +1209,7 @@ impl AppState {
             .lock()
             .map_err(|e| format_error(templates::FAILED_TO_ACCESS, "agent_execution lock", e))?;
         execution_state.execution_active = true;
+        execution_state.asked_approval = false;
         execution_state.execution_id = Some(execution_id.clone());
         execution_state.max_steps = Some(max_steps);
         execution_state.current_step = Some(0); // Start at step 0
@@ -1219,6 +1228,7 @@ impl AppState {
             })?;
             let execution_id = execution_state.execution_id.take();
             execution_state.execution_active = false;
+            execution_state.asked_approval = false;
             execution_state.current_step = None;
             execution_state.max_steps = None;
             info!(
@@ -2327,6 +2337,11 @@ impl AppState {
 
     // Methods for managing tool approval requests
     pub async fn add_pending_tool_approval(&self, request: ToolApprovalRequest) {
+        // Marked before the request is visible, and kept after it is removed.
+        match self.agent_execution.lock() {
+            Ok(mut execution_state) => execution_state.asked_approval = true,
+            Err(e) => error!("Failed to mark the run as asking for approval: {}", e),
+        }
         let mut pending_guard = self.pending_tool_approvals.lock().await;
         pending_guard.insert(request.tool_id.clone(), request);
     }
@@ -2382,6 +2397,52 @@ impl AppState {
         pending_guard.values().any(ToolApprovalRequest::is_live)
     }
 
+    /// Whether the run in progress has asked for an approval. The action it
+    /// asked about runs after the answer, so a new query would still cut it off.
+    fn asking_run_in_progress(&self) -> bool {
+        self.agent_execution
+            .lock()
+            .map(|run| run.execution_active && run.asked_approval)
+            .unwrap_or_else(|e| {
+                error!("Failed to check the run's approval mark: {}", e);
+                false
+            })
+    }
+
+    /// Whether unattended work must not start: an approval is waiting, or the
+    /// run that asked for one has not ended.
+    pub async fn unattended_must_wait(&self) -> bool {
+        self.approval_waiting().await || self.asking_run_in_progress()
+    }
+
+    /// For unattended work that waits where it is (an expired timer).
+    ///
+    /// Leaves `lane` empty and returns at once if nothing holds the work. Work
+    /// that is held takes the lane, then waits until nothing is waiting or
+    /// running. The caller keeps `lane` while it runs, so the next held piece
+    /// starts after it. Calling again with the lane already held only waits.
+    pub async fn wait_unattended_turn(
+        &self,
+        lane: &mut Option<OwnedMutexGuard<()>>,
+        recheck: Duration,
+    ) {
+        if lane.is_none() {
+            if !self.unattended_must_wait().await {
+                return;
+            }
+            *lane = Some(self.unattended_lane.clone().lock_owned().await);
+        }
+        while self.unattended_must_wait().await || self.is_agent_executing() {
+            tokio::time::sleep(recheck).await;
+        }
+    }
+
+    /// For unattended work that retries later instead (a scheduled automation):
+    /// the lane, unless held work is using it or queued for it.
+    pub fn try_unattended_lane(&self) -> Option<OwnedMutexGuard<()>> {
+        self.unattended_lane.clone().try_lock_owned().ok()
+    }
+
     pub async fn clear_pending_tool_approvals(&self) {
         let mut pending_guard = self.pending_tool_approvals.lock().await;
         pending_guard.clear();
@@ -2419,6 +2480,95 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    const RECHECK: Duration = Duration::from_millis(5);
+    /// Long enough for many rechecks, so "still waiting" means it.
+    const SETTLE: Duration = Duration::from_millis(100);
+
+    fn an_ask() -> ToolApprovalRequest {
+        ToolApprovalRequest::new(
+            "ask".into(),
+            "run_terminal_command".into(),
+            serde_json::json!({}),
+            "An ask".into(),
+        )
+    }
+
+    /// LAC-9486: the approved action runs after the answer, so releasing held
+    /// work at the answer cancelled the thing just approved.
+    #[tokio::test]
+    async fn unattended_work_waits_until_the_asking_run_ends() {
+        let state = AppState::new(None);
+        state
+            .mark_agent_execution_started("asking".into())
+            .expect("start");
+        state.add_pending_tool_approval(an_ask()).await;
+        state.approve_tool("ask").await;
+        state.remove_tool_approval("ask").await;
+
+        assert!(state.unattended_must_wait().await);
+        state.mark_agent_execution_finished();
+        assert!(!state.unattended_must_wait().await);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_asked_does_not_hold_unattended_work() {
+        let state = AppState::new(None);
+        state.add_pending_tool_approval(an_ask()).await;
+        state.remove_tool_approval("ask").await;
+        // The next run starts clean, even though the last ask came with none.
+        state
+            .mark_agent_execution_started("quiet".into())
+            .expect("start");
+        assert!(!state.unattended_must_wait().await);
+
+        let mut lane = None;
+        state.wait_unattended_turn(&mut lane, RECHECK).await;
+        assert!(lane.is_none(), "work that is not held takes no lane");
+    }
+
+    #[tokio::test]
+    async fn held_work_is_released_one_at_a_time_and_only_when_idle() {
+        let state = Arc::new(AppState::new(None));
+        state
+            .mark_agent_execution_started("asking".into())
+            .expect("start");
+        state.add_pending_tool_approval(an_ask()).await;
+
+        let (released, mut releases) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..2 {
+            let (state, released) = (state.clone(), released.clone());
+            tokio::spawn(async move {
+                let mut lane = None;
+                state.wait_unattended_turn(&mut lane, RECHECK).await;
+                // Handing the lane to the test stands for "still running".
+                let _ = released.send(lane);
+            });
+        }
+        tokio::time::sleep(SETTLE).await;
+        assert!(releases.try_recv().is_err(), "held while asking");
+
+        state.remove_tool_approval("ask").await;
+        state.mark_agent_execution_finished();
+        // A run the person started meanwhile is not replaced either.
+        state
+            .mark_agent_execution_started("newer".into())
+            .expect("start");
+        tokio::time::sleep(SETTLE).await;
+        assert!(releases.try_recv().is_err(), "held while a run is going");
+
+        state.mark_agent_execution_finished();
+        tokio::time::sleep(SETTLE).await;
+        let first = releases.try_recv().expect("one is released");
+        assert!(first.is_some());
+        assert!(releases.try_recv().is_err(), "only one at a time");
+        assert!(state.try_unattended_lane().is_none());
+
+        drop(first);
+        tokio::time::sleep(SETTLE).await;
+        let second = releases.try_recv().expect("then the next");
+        assert!(second.is_some());
+    }
 
     #[test]
     fn test_keyboard_shortcuts_default() {

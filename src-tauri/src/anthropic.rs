@@ -188,8 +188,9 @@ pub enum QueryOutcome {
     /// The request was not carried out. Holds the reply the person was given,
     /// never the raw error (headless runs excepted, where the error is the reply).
     Failed(String),
-    /// Nothing happened: an approval was waiting. Only an unattended query ends
-    /// this way, and its caller decides when to try again.
+    /// Nothing happened: an approval was waiting, or the run that asked for one
+    /// was still going. Only an unattended query ends this way, and its caller
+    /// decides when to try again.
     Deferred,
 }
 
@@ -200,14 +201,16 @@ enum QuerySource {
     Person,
     /// Juno started it on its own (an automation, a timer). Its text may be
     /// anything, including model-written "send it", so it never answers,
-    /// denies or corrects an approval, and never cancels the turn asking.
+    /// denies or corrects an approval. It does not start while one is waiting
+    /// or while the run that asked is still going. That is checked once, on the
+    /// way in.
     Unattended,
 }
 
 /// Whether this query must not run yet. A query that runs replaces the turn in
-/// progress, which would end that turn's wait for approval.
+/// progress, which would end its wait for approval or cut off what was approved.
 async fn held_for_approval(state: &AppState, source: QuerySource) -> bool {
-    source == QuerySource::Unattended && state.approval_waiting().await
+    source == QuerySource::Unattended && state.unattended_must_wait().await
 }
 
 /// What this query's text does to the waiting approvals.
@@ -400,7 +403,7 @@ pub async fn submit_query(
 
 /// The way in for queries nobody is behind (scheduled automations, timers).
 /// Returns how the run ended, or [`QueryOutcome::Deferred`] without having done
-/// anything while an approval is waiting.
+/// anything while [`AppState::unattended_must_wait`].
 pub(crate) async fn run_unattended_query(
     query: String,
     state: State<'_, AppState>,
