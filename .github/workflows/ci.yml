@@ -302,7 +302,7 @@ jobs:
 
   # The Intel half of the universal build, on pull requests.
   #
-  # The `rust` job above compiles the runner's own architecture (arm64), so
+  # The `rust-macos` job above compiles the runner's own architecture (arm64), so
   # nothing here ever checked x86_64, and the release is the only other build
   # that does, which makes a release a bad place to find out. Parakeet is
   # feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no prebuilt
