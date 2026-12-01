@@ -924,14 +924,15 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_SOL_5_6,
                         name: "GPT-5.6 Sol",
-                        // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                        // above 272K input tokens the whole request bills at 2x input
-                        // and 1.5x output; cache writes are 1.25x the input rate.
-                        // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                        // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                        // and /api/docs/pricing, standard tier, after the promo ended
+                        // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                        // request bills at 2x input and 1.5x output; cache writes are
+                        // 1.25x the input rate for the default 30-minute lifetime.
                         price: Price::per_mtok_tiered(
-                            4.0, 20.0, 0.40, 5.0,     // short context
+                            5.0, 30.0, 0.50, 6.25,    // short context
                             272_000, // threshold, prompt tokens
-                            8.0, 30.0, 0.80, 10.0, // long context
+                            10.0, 45.0, 1.00, 12.50, // long context
                         ),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
@@ -964,14 +965,15 @@ impl Provider {
                 const MODELS: &[ModelDefinition] = &[ModelDefinition {
                     id: model_ids::OPENAI_SOL_5_6,
                     name: "GPT-5.6 Sol via Rig",
-                    // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                    // above 272K input tokens the whole request bills at 2x input
-                    // and 1.5x output; cache writes are 1.25x the input rate.
-                    // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                    // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                    // and /api/docs/pricing, standard tier, after the promo ended
+                    // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                    // request bills at 2x input and 1.5x output; cache writes are
+                    // 1.25x the input rate for the default 30-minute lifetime.
                     price: Price::per_mtok_tiered(
-                        4.0, 20.0, 0.40, 5.0,     // short context
+                        5.0, 30.0, 0.50, 6.25,    // short context
                         272_000, // threshold, prompt tokens
-                        8.0, 30.0, 0.80, 10.0, // long context
+                        10.0, 45.0, 1.00, 12.50, // long context
                     ),
                     computer_use: ComputerUse::FunctionTools,
                     availability: Availability::Current,
