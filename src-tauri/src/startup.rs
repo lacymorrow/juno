@@ -304,17 +304,19 @@ pub fn clear_permission_cache() {
     }
 }
 
-/// Read the command line. `Ok(None)`: this launch carries a `juno://` link, so
+/// Read the command line. `Ok(None)`: this launch is a `juno://` link, so
 /// there is no command to read and the app starts.
 ///
 /// Windows hands links over as arguments, and [`cli::Cli`] takes no positional,
-/// so parsing one would end the launch before the link reached anyone.
+/// so parsing one would end the launch before the link reached anyone. Only a
+/// lone link counts, which is what the OS sends and all the deep-link plugin
+/// follows. A link among other arguments is part of a command.
 fn parse_command_line(args: Vec<OsString>) -> Result<Option<cli::Cli>, clap::Error> {
     let text: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if matches!(single_instance::request(&text), Request::Follow(_)) {
+    if text.len() == 2 && matches!(single_instance::request(&text), Request::Follow(_)) {
         return Ok(None);
     }
     cli::Cli::try_parse_from(args).map(Some)
@@ -618,6 +620,15 @@ mod tests {
             let parsed = command_line(&["juno.exe", link]);
             assert!(matches!(parsed, Ok(None)), "{link} should start the app");
         }
+    }
+
+    #[test]
+    fn a_link_inside_a_command_is_still_parsed() {
+        assert!(matches!(
+            command_line(&["juno", "query", "juno://settings"]),
+            Ok(Some(cli)) if cli.is_headless()
+        ));
+        assert!(command_line(&["juno", "--no-such-flag", "juno://settings"]).is_err());
     }
 
     #[test]
