@@ -415,17 +415,6 @@ pub enum Choice {
     Heal,
 }
 
-/// Whether a `persist_choice` write should go ahead, asked *inside* the
-/// settings turn.
-///
-/// A heal download is 661 MB and a Whisper load is seconds, and a tap on Use
-/// can land in either window. Asking this before the switch only narrows the
-/// gap; asking it here, in the closure the settings manager runs inside its
-/// own turn, closes it — the read and the write cannot be split.
-///
-/// [`Choice::Automatic`] deliberately does not yield: it is only ever written
-/// when the model the person picked has gone, and refusing it would leave
-/// `model_path` pointing at a file that is not there.
 /// What the marker should read after a switch recorded as `choice`.
 ///
 /// Only a write that *is* a choice records one. `Choice::Automatic` is
@@ -446,6 +435,17 @@ pub fn marker_after(choice: Choice, current: Option<bool>) -> Option<bool> {
     }
 }
 
+/// Whether a `persist_choice` write should go ahead, asked *inside* the
+/// settings turn.
+///
+/// A heal download is 661 MB and a Whisper load is seconds, and a tap on Use
+/// can land in either window. Asking this before the switch only narrows the
+/// gap; asking it here, in the closure the settings manager runs inside its
+/// own turn, closes it — the read and the write cannot be split.
+///
+/// [`Choice::Automatic`] deliberately does not yield: it is only ever written
+/// when the model the person picked has gone, and refusing it would leave
+/// `model_path` pointing at a file that is not there.
 pub fn heal_write_wanted(choice: Choice, chosen_by_hand: Option<bool>) -> bool {
     // Only a recorded `Some(true)` refuses. `None` is a file that predates
     // the marker: `self_heal_decision` has already decided whether that
@@ -667,6 +667,21 @@ pub struct SttDownloadState {
 }
 
 pub type SharedDownloadState = Arc<Mutex<SttDownloadState>>;
+
+/// A press for the model already being fetched (usually by the self-heal)
+/// joins that download: it lands as the person's choice and is not fetched
+/// twice. Returns whether the request was absorbed.
+fn join_active_download(
+    active: &mut ActiveDownload,
+    model_id: &str,
+    requested: Option<Choice>,
+) -> bool {
+    if active.model_id != model_id || requested != Some(Choice::ByHand) {
+        return false;
+    }
+    active.activate = requested;
+    true
+}
 
 impl SttDownloadState {
     pub fn new() -> Self {
@@ -1081,7 +1096,10 @@ pub fn start_download(
         let mut guard = state
             .lock()
             .map_err(|e| format!("Download state lock poisoned: {}", e))?;
-        if let Some(active) = &guard.active {
+        if let Some(active) = &mut guard.active {
+            if join_active_download(active, model_id, activate) {
+                return Ok(());
+            }
             return Err(format!(
                 "{} is still downloading. Wait for it or cancel it first.",
                 find_def(&active.model_id)
@@ -1131,9 +1149,14 @@ pub fn start_download(
             }
         };
 
-        if let Ok(mut guard) = state.lock() {
-            guard.active = None;
-        }
+        // Read back, not the value this task started with: a press may have
+        // joined the download while it ran (`join_active_download`). Taken
+        // under the same lock, so a later press finds no active download and
+        // takes the already-downloaded path instead.
+        let activate = match state.lock() {
+            Ok(mut guard) => guard.active.take().and_then(|a| a.activate),
+            Err(_) => activate,
+        };
 
         match outcome {
             Ok(()) => {
@@ -1605,9 +1628,18 @@ async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice
         .map(|settings| active_model_id(app, settings));
 
     if choice == Choice::Heal {
+        // Unreadable settings are "unknown", not "no marker": the second
+        // reads as Juno's own choice and would move a model someone picked.
+        let Some(settings) = settings.as_ref() else {
+            warn!(
+                "[SttModels] {} has landed; voice settings are unreadable, so dictation is not moved",
+                model_id
+            );
+            return false;
+        };
         // The model is on disk (it just landed) and the network plainly
         // worked, so the only input that can have changed is the marker.
-        let chosen_by_hand = settings.and_then(|s| s.stt_model_chosen_by_hand);
+        let chosen_by_hand = settings.stt_model_chosen_by_hand;
         let active = before.clone().unwrap_or_else(|| BUNDLED_ID.to_string());
         let again = self_heal_decision(&arch, &active, chosen_by_hand, true, true);
         if !matches!(again, SelfHeal::Activate(id) if id == model_id) {
@@ -1890,7 +1922,7 @@ async fn clear_stale_parakeet_dir(app: &AppHandle) {
 const MAX_HEAL_DOWNLOADS: usize = 3;
 
 static HEAL_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
-static HEAL_RUNNING: AtomicBool = AtomicBool::new(false);
+static HEAL_PASSES: Coalesced = Coalesced::new();
 static HEAL_WATCHING: AtomicBool = AtomicBool::new(false);
 
 /// Re-check after the two things that can change the answer: the network
@@ -1923,8 +1955,8 @@ fn watch_for_heal_opportunities(app: &AppHandle) {
     // later trigger for the same stop, so a Whisper move deferred by the
     // first is picked up by the second rather than waiting for a
     // connectivity change or a relaunch. `heal_to_recommended` is safe to
-    // call repeatedly and `HEAL_RUNNING` drops the overlap, so the duplicate
-    // costs one settings read.
+    // call repeatedly and overlapping triggers collapse into one more pass
+    // (`Coalesced`), so the duplicate costs one settings read.
     for event in [
         crate::constants::events::system::CONNECTIVITY_CHANGED,
         crate::constants::events::voice_transcription::DICTATION_STOPPED,
@@ -1972,15 +2004,11 @@ fn dictation_in_progress(app: &AppHandle) -> bool {
 /// settings read and a pure decision, and every path that changes anything
 /// also changes the decision's inputs.
 pub async fn heal_to_recommended(app: &AppHandle) {
-    // A trigger that arrives while one is already running is dropped rather
-    // than queued. Nothing is lost by that: a dropped trigger means another
-    // run of this function read the same settings moments earlier, and the
-    // events that matter (a recording ending, the network returning) recur.
-    if HEAL_RUNNING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let _release = ReleaseOnDrop(&HEAL_RUNNING);
+    HEAL_PASSES.run(move || heal_pass(app)).await;
+}
 
+/// One read, decide and act. Only [`heal_to_recommended`] calls it.
+async fn heal_pass(app: &AppHandle) {
     let Ok(settings) = load_voice_settings(app).await else {
         return;
     };
@@ -2093,10 +2121,47 @@ pub async fn heal_to_recommended(app: &AppHandle) {
     }
 }
 
-/// Clears a flag however the scope ends, early return and error included.
-struct ReleaseOnDrop(&'static AtomicBool);
+/// Runs one pass at a time, and one more for any triggers that arrived while
+/// it ran. Dropping them instead loses news: the running pass has already read
+/// its inputs, so a recording that ends mid-pass would go unnoticed until the
+/// next event.
+struct Coalesced {
+    running: AtomicBool,
+    requested: AtomicBool,
+}
 
-impl Drop for ReleaseOnDrop {
+impl Coalesced {
+    const fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            requested: AtomicBool::new(false),
+        }
+    }
+
+    async fn run<F, Fut>(&self, pass: F)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.requested.store(true, Ordering::SeqCst);
+        // Asked again after the flag is released: a trigger can land between
+        // the last pass and the release, see `running`, and leave.
+        while self.requested.load(Ordering::SeqCst) {
+            if self.running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let _release = ReleaseOnDrop(&self.running);
+            while self.requested.swap(false, Ordering::SeqCst) {
+                pass().await;
+            }
+        }
+    }
+}
+
+/// Clears a flag however the scope ends, early return and error included.
+struct ReleaseOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ReleaseOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -2807,6 +2872,57 @@ mod tests {
             let line = move_line("aarch64", BUNDLED_ID, PARAKEET_ID);
             assert!(!line.contains(banned), "move line names '{banned}': {line}");
         }
+    }
+
+    #[test]
+    fn a_press_joins_the_heal_download_of_the_same_model() {
+        let mut active = ActiveDownload {
+            model_id: PARAKEET_ID.to_string(),
+            activate: Some(Choice::Heal),
+            cancel: Arc::new(AtomicBool::new(false)),
+            last_progress: None,
+        };
+        // Another model, or anything but a press, is still refused.
+        assert!(!join_active_download(
+            &mut active,
+            "large-v3",
+            Some(Choice::ByHand)
+        ));
+        assert!(!join_active_download(&mut active, PARAKEET_ID, None));
+        assert_eq!(active.activate, Some(Choice::Heal));
+
+        assert!(join_active_download(
+            &mut active,
+            PARAKEET_ID,
+            Some(Choice::ByHand)
+        ));
+        assert_eq!(active.activate, Some(Choice::ByHand));
+    }
+
+    #[tokio::test]
+    async fn triggers_during_a_pass_cause_exactly_one_more() {
+        let passes = AtomicUsize::new(0);
+        let gate = Coalesced::new();
+        let (passes_ref, gate_ref) = (&passes, &gate);
+        gate_ref
+            .run(move || async move {
+                if passes_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Two triggers land mid-pass. Neither runs inside it.
+                    gate_ref.run(|| async {}).await;
+                    gate_ref.run(|| async {}).await;
+                    assert_eq!(passes_ref.load(Ordering::SeqCst), 1);
+                }
+            })
+            .await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+
+        // Released afterwards: the next trigger runs.
+        gate_ref
+            .run(move || async move {
+                passes_ref.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        assert_eq!(passes.load(Ordering::SeqCst), 3);
     }
 
     #[test]
