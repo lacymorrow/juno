@@ -125,7 +125,9 @@ function App() {
       const hasImages = Boolean(images && images.length > 0);
       if (!appState.canSubmit || (!query && !hasImages)) return;
 
-      console.log("🚀 Submitting query:", query);
+      console.log(
+        `🚀 Submitting query: ${query.length} chars, ${images?.length ?? 0} images`,
+      );
       conversation.setQuery("");
 
       try {
@@ -307,10 +309,6 @@ function App() {
       },
       [setDictationState, setIsDictationActive],
     ),
-    onInputChanged: useCallback((state: any) => {
-      console.log("Dictation input state changed:", state);
-      // Update input state tracking - could be used for visual feedback
-    }, []),
   });
 
   // Load app metadata on startup
@@ -329,10 +327,6 @@ function App() {
           open_settings: string;
         };
         appState.setKeyboardShortcuts(shortcuts);
-
-        // Initialize cloud connector event listeners (but don't start connection yet)
-        // The connection will be started when user clicks "Start Connector" in settings
-        console.log("🌐 Cloud connector event listeners initialized");
 
         console.log(`🚀 Juno AI v${version} initialized`);
       } catch (error) {
@@ -429,7 +423,9 @@ function App() {
 
       if (!appState.canSubmit) return;
 
-      console.log("🚀 Auto-submitting example prompt:", trimmedPrompt);
+      console.log(
+        `🚀 Auto-submitting example prompt: ${trimmedPrompt.length} chars`,
+      );
       pendingTimers.current.push(
         setTimeout(() => {
           void handleSubmit(trimmedPrompt);

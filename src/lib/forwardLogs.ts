@@ -12,8 +12,17 @@ import { COMMANDS } from "@/lib/constants.generated";
  * could not show the front end and the back end disagreeing.
  *
  * Ordinary lines are batched, so a chatty page costs one IPC call a second,
- * not one per line, and a runaway page is capped rather than flooding the log.
- * An error goes at once, taking whatever was queued before it.
+ * not one per line. An error goes at once, taking whatever was queued before it.
+ *
+ * A runaway page is bounded three ways: a line identical to the one before it
+ * is counted instead of sent, only a few errors per `FLUSH_MS` skip the batch,
+ * and each page has a character budget that refills slowly. The last one is
+ * what stops a loop whose text keeps changing from filling the day's log file
+ * and silencing Rust's own lines.
+ *
+ * Token shapes are scrubbed before a line leaves the page (`scrubSecrets`).
+ * That is a net under the logging rule, not a replacement for it: it knows a
+ * few key formats and nothing about what the person typed or said.
  *
  * All of that depends on the shipped bundle still containing the `console.*`
  * calls, which is a build setting, not a local decision. Terser's
@@ -44,6 +53,35 @@ export const FLUSH_MS = 1000;
 export const MAX_PER_FLUSH = 200;
 /** Characters kept per argument (Rust caps the whole line too). */
 const MAX_ARG_CHARS = 2000;
+/** Errors per `FLUSH_MS` that are sent at once; later ones join the batch. */
+export const MAX_URGENT_PER_WINDOW = 10;
+/** Characters a page may send in one burst. */
+export const BUDGET_CHARS = 256_000;
+/** What the budget regains each second: about 35M characters over a whole day. */
+export const REFILL_CHARS_PER_SECOND = 400;
+/**
+ * What the log file adds to every line (time, level, window label), charged to
+ * the budget with the message. Without it a loop of very short lines writes
+ * several times the budget and still reaches the day cap.
+ */
+export const LINE_OVERHEAD_CHARS = 100;
+/** How much of a repeated line the repeat note quotes. */
+const REPEAT_QUOTE_CHARS = 120;
+
+const SECRET_SHAPES: [RegExp, string][] = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]"],
+  // GitHub: classic, OAuth, app and refresh tokens, then fine-grained ones.
+  [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g, "[redacted]"],
+  // OpenAI and Anthropic. The boundary keeps "task-…" and "disk-…" intact.
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]"],
+  // Google API keys.
+  [/\bAIza[A-Za-z0-9_-]{20,}/g, "[redacted]"],
+];
+
+/** Replace anything shaped like a credential. */
+export function scrubSecrets(text: string): string {
+  return SECRET_SHAPES.reduce((out, [shape, mask]) => out.replace(shape, mask), text);
+}
 
 /** One console argument as text: strings as they are, errors with their stack. */
 export function formatArg(arg: unknown): string {
@@ -87,24 +125,73 @@ export function installForwardLogs(send: Send = defaultSend, force = false): () 
   let queue: LogEntry[] = [];
   let dropped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let last: LogEntry | null = null;
+  let repeats = 0;
+  let budget = BUDGET_CHARS;
+  let refilledAt = Date.now();
+  let urgentWindowAt = 0;
+  let urgentSent = 0;
+
+  /** Say how often the last line came again, ahead of whatever follows it. */
+  const noteRepeats = () => {
+    if (!last || repeats === 0) return;
+    const quote = last.message.slice(0, REPEAT_QUOTE_CHARS);
+    queue.push({ level: last.level, message: `Last line repeated ${repeats} more times: ${quote}` });
+    repeats = 0;
+  };
+  const spend = (chars: number): boolean => {
+    const now = Date.now();
+    // A clock set backwards must not take budget away.
+    const elapsed = Math.max(0, now - refilledAt);
+    budget = Math.min(BUDGET_CHARS, budget + (elapsed / 1000) * REFILL_CHARS_PER_SECOND);
+    refilledAt = now;
+    if (chars > budget) return false;
+    budget -= chars;
+    return true;
+  };
+  const mayJumpQueue = (): boolean => {
+    const now = Date.now();
+    if (Math.abs(now - urgentWindowAt) >= FLUSH_MS) {
+      urgentWindowAt = now;
+      urgentSent = 0;
+    }
+    urgentSent += 1;
+    return urgentSent <= MAX_URGENT_PER_WINDOW;
+  };
 
   const flush = () => {
+    if (timer !== null) clearTimeout(timer);
     timer = null;
-    if (queue.length === 0 && dropped === 0) return;
+    noteRepeats();
+    if (dropped > 0) queue.push({ level: "warn", message: `${dropped} more console lines dropped (this page is logging too fast)` });
+    if (queue.length === 0) return;
     const batch = queue;
-    if (dropped > 0) batch.push({ level: "warn", message: `${dropped} more console lines dropped (over ${MAX_PER_FLUSH} in ${FLUSH_MS} ms)` });
     queue = [];
     dropped = 0;
     // Never logged on failure: that would feed the queue it just emptied.
     send(batch).catch(() => {});
   };
-  const enqueue = (level: Level, message: string) => {
-    if (queue.length >= MAX_PER_FLUSH) dropped += 1;
-    else queue.push({ level, message });
-    if (level === "error") {
-      if (timer !== null) clearTimeout(timer);
-      flush();
-    } else if (timer === null) timer = setTimeout(flush, FLUSH_MS);
+  const flushLater = () => {
+    if (timer === null) timer = setTimeout(flush, FLUSH_MS);
+  };
+  const enqueue = (level: Level, text: string) => {
+    const message = scrubSecrets(text);
+    if (last && last.level === level && last.message === message) {
+      repeats += 1;
+      flushLater();
+      return;
+    }
+    noteRepeats();
+    if (queue.length >= MAX_PER_FLUSH || !spend(message.length + LINE_OVERHEAD_CHARS)) {
+      dropped += 1;
+      last = null;
+      flushLater();
+      return;
+    }
+    last = { level, message };
+    queue.push(last);
+    if (level === "error" && mayJumpQueue()) flush();
+    else flushLater();
   };
 
   const originals = new Map<Level, (...args: unknown[]) => void>();
@@ -136,7 +223,6 @@ export function installForwardLogs(send: Send = defaultSend, force = false): () 
     window.removeEventListener("error", onError);
     window.removeEventListener("unhandledrejection", onRejection);
     window.removeEventListener("pagehide", onHide);
-    if (timer !== null) clearTimeout(timer);
     flush();
     installed = null;
   };

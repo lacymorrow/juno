@@ -2,8 +2,8 @@
  * What a value is, for a log line that must not carry what it holds.
  *
  * Every `console.*` call now reaches ~/Library/Logs/Juno — `forwardLogs` sends
- * it to Rust's `frontend_log`, which redacts nothing and keeps the file for a
- * week — so a whole event payload in a log line is a whole event payload on
+ * it to Rust's `frontend_log`, which keeps the file for a week, and only token
+ * shapes are scrubbed on the way — so a whole event payload in a log line is a whole event payload on
  * disk. Several of Juno's payloads are not safe to put there: an MCP server
  * config holds tokens in `environment_variables` and `args`, a tool approval
  * holds file content and shell commands, a submitted message holds what the
