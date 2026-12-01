@@ -12,6 +12,7 @@ export type UpdateStage =
   | "idle"
   | "checking"
   | "upToDate"
+  | "held"
   | "downloading"
   | "readyToRestart"
   | "failed";
