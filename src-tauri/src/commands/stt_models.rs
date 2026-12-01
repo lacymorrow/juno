@@ -1476,16 +1476,50 @@ pub async fn use_stt_model(model_id: String, app: AppHandle) -> Result<(), Strin
 /// tap on Use", which is what the pane needs in order to say which row is now
 /// active. Whether it counts as the *person's* choice is a different question
 /// and the one `choice` answers.
+///
+/// **An automatic switch asks again here, not only where it was decided.** A
+/// heal download is 661 MB and runs for minutes, and in that window the person
+/// can tap Use. Switching anyway would overwrite the one thing this feature
+/// promises never to overwrite, so the same [`self_heal_decision`] that
+/// started the download has to still want the switch now that it has landed.
+/// A `ByHand` activation never re-asks: the person is waiting for it.
 async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice) -> bool {
     let def = match find_def(model_id) {
         Some(d) => d,
         None => return false,
     };
     let arch = current_arch();
-    let before = load_voice_settings(app)
-        .await
-        .ok()
-        .map(|settings| active_model_id(app, &settings));
+    let settings = load_voice_settings(app).await.ok();
+    let before = settings
+        .as_ref()
+        .map(|settings| active_model_id(app, settings));
+
+    if choice == Choice::Automatic {
+        // The model is on disk (it just landed) and the network plainly
+        // worked, so the only input that can have changed is the marker.
+        let chosen_by_hand = settings.is_some_and(|s| s.stt_model_chosen_by_hand);
+        let active = before.clone().unwrap_or_else(|| BUNDLED_ID.to_string());
+        let again = self_heal_decision(&arch, &active, chosen_by_hand, true, true);
+        if !matches!(again, SelfHeal::Activate(id) if id == model_id) {
+            info!(
+                "[SttModels] {} has landed and stays on disk; dictation is not moved ({:?})",
+                model_id, again
+            );
+            return false;
+        }
+        // The heavy Whisper load is not worth interrupting a recording for
+        // (see the `Activate` branch of `heal_to_recommended`). The file is
+        // downloaded now, so the next end of dictation moves it with no
+        // further fetch.
+        if def.engine == Engine::Whisper && dictation_in_progress(app) {
+            info!(
+                "[SttModels] {} has landed; the move waits for the recording to end",
+                model_id
+            );
+            return false;
+        }
+    }
+
     match switch_engine_to(app, model_id).await {
         Ok(()) => {
             if let Err(e) = persist_choice(app, def, choice).await {
@@ -1758,14 +1792,18 @@ fn watch_for_heal_opportunities(app: &AppHandle) {
 
 /// Whether a recording is running right now.
 ///
-/// A held lock counts as busy: whoever holds it is in the middle of a
-/// controller operation, and guessing "idle" there is the guess that costs
-/// someone a sentence.
+/// A lock someone else holds counts as busy: whoever holds it is in the middle
+/// of a controller operation, and guessing "idle" there is the guess that
+/// costs someone a sentence. A *poisoned* lock is a different thing and must
+/// not read as busy forever — it would switch the self-heal off for the rest
+/// of the run — so it is recovered the way the rest of the controller code
+/// recovers it (`offer_engine`, `end_dictation_waiting`).
 fn dictation_in_progress(app: &AppHandle) -> bool {
     match app.try_state::<Arc<Mutex<VoiceController>>>() {
         Some(controller) => match controller.try_lock() {
             Ok(guard) => guard.is_dictating(),
-            Err(_) => true,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_dictating(),
         },
         None => false,
     }
@@ -1780,6 +1818,10 @@ fn dictation_in_progress(app: &AppHandle) -> bool {
 /// settings read and a pure decision, and every path that changes anything
 /// also changes the decision's inputs.
 pub async fn heal_to_recommended(app: &AppHandle) {
+    // A trigger that arrives while one is already running is dropped rather
+    // than queued. Nothing is lost by that: a dropped trigger means another
+    // run of this function read the same settings moments earlier, and the
+    // events that matter (a recording ending, the network returning) recur.
     if HEAL_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1847,6 +1889,10 @@ pub async fn heal_to_recommended(app: &AppHandle) {
         }
         SelfHeal::Download(target) => {
             if HEAL_DOWNLOADS.load(Ordering::SeqCst) >= MAX_HEAL_DOWNLOADS {
+                info!(
+                    "[SttModels] {} fetches of {} have not stuck; leaving dictation alone this run",
+                    MAX_HEAL_DOWNLOADS, target
+                );
                 return;
             }
             // `Automatic`: Juno started this, so finishing it must not record
@@ -2653,6 +2699,33 @@ mod tests {
                 false,
                 true
             ),
+            SelfHeal::Stay(StayReason::ChosenByHand)
+        );
+    }
+
+    #[test]
+    fn a_use_tapped_during_a_heal_download_wins_when_it_lands() {
+        // The race two reviewers caught on #1107. The heal decides, then
+        // fetches 661 MB for minutes; a tap on Use inside that window used to
+        // be overwritten when the download landed, because the switch asked
+        // nothing. `activate_after_download` now re-runs this function with
+        // the landed model on disk, so these two lines are the guard.
+        //
+        // Still wanted when nobody touched anything:
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+        // Not wanted once they picked for themselves, which is the only input
+        // that can have changed while a download ran:
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, true, true, true),
+            SelfHeal::Stay(StayReason::ChosenByHand)
+        );
+        // And not wanted if they picked something already good: the landed
+        // model stays on disk and dictation is left where they put it.
+        assert_eq!(
+            self_heal_decision("aarch64", "large-v3", true, true, true),
             SelfHeal::Stay(StayReason::ChosenByHand)
         );
     }
