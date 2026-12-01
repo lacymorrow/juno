@@ -2271,6 +2271,10 @@ mod tests {
         // leak and with room for a loaded machine to miss a few wakeups; the
         // literal "the word ends 150 ms after the release" case is pinned
         // without a scheduler in `the_tail_ends_on_its_deadline_...`.
+        //
+        // If this ever flakes, widen the upper bound; do not lower the lower
+        // one. Below about 50 ms it stops telling a working tail apart from
+        // the chunks that were already in flight, which is the whole test.
         let ms = |n: usize| n * WHISPER_SAMPLE_RATE as usize / 1000;
         assert!(
             kept >= ms(100),
