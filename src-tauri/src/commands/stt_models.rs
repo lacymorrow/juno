@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{error, info, warn};
@@ -385,6 +385,126 @@ pub fn quality_notice_line(
     ))
 }
 
+/// Why the active model is the active one.
+///
+/// The whole of LAC-9296 is this distinction. A model the person picked is
+/// honoured for good, however far below Recommended it scores. A model Juno
+/// landed on by itself — a fallback, a deletion, the bundled model it booted
+/// because a path was missing — carries no such weight, and Juno may move
+/// dictation up off it later without asking.
+///
+/// `parakeet_download_declined` cannot answer this question: one piece of
+/// housekeeping set it (LAC-6448), which is exactly how a Mac stayed on
+/// tiny.en for 31 days with the only recovery path switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// A tap on Use, a press of Download on a row, or accepting the setup
+    /// offer. Settles the setup offer and is never overridden.
+    ByHand,
+    /// Juno worked it out: a fallback, a removal, or the self-heal below.
+    Automatic,
+}
+
+/// Why [`self_heal_decision`] is leaving dictation where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StayReason {
+    /// The person picked this model. Nothing else matters.
+    ChosenByHand,
+    /// Dictation is already at or above this Mac's Recommended row.
+    AtOrAboveRecommended,
+    /// This architecture has no Recommended row to move to.
+    NoRecommendedRow,
+    /// Below Recommended, not on disk, and no route to fetch it. Waits for
+    /// the network rather than failing a download nobody asked for.
+    Offline,
+}
+
+/// What Juno should do about an active model that scores below Recommended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfHeal {
+    Stay(StayReason),
+    /// Recommended is already on disk: switch to it.
+    Activate(&'static str),
+    /// Fetch Recommended, then switch when it lands.
+    Download(&'static str),
+}
+
+/// Whether to move dictation up to this Mac's Recommended row, and how.
+///
+/// LAC-6448 stopped a *new* install landing on tiny.en and deliberately left
+/// the Macs already there alone, on the reasoning that silently changing
+/// someone's model is the same sin as silently downgrading it. A month later
+/// nothing had moved Lacy's Mac: the notice it shipped instead only appears
+/// inside Settings > Models, and he had no reason to open it.
+///
+/// What makes the move safe now is `chosen_by_hand`, which did not exist
+/// then. Juno only overrides a model it chose itself, so this never
+/// contradicts a person — it finishes a job Juno started badly. Everything
+/// else about it is quiet: no question, no toast, no dialog, and the switch
+/// is handed to the controller, which installs it between recordings and
+/// never mid-sentence (`VoiceController::update_engine`).
+///
+/// Pure on purpose: every input is read by the caller and every test below
+/// exercises this function rather than an app.
+pub fn self_heal_decision(
+    arch: &str,
+    active_id: &str,
+    chosen_by_hand: bool,
+    recommended_on_disk: bool,
+    network_up: bool,
+) -> SelfHeal {
+    if chosen_by_hand {
+        return SelfHeal::Stay(StayReason::ChosenByHand);
+    }
+    if !below_recommended(arch, active_id) {
+        return SelfHeal::Stay(StayReason::AtOrAboveRecommended);
+    }
+    let target = recommended_id(arch);
+    if find_def(target).is_none() {
+        return SelfHeal::Stay(StayReason::NoRecommendedRow);
+    }
+    if recommended_on_disk {
+        return SelfHeal::Activate(target);
+    }
+    if !network_up {
+        return SelfHeal::Stay(StayReason::Offline);
+    }
+    SelfHeal::Download(target)
+}
+
+/// What a row calls itself: its tier's outcome name, or the model's own name
+/// for the Advanced rows that have no tier. Never the hardware, never a
+/// filename (the person has to be able to find the row this names).
+fn row_name(arch: &str, id: &str) -> String {
+    tier_for(arch, id)
+        .map(|t| t.name.to_string())
+        .or_else(|| find_def(id).map(|d| d.name.to_string()))
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// The log line for a switch Juno made itself, naming both rows the way the
+/// list names them: `Moved from Fast to Balanced`.
+pub fn move_line(arch: &str, from: &str, to: &str) -> String {
+    format!(
+        "Moved from {} to {}",
+        row_name(arch, from),
+        row_name(arch, to)
+    )
+}
+
+/// Whether a finished download becomes the active model.
+///
+/// Rust decides, not the pane: which rows are worth one press is a product
+/// decision, and the pane is display-only (`src-tauri/CLAUDE.md`). The
+/// Recommended row activates, because pressing Download on the row Juno is
+/// recommending already says what the person wants, and sending them to find
+/// Use afterwards is the second press LAC-9296 was filed about. Every other
+/// row waits for Use, so fetching a model to have it around does not move
+/// dictation out from under anyone.
+pub fn download_activates(arch: &str, model_id: &str, requested: bool) -> bool {
+    requested || model_id == recommended_id(arch)
+}
+
 /// Seconds since the epoch, never panicking (see the root `CLAUDE.md`).
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -468,7 +588,10 @@ pub struct SttModelsStatus {
 
 struct ActiveDownload {
     model_id: String,
-    activate_when_done: bool,
+    /// `Some` when this model becomes active the moment it lands, and how
+    /// that is recorded: the setup offer and a press of Download are a
+    /// choice, the self-heal is not.
+    activate: Option<Choice>,
     cancel: Arc<AtomicBool>,
     last_progress: Option<DownloadProgress>,
 }
@@ -658,7 +781,7 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
                     bytes_downloaded: 0,
                     total_bytes: expected_total_bytes(&a.model_id),
                     percent: 0.0,
-                    activate_when_done: a.activate_when_done,
+                    activate_when_done: a.activate.is_some(),
                     waiting: false,
                 })
             })
@@ -850,19 +973,36 @@ impl Drop for ClearActiveOnDrop {
 }
 
 /// Start a download in the background. Returns as soon as it is queued; progress
-/// and completion arrive as events. With `activate_when_done` the engine
-/// switches to the model as soon as it lands (the onboarding offer); the
-/// Models pane leaves that to a tap on Use.
+/// and completion arrive as events. With `activate` set the engine switches to
+/// the model as soon as it lands (the setup offer, the Recommended row, the
+/// self-heal), recording the switch as that kind of [`Choice`]; `None` leaves
+/// it to a tap on Use.
 pub fn start_download(
     app: &AppHandle,
     model_id: &str,
-    activate_when_done: bool,
+    activate: Option<Choice>,
 ) -> Result<(), String> {
+    let activate_when_done = activate.is_some();
     let def = find_def(model_id).ok_or_else(|| format!("Unknown dictation model: {}", model_id))?;
     if def.arm64_only && !is_arm64(&current_arch()) {
         return Err(not_in_catalog_message(def));
     }
     if is_downloaded(app, def) {
+        // Nothing to fetch. An activating caller still gets its switch: a
+        // press of Download on a row that had quietly finished downloading
+        // otherwise does nothing at all, which is the one-press bug again.
+        if let Some(choice) = activate {
+            let app = app.clone();
+            let model_id = model_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                let activated = activate_after_download(&app, &model_id, choice).await;
+                let _ = app.emit(
+                    events::DOWNLOAD_COMPLETE,
+                    serde_json::json!({ "model_id": model_id, "activated": activated }),
+                );
+            });
+            return Ok(());
+        }
         let _ = app.emit(
             events::DOWNLOAD_COMPLETE,
             serde_json::json!({ "model_id": model_id, "activated": false }),
@@ -886,7 +1026,7 @@ pub fn start_download(
         }
         guard.active = Some(ActiveDownload {
             model_id: model_id.to_string(),
-            activate_when_done,
+            activate,
             cancel: cancel.clone(),
             last_progress: None,
         });
@@ -932,10 +1072,9 @@ pub fn start_download(
 
         match outcome {
             Ok(()) => {
-                let activated = if activate_when_done {
-                    activate_after_download(&app, &model_id).await
-                } else {
-                    false
+                let activated = match activate {
+                    Some(choice) => activate_after_download(&app, &model_id, choice).await,
+                    None => false,
                 };
                 let _ = app.emit(
                     events::DOWNLOAD_COMPLETE,
@@ -1167,15 +1306,19 @@ async fn fetch_all(
     Ok(())
 }
 
-/// Download a model. `activate` makes it the active model as soon as it lands
-/// (the onboarding offer); the Models pane passes false and waits for Use.
+/// Download a model. `activate` asks for it to become the active model as
+/// soon as it lands (the setup offer); the Models pane asks for nothing and
+/// Juno decides, which on the Recommended row means one press and no trip to
+/// the Use button (see [`download_activates`]).
 #[tauri::command]
 pub async fn download_stt_model(
     model_id: String,
     activate: Option<bool>,
     app: AppHandle,
 ) -> Result<(), String> {
-    start_download(&app, &model_id, activate.unwrap_or(false))
+    let activate = download_activates(&current_arch(), &model_id, activate.unwrap_or(false))
+        .then_some(Choice::ByHand);
+    start_download(&app, &model_id, activate)
 }
 
 /// The person said "Not now" to the Parakeet offer. Remembered so onboarding
@@ -1270,27 +1413,44 @@ async fn switch_engine_to(app: &AppHandle, model_id: &str) -> Result<(), String>
     Ok(())
 }
 
-async fn persist_choice(app: &AppHandle, def: &ModelDef, settle_offer: bool) -> Result<(), String> {
-    let mut settings = load_voice_settings(app).await?;
-    match def.engine {
-        Engine::Whisper => {
-            settings.stt_provider = "whisper".to_string();
-            settings.model_path = format!("models/{}", def.filename);
-        }
-        Engine::Parakeet => {
-            settings.stt_provider = "parakeet".to_string();
-            settings.parakeet_model_dir = parakeet_dir_setting(def);
-        }
-    }
-    if settle_offer {
-        settings.parakeet_download_declined = true;
-    }
-    save_voice_settings(app, &settings).await
+/// Record which model dictation is on, and whether the person said so.
+///
+/// Read-modify-write inside the settings manager's turn, not
+/// `load` then `save`: the self-heal, the quality clock and a tap on Use can
+/// all land at once, and two callers that each read the old copy lose one of
+/// the two writes (`src-tauri/CLAUDE.md`, "Shared Settings").
+async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Result<(), String> {
+    let manager = SettingsManager::new(app.clone())
+        .map_err(|e| format!("Failed to create settings manager: {}", e))?;
+    let engine = def.engine;
+    let filename = def.filename;
+    let parakeet_dir = parakeet_dir_setting(def);
+    manager
+        .update_voice_transcription_settings(move |settings| {
+            match engine {
+                Engine::Whisper => {
+                    settings.stt_provider = "whisper".to_string();
+                    settings.model_path = format!("models/{}", filename);
+                }
+                Engine::Parakeet => {
+                    settings.stt_provider = "parakeet".to_string();
+                    settings.parakeet_model_dir = parakeet_dir;
+                }
+            }
+            if choice == Choice::ByHand {
+                settings.parakeet_download_declined = true;
+                settings.stt_model_chosen_by_hand = true;
+            }
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Failed to save voice settings: {}", e))
 }
 
 /// Make `model_id` the active dictation model: load it, hand it to the
 /// controllers, persist the choice. Choosing a model by hand also settles the
-/// Parakeet offer, so onboarding never asks again.
+/// Parakeet offer, so onboarding never asks again, and marks the choice as
+/// the person's, so the self-heal leaves it alone for good.
 #[tauri::command]
 pub async fn use_stt_model(model_id: String, app: AppHandle) -> Result<(), String> {
     let def =
@@ -1299,7 +1459,7 @@ pub async fn use_stt_model(model_id: String, app: AppHandle) -> Result<(), Strin
         return Err(format!("{} is not downloaded yet.", def.name));
     }
     switch_engine_to(&app, &model_id).await?;
-    persist_choice(&app, def, true).await?;
+    persist_choice(&app, def, Choice::ByHand).await?;
     let _ = app.emit(
         events::CHANGED,
         serde_json::json!({ "model_id": model_id, "automatic": false }),
@@ -1311,21 +1471,34 @@ pub async fn use_stt_model(model_id: String, app: AppHandle) -> Result<(), Strin
 /// A download the caller asked to activate has landed: switch to it, persist
 /// the choice. Returns whether the switch happened; a failure leaves the row
 /// at Use with the reason in the log, never a dialog.
-async fn activate_after_download(app: &AppHandle, model_id: &str) -> bool {
+///
+/// `automatic` on the event stays true for every caller here: it means "not a
+/// tap on Use", which is what the pane needs in order to say which row is now
+/// active. Whether it counts as the *person's* choice is a different question
+/// and the one `choice` answers.
+async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice) -> bool {
     let def = match find_def(model_id) {
         Some(d) => d,
         None => return false,
     };
+    let arch = current_arch();
+    let before = load_voice_settings(app)
+        .await
+        .ok()
+        .map(|settings| active_model_id(app, &settings));
     match switch_engine_to(app, model_id).await {
         Ok(()) => {
-            if let Err(e) = persist_choice(app, def, false).await {
+            if let Err(e) = persist_choice(app, def, choice).await {
                 warn!("[SttModels] Could not persist model choice: {}", e);
             }
             let _ = app.emit(
                 events::CHANGED,
                 serde_json::json!({ "model_id": model_id, "automatic": true }),
             );
-            info!("[SttModels] {} downloaded and now active", model_id);
+            match before.filter(|from| from != model_id) {
+                Some(from) => info!("[SttModels] {}", move_line(&arch, &from, model_id)),
+                None => info!("[SttModels] {} downloaded and now active", model_id),
+            }
             true
         }
         Err(e) => {
@@ -1388,7 +1561,7 @@ pub async fn delete_stt_model(model_id: String, app: AppHandle) -> Result<(), St
         // `settle_offer: false`. Removing a model is housekeeping, not an
         // answer to the Parakeet offer, and settling it here is how the offer
         // that would have put this right got switched off (LAC-6448).
-        persist_choice(&app, next, false).await?;
+        persist_choice(&app, next, Choice::Automatic).await?;
         let _ = app.emit(
             events::CHANGED,
             serde_json::json!({ "model_id": next.id, "automatic": true }),
@@ -1475,9 +1648,12 @@ fn stt_provider_from_settings(value: Option<&serde_json::Value>) -> SavedStt {
 /// Also starts (or clears) the below-Recommended clock, so the notice in
 /// Settings counts from when dictation was actually downgraded rather than
 /// from the first time someone happened to open the Models pane. Lacy went
-/// three days without opening it (LAC-6448).
+/// three days without opening it (LAC-6448) — and then 31 more, which is why
+/// this now ends by moving dictation up itself rather than only saying so
+/// (LAC-9296, [`heal_to_recommended`]).
 pub async fn apply_persisted_stt_model(app: &AppHandle) {
     honour_saved_model(app).await;
+    clear_stale_parakeet_dir(app).await;
 
     if let Ok(settings) = load_voice_settings(app).await {
         let arch = current_arch();
@@ -1485,6 +1661,219 @@ pub async fn apply_persisted_stt_model(app: &AppHandle) {
         if let Some(line) = run_quality_clock(app, &arch, &active_id, &settings).await {
             info!("[SttModels] {}", line);
         }
+    }
+
+    watch_for_heal_opportunities(app);
+    heal_to_recommended(app).await;
+}
+
+/// Point `parakeet_model_dir` at a Parakeet that exists.
+///
+/// An install that never downloaded Parakeet still carries the CTC directory
+/// this setting defaults to (`models/parakeet-ctc`, the only Parakeet older
+/// installs had). Nothing is there, so the name is a pointer to a model that
+/// has never existed on the Mac, and the first thing to read it — a switch to
+/// "parakeet", a status call — resolves the wrong row. Rewritten to the
+/// Recommended Parakeet only while the saved one is absent *and* dictation is
+/// not running Parakeet, so a Mac that really does have CTC on disk, or is
+/// dictating on it right now, is never touched (LAC-9296 item 4).
+async fn clear_stale_parakeet_dir(app: &AppHandle) {
+    let arch = current_arch();
+    if !is_arm64(&arch) {
+        return;
+    }
+    let Ok(settings) = load_voice_settings(app).await else {
+        return;
+    };
+    if settings.stt_provider.eq_ignore_ascii_case("parakeet") {
+        return;
+    }
+    let Some(saved) = saved_parakeet_def(&settings) else {
+        return;
+    };
+    let Some(recommended) = find_def(recommended_id(&arch)) else {
+        return;
+    };
+    if saved.id == recommended.id || is_downloaded(app, saved) {
+        return;
+    }
+    let wanted = parakeet_dir_setting(recommended);
+    info!(
+        "[SttModels] Saved Parakeet directory '{}' holds nothing; pointing it at {}",
+        settings.parakeet_model_dir, wanted
+    );
+    let manager = match SettingsManager::new(app.clone()) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("[SttModels] Could not open settings to clear it: {}", e);
+            return;
+        }
+    };
+    if let Err(e) = manager
+        .update_voice_transcription_settings(move |s| s.parakeet_model_dir = wanted)
+        .await
+    {
+        warn!("[SttModels] Could not clear the Parakeet directory: {}", e);
+    }
+}
+
+/// How many downloads the self-heal may start per run of the app.
+///
+/// A heal that cannot finish must not keep trying: a model whose download
+/// fails for a reason the network cannot explain (no disk space, a 404 on a
+/// moved file) would otherwise restart on every connectivity blip and every
+/// end of dictation, forever, and none of it is anything the person asked
+/// for. Three is enough to ride out a flaky connection and few enough to be
+/// over with.
+const MAX_HEAL_DOWNLOADS: usize = 3;
+
+static HEAL_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+static HEAL_RUNNING: AtomicBool = AtomicBool::new(false);
+static HEAL_WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Re-check after the two things that can change the answer: the network
+/// coming back (a download becomes possible) and a recording ending (a switch
+/// becomes possible). Event-driven; nothing here polls, and
+/// [`heal_to_recommended`] is a settings read and a pure decision when there
+/// is nothing to do, which is the common case.
+fn watch_for_heal_opportunities(app: &AppHandle) {
+    use tauri::Listener;
+
+    if HEAL_WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for event in [
+        crate::constants::events::system::CONNECTIVITY_CHANGED,
+        crate::constants::events::voice_transcription::DICTATION_STOPPED,
+    ] {
+        let listener_app = app.clone();
+        app.listen_any(event, move |_| {
+            let app = listener_app.clone();
+            tauri::async_runtime::spawn(async move { heal_to_recommended(&app).await });
+        });
+    }
+}
+
+/// Whether a recording is running right now.
+///
+/// A held lock counts as busy: whoever holds it is in the middle of a
+/// controller operation, and guessing "idle" there is the guess that costs
+/// someone a sentence.
+fn dictation_in_progress(app: &AppHandle) -> bool {
+    match app.try_state::<Arc<Mutex<VoiceController>>>() {
+        Some(controller) => match controller.try_lock() {
+            Ok(guard) => guard.is_dictating(),
+            Err(_) => true,
+        },
+        None => false,
+    }
+}
+
+/// Move dictation up to this Mac's Recommended row when Juno is the reason it
+/// is below it. No question, no toast, no dialog: the decision is
+/// [`self_heal_decision`] and the only trace is a log line.
+///
+/// Called at launch once the engine has settled, and again on the events
+/// [`watch_for_heal_opportunities`] watches. Safe to call repeatedly: it is a
+/// settings read and a pure decision, and every path that changes anything
+/// also changes the decision's inputs.
+pub async fn heal_to_recommended(app: &AppHandle) {
+    if HEAL_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _release = ReleaseOnDrop(&HEAL_RUNNING);
+
+    let Ok(settings) = load_voice_settings(app).await else {
+        return;
+    };
+    let arch = current_arch();
+    let active_id = active_model_id(app, &settings);
+    let recommended_on_disk =
+        find_def(recommended_id(&arch)).is_some_and(|def| is_downloaded(app, def));
+    let decision = self_heal_decision(
+        &arch,
+        &active_id,
+        settings.stt_model_chosen_by_hand,
+        recommended_on_disk,
+        crate::connectivity::network_up(),
+    );
+
+    match decision {
+        SelfHeal::Stay(_) => {}
+        SelfHeal::Activate(target) => {
+            // The controller never swaps an engine inside a recording: a busy
+            // one holds the new engine and installs it at the next start
+            // (`VoiceController::update_engine`). So the *switch* is already
+            // safe for either engine, and a recording in progress finishes on
+            // the model it started with.
+            //
+            // What is still worth waiting for is the *load*, and only for a
+            // Whisper target. `SharedWhisperManager::reinitialize` builds a
+            // new context and swaps it, leaving the running decode holding
+            // its own `Arc` — correct, but for a moment two multi-gigabyte
+            // contexts are resident and the load competes for CPU with the
+            // decode someone is waiting on. Nothing Juno chose by itself is
+            // worth that. Parakeet needs no such wait: it is a separate
+            // engine and the Whisper context is untouched.
+            //
+            // Every end of dictation re-runs this, so waiting costs at most
+            // one recording, and reading a merely-locked controller as busy
+            // delays the move rather than skipping it.
+            if find_def(target).is_some_and(|def| def.engine == Engine::Whisper)
+                && dictation_in_progress(app)
+            {
+                info!(
+                    "[SttModels] Dictation is running; the move to {} waits for it",
+                    target
+                );
+                return;
+            }
+            if let Err(e) = switch_engine_to(app, target).await {
+                warn!("[SttModels] Could not move dictation to {}: {}", target, e);
+                return;
+            }
+            if let Some(def) = find_def(target) {
+                if let Err(e) = persist_choice(app, def, Choice::Automatic).await {
+                    warn!("[SttModels] Could not record the move to {}: {}", target, e);
+                }
+            }
+            let _ = app.emit(
+                events::CHANGED,
+                serde_json::json!({ "model_id": target, "automatic": true }),
+            );
+            info!("[SttModels] {}", move_line(&arch, &active_id, target));
+        }
+        SelfHeal::Download(target) => {
+            if HEAL_DOWNLOADS.load(Ordering::SeqCst) >= MAX_HEAL_DOWNLOADS {
+                return;
+            }
+            // `Automatic`: Juno started this, so finishing it must not record
+            // a choice the person never made. The switch happens in
+            // `activate_after_download`, which logs the move.
+            match start_download(app, target, Some(Choice::Automatic)) {
+                Ok(()) => {
+                    // Counted only once it is really queued. A refusal because
+                    // the person is downloading something else is not an
+                    // attempt, and must not spend one of the three.
+                    HEAL_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
+                    info!(
+                        "[SttModels] Dictation is on {}; fetching {} to move it up",
+                        row_name(&arch, &active_id),
+                        row_name(&arch, target)
+                    );
+                }
+                Err(e) => info!("[SttModels] Not fetching {} yet: {}", target, e),
+            }
+        }
+    }
+}
+
+/// Clears a flag however the scope ends, early return and error included.
+struct ReleaseOnDrop(&'static AtomicBool);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1535,7 +1924,7 @@ async fn honour_saved_model(app: &AppHandle) {
                     target, e, running
                 );
                 if let Some(def) = find_def(&running) {
-                    if let Err(e) = persist_choice(app, def, false).await {
+                    if let Err(e) = persist_choice(app, def, Choice::Automatic).await {
                         warn!("[SttModels] Could not save fallback model: {}", e);
                     }
                     let _ = app.emit(
@@ -1547,7 +1936,7 @@ async fn honour_saved_model(app: &AppHandle) {
             }
         }
         if let Some(def) = find_def(target) {
-            if let Err(e) = persist_choice(app, def, false).await {
+            if let Err(e) = persist_choice(app, def, Choice::Automatic).await {
                 warn!("[SttModels] Could not save fallback model: {}", e);
                 return;
             }
@@ -2083,6 +2472,202 @@ mod tests {
         assert_eq!(
             quality_notice_line("aarch64", BUNDLED_ID, Some(10 * day), day),
             None
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Self-heal (LAC-9296)
+    // -----------------------------------------------------------------------
+
+    /// The Mac the issue was filed about, as its settings file really read on
+    /// 2026-11-30: saved tiny.en, the offer settled by the LAC-6448 trap, no
+    /// Parakeet on disk, and no record of anyone picking anything.
+    fn lacys_mac() -> SelfHeal {
+        self_heal_decision("aarch64", BUNDLED_ID, false, false, true)
+    }
+
+    #[test]
+    fn a_mac_dropped_onto_fast_by_juno_heals_itself() {
+        assert_eq!(lacys_mac(), SelfHeal::Download(PARAKEET_ID));
+    }
+
+    #[test]
+    fn the_recommended_model_already_on_disk_is_only_switched_to() {
+        // Nothing to fetch, so nothing waits on a network: the move happens
+        // offline too.
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, true, false),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+    }
+
+    #[test]
+    fn a_model_the_person_picked_is_never_moved() {
+        // The same Mac, with the marker this version writes on a tap on Use.
+        // Chosen Fast stays Fast, with or without the network, on disk or
+        // not. This is the whole safety argument for healing without asking.
+        for on_disk in [false, true] {
+            for network_up in [false, true] {
+                assert_eq!(
+                    self_heal_decision("aarch64", BUNDLED_ID, true, on_disk, network_up),
+                    SelfHeal::Stay(StayReason::ChosenByHand),
+                    "on_disk={on_disk} network_up={network_up}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_intel_mac_heals_to_its_own_recommended_row() {
+        // Not Parakeet, which that build cannot run: the Balanced row there
+        // is large-v3-turbo, and an Intel Mac left on tiny.en is the failure
+        // mode `should_offer_recommended` was widened for.
+        assert_eq!(
+            self_heal_decision("x86_64", BUNDLED_ID, false, false, true),
+            SelfHeal::Download("large-v3-turbo")
+        );
+        assert_eq!(
+            self_heal_decision("x86_64", BUNDLED_ID, false, true, true),
+            SelfHeal::Activate("large-v3-turbo")
+        );
+    }
+
+    #[test]
+    fn offline_waits_instead_of_failing_a_download_nobody_asked_for() {
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, false, false),
+            SelfHeal::Stay(StayReason::Offline)
+        );
+    }
+
+    #[test]
+    fn a_model_at_or_above_recommended_is_left_alone() {
+        for id in [PARAKEET_ID, "large-v3"] {
+            assert_eq!(
+                self_heal_decision("aarch64", id, false, false, true),
+                SelfHeal::Stay(StayReason::AtOrAboveRecommended),
+                "{id}"
+            );
+        }
+        // An id this Mac's catalog does not list reads as not below, so the
+        // heal says nothing about a model it cannot describe.
+        assert_eq!(
+            self_heal_decision("x86_64", PARAKEET_ID, false, false, true),
+            SelfHeal::Stay(StayReason::AtOrAboveRecommended)
+        );
+    }
+
+    #[test]
+    fn the_log_names_the_move_the_way_the_list_names_the_rows() {
+        // The line the issue asks for, verbatim.
+        assert_eq!(
+            move_line("aarch64", BUNDLED_ID, PARAKEET_ID),
+            "Moved from Fast to Balanced"
+        );
+        assert_eq!(
+            move_line("x86_64", BUNDLED_ID, "large-v3-turbo"),
+            "Moved from Fast to Balanced"
+        );
+        // A row with no tier is named by the model, never by a filename.
+        assert_eq!(
+            move_line("aarch64", "small-en", PARAKEET_ID),
+            "Moved from Whisper small.en to Balanced"
+        );
+        // Nothing a person reads names the hardware.
+        for banned in ["Apple Silicon", "Intel", "aarch64", "x86_64", "arm64"] {
+            let line = move_line("aarch64", BUNDLED_ID, PARAKEET_ID);
+            assert!(!line.contains(banned), "move line names '{banned}': {line}");
+        }
+    }
+
+    #[test]
+    fn download_on_the_recommended_row_activates_on_one_press() {
+        // The second press LAC-9296 was filed about: Download on Balanced
+        // used to leave dictation where it was until Use was found.
+        assert!(download_activates("aarch64", PARAKEET_ID, false));
+        assert!(download_activates("x86_64", "large-v3-turbo", false));
+        // Every other row waits for Use, so fetching a model to have it
+        // around never moves dictation out from under anyone.
+        for id in [BUNDLED_ID, "large-v3", PARAKEET_CTC_ID, "small-en"] {
+            assert!(!download_activates("aarch64", id, false), "{id}");
+        }
+        // A caller that asks (the setup offer) is always honoured.
+        assert!(download_activates("aarch64", "large-v3", true));
+        // Parakeet is not the Recommended row on Intel, so it does not get
+        // the one-press rule there either.
+        assert!(!download_activates("x86_64", PARAKEET_ID, false));
+    }
+
+    #[test]
+    fn a_settings_file_from_before_this_version_counts_as_not_chosen() {
+        // The whole of item 3's "one-time migration": the marker is absent
+        // from every file written before LAC-9296, so the trap's victims read
+        // false and heal exactly once. Settled-offer and saved-tiny.en are
+        // both present here and neither keeps them there.
+        let stored = serde_json::json!({
+            "model_path": "models/ggml-tiny.en.bin",
+            "stt_provider": "whisper",
+            "parakeet_download_declined": true,
+            "parakeet_model_dir": "models/parakeet-ctc",
+            "below_recommended_since": 1_794_250_104_u64,
+        });
+        // Through the reader the app really uses: it starts from the
+        // defaults and salvages the fields the file has, which is why a new
+        // field needs no migration code and an old file needs no rewrite.
+        let settings: VoiceTranscriptionSettings =
+            crate::settings::persist::lenient("voice transcription settings", &stored);
+        assert_eq!(settings.model_path, "models/ggml-tiny.en.bin");
+        assert!(!settings.stt_model_chosen_by_hand);
+        assert!(settings.parakeet_download_declined);
+        assert_eq!(
+            self_heal_decision(
+                "aarch64",
+                BUNDLED_ID,
+                settings.stt_model_chosen_by_hand,
+                false,
+                true
+            ),
+            SelfHeal::Download(PARAKEET_ID)
+        );
+
+        // And an explicit pick written afterwards wins, which is what makes
+        // the migration safe to apply to everyone.
+        let chosen = serde_json::json!({
+            "model_path": "models/ggml-tiny.en.bin",
+            "stt_model_chosen_by_hand": true,
+        });
+        let settings: VoiceTranscriptionSettings =
+            crate::settings::persist::lenient("voice transcription settings", &chosen);
+        assert!(settings.stt_model_chosen_by_hand);
+        assert_eq!(
+            self_heal_decision(
+                "aarch64",
+                BUNDLED_ID,
+                settings.stt_model_chosen_by_hand,
+                false,
+                true
+            ),
+            SelfHeal::Stay(StayReason::ChosenByHand)
+        );
+    }
+
+    #[test]
+    fn healing_converges_in_two_steps_and_then_stops() {
+        // Launch one: fetch. Launch two, with it on disk: switch. After that
+        // the active model is Recommended and the decision is Stay forever,
+        // so nothing here can loop or re-download.
+        assert_eq!(lacys_mac(), SelfHeal::Download(PARAKEET_ID));
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+        assert_eq!(
+            self_heal_decision("aarch64", PARAKEET_ID, false, true, true),
+            SelfHeal::Stay(StayReason::AtOrAboveRecommended)
         );
     }
 }

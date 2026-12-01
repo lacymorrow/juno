@@ -580,8 +580,24 @@ pub struct VoiceTranscriptionSettings {
     /// The person answered "Not now" to the Parakeet offer in onboarding, or
     /// picked a model by hand. Either way the app never asks again; the Models
     /// pane still offers the download.
+    ///
+    /// **Not a record of a choice.** One piece of housekeeping used to set
+    /// this (LAC-6448), so it cannot be read as "this model is what they
+    /// want" — that is `stt_model_chosen_by_hand`, below.
     #[serde(default)]
     pub parakeet_download_declined: bool,
+    /// The person picked the dictation model themselves, in the Models pane
+    /// or by accepting the setup offer. Juno's self-heal
+    /// (`commands::stt_models::self_heal_decision`) leaves such a choice
+    /// alone, however far below Recommended it scores, and moves dictation
+    /// up only when this is false.
+    ///
+    /// Absent in every settings file written before LAC-9296, which is the
+    /// whole migration: a Mac that was dropped onto tiny.en by the LAC-6448
+    /// trap reads `false` here and heals once. If the person then picks Fast
+    /// again by hand, this is set and Juno never moves them again.
+    #[serde(default)]
+    pub stt_model_chosen_by_hand: bool,
     /// Which Parakeet model `stt_provider = "parakeet"` means, as the
     /// directory it lives in (`"models/parakeet-tdt"`). Defaults to the CTC
     /// directory, which is what every install before TDT had on disk.
@@ -795,6 +811,7 @@ impl Default for VoiceTranscriptionSettings {
             stt_provider: default_stt_provider(),
             live_partial_transcription: false,
             parakeet_download_declined: false,
+            stt_model_chosen_by_hand: false,
             parakeet_model_dir: default_parakeet_model_dir(),
             below_recommended_since: None,
         }
