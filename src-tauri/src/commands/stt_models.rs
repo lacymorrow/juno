@@ -2818,6 +2818,57 @@ mod tests {
     }
 
     #[test]
+    fn zeros_real_settings_file_heals() {
+        // Not a hypothetical. These are the values read out of
+        // ~/Library/Application Support/com.juno.desktop/app_settings.json on
+        // zero on 2026-12-01, the Mac LAC-9296 was filed about:
+        //
+        //   stt_provider               "whisper"
+        //   model_path                 "models/ggml-tiny.en.bin"
+        //   parakeet_download_declined true
+        //   parakeet_model_dir         "models/parakeet-ctc"
+        //   below_recommended_since    1794250104   (2026-11-09)
+        //   stt_model_chosen_by_hand   absent
+        //
+        // Absent is the whole migration: `#[serde(default)]` reads it as
+        // false, so the pick `parakeet_download_declined` appears to record
+        // is correctly read as no pick at all. Launch one fetches.
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, false, true),
+            SelfHeal::Download(PARAKEET_ID)
+        );
+        // Launch two, or the moment it lands, moves dictation.
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+    }
+
+    #[test]
+    fn a_large_v3_already_on_disk_does_not_short_circuit_the_fetch() {
+        // zero has had ggml-large-v3.bin (2.9 GB, accuracy 5) sitting unused
+        // since 2026-10-23, so "switch to the best thing already downloaded
+        // and skip the 661 MB" looks like a free win. It is not: large-v3 is
+        // `speed: 1`, the slowest row in the catalog, against Parakeet TDT's
+        // `speed: 4` at the same accuracy. Dictation is typing in real time,
+        // so that trade fixes the complaint and replaces it with a worse one.
+        //
+        // Hence Recommended, not best-on-disk. This test fails if anyone
+        // "optimises" the decision to reach for a downloaded model.
+        let large = find_def("large-v3").expect("large-v3 is in the catalog");
+        let parakeet = find_def(PARAKEET_ID).expect("Parakeet TDT is in the catalog");
+        assert_eq!(large.accuracy, parakeet.accuracy);
+        assert!(large.speed < parakeet.speed);
+        assert_eq!(recommended_id("aarch64"), PARAKEET_ID);
+        // And someone who did pick large-v3 is left alone: it is not below
+        // Recommended on accuracy, so the heal has no business moving them.
+        assert_eq!(
+            self_heal_decision("aarch64", "large-v3", false, false, true),
+            SelfHeal::Stay(StayReason::AtOrAboveRecommended)
+        );
+    }
+
+    #[test]
     fn a_hand_pick_landing_inside_the_switch_refuses_the_heal_write() {
         // The window the download re-check above cannot see: the heal has
         // already decided and is loading its model, and the tap on Use lands
