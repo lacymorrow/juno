@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.316] - 2026-12-01
+
+### Fixed
+
+- **scheduler:** skip a missed automation run that is past its grace window (LAC-9326) (#1088) (59099e23)
+
 ## [0.8.313] - 2026-12-01
 
 ### Fixed
@@ -2009,7 +2015,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.313...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.316...HEAD
+[0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
 [0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
 [0.8.312]: https://github.com/lacymorrow/juno/compare/cua-v0.8.311...v0.8.312
 [0.8.311]: https://github.com/lacymorrow/juno/compare/cua-v0.8.310...v0.8.311
