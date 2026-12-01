@@ -1,4 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// "Zero `.unwrap()` in production Rust" (CLAUDE.md) is a gate, not a convention.
+// `unwrap_used` and `expect_used` sit in clippy's `restriction` group, which
+// `cargo clippy -D warnings` does not enable, so CI never saw them (LAC-8436).
+// `not(test)` leaves `#[cfg(test)]` modules and the lib's own test build alone,
+// where unwrap is fine. Integration tests under `tests/` are separate crates and
+// never see this attribute. Do not add `#[allow]` to land a branch: a violation
+// means the code needs `?`, `ok_or`, or `unwrap_or_else`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 // Import necessary external crates and standard library items
 use tauri::{AppHandle, Listener, Manager};
@@ -36,6 +44,7 @@ pub mod connectivity; // Can Juno answer right now: network and provider health,
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
 pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
+pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
 pub mod cursor_scale_migration; // Undo a pointer an older build left enlarged
 pub mod deep_link; // juno:// links: navigation only, never a change
@@ -58,6 +67,7 @@ pub mod persistent_memory; // Cross-session persistent user memory
 pub mod platform; // Platform-specific functionality (macOS, Windows, Linux)
 pub mod readiness; // What is still warming up after launch, for the bar's status dot
 pub mod scheduler; // User-facing scheduled automations (cron-based agent tasks)
+pub mod secrets; // API keys and the cloud device key, in the OS credential store
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
@@ -282,11 +292,20 @@ pub fn install_crypto_provider() {
     }
 }
 
+/// The most quitting will wait for the Claude CLI's persistent sessions to be
+/// killed. `kill()` is a signal and returns at once; the only thing that can
+/// take time here is the session map's lock, and a turn still holding it is
+/// not a reason to refuse to quit.
+const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();
+    // Every saved key, read out of the credential store once, here on the main
+    // thread before any async work, so no request ever waits on the Keychain.
+    secrets::load();
 
     // --- Execute Startup Sequence ---
     let (_desktop_arc, app_state) = match startup::StartupSequence::run() {
@@ -296,6 +315,9 @@ pub fn run() {
             return;
         }
     };
+
+    // After the CLI's early return, so only the app marks itself as running.
+    crash_marker::start(env!("CARGO_PKG_VERSION"));
 
     // --- Tauri Application Builder ---
     let builder = tauri::Builder::default()
@@ -479,10 +501,12 @@ pub fn run() {
             get_active_provider,
             set_active_provider,
             validate_provider_model,
-            get_provider_models,
             get_provider_settings,
             update_provider_api_key,
+            clear_provider_api_key,
             check_api_keys_available,
+            get_copilot_status,
+            import_copilot_cli_sign_in,
             check_provider_api_key,
             crate::demo::get_demo_info,
             crate::build_info::get_build_info,
@@ -950,12 +974,12 @@ pub fn run() {
 
             // Juno's speaking level goes to every window from here on.
             tts::speech_level::bind(app_handle.clone());
+            // And a sentence nothing could speak can say so (LAC-8231).
+            tts::no_voice::remember_app(&app_handle);
             // The launch greeting, rendered in parallel with the rest of
             // startup so it plays the moment the bar appears. It renders in
-            // the engine that will actually speak, which means reading the
-            // account keys out of Settings, so the handle those reads need
-            // has to be set first (LAC-6340). Setting it twice is a no-op.
-            tts::account_keys::remember_app(&app_handle);
+            // the engine that will actually speak, which depends on the
+            // account keys `secrets::load` already read (LAC-6340).
             greeting::refresh_cache(&app_handle);
 
             // --- Initialize Settings Manager ---
@@ -1129,9 +1153,10 @@ pub fn run() {
             // never comes up.
             startup_windows::schedule_fallback(&app_handle);
 
-            // Banners while Juno is frontmost. Set early so the first
-            // notification already goes through the delegate.
-            commands::notifications::install_presenter();
+            // Banners while Juno is frontmost, and somewhere for a click on
+            // one to land. Set early so the first notification already goes
+            // through the delegate.
+            commands::notifications::install_presenter(&app_handle);
 
             #[cfg(target_os = "linux")]
             platform::apply_linux_setup(&app_handle);
@@ -1214,6 +1239,7 @@ pub fn run() {
             // NOTE: All specialized event listeners (dictation, always listening, agent mode)
             // are now handled by the integration module to prevent code duplication
 
+            crash_marker::breadcrumb("ready");
             Ok(())
         });
 
@@ -1227,6 +1253,10 @@ pub fn run() {
     // Juno was relaunched.
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
+        crash_marker::breadcrumb(&format!(
+            "the web process of window '{}' ended",
+            webview.label()
+        ));
         window_management::recover_terminated_webview(webview);
     });
 
@@ -1257,8 +1287,8 @@ pub fn run() {
                     //
                     // This comment used to also claim the chat window holds the
                     // audio element that plays TTS for the whole app. It does
-                    // not: TTS is played by the Rust backend, which spawns
-                    // afplay (src-tauri/src/tts/mod.rs). The HTMLAudioElement in
+                    // not: TTS is played by the Rust backend
+                    // (src-tauri/src/tts/mod.rs). The HTMLAudioElement in
                     // the React tree is fed by an event Rust never emits. The
                     // hide is left as it is because the other reasons still
                     // hold, but the TTS one is not one of them.
@@ -1330,7 +1360,16 @@ pub fn run() {
                     // being torn down around the children (their conversations
                     // survive via their session ids on disk).
                     tauri::RunEvent::Exit => {
-                        tauri::async_runtime::block_on(
+                        crash_marker::breadcrumb("quitting");
+                        // Bounded, like the cleanup below it and for the same
+                        // reason: this runs on the main thread inside AppKit's
+                        // terminate, so an await here that is never woken (the
+                        // session map's lock, held by a turn that is still
+                        // going) is a Juno that never quits. See
+                        // `cleanup::run_bounded`.
+                        cleanup::run_bounded(
+                            "Claude CLI session shutdown",
+                            CLI_SHUTDOWN_BUDGET,
                             agent::providers::claude_cli_session::shutdown_all(),
                         );
                         agent::providers::codex_session::shutdown();
@@ -1342,6 +1381,8 @@ pub fn run() {
                         // against a bundle that changed under it. Last, so
                         // everything Juno started is already stopped.
                         updater::install_pending();
+                        // After everything that could still go wrong.
+                        crash_marker::clean_exit();
                     }
                     _ => {}
                 }
@@ -1350,6 +1391,8 @@ pub fn run() {
         }
         Err(e) => {
             // Use centralized error handling for application startup errors
+            // No clean exit from here: the next launch reports this run.
+            crash_marker::breadcrumb("the app failed to start");
             let startup_error = error_handling::handle_application_startup_error(e);
             error!("Application startup failed: {}", startup_error);
 

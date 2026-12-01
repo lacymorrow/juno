@@ -101,6 +101,8 @@ export function useMenuEvents({
 
 			await addListener(EVENTS.MENU_IMPORT_CHAT, () => {
 				console.log("📥 Menu: Opening import modal");
+				// The imported messages land in the chat, so be looking at it.
+				setCurrentView("chat");
 				setActiveModal("import");
 			});
 

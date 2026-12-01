@@ -7,6 +7,186 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.316] - 2026-12-01
+
+### Fixed
+
+- **scheduler:** skip a missed automation run that is past its grace window (LAC-9326) (#1088) (59099e23)
+
+## [0.8.313] - 2026-12-01
+
+### Fixed
+
+- **panel:** set floating panel window flags in config, not from the page (LAC-9349) (#1085) (e7d194e7)
+
+## [0.8.312] - 2026-12-01
+
+### Fixed
+
+- **logs:** keep console.* in release builds so forwardLogs has something to forward (LAC-9328) (#1081) (a7ff4f4c)
+- **ui:** keep the error in the log line, let dialogs and toasts retry (LAC-9330) (#1082) (94e653e5)
+- **ui:** a rendering error no longer leaves a window blank (LAC-9315) (#1079) (e6c8ee70)
+
+## [0.8.311] - 2026-11-30
+
+### Fixed
+
+- **bar:** render inline markdown in the Bar and Studio answer line (LAC-5168) (#1045) (6c491ff3)
+
+## [0.8.310] - 2026-11-30
+
+### Fixed
+
+- **theme:** don't leak the system theme listener on a fast unmount (LAC-9217) (#1075) (7e257669)
+
+## [0.8.309] - 2026-11-30
+
+### Added
+
+- **models:** Fable 5.2 and Haiku 5.5 join the current lineup (LAC-8375) (#1021) (6e9888dd)
+
+### Fixed
+
+- **menu:** make the six dead app menu items work (LAC-9169) (#1069) (50862dc8)
+- **dictation:** run live partials through the final-text filter (LAC-8264) (#1015) (e3204dfb)
+- **chat:** main chat window follows the macOS appearance (LAC-9155) (#1068) (4028d21c)
+
+## [0.8.308] - 2026-11-30
+
+### Fixed
+
+- **chat:** saved component replies render as cards again (LAC-9208) (#1073) (1b1b8680)
+
+## [0.8.307] - 2026-11-30
+
+### Fixed
+
+- **tts:** play rendered voices on the chosen speaker (LAC-9111) (#1066) (b823af17)
+
+## [0.8.305] - 2026-11-26
+
+### Fixed
+
+- **voice:** replace a broken Kokoro engine and speak on the CPU when the GPU cannot (LAC-9074) (#1061) (b6f3575f)
+
+## [0.8.304] - 2026-11-25
+
+### Fixed
+
+- **voice:** spell Juno's name right in spoken requests on both engines (LAC-9068) (#1051) (5823d999)
+
+## [0.8.303] - 2026-11-22
+
+### Fixed
+
+- **capture:** gate ScreenCaptureKit on macOS 14 and add a CoreGraphics window fallback (LAC-7986) (#1009) (62ae6e3e)
+
+## [0.8.302] - 2026-11-22
+
+### Changed
+
+- **models:** delete ModelInfo.requires_computer_toolset (LAC-7431) (#1049) (143fc9ca)
+
+## [0.8.301] - 2026-11-21
+
+### Fixed
+
+- **cli:** recurring tasks on the Claude CLI create a Juno automation (LAC-8365) (#1020) (e4599ea1)
+
+## [0.8.298] - 2026-11-19
+
+### Added
+
+- **notifications:** a click on a Juno banner goes where the banner says (LAC-8588) (#1042) (8e06adb8)
+
+## [0.8.297] - 2026-11-18
+
+### Fixed
+
+- **voice:** say why nothing was spoken, once per run (LAC-8231) (#1041) (61060a59)
+
+## [0.8.296] - 2026-11-18
+
+### Fixed
+
+- **voice:** default to the Mac's own voice on macOS, Kokoro elsewhere (LAC-7987) (#1010) (4cc6a5dc)
+
+## [0.8.294] - 2026-11-18
+
+### Changed
+
+- **providers:** delete uncalled get_provider_models command (LAC-8399) (#1025) (7e643362)
+
+## [0.8.293] - 2026-11-17
+
+### Fixed
+
+- **settings:** show the picked model only after it saved (LAC-8423) (#1031) (9a1e8638)
+
+## [0.8.291] - 2026-11-17
+
+### Changed
+
+- **settings:** drop the model picker's unreachable legacy filter (LAC-8407) (#1029) (15738e15)
+
+### Fixed
+
+- **cost:** price gpt-5.6-sol's >272K long-context tier in both tables (LAC-8411) (#1028) (47fcad3f)
+
+## [0.8.289] - 2026-11-14
+
+### Changed
+
+- **bar:** drop dead useDockSlot, fix the dock store's reader map (LAC-4837) (#872) (799441c4)
+
+### Fixed
+
+- **settings:** read the real wire shape of an MCP server's status (LAC-8221) (#1013) (ca070959)
+
+## [0.8.288] - 2026-11-14
+
+### Fixed
+
+- **settings:** the shortcut tool names the Shortcuts pane, not Triggers (LAC-7989) (#1012) (9592951d)
+- **settings:** put Smart routing behind the Beta features switch (LAC-7988) (#1011) (ccf1da0f)
+- **quit:** bound the exit path so a stdio MCP server cannot hang quitting (LAC-8220) (#1008) (63f61c94)
+
+## [0.8.287] - 2026-11-14
+
+### Fixed
+
+- **permissions:** gate every Safari AppleScript send on Automation consent (LAC-7405) (#1007) (72f940b0)
+
+## [0.8.286] - 2026-11-13
+
+### Fixed
+
+- **providers:** a key for any provider outranks a plan (#1001) (624fe295)
+
+## [0.8.285] - 2026-11-13
+
+### Added
+
+- **secrets:** keep API keys in the OS credential store, not settings (#999) (73a96151)
+
+## [0.8.282] - 2026-11-13
+
+### Added
+
+- **providers:** GitHub Copilot as an inference provider (#984) (ba8d47f5)
+- **dmg:** sew the install arrow from Juno's own thread (LAC-7607) (#967) (616db617)
+- **logs:** every window's console and uncaught errors land in Juno's log (#864) (7995916e)
+- **settings:** the Shortcuts rows are editable sentences (LAC-4071) (#870) (be7a83bf)
+
+### Fixed
+
+- **ci:** secret-scope-guard rung 4 comment names the APPLE_API_* trio it actually covers (LAC-7996) (#992) (bccb0b4d)
+- **island:** the small chat preview reads its marks instead of printing them (#866) (d0fdcc95)
+- **bar:** the display hop projects the chosen well instead of replacing it (LAC-4831) (#835) (f5ea8625)
+- **settings:** provider configuration only with Advanced on (LAC-7684) (#971) (5d9acf40)
+- **ci:** assert the scope guard's two halves agree instead of asserting it in prose (LAC-7476) (#978) (aeb1d61e)
+- onboarding hint names the Shortcuts section (#990) (#991) (16555425)
+
 ## [0.8.281] - 2026-11-12
 
 ### Added
@@ -1835,7 +2015,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.281...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.316...HEAD
+[0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
+[0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
+[0.8.312]: https://github.com/lacymorrow/juno/compare/cua-v0.8.311...v0.8.312
+[0.8.311]: https://github.com/lacymorrow/juno/compare/cua-v0.8.310...v0.8.311
+[0.8.310]: https://github.com/lacymorrow/juno/compare/cua-v0.8.309...v0.8.310
+[0.8.309]: https://github.com/lacymorrow/juno/compare/cua-v0.8.308...v0.8.309
+[0.8.308]: https://github.com/lacymorrow/juno/compare/cua-v0.8.307...v0.8.308
+[0.8.307]: https://github.com/lacymorrow/juno/compare/cua-v0.8.306...v0.8.307
+[0.8.305]: https://github.com/lacymorrow/juno/compare/cua-v0.8.304...v0.8.305
+[0.8.304]: https://github.com/lacymorrow/juno/compare/cua-v0.8.303...v0.8.304
+[0.8.303]: https://github.com/lacymorrow/juno/compare/cua-v0.8.302...v0.8.303
+[0.8.302]: https://github.com/lacymorrow/juno/compare/cua-v0.8.301...v0.8.302
+[0.8.301]: https://github.com/lacymorrow/juno/compare/cua-v0.8.300...v0.8.301
+[0.8.298]: https://github.com/lacymorrow/juno/compare/cua-v0.8.297...v0.8.298
+[0.8.297]: https://github.com/lacymorrow/juno/compare/cua-v0.8.296...v0.8.297
+[0.8.296]: https://github.com/lacymorrow/juno/compare/cua-v0.8.295...v0.8.296
+[0.8.294]: https://github.com/lacymorrow/juno/compare/cua-v0.8.293...v0.8.294
+[0.8.293]: https://github.com/lacymorrow/juno/compare/cua-v0.8.292...v0.8.293
+[0.8.291]: https://github.com/lacymorrow/juno/compare/cua-v0.8.290...v0.8.291
+[0.8.289]: https://github.com/lacymorrow/juno/compare/cua-v0.8.288...v0.8.289
+[0.8.288]: https://github.com/lacymorrow/juno/compare/cua-v0.8.287...v0.8.288
+[0.8.287]: https://github.com/lacymorrow/juno/compare/cua-v0.8.286...v0.8.287
+[0.8.286]: https://github.com/lacymorrow/juno/compare/cua-v0.8.285...v0.8.286
+[0.8.285]: https://github.com/lacymorrow/juno/compare/cua-v0.8.284...v0.8.285
+[0.8.282]: https://github.com/lacymorrow/juno/compare/cua-v0.8.281...v0.8.282
 [0.8.281]: https://github.com/lacymorrow/juno/compare/cua-v0.8.280...v0.8.281
 [0.8.279]: https://github.com/lacymorrow/juno/compare/cua-v0.8.278...v0.8.279
 [0.8.278]: https://github.com/lacymorrow/juno/compare/cua-v0.8.277...v0.8.278

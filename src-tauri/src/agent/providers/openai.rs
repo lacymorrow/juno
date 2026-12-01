@@ -120,10 +120,10 @@ struct OpenAIChoice {
 
 /// The `usage` block on a chat-completions response.
 ///
-/// **`prompt_tokens` includes the cached ones**, which is the opposite of
-/// Anthropic, where `input_tokens` excludes them. Subtracting is therefore
-/// required: billing both in full would double the largest part of an agentic
-/// prompt and overstate every cost this log produces.
+/// **`prompt_tokens` includes the cache reads and the cache writes**, which is
+/// the opposite of Anthropic, where `input_tokens` excludes them. Subtracting is
+/// therefore required: billing them in both places would double the largest part
+/// of an agentic prompt and overstate every cost this log produces.
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct OpenAIUsage {
     #[serde(default)]
@@ -138,23 +138,32 @@ struct OpenAIUsage {
 struct OpenAIPromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    /// Prompt tokens written to the cache. GPT-5.6 and later bill these at
+    /// 1.25x the input rate for the default 30-minute lifetime, the only one
+    /// Juno asks for (it sends no `prompt_cache_options`).
+    #[serde(default)]
+    cache_write_tokens: u64,
 }
 
 impl From<&OpenAIUsage> for crate::cost_log::TokenUsage {
     fn from(usage: &OpenAIUsage) -> Self {
-        let cached = usage
+        let (cached, written) = usage
             .prompt_tokens_details
             .as_ref()
-            .map(|d| d.cached_tokens)
-            .unwrap_or(0);
+            .map(|d| (d.cached_tokens, d.cache_write_tokens))
+            .unwrap_or_default();
         crate::cost_log::TokenUsage {
-            // Saturating, so a provider that ever reports more cached than
-            // prompt tokens yields zero rather than wrapping to u64::MAX.
-            input: usage.prompt_tokens.saturating_sub(cached),
+            // The three buckets do not overlap: OpenAI's `cached_tokens` counts
+            // reads and excludes tokens charged as writes. Saturating, so a
+            // response that ever reports more of them than prompt tokens yields
+            // zero rather than wrapping to u64::MAX.
+            input: usage
+                .prompt_tokens
+                .saturating_sub(cached)
+                .saturating_sub(written),
             output: usage.completion_tokens,
             cache_read: cached,
-            // OpenAI charges nothing to write the cache; there is no field.
-            cache_write: 0,
+            cache_write: written,
         }
     }
 }
@@ -207,11 +216,9 @@ impl OpenAIBrain {
     }
 
     /// Creates a new OpenAIBrain from a CentralizedProviderConfig struct.
-    /// Falls back to the OPENAI_API_KEY env var if the config has no api_key.
+    /// The key is the saved one, else the OPENAI_API_KEY env var.
     pub fn from_config(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
-        let api_key = config
-            .api_key
-            .clone()
+        let api_key = crate::secrets::provider_key(&crate::agent::providers::Provider::OpenAI)
             .or_else(|| env::var("OPENAI_API_KEY").ok())
             .ok_or_else(|| {
                 AgentError::ConfigurationError(
@@ -552,5 +559,42 @@ mod tests {
             Some(OpenAIContent::Text(text)) => assert_eq!(text, "hello"),
             other => panic!("expected plain string content, got {other:?}"),
         }
+    }
+
+    fn token_usage(usage: Value) -> crate::cost_log::TokenUsage {
+        let usage: OpenAIUsage = serde_json::from_value(usage).expect("usage parses");
+        (&usage).into()
+    }
+
+    /// LAC-9275: written tokens were left in `input` and billed at 1.0x, so the
+    /// 1.25x write rate never applied.
+    #[test]
+    fn usage_splits_the_prompt_into_input_cache_read_and_cache_write() {
+        let got = token_usage(serde_json::json!({
+            "prompt_tokens": 300_000,
+            "completion_tokens": 500,
+            "prompt_tokens_details": {
+                "cached_tokens": 200_000,
+                "cache_write_tokens": 90_000
+            }
+        }));
+        assert_eq!(got.input, 10_000);
+        assert_eq!(got.cache_read, 200_000);
+        assert_eq!(got.cache_write, 90_000);
+        assert_eq!(got.output, 500);
+        // The long-context tier is picked from this total.
+        assert_eq!(got.prompt_tokens(), 300_000);
+    }
+
+    #[test]
+    fn usage_without_a_cache_write_field_writes_nothing() {
+        let got = token_usage(serde_json::json!({
+            "prompt_tokens": 1_000,
+            "completion_tokens": 5,
+            "prompt_tokens_details": { "cached_tokens": 400 }
+        }));
+        assert_eq!(got.input, 600);
+        assert_eq!(got.cache_read, 400);
+        assert_eq!(got.cache_write, 0);
     }
 }

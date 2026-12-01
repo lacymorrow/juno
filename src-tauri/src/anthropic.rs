@@ -170,8 +170,8 @@ fn get_agent_execution_queue() -> &'static AgentExecutionQueue {
 pub struct SubmitQueryResult {
     pub text: String,
     pub spoken_text: Option<String>, // Optional separate content for TTS
-    // No audio field: playback is an `afplay` child process this module spawns
-    // and owns, so audio bytes never travel back out with the text.
+    // No audio field: `crate::tts` plays speech in the backend, so audio bytes
+    // never travel back out with the text.
     pub agent_state: String, // Send final state to frontend
     pub screenshot_data: Option<serde_json::Value>, // Optional screenshot data from the session
 }
@@ -643,6 +643,12 @@ async fn finish_session_terminal_state(
             level: level.to_string(),
             important: Some(matches!(terminal_status, AgentSessionStatus::Failed)),
             timeout: None,
+            // Nobody was watching this session, which is the only reason to
+            // notify about it, so a click goes back to the conversation that
+            // ended rather than wherever Juno happened to be left.
+            action: crate::commands::notifications::ClickAction::ShowSession {
+                session_id: handle.session().id().as_str().to_string(),
+            },
         };
         if let Err(e) = crate::commands::notifications::send_notification(
             app_handle.clone(),

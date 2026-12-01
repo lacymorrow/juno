@@ -1,4 +1,5 @@
 pub mod anthropic;
+mod attachments;
 pub mod claude_cli;
 pub mod claude_cli_own_turn;
 pub mod claude_cli_session;
@@ -6,6 +7,7 @@ pub mod cli_approval;
 pub mod codex_cli;
 pub mod codex_session;
 pub mod config;
+pub mod copilot;
 pub mod default_selection;
 pub mod factory;
 pub mod gemini;

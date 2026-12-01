@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 import type { AgentSessionInfo, AgentSessionStatus } from "@/hooks/useAgentSessions";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
 interface AgentRosterStripProps {
 	sessions: AgentSessionInfo[];
@@ -57,7 +58,7 @@ function dotStateClass(session: AgentSessionInfo): string {
  * session — background sessions keep running. Renders nothing with fewer
  * than two sessions so the single-agent experience is unchanged.
  */
-export function AgentRosterStrip({ sessions, onFocus, className, tooltipSide = "top" }: AgentRosterStripProps) {
+function AgentRosterStripView({ sessions, onFocus, className, tooltipSide = "top" }: AgentRosterStripProps) {
 	const [hoveredId, setHoveredId] = useState<string | null>(null);
 
 	if (sessions.length < 2) return null;
@@ -142,5 +143,13 @@ export function AgentRosterStrip({ sessions, onFocus, className, tooltipSide = "
 				</span>
 			)}
 		</div>
+	);
+}
+
+export function AgentRosterStrip(props: AgentRosterStripProps) {
+	return (
+		<RecoverableBoundary surface="agent sessions" resetKeys={[props.sessions]}>
+			<AgentRosterStripView {...props} />
+		</RecoverableBoundary>
 	);
 }

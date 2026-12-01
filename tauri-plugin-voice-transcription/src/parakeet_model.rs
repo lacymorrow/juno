@@ -18,9 +18,9 @@
 //!
 //! - **CTC** writes everything in lowercase with no punctuation. It was the
 //!   first one wired up, and people who downloaded it still have it.
-//! - **TDT** (v2, English) writes capitals and punctuation itself and has the
-//!   lower word error rate (6.05 against CTC's 7.7 on the Open ASR sets). It
-//!   is the one the Models pane recommends.
+//! - **TDT** (v2, English) writes capitals and punctuation itself. It is the
+//!   one the Models pane recommends. How the two compare on words is measured
+//!   in `docs/dictation-accuracy.md`; on that set they are close.
 //!
 //! Each lives in its own directory under `<app data>/models/`, named by
 //! [`ParakeetVariant::dir_leaf`], and that name is how every path-taking

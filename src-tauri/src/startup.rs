@@ -9,6 +9,7 @@ use std::env;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
+use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -28,21 +29,37 @@ fn should_quiet_onnx_runtime(rust_log: &str) -> bool {
     !rust_log.contains("ort")
 }
 
-/// Initialize enhanced tracing with optimized formatting
-pub fn init_tracing() {
-    let mut filter = EnvFilter::from_default_env().add_directive(
-        "info"
-            .parse()
-            .unwrap_or_else(|_| tracing::level_filters::LevelFilter::INFO.into()),
-    );
+/// The log filter for a given `RUST_LOG` value.
+///
+/// `info` is only the fallback for when `RUST_LOG` sets no global level.
+/// Adding it unconditionally replaces a bare `debug`, `trace` or `warn`,
+/// because two directives without a target count as the same directive.
+fn log_filter(rust_log: &str) -> EnvFilter {
+    let mut filter = EnvFilter::builder().parse_lossy(rust_log);
 
-    // More specific than the blanket `info` above, so this wins for `ort`
-    // and leaves every other target alone.
-    if should_quiet_onnx_runtime(&std::env::var("RUST_LOG").unwrap_or_default()) {
+    // `with_default_directive` would not do here: it applies only when there
+    // are no directives at all, so `juno=debug` would silence everything else.
+    let has_global_level = rust_log
+        .split(',')
+        .any(|part| !part.is_empty() && part.parse::<LevelFilter>().is_ok());
+    if !has_global_level {
+        filter = filter.add_directive(LevelFilter::INFO.into());
+    }
+
+    // More specific than any global level, so this wins for `ort` and leaves
+    // every other target alone.
+    if should_quiet_onnx_runtime(rust_log) {
         if let Ok(quiet_ort) = "ort=warn".parse() {
             filter = filter.add_directive(quiet_ort);
         }
     }
+
+    filter
+}
+
+/// Initialize enhanced tracing with optimized formatting
+pub fn init_tracing() {
+    let filter = log_filter(&std::env::var("RUST_LOG").unwrap_or_default());
 
     let stdout_layer = fmt::layer()
         .with_target(false) // Hide target module names for cleaner output
@@ -65,6 +82,9 @@ pub fn init_tracing() {
         .with(stdout_layer)
         .with(file_layer)
         .init();
+
+    // As soon as there is a log for a panic to go to.
+    crate::crash_marker::install_panic_hook();
 }
 
 /// Enhanced environment variable loading for both development and production builds
@@ -555,7 +575,56 @@ mod tests {
 
 #[cfg(test)]
 mod tracing_filter_tests {
-    use super::should_quiet_onnx_runtime;
+    use super::{log_filter, should_quiet_onnx_runtime};
+
+    /// The filter's directives, in a stable order.
+    fn directives(rust_log: &str) -> Vec<String> {
+        let mut all: Vec<String> = log_filter(rust_log)
+            .to_string()
+            .split(',')
+            .map(str::to_ascii_lowercase)
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn info_is_the_default() {
+        assert_eq!(directives(""), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_bare_level_survives() {
+        for level in ["trace", "debug", "warn", "error", "off"] {
+            let mut expected = [level, "ort=warn"];
+            expected.sort_unstable();
+            assert_eq!(directives(level), expected);
+        }
+        assert_eq!(directives("DEBUG"), ["debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_target_only_filter_keeps_info_for_everything_else() {
+        assert_eq!(directives("juno=debug"), ["info", "juno=debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_global_level_beside_a_target_survives() {
+        assert_eq!(
+            directives("juno=trace,warn"),
+            ["juno=trace", "ort=warn", "warn"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_directive_falls_back_to_info() {
+        assert_eq!(directives("juno=loud"), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn naming_ort_keeps_the_requested_level() {
+        assert_eq!(directives("debug,ort=trace"), ["debug", "ort=trace"]);
+    }
 
     #[test]
     fn onnx_runtime_is_quiet_by_default() {

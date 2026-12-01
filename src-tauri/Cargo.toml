@@ -1,6 +1,6 @@
 [package]
 name = "juno"
-version = "0.8.281"
+version = "0.8.316"
 description = "A Tauri App"
 authors = ["Lacy Morrow <me@lacymorrow.com>"]
 edition = "2021"
@@ -118,6 +118,10 @@ walkdir = "2.4"
 # System-level utilities for shell session management
 libc = "0.2"
 cron = "0.17.0"
+# API keys and the cloud device key live in the OS credential store (Keychain,
+# Windows Credential Manager), never in the settings file. Only `secrets.rs`
+# calls it. The default `v1` feature picks the platform store.
+keyring = "4.2.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Objective-C blocks for NSEvent monitor handlers (passive stop-key observer).
@@ -134,7 +138,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # (agent/tools/mac_apps/). Only the classes those tools touch are switched on.
 objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "EKObject", "EKTypes", "EKCalendar", "EKCalendarItem", "EKAlarm", "EKEvent", "EKReminder", "EKEventStore"] }
 objc2-contacts = { version = "0.3", default-features = false, features = ["std", "block2", "CNContact", "CNContactStore", "CNContact_Predicates", "CNLabeledValue", "CNPhoneNumber", "CNContactRelation"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger"] }
 # Metal GPU acceleration for Kokoro-82M on Apple Silicon
 any-tts = { version = "0.1", default-features = false, features = ["kokoro", "download", "metal"] }
 

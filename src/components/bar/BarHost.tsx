@@ -6,8 +6,10 @@ import type { FloatingBarConfig } from "@/types/bar-config";
 import { useEventListener } from "@/hooks/useEventListener";
 
 import { FloatingBar } from "@/components/FloatingBar";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { bootBarConfig } from "@/lib/barBoot";
 import { appearanceEntry } from "./appearanceCatalog";
+import { BAR_EVENTS } from "./barEvents";
 
 // The default look (the Island) loads with the page, and so does the Pill
 // while it is still offered; the others load when chosen.
@@ -151,7 +153,15 @@ export function BarHost() {
 
   return (
     <>
-      <Component />
+      {/* A new look or new settings tries again; so does anything the bar
+          would draw (the window's boundary listens for those). */}
+      <RecoverableBoundary
+        surface={`bar ${appearance}`}
+        resetKeys={[barConfig]}
+        resetOnEvents={BAR_EVENTS}
+      >
+        <Component />
+      </RecoverableBoundary>
       <DebugWindowOutline />
     </>
   );
