@@ -261,7 +261,21 @@ const BINDING_UNLESS_QUESTION: &[&str] = &[
 /// Subjects that mark an auxiliary-initial segment as a question or an
 /// inversion rather than a subjectless continuation.
 const SUBJECT_PRONOUNS: &[&str] = &[
-    "i", "you", "he", "she", "it", "we", "they", "there", "that", "this",
+    "i",
+    "you",
+    "he",
+    "she",
+    "it",
+    "we",
+    "they",
+    "there",
+    "that",
+    "this",
+    "these",
+    "those",
+    "anyone",
+    "everyone",
+    "everything",
 ];
 
 /// Whether the first word of `text` is entirely lowercase.
@@ -326,10 +340,12 @@ fn ends_a_question_or_exclamation(s: &str) -> bool {
 ///
 /// A bare full stop is not one: that is the artefact this repair is about. A
 /// question mark, an exclamation, a colon or a semicolon are, and none of the
-/// three decoders writes them to end a mid-sentence pause. So is a full stop
-/// inside a closing quote or bracket (`"stop."`): it cannot be dropped, and
-/// lowercasing the word after a stop that stays would be worse than leaving
-/// the seam alone.
+/// three decoders writes them to end a mid-sentence pause. So is any full
+/// stop the repair will not drop, inside a closing quote or bracket
+/// (`"stop."`) or [part of its word](trailing_full_stop_is_part_of_the_word)
+/// (`Dr.`): lowercasing the word after a stop that stays would be worse than
+/// leaving the seam alone. An ellipsis is not such a stop; the seam strips
+/// it.
 fn ends_the_sentence_outright(s: &str) -> bool {
     if ends_a_question_or_exclamation(s) {
         return true;
@@ -338,7 +354,9 @@ fn ends_the_sentence_outright(s: &str) -> bool {
     let enclosed = end.len() < s.len();
     match end.trim_end().chars().last() {
         Some(':') | Some(';') => true,
-        Some('.') => enclosed,
+        Some('.') => {
+            enclosed || (!s.trim_end().ends_with("..") && trailing_full_stop_is_part_of_the_word(s))
+        }
         _ => false,
     }
 }
@@ -989,16 +1007,28 @@ mod tests {
             join_segments(&["The memo from J.", "smith arrived."]),
             "The memo from J. smith arrived."
         );
-        // The guard holds on the binding path too, not just the lowercase one.
-        assert_eq!(
-            join_segments(&["I asked Dr.", "Of the clinic."]),
-            "I asked Dr. of the clinic."
-        );
         // A plain word still loses the decoder's full stop.
         assert_eq!(
             join_segments(&["I went to the store.", "and bought milk."]),
             "I went to the store and bought milk."
         );
+    }
+
+    #[test]
+    fn join_never_lowercases_a_word_after_a_full_stop_that_stays() {
+        for (before, after) in [
+            ("I asked Dr.", "Of the clinic."),
+            ("She takes vitamin C.", "Of course not daily."),
+            ("She takes vitamin C.", "Of my diet."),
+            ("So do I.", "Than you."),
+            ("I upgraded to 2.0.", "Into the beta."),
+            // Indefinite and plural subjects mark a question too, when the
+            // decoder dropped its mark.
+            ("He left.", "Is everything fine."),
+            ("Look here.", "Are those ready."),
+        ] {
+            assert_eq!(join_segments(&[before, after]), format!("{before} {after}"));
+        }
     }
 
     #[test]
