@@ -282,6 +282,9 @@ pub fn present_elements(listing: ElementListing) -> Value {
                 from the values here (list again after acting) before taking a screenshot. Ids last \
                 until the next listing.",
     });
+    if let Some(note) = omitted_tabs_note(&response["elements"]) {
+        response["tabs"] = json!(note);
+    }
     if entries_is_empty(&response) {
         response["how"] = json!(
             "This window exposes no controls to accessibility (a game, canvas or remote screen). \
@@ -292,6 +295,22 @@ pub fn present_elements(listing: ElementListing) -> Value {
         response["truncated"] = json!(format!("Only the first {MAX_LISTED} elements are listed."));
     }
     response
+}
+
+/// Said once when a browser's tab strip was collapsed, so the model knows the
+/// other tabs are not missing from the window and how to reach one.
+fn omitted_tabs_note(entries: &Value) -> Option<String> {
+    let omitted: u64 = entries
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry["inactive_tabs_omitted"].as_u64())
+        .sum();
+    (omitted > 0).then(|| {
+        format!(
+            "{omitted} inactive browser tabs are left out of this list. To switch tab, press the \
+             browser's shortcut (cmd+shift+] for the next tab) or click the tab in a screenshot."
+        )
+    })
 }
 
 fn entries_is_empty(response: &Value) -> bool {
@@ -473,6 +492,18 @@ pub fn adopt_picture(picture: WindowPicture) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_collapsed_tab_strip_is_explained_once() {
+        let listing = json!([
+            { "id": "e1", "role": "radiobutton", "inactive_tabs_omitted": 29 },
+            { "id": "e2", "role": "button" }
+        ]);
+        let note = omitted_tabs_note(&listing).expect("note");
+        assert!(note.starts_with("29 inactive browser tabs"));
+        assert_eq!(omitted_tabs_note(&json!([{ "id": "e1" }])), None);
+        assert_eq!(omitted_tabs_note(&json!([])), None);
+    }
+
     use super::*;
 
     #[test]
