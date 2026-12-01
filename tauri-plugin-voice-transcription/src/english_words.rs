@@ -78,7 +78,7 @@ impl WordFilter {
         // rate stops meaning anything.
         let bit_len = (word_count.max(1) * BITS_PER_WORD).max(1024) as u64;
         Self {
-            bits: vec![0u8; ((bit_len + 7) / 8) as usize],
+            bits: vec![0u8; bit_len.div_ceil(8) as usize],
             bit_len,
             hashes: HASHES,
         }
