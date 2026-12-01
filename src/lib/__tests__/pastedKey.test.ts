@@ -18,6 +18,18 @@ describe("findPastedKey", () => {
     expect(findPastedKey(message)?.key).toBe(ANT);
   });
 
+  it("leaves the character before the key out of it", () => {
+    for (const before of [" ", "\n", "=", ":", "(", "`"]) {
+      expect(findPastedKey(`x${before}${ANT}`)?.key).toBe(ANT);
+      expect(findPastedKey(`x${before}${OAI}`)?.key).toBe(OAI);
+      expect(findPastedKey(`x${before}${GEM}`)?.key).toBe(GEM);
+    }
+  });
+
+  it("finds a real key that follows a look-alike word", () => {
+    expect(findPastedKey(`the risk-assessment-for-the-project key: ${OAI}`)?.key).toBe(OAI);
+  });
+
   it("finds nothing in ordinary text", () => {
     expect(findPastedKey("")).toBeNull();
     expect(findPastedKey("my password is hunter2, ask-me later")).toBeNull();
