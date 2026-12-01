@@ -586,18 +586,34 @@ pub struct VoiceTranscriptionSettings {
     /// want" — that is `stt_model_chosen_by_hand`, below.
     #[serde(default)]
     pub parakeet_download_declined: bool,
-    /// The person picked the dictation model themselves, in the Models pane
-    /// or by accepting the setup offer. Juno's self-heal
-    /// (`commands::stt_models::self_heal_decision`) leaves such a choice
-    /// alone, however far below Recommended it scores, and moves dictation
-    /// up only when this is false.
+    /// Who picked the dictation model. **Three states, and the third one is
+    /// the point.**
     ///
-    /// Absent in every settings file written before LAC-9296, which is the
-    /// whole migration: a Mac that was dropped onto tiny.en by the LAC-6448
-    /// trap reads `false` here and heals once. If the person then picks Fast
-    /// again by hand, this is set and Juno never moves them again.
+    /// - `Some(true)` — the person picked it, in the Models pane or by
+    ///   accepting the setup offer. Juno's self-heal
+    ///   (`commands::stt_models::self_heal_decision`) leaves it alone for
+    ///   good, however far below Recommended it scores.
+    /// - `Some(false)` — Juno picked it: a fallback, a deletion, or a heal.
+    ///   Juno may move dictation up off it later without asking.
+    /// - `None` — the settings file predates LAC-9296 and **cannot answer the
+    ///   question**. Every file written before this change is in this state.
+    ///
+    /// `None` is not a synonym for `Some(false)`, and collapsing the two with
+    /// a plain `#[serde(default)] bool` is a bug this field was changed to
+    /// fix. A pre-LAC-9296 file carries no record of who chose, so a Mac the
+    /// LAC-6448 trap dropped onto tiny.en and a Mac whose owner deliberately
+    /// picked a small model to save disk or CPU read identically. Healing
+    /// every `None` moves the second person against their wishes, which is
+    /// the exact thing LAC-6448 refused to do.
+    ///
+    /// So a `None` heals only while dictation is on the **bundled** model,
+    /// which is the one model Juno lands on with nobody choosing anything
+    /// (LAC-9296 item 3: "saved tiny-en ... counts as not chosen"). A `None`
+    /// on any other model is read as a choice and left alone.
+    ///
+    /// Every write puts a `Some` here, so a Mac is ambiguous at most once.
     #[serde(default)]
-    pub stt_model_chosen_by_hand: bool,
+    pub stt_model_chosen_by_hand: Option<bool>,
     /// Which Parakeet model `stt_provider = "parakeet"` means, as the
     /// directory it lives in (`"models/parakeet-tdt"`). Defaults to the CTC
     /// directory, which is what every install before TDT had on disk.
@@ -811,7 +827,7 @@ impl Default for VoiceTranscriptionSettings {
             stt_provider: default_stt_provider(),
             live_partial_transcription: false,
             parakeet_download_declined: false,
-            stt_model_chosen_by_hand: false,
+            stt_model_chosen_by_hand: None,
             parakeet_model_dir: default_parakeet_model_dir(),
             below_recommended_since: None,
         }

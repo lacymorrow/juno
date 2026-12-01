@@ -426,8 +426,11 @@ pub enum Choice {
 /// [`Choice::Automatic`] deliberately does not yield: it is only ever written
 /// when the model the person picked has gone, and refusing it would leave
 /// `model_path` pointing at a file that is not there.
-pub fn heal_write_wanted(choice: Choice, chosen_by_hand: bool) -> bool {
-    !(choice == Choice::Heal && chosen_by_hand)
+pub fn heal_write_wanted(choice: Choice, chosen_by_hand: Option<bool>) -> bool {
+    // Only a recorded `Some(true)` refuses. `None` is a file that predates
+    // the marker: `self_heal_decision` has already decided whether that
+    // counts as a choice, and if it let a heal through, this must not undo it.
+    !(choice == Choice::Heal && chosen_by_hand == Some(true))
 }
 
 /// Why [`self_heal_decision`] is leaving dictation where it is.
@@ -435,6 +438,10 @@ pub fn heal_write_wanted(choice: Choice, chosen_by_hand: bool) -> bool {
 pub enum StayReason {
     /// The person picked this model. Nothing else matters.
     ChosenByHand,
+    /// The settings file predates the marker and dictation is not on the
+    /// bundled model, so Juno cannot tell a deliberate pick of a small model
+    /// from one it landed on itself. Read as a choice and left alone.
+    PredatesTheMarker,
     /// Dictation is already at or above this Mac's Recommended row.
     AtOrAboveRecommended,
     /// This architecture has no Recommended row to move to.
@@ -474,12 +481,25 @@ pub enum SelfHeal {
 pub fn self_heal_decision(
     arch: &str,
     active_id: &str,
-    chosen_by_hand: bool,
+    chosen_by_hand: Option<bool>,
     recommended_on_disk: bool,
     network_up: bool,
 ) -> SelfHeal {
-    if chosen_by_hand {
-        return SelfHeal::Stay(StayReason::ChosenByHand);
+    match chosen_by_hand {
+        Some(true) => return SelfHeal::Stay(StayReason::ChosenByHand),
+        // A file written before this change carries no record of who chose,
+        // so a Mac the LAC-6448 trap dropped onto tiny.en and a Mac whose
+        // owner picked a small model on purpose look the same. The bundled
+        // model is the one Juno lands on with nobody choosing, so that is the
+        // only ambiguous case it heals (LAC-9296 item 3). Anything else is
+        // read as a choice.
+        //
+        // `parakeet_download_declined` deliberately does not appear here.
+        // Gating on it would make the flag LAC-6448 set by accident
+        // load-bearing again, and it reads false for a pre-LAC-6448 install
+        // that nobody ever chose anything on.
+        None if active_id != BUNDLED_ID => return SelfHeal::Stay(StayReason::PredatesTheMarker),
+        _ => {}
     }
     if !below_recommended(arch, active_id) {
         return SelfHeal::Stay(StayReason::AtOrAboveRecommended);
@@ -1473,9 +1493,11 @@ async fn persist_choice(app: &AppHandle, def: &ModelDef, choice: Choice) -> Resu
                     settings.parakeet_model_dir = parakeet_dir;
                 }
             }
+            // Always a `Some`, so a Mac is ambiguous at most once: after any
+            // switch at all, the file records who chose.
+            settings.stt_model_chosen_by_hand = Some(choice == Choice::ByHand);
             if choice == Choice::ByHand {
                 settings.parakeet_download_declined = true;
-                settings.stt_model_chosen_by_hand = true;
             }
         })
         .await
@@ -1556,7 +1578,7 @@ async fn activate_after_download(app: &AppHandle, model_id: &str, choice: Choice
     if choice == Choice::Heal {
         // The model is on disk (it just landed) and the network plainly
         // worked, so the only input that can have changed is the marker.
-        let chosen_by_hand = settings.is_some_and(|s| s.stt_model_chosen_by_hand);
+        let chosen_by_hand = settings.and_then(|s| s.stt_model_chosen_by_hand);
         let active = before.clone().unwrap_or_else(|| BUNDLED_ID.to_string());
         let again = self_heal_decision(&arch, &active, chosen_by_hand, true, true);
         if !matches!(again, SelfHeal::Activate(id) if id == model_id) {
@@ -2618,7 +2640,7 @@ mod tests {
     /// 2026-11-30: saved tiny.en, the offer settled by the LAC-6448 trap, no
     /// Parakeet on disk, and no record of anyone picking anything.
     fn lacys_mac() -> SelfHeal {
-        self_heal_decision("aarch64", BUNDLED_ID, false, false, true)
+        self_heal_decision("aarch64", BUNDLED_ID, Some(false), false, true)
     }
 
     #[test]
@@ -2631,11 +2653,11 @@ mod tests {
         // Nothing to fetch, so nothing waits on a network: the move happens
         // offline too.
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, true),
             SelfHeal::Activate(PARAKEET_ID)
         );
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, true, false),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, false),
             SelfHeal::Activate(PARAKEET_ID)
         );
     }
@@ -2648,7 +2670,7 @@ mod tests {
         for on_disk in [false, true] {
             for network_up in [false, true] {
                 assert_eq!(
-                    self_heal_decision("aarch64", BUNDLED_ID, true, on_disk, network_up),
+                    self_heal_decision("aarch64", BUNDLED_ID, Some(true), on_disk, network_up),
                     SelfHeal::Stay(StayReason::ChosenByHand),
                     "on_disk={on_disk} network_up={network_up}"
                 );
@@ -2662,11 +2684,11 @@ mod tests {
         // is large-v3-turbo, and an Intel Mac left on tiny.en is the failure
         // mode `should_offer_recommended` was widened for.
         assert_eq!(
-            self_heal_decision("x86_64", BUNDLED_ID, false, false, true),
+            self_heal_decision("x86_64", BUNDLED_ID, Some(false), false, true),
             SelfHeal::Download("large-v3-turbo")
         );
         assert_eq!(
-            self_heal_decision("x86_64", BUNDLED_ID, false, true, true),
+            self_heal_decision("x86_64", BUNDLED_ID, Some(false), true, true),
             SelfHeal::Activate("large-v3-turbo")
         );
     }
@@ -2674,7 +2696,7 @@ mod tests {
     #[test]
     fn offline_waits_instead_of_failing_a_download_nobody_asked_for() {
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, false, false),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), false, false),
             SelfHeal::Stay(StayReason::Offline)
         );
     }
@@ -2683,7 +2705,7 @@ mod tests {
     fn a_model_at_or_above_recommended_is_left_alone() {
         for id in [PARAKEET_ID, "large-v3"] {
             assert_eq!(
-                self_heal_decision("aarch64", id, false, false, true),
+                self_heal_decision("aarch64", id, Some(false), false, true),
                 SelfHeal::Stay(StayReason::AtOrAboveRecommended),
                 "{id}"
             );
@@ -2691,7 +2713,7 @@ mod tests {
         // An id this Mac's catalog does not list reads as not below, so the
         // heal says nothing about a model it cannot describe.
         assert_eq!(
-            self_heal_decision("x86_64", PARAKEET_ID, false, false, true),
+            self_heal_decision("x86_64", PARAKEET_ID, Some(false), false, true),
             SelfHeal::Stay(StayReason::AtOrAboveRecommended)
         );
     }
@@ -2756,7 +2778,9 @@ mod tests {
         let settings: VoiceTranscriptionSettings =
             crate::settings::persist::lenient("voice transcription settings", &stored);
         assert_eq!(settings.model_path, "models/ggml-tiny.en.bin");
-        assert!(!settings.stt_model_chosen_by_hand);
+        // `None`, not `Some(false)`: the file has no record at all, which is
+        // the state the bundled-model rule exists for.
+        assert_eq!(settings.stt_model_chosen_by_hand, None);
         assert!(settings.parakeet_download_declined);
         assert_eq!(
             self_heal_decision(
@@ -2777,7 +2801,7 @@ mod tests {
         });
         let settings: VoiceTranscriptionSettings =
             crate::settings::persist::lenient("voice transcription settings", &chosen);
-        assert!(settings.stt_model_chosen_by_hand);
+        assert_eq!(settings.stt_model_chosen_by_hand, Some(true));
         assert_eq!(
             self_heal_decision(
                 "aarch64",
@@ -2800,19 +2824,19 @@ mod tests {
         //
         // Still wanted when nobody touched anything:
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, true),
             SelfHeal::Activate(PARAKEET_ID)
         );
         // Not wanted once they picked for themselves, which is the only input
         // that can have changed while a download ran:
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, true, true, true),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(true), true, true),
             SelfHeal::Stay(StayReason::ChosenByHand)
         );
         // And not wanted if they picked something already good: the landed
         // model stays on disk and dictation is left where they put it.
         assert_eq!(
-            self_heal_decision("aarch64", "large-v3", true, true, true),
+            self_heal_decision("aarch64", "large-v3", Some(true), true, true),
             SelfHeal::Stay(StayReason::ChosenByHand)
         );
     }
@@ -2830,18 +2854,93 @@ mod tests {
         //   below_recommended_since    1794250104   (2026-11-09)
         //   stt_model_chosen_by_hand   absent
         //
-        // Absent is the whole migration: `#[serde(default)]` reads it as
-        // false, so the pick `parakeet_download_declined` appears to record
-        // is correctly read as no pick at all. Launch one fetches.
+        // Absent reads as `None` — no record of who chose, not "Juno chose
+        // it". zero is on the bundled model, which is the one model Juno
+        // lands on with nobody choosing, so the ambiguity resolves to "not
+        // chosen" and it heals. Launch one fetches.
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, false, true),
+            self_heal_decision("aarch64", BUNDLED_ID, None, false, true),
             SelfHeal::Download(PARAKEET_ID)
         );
         // Launch two, or the moment it lands, moves dictation.
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            self_heal_decision("aarch64", BUNDLED_ID, None, true, true),
             SelfHeal::Activate(PARAKEET_ID)
         );
+        // And having healed, the file is no longer ambiguous: the write puts
+        // `Some(false)` there, so the same decision holds without relying on
+        // the bundled-model rule a second time.
+        assert_eq!(
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+    }
+
+    #[test]
+    fn an_old_pick_of_a_small_model_is_left_alone() {
+        // The cohort five review passes kept pointing at, and the reason the
+        // marker is `Option<bool>` rather than a `#[serde(default)] bool`.
+        //
+        // Someone who chose Whisper small.en before this version to save disk
+        // or CPU has no marker, exactly like a Mac the LAC-6448 trap dropped
+        // onto tiny.en. Collapsing `None` into `false` moves them against
+        // their wishes, which is the one thing this feature promises not to
+        // do, and it is precisely what LAC-6448 refused to ship.
+        //
+        // They are not on the bundled model, so their `None` is read as a
+        // choice. small.en scores accuracy 3 against Recommended's 5, so
+        // without this rule they would have been moved.
+        assert!(below_recommended("aarch64", "small-en"));
+        assert_eq!(
+            self_heal_decision("aarch64", "small-en", None, true, true),
+            SelfHeal::Stay(StayReason::PredatesTheMarker)
+        );
+        // Same on Intel, where Recommended is large-v3-turbo.
+        assert_eq!(
+            self_heal_decision("x86_64", "small-en", None, true, true),
+            SelfHeal::Stay(StayReason::PredatesTheMarker)
+        );
+        // But once Juno is the one that put them there, it may move them up:
+        // `Some(false)` is a record, not an absence.
+        assert_eq!(
+            self_heal_decision("aarch64", "small-en", Some(false), true, true),
+            SelfHeal::Activate(PARAKEET_ID)
+        );
+    }
+
+    #[test]
+    fn the_bundled_model_is_the_only_ambiguous_case_that_heals() {
+        // Why the bundled model specifically: it is the one model that ends
+        // up active with nobody having chosen anything, because the plugin
+        // boots it when a saved path is missing and it is what a fresh
+        // install runs. Every other model got there by a download someone
+        // started.
+        //
+        // This is LAC-9296 item 3 read literally ("saved tiny-en ... counts
+        // as not chosen") rather than as a general rule, which is the reading
+        // the first version of this PR got wrong.
+        assert!(find_def(BUNDLED_ID).is_some_and(|d| d.bundled));
+        for id in ["small-en", "large-v3-turbo", "large-v3"] {
+            let decision = self_heal_decision("aarch64", id, None, true, true);
+            assert!(
+                matches!(
+                    decision,
+                    SelfHeal::Stay(StayReason::PredatesTheMarker)
+                        | SelfHeal::Stay(StayReason::AtOrAboveRecommended)
+                ),
+                "{id} with no marker should not be moved, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_marker_is_not_mistaken_for_a_hand_pick_by_the_write_guard() {
+        // `heal_write_wanted` must not second-guess the decision. If
+        // `self_heal_decision` let a `None` through (bundled model), the
+        // write has to land, or the heal switches the engine and records
+        // nothing — which reads as a fresh ambiguous Mac on the next launch
+        // and heals forever.
+        assert!(heal_write_wanted(Choice::Heal, None));
     }
 
     #[test]
@@ -2863,7 +2962,7 @@ mod tests {
         // And someone who did pick large-v3 is left alone: it is not below
         // Recommended on accuracy, so the heal has no business moving them.
         assert_eq!(
-            self_heal_decision("aarch64", "large-v3", false, false, true),
+            self_heal_decision("aarch64", "large-v3", Some(false), false, true),
             SelfHeal::Stay(StayReason::AtOrAboveRecommended)
         );
     }
@@ -2874,8 +2973,8 @@ mod tests {
         // already decided and is loading its model, and the tap on Use lands
         // during the load. Only the settings turn is late enough to notice,
         // so this is the question `persist_choice`'s closure asks.
-        assert!(!heal_write_wanted(Choice::Heal, true));
-        assert!(heal_write_wanted(Choice::Heal, false));
+        assert!(!heal_write_wanted(Choice::Heal, Some(true)));
+        assert!(heal_write_wanted(Choice::Heal, Some(false)));
     }
 
     #[test]
@@ -2885,8 +2984,8 @@ mod tests {
         // that write would leave `model_path` naming a file that is not on
         // the Mac, which is worse than the move it records. So it is the one
         // automatic write that does not yield.
-        assert!(heal_write_wanted(Choice::Automatic, true));
-        assert!(heal_write_wanted(Choice::Automatic, false));
+        assert!(heal_write_wanted(Choice::Automatic, Some(true)));
+        assert!(heal_write_wanted(Choice::Automatic, Some(false)));
     }
 
     #[test]
@@ -2894,8 +2993,8 @@ mod tests {
         // The marker is already true after the first hand pick, and every
         // later one has to land anyway or the second model someone chooses
         // would be ignored.
-        assert!(heal_write_wanted(Choice::ByHand, true));
-        assert!(heal_write_wanted(Choice::ByHand, false));
+        assert!(heal_write_wanted(Choice::ByHand, Some(true)));
+        assert!(heal_write_wanted(Choice::ByHand, Some(false)));
     }
 
     #[test]
@@ -2905,11 +3004,11 @@ mod tests {
         // so nothing here can loop or re-download.
         assert_eq!(lacys_mac(), SelfHeal::Download(PARAKEET_ID));
         assert_eq!(
-            self_heal_decision("aarch64", BUNDLED_ID, false, true, true),
+            self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, true),
             SelfHeal::Activate(PARAKEET_ID)
         );
         assert_eq!(
-            self_heal_decision("aarch64", PARAKEET_ID, false, true, true),
+            self_heal_decision("aarch64", PARAKEET_ID, Some(false), true, true),
             SelfHeal::Stay(StayReason::AtOrAboveRecommended)
         );
     }
