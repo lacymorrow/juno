@@ -10,6 +10,7 @@
 //! - Resource management and security validation
 
 use crate::agent::tools::timer_tools::{TimerTask, TimerType};
+use crate::anthropic::QueryOutcome;
 use crate::constants::{errors::templates, events};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,9 @@ fn format_error(template: &str, context: &str, error: impl std::fmt::Display) ->
         .replacen("{}", context, 1)
         .replacen("{}", &error.to_string(), 1)
 }
+
+/// How often an expired timer looks again while an approval is waiting.
+const APPROVAL_RECHECK: Duration = Duration::from_secs(1);
 
 /// Agent system states for determining restart eligibility
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,6 +257,14 @@ impl TimerEventHandler {
             self.validate_timer_context(&timer_data).await?;
         }
 
+        // A waiting approval comes first. Waiting here, before a strategy is
+        // picked, also keeps an interrupting timer from cancelling the turn
+        // that is asking.
+        let app_state = self.app_handle.state::<AppState>();
+        while app_state.approval_waiting().await {
+            tokio::time::sleep(APPROVAL_RECHECK).await;
+        }
+
         // 2. Check agent system state
         let agent_state = self.detect_agent_system_state().await?;
         info!("Current agent state: {:?}", agent_state);
@@ -416,20 +428,27 @@ impl TimerEventHandler {
             .and_then(|v| v.as_str())
             .unwrap_or(description);
 
-        // Call the main agent submission function
-        if let Err(e) = crate::anthropic::submit_query(
-            query.to_string(),
-            None,
-            self.app_handle.state::<AppState>(),
-            self.app_handle.clone(),
-        )
-        .await
-        {
-            return Err(TimerEventError::AgentUnavailable(format_error(
-                templates::FAILED_TO_START,
-                "agent restart",
-                e,
-            )));
+        // Nobody is behind this text (the model wrote it when it set the
+        // timer), so it goes in as unattended and waits out any approval that
+        // appeared since the check above.
+        loop {
+            match crate::anthropic::run_unattended_query(
+                query.to_string(),
+                self.app_handle.state::<AppState>(),
+                self.app_handle.clone(),
+            )
+            .await
+            {
+                Ok(QueryOutcome::Deferred) => tokio::time::sleep(APPROVAL_RECHECK).await,
+                Ok(_) => break,
+                Err(e) => {
+                    return Err(TimerEventError::AgentUnavailable(format_error(
+                        templates::FAILED_TO_START,
+                        "agent restart",
+                        e,
+                    )));
+                }
+            }
         }
 
         info!("Successfully restarted agent with timer context");
