@@ -237,46 +237,29 @@ const BINDING_WORDS: &[&str] = &["of", "into", "than", "unto", "atop", "versus",
 /// `He is coming of course.`, which says something else.
 const NON_BINDING_PHRASES: &[(&str, &str)] = &[("of", "course"), ("of", "late"), ("of", "all")];
 
-/// Auxiliaries and wh-words that open a clause only when it is a question or
-/// an inversion. `Should be filed.` has no subject, so it continues the
-/// segment before it; `Should I close it?` and `Had I known` do not. The two
-/// tests are the segment's own question mark, which both decoders write, and
-/// a subject pronoun sitting right after the auxiliary.
+/// Auxiliaries that bind only as the head of a subjectless passive: `Should
+/// be filed.` has no subject, so it continues the segment before it.
 ///
-/// Known limit: a question with a *noun* subject that was cut before its
-/// question mark (`Should Juno` + `close it?`) has neither signal and binds.
-/// It needs the audio to settle, and the result reads as a statement rather
-/// than nonsense, so it is accepted rather than guessed at.
+/// The auxiliary alone is not enough. `Should be fine.`, `Would love to.`,
+/// `Was great.` and `Could be.` are whole fragments, and binding one says
+/// something else (`Let's deploy. Should be fine.` -> `Let's deploy should be
+/// fine.`). So [a participle](is_participle) has to follow.
 ///
-/// Deliberately excludes `had`, `did`, `does`, `am`, `could`, `might` and
-/// `must`. Each is common as a whole fragment with no subject of its own and
-/// no question mark -- `Had enough.`, `Could be.`, `Must be nice.` -- where
-/// binding would read as one sentence that says something else (`It is the
-/// router. Could be.` -> `It is the router could be.`). The same class of
-/// error as `Of course.`
-const BINDING_UNLESS_QUESTION: &[&str] = &[
-    "should", "would", "shall", "ought", "is", "are", "was", "were", "has", "whom", "whose",
+/// Known limits, both ways: an irregular participle (`was sent`) keeps its
+/// stop, and a fragment that is itself a participle (`Was tired.`) still
+/// binds. Text cannot settle the second; it needs the audio.
+const PASSIVE_AUXILIARIES: &[&str] = &[
+    "should", "would", "shall", "ought", "is", "are", "was", "were", "has",
 ];
 
-/// Subjects that mark an auxiliary-initial segment as a question or an
-/// inversion rather than a subjectless continuation.
-const SUBJECT_PRONOUNS: &[&str] = &[
-    "i",
-    "you",
-    "he",
-    "she",
-    "it",
-    "we",
-    "they",
-    "there",
-    "that",
-    "this",
-    "these",
-    "those",
-    "anyone",
-    "everyone",
-    "everything",
-];
+/// Words that may sit between the auxiliary and its participle.
+const PASSIVE_LINKS: &[&str] = &["to", "be", "been", "being", "have"];
+
+/// The words of `text`, in order, as written.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+}
 
 /// Whether the first word of `text` is entirely lowercase.
 ///
@@ -284,18 +267,14 @@ const SUBJECT_PRONOUNS: &[&str] = &[
 /// deliberately (`iPhone`, `eBay`, `macOS`), not a carry-on, so the full stop
 /// before it is the speaker's and stays.
 fn opens_with_an_all_lowercase_word(text: &str) -> bool {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .find(|w| !w.is_empty())
+    words(text)
+        .next()
         .is_some_and(|w| !w.chars().any(char::is_uppercase))
 }
 
 /// The `index`-th word of `text`, lowercased, or `""` past the end.
 fn word_at(text: &str, index: usize) -> String {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .nth(index)
-        .unwrap_or("")
-        .to_lowercase()
+    words(text).nth(index).unwrap_or("").to_lowercase()
 }
 
 /// Whether `text` opens with a word that binds to whatever came before it,
@@ -314,13 +293,19 @@ fn binds_to_previous(text: &str) -> bool {
     if BINDING_WORDS.contains(&first.as_str()) {
         return true;
     }
-    if !BINDING_UNLESS_QUESTION.contains(&first.as_str()) {
-        return false;
-    }
-    if ends_a_question_or_exclamation(text) {
-        return false;
-    }
-    !SUBJECT_PRONOUNS.contains(&second.as_str())
+    PASSIVE_AUXILIARIES.contains(&first.as_str())
+        && !ends_a_question_or_exclamation(text)
+        && words(text)
+            .skip(1)
+            .find(|w| !PASSIVE_LINKS.contains(w))
+            .is_some_and(is_participle)
+}
+
+/// Whether `word` reads as a regular past participle (`filed`, `used`).
+///
+/// It must be all lowercase, so a name (`Fred`) is not one.
+fn is_participle(word: &str) -> bool {
+    word.len() >= 4 && word.ends_with("ed") && !word.chars().any(char::is_uppercase)
 }
 
 /// `s` with any closing quotes and brackets at its end looked past.
@@ -424,7 +409,7 @@ fn drop_trailing_full_stop(s: &mut String) {
 ///
 /// Case is changed in exactly one place: the leading word of a binding seam
 /// is lowercased. Every word in [`BINDING_WORDS`] and
-/// [`BINDING_UNLESS_QUESTION`] is a closed-class function word, never a
+/// [`PASSIVE_AUXILIARIES`] is a closed-class function word, never a
 /// proper noun, so that is safe by construction.
 ///
 /// The word lists assume English, which is all either engine writes here:
@@ -875,8 +860,8 @@ mod tests {
             "the issues with dictation should be filed."
         );
         assert_eq!(
-            join_segments(&["The report.", "Was late again."]),
-            "The report was late again."
+            join_segments(&["The report.", "Was filed late."]),
+            "The report was filed late."
         );
     }
 
@@ -906,9 +891,8 @@ mod tests {
             join_segments(&["I filed it.", "Should I close it?"]),
             "I filed it. Should I close it?"
         );
-        // An inversion is a sentence, not a subjectless carry-on. `were` is
-        // still a binding candidate, so the subject pronoun after it is what
-        // keeps this split; `had` is no longer one at all.
+        // An inversion is a sentence, not a subjectless carry-on: no
+        // participle follows the auxiliary.
         assert_eq!(
             join_segments(&["I never asked.", "Were I to guess, I would say yes."]),
             "I never asked. Were I to guess, I would say yes."
@@ -1022,8 +1006,7 @@ mod tests {
             ("She takes vitamin C.", "Of my diet."),
             ("So do I.", "Than you."),
             ("I upgraded to 2.0.", "Into the beta."),
-            // Indefinite and plural subjects mark a question too, when the
-            // decoder dropped its mark.
+            // The same, with plural and indefinite subjects.
             ("He left.", "Is everything fine."),
             ("Look here.", "Are those ready."),
         ] {
@@ -1032,10 +1015,38 @@ mod tests {
     }
 
     #[test]
+    fn join_binds_an_auxiliary_only_when_a_participle_follows() {
+        // `Should be filed.` needs the subject before the seam. These are
+        // whole fragments, and joining them says something else.
+        for (before, fragment) in [
+            ("Let's deploy.", "Should be fine."),
+            ("Thanks for the invite.", "Would love to."),
+            ("It works.", "Is what it is."),
+            ("We shipped.", "Was great."),
+            ("Hello again.", "Has been a while."),
+            ("He asked.", "Whose turn."),
+            ("I looked.", "Was Fred."),
+            ("Check it.", "Is red."),
+        ] {
+            assert_eq!(
+                join_segments(&[before, fragment]),
+                format!("{before} {fragment}")
+            );
+        }
+        assert_eq!(
+            join_segments(&["The report.", "Has been filed late."]),
+            "The report has been filed late."
+        );
+        assert_eq!(
+            join_segments(&["The form.", "Ought to be used."]),
+            "The form ought to be used."
+        );
+    }
+
+    #[test]
     fn join_leaves_an_auxiliary_fragment_that_is_its_own_sentence() {
-        // `Had enough.` has no subject and no question mark, so the
-        // subjectless-continuation rule would have bound it and said
-        // something else. Same class as `Of course.`
+        // No participle follows, so none of these continues the segment
+        // before it. Same class as `Of course.`
         assert_eq!(
             join_segments(&["I tried.", "Had enough."]),
             "I tried. Had enough."
@@ -1048,7 +1059,7 @@ mod tests {
             join_segments(&["It is broken.", "Does nothing."]),
             "It is broken. Does nothing."
         );
-        // The auxiliaries that are common as real continuations still bind.
+        // A subjectless passive still binds.
         assert_eq!(
             join_segments(&["the issues with dictation.", "Should be filed."]),
             "the issues with dictation should be filed."
@@ -1061,8 +1072,7 @@ mod tests {
             ("It is the router.", "Could be."),
             ("He may call.", "Might be."),
             ("I got a raise.", "Must be nice."),
-            // The decoder dropped the question mark; `that` and `this` are
-            // the subject all the same.
+            // The decoder dropped the question mark.
             ("He quit.", "Is that so."),
             ("Look here.", "Was this it."),
         ] {
