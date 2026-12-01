@@ -140,6 +140,16 @@ export function useDraft(
     show(draft);
   });
 
+  // Sending removes the draft, whoever sends: Cmd+Enter has Rust send its own
+  // copy of the box's text, so the box learns it went from the announcement.
+  useEventListener<{ content?: unknown }>(
+    EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED,
+    (message) => {
+      const sent = typeof message?.content === "string" ? message.content.trim() : "";
+      if (sent !== "" && sent === box.current.text.trim()) handlers.current.setText("");
+    },
+  );
+
   useEffect(() => {
     if (text === seen.current.text) return;
     seen.current.text = text;

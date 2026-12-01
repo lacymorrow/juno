@@ -145,6 +145,22 @@ describe("useDraft", () => {
     expect(saves()).toEqual([]);
   });
 
+  it("empties the box when its text is sent from somewhere else", async () => {
+    const { result } = box();
+    await give(draft({ text: "send me " }));
+    const submitted = (content: string) =>
+      act(async () => {
+        const handler = handlers.get(EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED);
+        if (!handler) throw new Error("not listening for sent messages");
+        handler({ content });
+      });
+    await submitted("something said aloud");
+    expect(result.current.text).toBe("send me ");
+    await submitted("send me");
+    expect(result.current.text).toBe("");
+    expect(saves()).toEqual([{ conversationId: "one", text: "", images: null }]);
+  });
+
   it("leaves the box alone when the answer is not a draft", async () => {
     const { result } = box();
     await give({ success: true });

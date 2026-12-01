@@ -32,6 +32,9 @@ const KEY: &str = "drafts";
 const NEW_SLOT: &str = "new";
 /// Conversations with a draft. The least recently typed one goes first.
 const MAX_DRAFTS: usize = 50;
+/// Drafts that keep their pictures, most recently typed first. Bounds what the
+/// pictures file can grow to.
+const MAX_PICTURE_DRAFTS: usize = 5;
 /// Pictures kept for one draft, as data URL bytes. Past this the text is still
 /// saved and the pictures are not.
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -105,6 +108,21 @@ fn put(
     let mut dropped = Vec::new();
     if !has_images {
         dropped.push(slot.to_string());
+    }
+    let mut pictured: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|(_, entry)| entry.has_images)
+        .map(|(slot, entry)| (entry.seq, slot.clone()))
+        .collect();
+    pictured.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+    for (_, old) in pictured.into_iter().skip(MAX_PICTURE_DRAFTS) {
+        if let Some(entry) = entries.get_mut(&old) {
+            entry.has_images = false;
+            if entry.text.is_empty() {
+                entries.remove(&old);
+            }
+        }
+        dropped.push(old);
     }
     while entries.len() > MAX_DRAFTS {
         let oldest = entries
@@ -214,6 +232,9 @@ fn store_draft(
         .collect();
     let mut dropped = put(&mut entries, &slot, id, text, kept);
     dropped.retain(|slot| had_images.contains(slot));
+    if kept == Some(false) && images.is_some_and(|list| !list.is_empty()) {
+        log::warn!("[Drafts] pictures are too large to keep; the text is saved");
+    }
     let new_images = images.filter(|_| kept == Some(true));
     // The pictures file is only opened when pictures are involved.
     if new_images.is_some() || !dropped.is_empty() {
@@ -364,6 +385,21 @@ mod tests {
         assert!(adopt(&mut entries, &mut Images::new(), "abc"));
         assert_eq!(entries["abc"].text, "newer");
         assert!(!entries.contains_key(NEW_SLOT));
+    }
+
+    #[test]
+    fn only_the_newest_drafts_keep_their_pictures() {
+        let mut entries = Entries::new();
+        put(&mut entries, "bare", "c", "", Some(true));
+        put(&mut entries, "worded", "c", "text", Some(true));
+        let mut dropped = Vec::new();
+        for n in 0..MAX_PICTURE_DRAFTS {
+            dropped.extend(put(&mut entries, &format!("c{n}"), "c", "", Some(true)));
+        }
+        assert_eq!(dropped, vec!["bare".to_string(), "worded".to_string()]);
+        assert!(!entries.contains_key("bare"));
+        assert!(!entries["worded"].has_images);
+        assert_eq!(entries["worded"].text, "text");
     }
 
     #[test]
