@@ -89,6 +89,30 @@ jobs:
           echo "::notice title=Rust skipped::No changed file can reach the Rust suite."
           echo "rust=false" >> "$GITHUB_OUTPUT"
 
+  # Fails when Cargo.lock does not match the Cargo.toml files (LAC-9371).
+  #
+  # Without `--locked` cargo re-resolves a stale lock, builds, and throws the
+  # result away, so a dependency added with no lock entry went green (#1083).
+  # `cargo metadata` resolves and compiles nothing, so this fits on Linux. Do
+  # not add `--no-deps`: that skips resolution and the gate passes anything.
+  #
+  # The macOS jobs wait for it, so a stale lock does not take their runners,
+  # and the required check below reports its failure.
+  lockfile:
+    name: Cargo.lock in sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Check Cargo.lock
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null || {
+            echo "::error file=Cargo.lock::cargo metadata --locked failed. If the log says the lock file needs updating, run 'cargo metadata --format-version 1 > /dev/null' and commit Cargo.lock."
+            exit 1
+          }
+
   # ESLint, vitest, TypeScript typecheck and the Vite bundle. Cheap and fast;
   # catches the most common breakage class in this codebase.
   frontend:
@@ -170,7 +194,7 @@ jobs:
   # and panicked on any clean checkout. See docs/ci-rust-blocker.md.)
   rust-macos:
     name: Rust (macOS fmt + clippy + test)
-    needs: changes
+    needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     # A cold build (any change to Cargo.lock) takes about 50 minutes here. At
@@ -248,10 +272,10 @@ jobs:
   #
   # Passes when Rust was not needed and `rust-macos` was skipped, or when it
   # was needed and `rust-macos` succeeded. Every other combination fails,
-  # including `changes` itself failing.
+  # including `changes` or `lockfile` failing.
   rust:
     name: Rust (fmt + clippy + test)
-    needs: [changes, rust-macos]
+    needs: [changes, lockfile, rust-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -259,11 +283,13 @@ jobs:
       - name: Report
         env:
           CHANGES: ${{ needs.changes.result }}
+          LOCKFILE: ${{ needs.lockfile.result }}
           NEEDED: ${{ needs.changes.outputs.rust }}
           MACOS: ${{ needs.rust-macos.result }}
         run: |
           set -euo pipefail
           [ "$CHANGES" = "success" ] || { echo "::error::change detection was '$CHANGES'"; exit 1; }
+          [ "$LOCKFILE" = "success" ] || { echo "::error::Cargo.lock check was '$LOCKFILE'"; exit 1; }
           if [ "$NEEDED" = "true" ]; then
             [ "$MACOS" = "success" ] || { echo "::error::Rust was needed and rust-macos was '$MACOS'"; exit 1; }
           else
@@ -287,7 +313,7 @@ jobs:
   # here as code even though they are not run.
   rust-intel:
     name: Rust (x86_64 check)
-    needs: changes
+    needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
