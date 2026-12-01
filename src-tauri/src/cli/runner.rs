@@ -1,4 +1,4 @@
-use crate::cli::output::{errln, outln};
+use crate::cli::output::outln;
 use crate::cli::Cli;
 use crate::error_handling::JunoError;
 use crate::settings::{manager::SettingsManager, CLISettings};
@@ -120,7 +120,9 @@ pub(crate) fn handle_cli_commands(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            errln!("Error: --test-focused-element-ns is only supported on macOS.");
+            crate::cli::output::errln!(
+                "Error: --test-focused-element-ns is only supported on macOS."
+            );
             test_result = Err("Unsupported platform".to_string());
             ran_test = true;
         }

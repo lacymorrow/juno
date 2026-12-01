@@ -1901,7 +1901,7 @@ impl HeadlessRuntime {
             match write!(prompt, "juno> ").and_then(|()| prompt.flush()) {
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                 shown => shown.map_err(|e| {
-                    JunoError::ApplicationError(format!("Failed to flush stdout: {}", e))
+                    JunoError::ApplicationError(format!("Failed to write prompt: {}", e))
                 })?,
             }
 
