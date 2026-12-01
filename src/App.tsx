@@ -123,7 +123,9 @@ function App() {
       const hasImages = Boolean(images && images.length > 0);
       if (!appState.canSubmit || (!query && !hasImages)) return;
 
-      console.log("🚀 Submitting query:", query);
+      console.log(
+        `🚀 Submitting query: ${query.length} chars, ${images?.length ?? 0} images`,
+      );
       conversation.setQuery("");
 
       try {
@@ -287,10 +289,6 @@ function App() {
       },
       [setDictationState, setIsDictationActive],
     ),
-    onInputChanged: useCallback((state: any) => {
-      console.log("Dictation input state changed:", state);
-      // Update input state tracking - could be used for visual feedback
-    }, []),
   });
 
   // Load app metadata on startup
@@ -400,7 +398,9 @@ function App() {
 
       if (!appState.canSubmit) return;
 
-      console.log("🚀 Auto-submitting example prompt:", trimmedPrompt);
+      console.log(
+        `🚀 Auto-submitting example prompt: ${trimmedPrompt.length} chars`,
+      );
       pendingTimers.current.push(
         setTimeout(() => {
           void handleSubmit(trimmedPrompt);

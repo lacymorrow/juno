@@ -202,8 +202,8 @@ const BOUNDARY_RULES = {
         "Banned on macOS transparent/undecorated windows — it silently drops the drag. Use the useDragWindow hook (startDragging()) instead.",
     },
     // A console line is a line in ~/Library/Logs/Juno: `forwardLogs` sends
-    // every `console.*` call to Rust's `frontend_log`, which redacts nothing
-    // and keeps the file for a week. A Tauri event payload is the shape most
+    // every `console.*` call to Rust's `frontend_log`, which keeps the file for
+    // a week, and only token shapes are scrubbed on the way. A Tauri event payload is the shape most
     // likely to carry something that must not be there — an MCP server config
     // holds tokens in `environment_variables` and `args`, a tool approval
     // holds file content and shell commands, a submitted message holds what
@@ -220,13 +220,13 @@ const BOUNDARY_RULES = {
       selector:
         "CallExpression[callee.object.name='console'] > Identifier.arguments[name='payload']",
       message:
-        "This goes to ~/Library/Logs/Juno unredacted (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(payload) from @/lib/logShape (LAC-9338).",
+        "This goes to ~/Library/Logs/Juno (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(payload) from @/lib/logShape (LAC-9338).",
     },
     {
       selector:
         "CallExpression[callee.object.name='console'] > MemberExpression.arguments[property.name='payload']",
       message:
-        "This goes to ~/Library/Logs/Juno unredacted (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(event.payload) from @/lib/logShape (LAC-9338).",
+        "This goes to ~/Library/Logs/Juno (forwardLogs -> frontend_log), and a payload carries tokens, file content or what the user said. Log ids, counts and lengths, or shapeOf(event.payload) from @/lib/logShape (LAC-9338).",
     },
   ],
 };
