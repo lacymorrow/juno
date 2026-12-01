@@ -230,7 +230,7 @@ Alternative to direct API keys — uses the locally installed `claude` binary (C
 ### Rust: CI Compiles, Not Your Mac
 Do not run `cargo check`, `cargo clippy`, `cargo test` or `tauri build` locally. Zero is a 16 GB M1 shared by every agent, and one Juno build fills it. GitHub's macOS runners do it for free (public repo).
 
-1. `cargo fmt --manifest-path src-tauri/Cargo.toml --all` (formatting only, compiles nothing).
+1. `cargo fmt --manifest-path src-tauri/Cargo.toml --all` (formatting only, compiles nothing). Changed a `Cargo.toml`? Run `cargo metadata --format-version 1 > /dev/null` and commit `Cargo.lock`; CI fails on a stale lock.
 2. Commit, push, open a draft PR against `main`. `ci.yml` runs fmt, clippy `-D warnings` and tests.
 3. `gh pr checks --watch`, then `gh run view <id> --log-failed` on a red check. Clippy lists every warning in one pass, so fix them all before pushing again.
 4. To run the app: `scripts/juno-build.sh` builds the current branch in CI, installs it in /Applications and opens it. `scripts/juno-build.sh v0.8.12` installs a published release or prerelease.
