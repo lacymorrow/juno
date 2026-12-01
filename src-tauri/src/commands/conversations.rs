@@ -46,7 +46,8 @@ async fn load_into_live(
         guard.replace_messages(messages.clone()).await;
     }
     claude_cli_own_turn::conversation_opened(app_handle, &id);
-    *state.current_conversation_id.lock().await = id;
+    *state.current_conversation_id.lock().await = id.clone();
+    crate::drafts::show(app_handle, &id);
     conversation_history::emit_loaded(app_handle, &messages)
 }
 
@@ -81,11 +82,18 @@ pub async fn open_claude_turn_conversation_for(
 /// not emit `conversation-loaded`; the caller (the frontend "New Chat" button)
 /// clears its own view, which avoids a redundant clear racing an added message.
 #[tauri::command]
-pub async fn new_conversation(state: State<'_, AppState>) -> Result<(), String> {
-    *state.current_conversation_id.lock().await = conversation_history::new_id();
-    let memory_manager = state.get_memory_manager().await;
-    let guard = memory_manager.lock().await;
-    guard.replace_messages(Vec::new()).await;
+pub async fn new_conversation(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let id = conversation_history::new_id();
+    *state.current_conversation_id.lock().await = id.clone();
+    {
+        let memory_manager = state.get_memory_manager().await;
+        let guard = memory_manager.lock().await;
+        guard.replace_messages(Vec::new()).await;
+    }
+    crate::drafts::show(&app_handle, &id);
     Ok(())
 }
 
@@ -99,9 +107,10 @@ pub async fn delete_conversation(
     id: String,
 ) -> Result<(), String> {
     conversation_history::delete(&app_handle, &id)?;
+    crate::drafts::forget(&app_handle, &id);
     let is_current = { *state.current_conversation_id.lock().await == id };
     if is_current {
-        new_conversation(state).await?;
+        new_conversation(app_handle.clone(), state).await?;
         conversation_history::emit_loaded(&app_handle, &[])?;
     }
     Ok(())

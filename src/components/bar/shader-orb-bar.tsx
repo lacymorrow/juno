@@ -15,6 +15,7 @@ import { COMMANDS, EVENTS, UI, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { MixedContentRenderer } from "@/components/ui/mixed-content-renderer";
@@ -255,11 +256,9 @@ export function ShaderOrbBar(_props: ShaderOrbBarProps) {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
   const composerRef = useRef<HTMLInputElement>(null);
   const typing = isInputState(bar.barState);
-  useEffect(() => {
-    if (bar.inputValue === "" && isRestState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });

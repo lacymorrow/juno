@@ -1,0 +1,417 @@
+//! # Half-typed messages
+//!
+//! What is in a message box and not sent yet, kept per conversation so closing
+//! the chat, switching conversations, a restart or an update never loses it.
+//! The page reports every change (`save_draft`) and draws what it is told
+//! (`get_draft`, and the `draft-changed` event).
+//!
+//! A restart always starts a new empty chat with a new id, so a conversation
+//! that has nothing in history yet cannot be keyed by its id. All such chats
+//! share one slot, [`NEW_SLOT`]. When the chat in that slot is first written to
+//! history its draft moves to the conversation's own id.
+//!
+//! Draft text is never logged.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri_plugin_store::StoreExt;
+
+use crate::constants::events;
+use crate::conversation_history;
+use crate::state::AppState;
+
+const DRAFTS_FILE: &str = "drafts.json";
+/// Pictures have their own file: the text file is rewritten on every keystroke
+/// and must stay small.
+const IMAGES_FILE: &str = "draft-images.json";
+const KEY: &str = "drafts";
+/// The slot shared by every conversation that is not in history yet.
+const NEW_SLOT: &str = "new";
+/// Conversations with a draft. The least recently typed one goes first.
+const MAX_DRAFTS: usize = 50;
+/// Drafts that keep their pictures, most recently typed first. Bounds what the
+/// pictures file can grow to.
+const MAX_PICTURE_DRAFTS: usize = 5;
+/// Pictures kept for one draft, as data URL bytes. Past this the text is still
+/// saved and the pictures are not.
+const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Every change is a read, edit and write of the two files.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    /// The conversation the box was showing. Only [`NEW_SLOT`] needs it.
+    owner: String,
+    text: String,
+    /// Orders eviction: larger is more recent.
+    seq: u64,
+    has_images: bool,
+}
+
+type Entries = BTreeMap<String, Entry>;
+type Images = BTreeMap<String, Vec<String>>;
+
+/// What a message box should show.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    conversation_id: String,
+    text: String,
+    /// `None` means "leave the pictures in the box as they are".
+    images: Option<Vec<String>>,
+    /// The window whose typing this is, so it can ignore its own echo. `None`
+    /// when the conversation on screen changed.
+    source: Option<String>,
+}
+
+fn slot_for(id: &str, saved: bool) -> String {
+    if saved {
+        id.to_string()
+    } else {
+        NEW_SLOT.to_string()
+    }
+}
+
+/// Write one box's content into a slot, or drop the slot when the box is empty.
+/// Returns the slots whose pictures are no longer wanted.
+fn put(
+    entries: &mut Entries,
+    slot: &str,
+    owner: &str,
+    text: &str,
+    images: Option<bool>,
+) -> Vec<String> {
+    let has_images =
+        images.unwrap_or_else(|| entries.get(slot).is_some_and(|entry| entry.has_images));
+    if text.is_empty() && !has_images {
+        entries.remove(slot);
+        return vec![slot.to_string()];
+    }
+    let seq = entries.values().map(|entry| entry.seq).max().unwrap_or(0) + 1;
+    entries.insert(
+        slot.to_string(),
+        Entry {
+            owner: owner.to_string(),
+            text: text.to_string(),
+            seq,
+            has_images,
+        },
+    );
+    let mut dropped = Vec::new();
+    if !has_images {
+        dropped.push(slot.to_string());
+    }
+    let mut pictured: Vec<(u64, String)> = entries
+        .iter()
+        .filter(|(_, entry)| entry.has_images)
+        .map(|(slot, entry)| (entry.seq, slot.clone()))
+        .collect();
+    pictured.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+    for (_, old) in pictured.into_iter().skip(MAX_PICTURE_DRAFTS) {
+        if let Some(entry) = entries.get_mut(&old) {
+            entry.has_images = false;
+            if entry.text.is_empty() {
+                entries.remove(&old);
+            }
+        }
+        dropped.push(old);
+    }
+    while entries.len() > MAX_DRAFTS {
+        let oldest = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.seq)
+            .map(|(slot, _)| slot.clone());
+        let Some(oldest) = oldest else { break };
+        entries.remove(&oldest);
+        dropped.push(oldest);
+    }
+    dropped
+}
+
+/// Move the new chat's draft to the id it now has in history. Only the chat the
+/// draft was typed in takes it. A draft already under the id was saved after
+/// the chat reached history, so it is newer and wins.
+fn adopt(entries: &mut Entries, images: &mut Images, id: &str) -> bool {
+    if entries.get(NEW_SLOT).is_none_or(|entry| entry.owner != id) {
+        return false;
+    }
+    let Some(entry) = entries.remove(NEW_SLOT) else {
+        return false;
+    };
+    let pictures = images.remove(NEW_SLOT);
+    if !entries.contains_key(id) {
+        entries.insert(id.to_string(), entry);
+        if let Some(pictures) = pictures {
+            images.insert(id.to_string(), pictures);
+        }
+    }
+    true
+}
+
+fn read<T: Default + for<'de> Deserialize<'de>>(app: &AppHandle, file: &str) -> T {
+    app.store(file)
+        .ok()
+        .and_then(|store| store.get(KEY))
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+/// Written to disk before returning, so a quit right after still keeps it.
+fn write<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), String> {
+    let store = app.store(file).map_err(|e| e.to_string())?;
+    store.set(KEY, serde_json::to_value(value).map_err(|e| e.to_string())?);
+    store.save().map_err(|e| e.to_string())
+}
+
+fn is_saved(app: &AppHandle, id: &str) -> bool {
+    conversation_history::list(app)
+        .iter()
+        .any(|meta| meta.id == id)
+}
+
+/// The draft belonging to a conversation. Showing the new chat's draft makes
+/// this conversation its owner, so the draft follows it into history.
+fn load(app: &AppHandle, id: &str) -> Draft {
+    let _guard = lock();
+    let slot = slot_for(id, is_saved(app, id));
+    let mut entries: Entries = read(app, DRAFTS_FILE);
+    let mut text = String::new();
+    let mut has_images = false;
+    let mut claimed = false;
+    if let Some(entry) = entries.get_mut(&slot) {
+        text = entry.text.clone();
+        has_images = entry.has_images;
+        claimed = entry.owner != id;
+        entry.owner = id.to_string();
+    }
+    if claimed {
+        if let Err(e) = write(app, DRAFTS_FILE, &entries) {
+            log::warn!("[Drafts] could not update the draft's conversation: {e}");
+        }
+    }
+    let images = if has_images {
+        read::<Images>(app, IMAGES_FILE)
+            .remove(&slot)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Draft {
+        conversation_id: id.to_string(),
+        text,
+        images: Some(images),
+        source: None,
+    }
+}
+
+fn store_draft(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    images: Option<&[String]>,
+) -> Result<(), String> {
+    let _guard = lock();
+    let slot = slot_for(id, is_saved(app, id));
+    let mut entries: Entries = read(app, DRAFTS_FILE);
+    let kept = images.map(|list| {
+        let bytes: usize = list.iter().map(String::len).sum();
+        !list.is_empty() && bytes <= MAX_IMAGE_BYTES
+    });
+    let had_images: Vec<String> = entries
+        .iter()
+        .filter(|(_, entry)| entry.has_images)
+        .map(|(slot, _)| slot.clone())
+        .collect();
+    let mut dropped = put(&mut entries, &slot, id, text, kept);
+    dropped.retain(|slot| had_images.contains(slot));
+    if kept == Some(false) && images.is_some_and(|list| !list.is_empty()) {
+        log::warn!("[Drafts] pictures are too large to keep; the text is saved");
+    }
+    let new_images = images.filter(|_| kept == Some(true));
+    // The pictures file is only opened when pictures are involved.
+    if new_images.is_some() || !dropped.is_empty() {
+        let mut pictures: Images = read(app, IMAGES_FILE);
+        for slot in &dropped {
+            pictures.remove(slot);
+        }
+        if let Some(list) = new_images {
+            pictures.insert(slot, list.to_vec());
+        }
+        write(app, IMAGES_FILE, &pictures)?;
+    }
+    write(app, DRAFTS_FILE, &entries)
+}
+
+/// A conversation was written to history for the first time.
+pub(crate) fn conversation_saved(app: &AppHandle, id: &str) {
+    let _guard = lock();
+    let mut entries: Entries = read(app, DRAFTS_FILE);
+    let mut images: Images = read(app, IMAGES_FILE);
+    if !adopt(&mut entries, &mut images, id) {
+        return;
+    }
+    if let Err(e) =
+        write(app, IMAGES_FILE, &images).and_then(|()| write(app, DRAFTS_FILE, &entries))
+    {
+        log::warn!("[Drafts] could not move a draft to its conversation: {e}");
+    }
+}
+
+/// A conversation was deleted, and its draft goes with it.
+pub(crate) fn forget(app: &AppHandle, id: &str) {
+    let _guard = lock();
+    let mut entries: Entries = read(app, DRAFTS_FILE);
+    if entries.remove(id).is_none() {
+        return;
+    }
+    let mut images: Images = read(app, IMAGES_FILE);
+    images.remove(id);
+    if let Err(e) =
+        write(app, IMAGES_FILE, &images).and_then(|()| write(app, DRAFTS_FILE, &entries))
+    {
+        log::warn!("[Drafts] could not remove a deleted conversation's draft: {e}");
+    }
+}
+
+/// A different conversation is on screen: every message box shows its draft.
+pub(crate) fn show(app: &AppHandle, id: &str) {
+    if let Err(e) = app.emit(events::messages::DRAFT_CHANGED, load(app, id)) {
+        log::warn!("[Drafts] could not announce the draft: {e}");
+    }
+}
+
+/// The draft for the conversation on screen.
+#[tauri::command]
+pub async fn get_draft(app: AppHandle, state: State<'_, AppState>) -> Result<Draft, String> {
+    let id = state.current_conversation_id.lock().await.clone();
+    Ok(load(&app, &id))
+}
+
+/// A message box changed. Empty text and no pictures removes the draft.
+///
+/// Synchronous on purpose: these run one at a time on the main thread in the
+/// order they were sent, so an older keystroke can never overwrite a newer one
+/// and the write is on disk before a quit that follows it is handled.
+#[tauri::command]
+pub fn save_draft(
+    app: AppHandle,
+    window: WebviewWindow,
+    conversation_id: String,
+    text: String,
+    images: Option<Vec<String>>,
+) -> Result<(), String> {
+    store_draft(&app, &conversation_id, &text, images.as_deref())?;
+    // Other windows may be showing the same conversation's box.
+    app.emit(
+        events::messages::DRAFT_CHANGED,
+        Draft {
+            conversation_id,
+            text,
+            images,
+            source: Some(window.label().to_string()),
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(entries: &mut Entries, slot: &str, owner: &str, text: &str) {
+        put(entries, slot, owner, text, None);
+    }
+
+    #[test]
+    fn an_unsaved_conversation_uses_the_shared_slot() {
+        assert_eq!(slot_for("abc", false), NEW_SLOT);
+        assert_eq!(slot_for("abc", true), "abc");
+    }
+
+    #[test]
+    fn clearing_the_box_removes_the_draft() {
+        let mut entries = Entries::new();
+        typed(&mut entries, "a", "a", "half a thought");
+        assert_eq!(put(&mut entries, "a", "a", "", None), vec!["a".to_string()]);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn pictures_alone_are_a_draft_and_survive_typing() {
+        let mut entries = Entries::new();
+        put(&mut entries, "a", "a", "", Some(true));
+        typed(&mut entries, "a", "a", "what is this");
+        assert!(entries["a"].has_images);
+        typed(&mut entries, "a", "a", "");
+        assert!(entries.contains_key("a"));
+    }
+
+    #[test]
+    fn the_new_chats_draft_follows_it_into_history() {
+        let mut entries = Entries::new();
+        let mut images = Images::new();
+        typed(&mut entries, NEW_SLOT, "abc", "next question");
+        images.insert(
+            NEW_SLOT.to_string(),
+            vec!["data:image/png;base64,AA==".into()],
+        );
+        assert!(adopt(&mut entries, &mut images, "abc"));
+        assert_eq!(entries["abc"].text, "next question");
+        assert!(images.contains_key("abc"));
+        assert!(!entries.contains_key(NEW_SLOT));
+    }
+
+    #[test]
+    fn another_conversation_does_not_take_the_new_chats_draft() {
+        let mut entries = Entries::new();
+        typed(&mut entries, NEW_SLOT, "abc", "mine");
+        assert!(!adopt(&mut entries, &mut Images::new(), "other"));
+        assert_eq!(entries[NEW_SLOT].text, "mine");
+    }
+
+    #[test]
+    fn a_draft_already_under_the_id_wins() {
+        let mut entries = Entries::new();
+        typed(&mut entries, NEW_SLOT, "abc", "older");
+        typed(&mut entries, "abc", "abc", "newer");
+        assert!(adopt(&mut entries, &mut Images::new(), "abc"));
+        assert_eq!(entries["abc"].text, "newer");
+        assert!(!entries.contains_key(NEW_SLOT));
+    }
+
+    #[test]
+    fn only_the_newest_drafts_keep_their_pictures() {
+        let mut entries = Entries::new();
+        put(&mut entries, "bare", "c", "", Some(true));
+        put(&mut entries, "worded", "c", "text", Some(true));
+        let mut dropped = Vec::new();
+        for n in 0..MAX_PICTURE_DRAFTS {
+            dropped.extend(put(&mut entries, &format!("c{n}"), "c", "", Some(true)));
+        }
+        assert_eq!(dropped, vec!["bare".to_string(), "worded".to_string()]);
+        assert!(!entries.contains_key("bare"));
+        assert!(!entries["worded"].has_images);
+        assert_eq!(entries["worded"].text, "text");
+    }
+
+    #[test]
+    fn the_least_recently_typed_draft_is_dropped_first() {
+        let mut entries = Entries::new();
+        for n in 0..MAX_DRAFTS {
+            typed(&mut entries, &format!("c{n}"), "c", "text");
+        }
+        typed(&mut entries, "c0", "c", "typed again");
+        let dropped = put(&mut entries, "one-more", "c", "text", Some(true));
+        assert_eq!(entries.len(), MAX_DRAFTS);
+        assert_eq!(dropped, vec!["c1".to_string()]);
+        assert!(entries.contains_key("c0"));
+    }
+}

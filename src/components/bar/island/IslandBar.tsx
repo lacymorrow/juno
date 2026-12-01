@@ -31,6 +31,7 @@ import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useTypeToFocus } from "@/hooks/useTypeToFocus";
+import { useDraft } from "@/hooks/useDraft";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useBarChatOpen } from "@/hooks/useBarChatOpen";
@@ -367,6 +368,12 @@ export function IslandBar() {
   draftRef.current = draft;
   const barRef = useRef(bar);
   barRef.current = bar;
+  // The draft is Rust's to keep, so it outlives this page. One put back (after
+  // a restart, or from another window) waits out of sight like a put-away one,
+  // unless the person is at the box.
+  useDraft(draft, setDraft, pasted, (restored) => {
+    if (restored !== "" && !composerFocused) setDismissed(true);
+  });
 
   // A reply that arrives while the island is up opens the answer. One that was
   // already there when it mounted (history) does not.

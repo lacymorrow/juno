@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
@@ -319,6 +320,7 @@ export function NotchBar() {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
   inputRef.current = input;
   const lineInputRef = useRef<HTMLInputElement>(null);
   const followUpRef = useRef<HTMLInputElement>(null);
@@ -330,9 +332,6 @@ export function NotchBar() {
   });
   // Rust clears its copy when it shrinks; follow it. It is never followed
   // while typing, so a slow echo cannot clobber a fast typist.
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });

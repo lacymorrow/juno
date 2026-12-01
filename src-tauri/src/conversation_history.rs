@@ -235,11 +235,11 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
     if messages.is_empty() {
         return Ok(());
     }
-    let created_at = read_index(app)
+    let saved_at = read_index(app)
         .into_iter()
         .find(|m| m.id == id)
-        .map(|m| m.created_at)
-        .unwrap_or_else(now_secs);
+        .map(|m| m.created_at);
+    let created_at = saved_at.unwrap_or_else(now_secs);
     let updated_at = now_secs();
     let file = build_file(id, messages, created_at, updated_at);
     let title = file.title.clone();
@@ -260,7 +260,11 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
             updated_at,
             message_count: messages.len(),
         },
-    )
+    )?;
+    if saved_at.is_none() {
+        crate::drafts::conversation_saved(app, id);
+    }
+    Ok(())
 }
 
 /// Append one message to a conversation that is not the live one, straight
