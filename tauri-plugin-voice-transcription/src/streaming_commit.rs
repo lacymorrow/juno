@@ -248,20 +248,21 @@ const NON_BINDING_PHRASES: &[(&str, &str)] = &[("of", "course"), ("of", "late"),
 /// It needs the audio to settle, and the result reads as a statement rather
 /// than nonsense, so it is accepted rather than guessed at.
 ///
-/// Deliberately excludes `had`, `did`, `does` and `am`. Each is common as a
-/// whole fragment with no subject of its own and no question mark -- `Had
-/// enough.`, `Did nothing.` -- where binding would read as one sentence that
-/// says something else (`I tried. Had enough.` -> `I tried had enough.`).
-/// They are far rarer as subjectless continuations than the auxiliaries kept
-/// here, so the trade goes the other way. Same class of error as `Of course.`
+/// Deliberately excludes `had`, `did`, `does`, `am`, `could`, `might` and
+/// `must`. Each is common as a whole fragment with no subject of its own and
+/// no question mark -- `Had enough.`, `Could be.`, `Must be nice.` -- where
+/// binding would read as one sentence that says something else (`It is the
+/// router. Could be.` -> `It is the router could be.`). The same class of
+/// error as `Of course.`
 const BINDING_UNLESS_QUESTION: &[&str] = &[
-    "should", "would", "could", "must", "might", "shall", "ought", "is", "are", "was", "were",
-    "has", "whom", "whose",
+    "should", "would", "shall", "ought", "is", "are", "was", "were", "has", "whom", "whose",
 ];
 
 /// Subjects that mark an auxiliary-initial segment as a question or an
 /// inversion rather than a subjectless continuation.
-const SUBJECT_PRONOUNS: &[&str] = &["i", "you", "he", "she", "it", "we", "they", "there"];
+const SUBJECT_PRONOUNS: &[&str] = &[
+    "i", "you", "he", "she", "it", "we", "they", "there", "that", "this",
+];
 
 /// Whether the first word of `text` is entirely lowercase.
 ///
@@ -1022,6 +1023,24 @@ mod tests {
             join_segments(&["the issues with dictation.", "Should be filed."]),
             "the issues with dictation should be filed."
         );
+    }
+
+    #[test]
+    fn join_leaves_a_hedge_or_a_that_question_as_its_own_sentence() {
+        for (before, fragment) in [
+            ("It is the router.", "Could be."),
+            ("He may call.", "Might be."),
+            ("I got a raise.", "Must be nice."),
+            // The decoder dropped the question mark; `that` and `this` are
+            // the subject all the same.
+            ("He quit.", "Is that so."),
+            ("Look here.", "Was this it."),
+        ] {
+            assert_eq!(
+                join_segments(&[before, fragment]),
+                format!("{before} {fragment}")
+            );
+        }
     }
 
     #[test]
