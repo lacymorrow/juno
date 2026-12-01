@@ -188,6 +188,9 @@ pub fn element_entry(id: &str, info: &ElementInfo, at: Option<(f64, f64)>) -> Va
     if !info.enabled {
         entry["enabled"] = json!(false);
     }
+    if let Some(count) = info.inactive_tabs_omitted {
+        entry["inactive_tabs_omitted"] = json!(count);
+    }
     if let Some((x, y)) = at {
         entry["at"] = json!([x.round() as i64, y.round() as i64]);
     }
@@ -500,6 +503,7 @@ mod tests {
             name: Some("1".into()),
             value: None,
             enabled: true,
+            inactive_tabs_omitted: None,
             frame: (368.0, 700.0, 57.0, 48.0),
         };
         let entry = element_entry("e7", &info, Some((352.4, 649.6)));
@@ -516,6 +520,7 @@ mod tests {
             name: None,
             value: Some("1,035".into()),
             enabled: false,
+            inactive_tabs_omitted: None,
             frame: (0.0, 0.0, 10.0, 10.0),
         };
         let entry = element_entry("e1", &info, None);

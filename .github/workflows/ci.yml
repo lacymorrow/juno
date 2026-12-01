@@ -253,6 +253,12 @@ jobs:
       - name: Test the voice plugin
         run: cargo test --manifest-path tauri-plugin-voice-transcription/Cargo.toml
 
+      # A member crate too, so the step above never ran its tests. Filtered to
+      # the element listing: the crate's other tests include ones that drive a
+      # live desktop.
+      - name: Test the element listing
+        run: cargo test -p computer-use-ai-sdk --lib ax_elements
+
       # Same gap as the voice plugin, one step earlier in its life: a member
       # crate is not reached by `--manifest-path src-tauri`, which selects the
       # `juno` package alone. Without this step `audio-start-probe` would be a
