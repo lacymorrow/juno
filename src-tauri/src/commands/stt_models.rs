@@ -1558,9 +1558,11 @@ pub async fn delete_stt_model(model_id: String, app: AppHandle) -> Result<(), St
         // Load the replacement before deleting anything: a failure here must
         // leave the person on a working model, with their files intact.
         switch_engine_to(&app, next.id).await?;
-        // `settle_offer: false`. Removing a model is housekeeping, not an
-        // answer to the Parakeet offer, and settling it here is how the offer
-        // that would have put this right got switched off (LAC-6448).
+        // `Automatic`. Removing a model is housekeeping, not an answer to the
+        // Parakeet offer and not a choice of what to dictate on. Recording it
+        // as either is how the offer that would have put this right got
+        // switched off (LAC-6448), and how the model it landed on then looked
+        // like a decision for 31 days (LAC-9296).
         persist_choice(&app, next, Choice::Automatic).await?;
         let _ = app.emit(
             events::CHANGED,
