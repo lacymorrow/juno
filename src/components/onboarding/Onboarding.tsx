@@ -345,8 +345,11 @@ interface DictationOffer {
   sizeMb: number;
 }
 
-/** What `check_provider_api_key` says, plus the wait for it. */
-type KeyCheck = "checking" | "ok" | "rejected" | "no_credit" | "unknown";
+/**
+ * What `check_provider_api_key` says, plus the two waits before it: `typing`
+ * until the person pauses, then `checking` until the provider answers.
+ */
+type KeyCheck = "typing" | "checking" | "ok" | "rejected" | "no_credit" | "unknown";
 
 /** How long a hand-typed key sits still before it is tried. */
 const KEY_CHECK_TYPING_PAUSE_MS = 600;
@@ -1274,7 +1277,7 @@ export default function OnboardingFlow({
   // only the key. The key is tried against its provider so the person learns
   // here, in plain words, whether it works. A paste is tried at once; a key
   // typed or edited by hand waits for a pause, so each keystroke is not a
-  // request to the provider.
+  // request to the provider, and nothing is said about a half-typed one.
   const handleApiKeyChange = useCallback((value: string, pasted = false) => {
     const found = findPastedKey(value);
     setApiKey(found ? found.key : value);
@@ -1284,13 +1287,18 @@ export default function OnboardingFlow({
 
     const run = ++keyCheckRun.current;
     if (keyCheckTimer.current) clearTimeout(keyCheckTimer.current);
-    if (!found) {
+    if (!found && !value.trim()) {
       setKeyCheck(null);
       return;
     }
-    setKeyCheck("checking");
+    setKeyCheck(found && pasted ? "checking" : "typing");
     keyCheckTimer.current = setTimeout(
       () => {
+        if (!found) {
+          setKeyCheck(null);
+          return;
+        }
+        setKeyCheck("checking");
         invoke<KeyCheck>(COMMANDS.PROVIDERS_CHECK_PROVIDER_API_KEY, {
           providerId: found.provider.id,
           apiKey: found.key,
@@ -2032,8 +2040,11 @@ export default function OnboardingFlow({
   // Role step is intentionally optional — no guard here; handleNext saves only when a role is selected
   const isContinueDisabled =
     (step.id === "api-key" && !detectedProvider && !cliSelected) ||
-    // A key its provider turned down is not one to save and move on with.
-    (step.id === "api-key" && keyCheck === "rejected" && !cliSelected) ||
+    // A key its provider turned down is not one to save and move on with, and
+    // neither is one it has not answered about yet.
+    (step.id === "api-key" &&
+      (keyCheck === "typing" || keyCheck === "checking" || keyCheck === "rejected") &&
+      !cliSelected) ||
     (step.id === "api-key" && apiKeySaving);
 
   // Skip stays available on the permissions step however little is granted:
@@ -2376,7 +2387,7 @@ export default function OnboardingFlow({
                       </span>
                     ) : keyCheck === "no_credit" ? (
                       <span className="text-red-600 dark:text-red-400">
-                        This key's account has no credit left. Ask whoever sent it to add some.
+                        This key's account has no credit left or has hit its spending limit. Ask whoever sent it to check billing.
                       </span>
                     ) : apiKeySaved ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
@@ -2384,14 +2395,14 @@ export default function OnboardingFlow({
                       </span>
                     ) : keyCheck === "checking" ? (
                       <span className="text-muted-foreground">Checking your key…</span>
-                    ) : detectedProvider ? (
+                    ) : detectedProvider && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                         <CheckGlyph className={`h-3 w-3 ${GREEN}`} />{" "}
                         {keyCheck === "ok"
                           ? `Your ${detectedProvider.name} key works.`
                           : `${detectedProvider.name} key found.`}
                       </span>
-                    ) : apiKey.trim().length > 0 ? (
+                    ) : apiKey.trim().length > 0 && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                         <AlertCircle className="h-3 w-3" /> Juno can't find a key in that. Paste the whole message you were sent.
                       </span>
