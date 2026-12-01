@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { EVENTS } from "@/lib/constants.generated";
 import { safeCleanupEventListener } from "@/lib/safeEventCleanup";
-import { shapeOf } from "@/lib/logShape";
 
 interface DictationStateChangeEvent {
   previous_state: string;
@@ -15,7 +14,6 @@ interface DictationStateChangeEvent {
 interface UseDictationStateEventsProps {
   onStateChanged?: (event: DictationStateChangeEvent) => void;
   onForceReset?: (reason: string) => void;
-  onInputChanged?: (state: any) => void;
 }
 
 /**
@@ -25,7 +23,6 @@ interface UseDictationStateEventsProps {
 export function useDictationStateEvents({
   onStateChanged,
   onForceReset,
-  onInputChanged,
 }: UseDictationStateEventsProps) {
   useEffect(() => {
     let mounted = true;
@@ -63,23 +60,6 @@ export function useDictationStateEvents({
         if (mounted) unlisteners.push(unlisten);
         else safeCleanupEventListener(unlisten);
       }
-
-      // Listen for input state changes
-      if (onInputChanged) {
-        const unlisten = await listen<any>(
-          EVENTS.DICTATION_STATE_INPUT_CHANGED,
-          (event) => {
-            if (mounted) {
-              // `any` from the backend and dictation input carries transcribed text,
-              // so the shape goes to the log and the content does not (LAC-9338).
-              console.log("[Dictation State] Input changed:", shapeOf(event.payload));
-              onInputChanged(event.payload);
-            }
-          }
-        );
-        if (mounted) unlisteners.push(unlisten);
-        else safeCleanupEventListener(unlisten);
-      }
     };
 
     setupListeners().catch((error) => {
@@ -93,5 +73,5 @@ export function useDictationStateEvents({
         safeCleanupEventListener(unlisten);
       });
     };
-  }, [onStateChanged, onForceReset, onInputChanged]);
+  }, [onStateChanged, onForceReset]);
 }

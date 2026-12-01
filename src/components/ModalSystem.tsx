@@ -218,7 +218,9 @@ export function ModalSystem({
       }
     } catch (error) {
       console.error("❌ Failed to import chat:", error);
-      onAddSystemMessage(`Failed to import chat: ${error}`);
+      // A parse error quotes the file, so it is not repeated here.
+      const reason = error instanceof SyntaxError ? "the file is not valid JSON" : error;
+      onAddSystemMessage(`Failed to import chat: ${reason}`);
     } finally {
       onClose();
     }
