@@ -305,7 +305,7 @@ fn binds_to_previous(text: &str) -> bool {
 /// opens the next segment. Closing quotes and brackets are looked past, so
 /// `he asked, "why?"` and `(stop!)` count.
 fn ends_a_question_or_exclamation(s: &str) -> bool {
-    let end = s.trim_end_matches(|c| matches!(c, '"' | '\'' | ')' | ']' | '\u{201d}' | '\u{2019}'));
+    let end = s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
     matches!(end.trim_end().chars().last(), Some('?') | Some('!'))
 }
 
