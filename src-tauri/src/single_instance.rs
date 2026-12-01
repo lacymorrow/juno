@@ -296,8 +296,7 @@ mod unix {
         if matches!(super::request(args), super::Request::Follow(_)) {
             return true;
         }
-        crate::cli::Cli::try_parse_from(args)
-            .is_ok_and(|cli| !cli.is_headless() && !cli.has_legacy_flags())
+        crate::cli::Cli::try_parse_from(args).is_ok_and(|cli| !cli.is_headless_required())
     }
 
     pub(super) enum Claim {

@@ -339,8 +339,16 @@ pub fn run() {
     // --- Tauri Application Builder ---
     let builder = tauri::Builder::default();
     // Windows' half of `single_instance`. First, so a second launch exits before
-    // the other plugins set up. A restart is safe: Tauri drops the plugin's
-    // mutex in `cleanup_before_exit`, before it starts the new process.
+    // the other plugins set up.
+    //
+    // The plugin keeps its mutex in managed state (`MutexHandle`), not in the
+    // resource table, so `cleanup_before_exit` does not release it. A restart
+    // from off the main thread (both Juno restart commands) goes through
+    // `RunEvent::Exit`, where the plugin's own `on_event` releases it before
+    // Tauri starts the new process. A restart on the main thread releases
+    // nothing, and is safe only because the old process exits right after
+    // spawning the new one. The release also comes before Juno's exit cleanup,
+    // so Windows has no `single_instance::quitting()` guard.
     #[cfg(windows)]
     let builder = if single_instance::BuildKind::current() == single_instance::BuildKind::Release {
         builder.plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
