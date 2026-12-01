@@ -271,91 +271,45 @@ jobs:
             echo "No Rust-relevant change; macOS job skipped."
           fi
 
-  # The Intel half of the universal build.
+  # The Intel half of the universal build, on pull requests.
   #
   # The `rust` job above compiles the runner's own architecture (arm64), so
-  # nothing here ever checked x86_64 — and the release is the only build that
-  # does, which makes a release the worst possible place to find out. Parakeet
-  # is feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no
-  # prebuilt ONNX Runtime for `x86_64-apple-darwin`); the gate is a pile of
+  # nothing here ever checked x86_64, and the release is the only other build
+  # that does, which makes a release a bad place to find out. Parakeet is
+  # feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no prebuilt
+  # ONNX Runtime for `x86_64-apple-darwin`); the gate is a pile of
   # `#[cfg(target_arch)]`, and a missed one is invisible on an arm64 runner.
   #
   # `cargo check`, not `clippy` or `test`: this job exists to prove the Intel
   # half *compiles*. Lints are architecture-independent and the suite ran above,
-  # so repeating either would only double the slowest job in CI. Tests that do
-  # differ by architecture assert against `cfg!(target_arch)` and so are checked
-  # here as code even though they are not run.
-  # Pull requests only, so a merge to main costs one macOS queue draw and not
-  # three (LAC-9450). The release gate reads the whole CI run, so every macOS
-  # job on a push to main sits between a merge and its version. Measured
-  # 2026-12-01 06:00-11:20Z: the hosted pool served 1368 macOS minutes at a
-  # peak of 12 concurrent, and allocation has no age fairness - this job sat
-  # queued 3h26m on a062c325 while two newer runs were served. Three draws per
-  # merge against that queue is what starves releases; one is survivable.
+  # so repeating either would only double the slowest job in CI. It does compile
+  # the arch-gated `#[cfg(test)]` code (`--all-targets`) without running it, and
+  # that is the part nothing else in the pipeline covers. The release build is a
+  # `tauri build`, which compiles the binary and no tests at all, so
+  # `release-tauri`'s universal build backstops an x86_64 break in lib or bin
+  # code only: a break confined to test code passes the release and is caught
+  # here or nowhere.
   #
-  # What this gives up, deliberately: main's x86_64 check is now the PR's,
-  # taken before any later merge interleaved with it. `rust-macos` still runs
-  # on every push, so "a release must not be cut from a tree Rust never saw"
-  # still holds - it is the arch half, not the suite, that moves to the PR. Two
-  # PRs would each have to add arch-gated code that only breaks when combined,
-  # and release-tauri's universal build catches that before promotion, on a
-  # prerelease channel whose only subscribers are the team.
+  # Pull requests only, so a merge to `main` draws one macOS runner for the
+  # release path instead of three (LAC-9450). The release gate reads the whole
+  # `CI` run, so every macOS job in this file sits between a merge and its
+  # version. `main` still runs this same check on the merged tree, from
+  # `rust-x86_64-main.yml`, a workflow whose name is not `CI` and which that
+  # gate therefore cannot see.
+  #
+  # Keeping it on `main` is not only about the verdict. That run is the only
+  # writer of the `ci-x86_64` cache scope this job restores from, because a
+  # cache written on the default branch is readable by every branch while one
+  # written on a pull-request branch is readable only by that branch. Both
+  # callers share one definition for the same reason: changing the cache key,
+  # the pinned toolchain or the frontend build on one path only would silently
+  # turn every pull request cold, so the steps live in the reusable workflow
+  # rather than here.
   rust-intel:
     name: Rust (x86_64 check)
     needs: changes
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-
-      # Read the pin rather than using @stable. rustup honours
-      # `rust-toolchain.toml` and auto-installs that toolchain with only the
-      # *host* target, so `dtolnay/rust-toolchain@stable` would add
-      # x86_64-apple-darwin to a toolchain cargo never invokes and the build
-      # fails with `can't find crate for core`. The `rust` job above gets away
-      # with @stable because it only ever needs the host target. Same reasoning,
-      # same two steps, as release-tauri.yml and build-branch.yml.
-      - name: Read pinned Rust toolchain
-        id: toolchain
-        run: |
-          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
-          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust (pinned toolchain)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          targets: x86_64-apple-darwin
-
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-          # Its own key: a cross-target build shares almost no artifacts with
-          # the host-target one, and sharing the key would make each job
-          # repeatedly evict the other's cache.
-          shared-key: ci-x86_64
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
-
-      # tauri-build reads `frontendDist` (../dist) at compile time, so the
-      # frontend bundle has to exist before any cargo invocation.
-      - name: Build frontend for tauri-build
-        run: |
-          bun install
-          bun run build
-
-      # `--all-targets` so the arch-gated `#[cfg(test)]` code is compiled too.
-      # Those tests are where the Intel fallback is asserted, and a gate that
-      # only breaks the test build still breaks the release.
-      - name: Check (x86_64)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-apple-darwin
-
-      - name: Check the voice plugin (x86_64)
-        run: cargo check --manifest-path tauri-plugin-voice-transcription/Cargo.toml --all-targets --target x86_64-apple-darwin
+    uses: ./.github/workflows/rust-x86_64.yml
 
   # The release-failure report. It is the only thing that speaks when a release
   # build dies, it is pure text generation from three API reads, and every bug
@@ -451,11 +405,26 @@ jobs:
     # which the change filter above never treats as skippable.
     #
     # Pull requests only, for the queue-draw reason on `rust-intel` above
-    # (LAC-9450). This one is nearly pure win: it is ~20 seconds of compute
-    # (measured 13s, 13s, 17s, 27s on 2026-12-01) yet costs a full macOS queue
-    # draw, and on a push to main it re-runs a BSD-vs-GNU script test for a
-    # merge that may not have touched scripts/ at all - the detector cannot
-    # tell, because it short-circuits to rust=true on any non-PR event.
+    # (LAC-9450). The ratio is what makes it worth doing: ~20 seconds of compute
+    # (measured 13s, 13s, 17s, 27s on 2026-12-01) for a full macOS queue draw on
+    # `main`'s release path, and on a push to main it re-runs a BSD-vs-GNU script
+    # test for a merge that may not have touched scripts/ at all. The detector
+    # cannot tell, because it short-circuits to rust=true on any non-PR event.
+    #
+    # Unlike `rust-intel`, this one is given up on `main` rather than moved. It
+    # is a smaller thing to give up than it looks, and worth being exact about:
+    # `release-report` above runs this same test file, has no `if:` and no
+    # `needs:`, and so still runs it on every push to `main`. What `main` loses
+    # is not the test but its BSD leg, which is the only reason this job exists
+    # separately at all. So the gap is precisely a scripts/ change that is
+    # correct under GNU tools and broken under BSD ones, merged without its
+    # pull-request run having caught it.
+    #
+    # Left as a gap rather than fixed because the next thing to run that script
+    # for real is `release-cua.yml`'s `homebrew` job, which is itself
+    # `macos-latest`, so such a break fails a release loudly rather than
+    # shipping. If one ever does slip through, the fix is a path-filtered `push`
+    # trigger of its own, not deleting the gate.
     needs: changes
     if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     runs-on: macos-latest
