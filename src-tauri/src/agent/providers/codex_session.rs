@@ -953,9 +953,25 @@ pub struct TurnRequest<'a> {
     pub query: &'a str,
     /// Sent instead of `query` on a thread that has no turns yet.
     pub opening: &'a str,
+    /// This turn's pictures, as base64 data URLs.
+    pub images: &'a [String],
     pub app_handle: &'a tauri::AppHandle,
     pub message_id: Option<String>,
     pub cancel_rx: Option<crate::state::CancelReceiver>,
+}
+
+/// A turn's `input`: the pictures, then the words. `turn/start` takes a data
+/// URL as an `image` item (checked on codex-cli 0.161.0). The words are left
+/// out when there are none and a picture carries the turn.
+fn turn_input(query: &str, images: &[String]) -> Vec<Value> {
+    let mut input: Vec<Value> = images
+        .iter()
+        .map(|url| json!({ "type": "image", "url": url }))
+        .collect();
+    if input.is_empty() || !query.trim().is_empty() {
+        input.push(json!({ "type": "text", "text": query }));
+    }
+    input
 }
 
 pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
@@ -1002,7 +1018,7 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": input }],
+                "input": turn_input(input, req.images),
                 "model": req.thread.model,
             }),
         )
@@ -1293,6 +1309,29 @@ impl Drop for Surface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_sends_its_pictures_ahead_of_the_words() {
+        let images = vec!["data:image/png;base64,aGk=".to_string()];
+
+        assert_eq!(
+            Value::Array(turn_input("what is this?", &images)),
+            json!([
+                { "type": "image", "url": "data:image/png;base64,aGk=" },
+                { "type": "text", "text": "what is this?" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_picture_with_no_words_sends_no_empty_text() {
+        let images = vec!["data:image/png;base64,aGk=".to_string()];
+
+        assert_eq!(
+            Value::Array(turn_input("", &images)),
+            json!([{ "type": "image", "url": "data:image/png;base64,aGk=" }])
+        );
+    }
 
     #[test]
     fn requests_are_one_json_object_per_line() {

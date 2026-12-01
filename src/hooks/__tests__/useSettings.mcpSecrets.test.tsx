@@ -9,7 +9,7 @@ import { installForwardLogs, type LogEntry } from "@/lib/forwardLogs";
  * full `MCPServerConfig` list: `environment_variables` and `args`, where an
  * MCP server's API tokens are. That was harmless only because `drop_console`
  * deleted the call from release builds. LAC-9328 turned the calls back on, so
- * the line became a line in ~/Library/Logs/Juno — unredacted, kept a week
+ * the line became a line in ~/Library/Logs/Juno, kept a week
  * (LAC-9338).
  *
  * This is the real hook and the real `installForwardLogs`, so what is asserted
@@ -37,11 +37,12 @@ vi.mock("@/hooks/useEventListener", () => ({ useEventListener: () => {} }));
 const MCP_STATE_UPDATED = "mcp_state_updated";
 
 /**
- * Token-shaped, so a substring match cannot pass by resembling ordinary words,
- * and present in both places a token actually goes: dropping only
- * `environment_variables` would leave `args` leaking.
+ * Deliberately NOT a shape `scrubSecrets` knows: a `ghp_` sentinel would be
+ * masked on the way out, and this file would pass with the payload logged whole.
+ * Most MCP secrets have no recognisable shape. Present in both places a token
+ * actually goes: dropping only `environment_variables` would leave `args` leaking.
  */
-const SENTINEL = "ghp_LAC9338SENTINELdoNotLog0123456789";
+const SENTINEL = "LAC9338SENTINELdoNotLog0123456789";
 
 const mcpState = () => ({
   servers: [
