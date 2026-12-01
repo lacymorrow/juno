@@ -804,9 +804,10 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
 }
 
 /// Write each attached image to a file under `~/Library/Caches/Juno/attachments`,
-/// so a one-shot CLI spawn (`claude -p`, `codex exec`) can read it from disk. An attachment that is
-/// not a base64 image data URL, or that fails to decode or write, is skipped —
-/// the turn still runs on whatever text and images remain.
+/// so a one-shot CLI spawn (`claude -p`, `codex exec`) can read it from disk.
+/// An attachment that is not a base64 image data URL, or that fails to decode
+/// or write, is skipped. The caller sees fewer paths than images and decides
+/// whether the turn can still run.
 pub(super) fn save_attachment_files(images: &[String]) -> Vec<PathBuf> {
     use base64::Engine as _;
 

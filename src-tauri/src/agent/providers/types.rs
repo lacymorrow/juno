@@ -945,7 +945,9 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_CODEX_5_3,
                         name: "GPT-5.3 Codex",
-                        price: Price::per_mtok(1.75, 14.0, 0.175, 0.0),
+                        // No separate cache-write charge, so a written token costs
+                        // the input rate. 0.0 here would price it as free.
+                        price: Price::per_mtok(1.75, 14.0, 0.175, 1.75),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
                         toolset_ga: false,
