@@ -85,8 +85,7 @@ impl WordFilter {
     }
 
     /// Build a filter holding every word in `words`.
-    pub(crate) fn from_words<'a, I: IntoIterator<Item = &'a str>>(words: I) -> Self {
-        let words: Vec<&str> = words.into_iter().collect();
+    pub(crate) fn from_words(words: &[&str]) -> Self {
         let mut filter = Self::with_capacity(words.len());
         for word in words {
             filter.insert(word);
@@ -146,7 +145,7 @@ pub(crate) fn filter_from_list(contents: &str) -> Option<WordFilter> {
         );
         return None;
     }
-    Some(WordFilter::from_words(words))
+    Some(WordFilter::from_words(&words))
 }
 
 /// The system word list, read once. [`None`] when this machine has none.
@@ -184,18 +183,80 @@ fn system_filter() -> Option<&'static WordFilter> {
     FILTER.as_ref()
 }
 
+/// Whether `word` is an inflection of a word the filter holds.
+///
+/// `web2` is a dictionary of base forms. It has "mark", "vote", "walk" and
+/// "computer" and **not** "marks", "votes", "walked" or "computers". Without
+/// this, every plural and past tense would read as "not a word", which is the
+/// answer that lets a repair through: an entry for "Computer" would still
+/// have eaten a spoken "computers", because the six-plus tier allows a key
+/// one symbol short. Found in review of LAC-9301.
+///
+/// Every rule here can only make the guard stricter, which is the safe
+/// direction. The cost of a wrong "yes" is a name left spelled as the model
+/// spelled it; the cost of a wrong "no" is the person's own word replaced.
+fn is_inflection_of_a_word(filter: &WordFilter, word: &str) -> bool {
+    // "copies" -> "copy"
+    if let Some(stem) = word.strip_suffix("ies") {
+        if stem.len() >= 2 && filter.contains(&format!("{stem}y")) {
+            return true;
+        }
+    }
+    for suffix in ["s", "es", "ed", "d", "ing"] {
+        let Some(stem) = word.strip_suffix(suffix) else {
+            continue;
+        };
+        // Below three letters a "stem" is a coincidence, not a word.
+        if stem.len() < 3 {
+            continue;
+        }
+        if filter.contains(stem) {
+            return true;
+        }
+        // "stopped" -> "stop", "running" -> "run": English doubles the
+        // consonant before these endings.
+        if matches!(suffix, "ed" | "ing") {
+            let mut tail = stem.chars().rev();
+            if let (Some(last), Some(before)) = (tail.next(), tail.next()) {
+                if last == before
+                    && stem
+                        .strip_suffix(last)
+                        .is_some_and(|shorter| filter.contains(shorter))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether `word` is an ordinary English word, or [`None`] when this machine
 /// has no word list to ask.
 ///
-/// The word is expected lowercase; anything with a character outside `a`-`z`
-/// is not a word this can rule on, and answers [`Some(false)`] because no
-/// English word is spelled that way.
+/// **English only, deliberately.** The word is expected lowercase, and
+/// anything holding a character outside `a`-`z` answers [`Some(false)`]: no
+/// English word is spelled that way, and this is the only language Juno's
+/// dictation has a list for. The consequence is that an accented real word in
+/// another language is not protected by the guard, which can only matter if
+/// it also sounds like one of the person's own terms. Giving another language
+/// its own list is a separate piece of work.
 pub fn is_ordinary_english_word(word: &str) -> Option<bool> {
     let filter = system_filter()?;
     if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
         return Some(false);
     }
-    Some(filter.contains(word))
+    Some(filter.contains(word) || is_inflection_of_a_word(filter, word))
+}
+
+/// Read the word list now, on whatever thread calls this, so the first
+/// dictation does not pay for it.
+///
+/// A 2.4 MB read and 211,000 words hashed: **24 ms** measured on an M1, once
+/// per app run. Cheap, and still wrong to spend on the path between someone
+/// letting go of the hotkey and seeing text. A lookup afterwards is 25 ns.
+pub fn prime() {
+    let _ = system_filter();
 }
 
 #[cfg(test)]
@@ -238,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_filter_holds_what_it_was_built_from() {
-        let filter = WordFilter::from_words(["vote", "lazy", "judo"]);
+        let filter = WordFilter::from_words(&["vote", "lazy", "judo"]);
         for word in ["vote", "lazy", "judo"] {
             assert!(filter.contains(word), "{word}");
         }
@@ -294,6 +355,42 @@ mod tests {
         }
         for word in [
             "lacey", "juneau", "joono", "juneou", "zoe", "hono", "vercel",
+        ] {
+            assert_eq!(is_ordinary_english_word(word), Some(false), "{word}");
+        }
+    }
+
+    /// A plural or a past tense is a word the person said, and `web2` holds
+    /// base forms only. Without this the guard had a hole exactly where the
+    /// loosest tier is: an entry for "Computer" over a spoken "computers".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plural_or_a_past_tense_is_still_a_word() {
+        for word in [
+            "marks",
+            "votes",
+            "walked",
+            "computers",
+            "bones",
+            "shipped",
+            "shipping",
+            "running",
+            "stopped",
+            "copies",
+            "houses",
+            "named",
+        ] {
+            assert_eq!(is_ordinary_english_word(word), Some(true), "{word}");
+        }
+    }
+
+    /// And the inflection rules must not reach the names the dictionary is
+    /// for, which is the whole reason the guard can be trusted to be strict.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_inflection_rules_do_not_swallow_a_name() {
+        for word in [
+            "lacey", "juneau", "joono", "juneou", "zoe", "hono", "vercel", "lacie",
         ] {
             assert_eq!(is_ordinary_english_word(word), Some(false), "{word}");
         }

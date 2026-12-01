@@ -406,6 +406,35 @@ mod tests {
         );
     }
 
+    /// A plural or a past tense of a word is still a word. The system list
+    /// holds base forms only, so without the inflection rules in
+    /// [`crate::english_words`] the loosest tier would have eaten these.
+    #[test]
+    fn an_entry_never_replaces_an_inflected_word() {
+        for (entry, text) in [
+            ("Computer", "I counted the computers"),
+            ("Marc", "he marks the papers"),
+            ("Vote", "she votes early"),
+        ] {
+            assert_eq!(
+                apply_dictionary(text, &[entry.to_string()]),
+                text,
+                "{entry} should not have eaten an inflected word in {text:?}"
+            );
+        }
+    }
+
+    /// Why the thinking sounds go before the dictionary: a removed "um"
+    /// cannot stand between the two halves of a multi-word entry.
+    #[test]
+    fn a_sound_between_the_words_of_an_entry_does_not_break_it() {
+        let entries = vec!["Juno Bar".to_string()];
+        assert_eq!(
+            prepare_transcript("open the juneau um bar now", &entries),
+            "open the Juno Bar now"
+        );
+    }
+
     /// Entries are the person's spelling, so their case is what gets typed,
     /// and a non-ASCII entry does not split a character.
     #[test]

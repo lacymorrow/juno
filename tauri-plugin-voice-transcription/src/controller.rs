@@ -307,6 +307,12 @@ fn partial_event(gate: &PartialGate, text: &str, provisional: bool) -> Option<se
     // sounds go here too (see [`crate::fillers`]). A partial that shows "um"
     // and a final that does not reads as Juno changing its mind.
     let text = crate::fillers::strip_fillers(text);
+    // Someone who has so far said only "um" has said nothing to show. An
+    // empty partial is no partial, which is what `None` already means here,
+    // rather than a flash of empty text in the bar.
+    if text.is_empty() {
+        return None;
+    }
     Some(serde_json::json!({ "text": text, "provisional": provisional }))
 }
 
@@ -1761,6 +1767,8 @@ mod tests {
         // A word with meaning is not a thinking sound, here as anywhere.
         let kept = partial_event(&gate, "so I think", true).expect("a partial is built");
         assert_eq!(kept["text"], "so I think");
+        // Nothing said yet but a thinking sound is nothing to show.
+        assert!(partial_event(&gate, "um", true).is_none());
     }
 
     #[test]

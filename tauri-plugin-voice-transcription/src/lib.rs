@@ -49,7 +49,7 @@ pub use devices::{
 pub use dictionary::{apply_dictionary, prepare_transcript};
 pub use engine::{startup_provider, SttProvider, TranscriptionEngine, TranscriptionSession};
 pub use engine_manager::EngineManager;
-pub use english_words::is_ordinary_english_word;
+pub use english_words::{is_ordinary_english_word, prime as prime_english_words};
 pub use error::{Error, Result};
 pub use fillers::strip_fillers;
 pub use parakeet_model::{
@@ -188,6 +188,13 @@ fn build_plugin<R: Runtime + 'static>(
         ])
         .setup(move |app, _api| {
             tracing::info!("=== Voice Transcription Plugin Initialization Starting ===");
+
+            // Read the English word list now rather than on the first
+            // dictation: it is a 2.4 MB read and 211,000 hashes, and the path
+            // between letting go of the hotkey and seeing text is the one
+            // place it must not land. Its own thread, because nothing here
+            // waits for it and a failure leaves the dictionary strict.
+            std::thread::spawn(english_words::prime);
 
             // Get model path from config or use default
             let config = VoiceTranscriptionConfig::default();

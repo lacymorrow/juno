@@ -58,9 +58,20 @@ fn is_sentence_end(c: char) -> bool {
     matches!(c, '.' | '!' | '?')
 }
 
-/// Punctuation that is the pause after a sound rather than the person's own.
+/// Punctuation that is the pause after a sound rather than the person's own,
+/// and that was setting the sound off on both sides when it is a comma.
 fn is_pause(c: char) -> bool {
     matches!(c, ',' | '\u{2026}')
+}
+
+/// A dash is a pause too, but only the one *after* the sound belongs to it.
+///
+/// "Well\u{2014}um\u{2014}I think" has a dash on each side; taking both would run two
+/// words together, and taking neither leaves "Well\u{2014}\u{2014}I think". Taking the
+/// trailing one leaves "Well\u{2014}I think", which is the sentence without the
+/// sound in it. Found in review of LAC-9301.
+fn is_dash(c: char) -> bool {
+    matches!(c, '\u{2014}' | '\u{2013}')
 }
 
 /// A word as runs of the same letter: "uhhm" is `[(u,1), (h,2), (m,1)]`.
@@ -106,7 +117,7 @@ fn trim_trailing_soft(out: &mut String) {
     while out
         .chars()
         .next_back()
-        .is_some_and(|c| c.is_whitespace() || is_pause(c))
+        .is_some_and(|c| c.is_whitespace() || is_pause(c) || is_dash(c))
     {
         out.pop();
     }
@@ -215,6 +226,10 @@ pub fn strip_fillers(text: &str) -> String {
         } else if chars[after..].starts_with(&['.', '.', '.']) {
             after += 3;
             had_pause = true;
+        } else if chars.get(after).copied().is_some_and(is_dash) {
+            // Consumed, but it does not mean a dash before the sound goes
+            // too: that one is still holding two words apart.
+            after += 1;
         }
         while after < chars.len() && chars[after].is_whitespace() {
             after += 1;
@@ -427,6 +442,22 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, clips.len());
+    }
+
+    /// A model writes an interruption with dashes. The sound goes and the
+    /// sentence keeps the dash that was holding its two halves apart.
+    #[test]
+    fn a_dash_around_the_sound_does_not_leave_a_gap() {
+        assert_eq!(
+            strip_fillers("Well\u{2014}um\u{2014}I think"),
+            "Well\u{2014}I think"
+        );
+        assert_eq!(
+            strip_fillers("Well \u{2013} uh \u{2013} I think"),
+            "Well \u{2013} I think"
+        );
+        assert_eq!(strip_fillers("um\u{2014}I think"), "I think");
+        assert_eq!(strip_fillers("I think\u{2014}um"), "I think");
     }
 
     #[test]
