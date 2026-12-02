@@ -2403,9 +2403,19 @@ pub(super) struct PendingTool {
 /// one-shot `--resume` path, a dead process, an early `return` on a timeout)
 /// is closed as `stopped` by [`clear_pending_tools`] on the paths that wind a
 /// turn down, and by `Drop` on every other path, a dropped future included.
+///
+/// **First terminal result per `tool_use_id` wins.** `resolved` outlives the
+/// in-flight map for the whole turn: a real `tool_result` that arrives after the
+/// synthetic `stopped` finds its id there and is dropped (and logged) instead of
+/// looking like an orphan or writing a second terminal row.
 pub(super) struct PendingTools {
     map: std::collections::HashMap<String, PendingTool>,
     app: Option<tauri::AppHandle>,
+    resolved: std::collections::HashSet<String>,
+    /// Every terminal result this turn sent, in order, as (id, stopped). Lets a
+    /// test with no `AppHandle` see what would have gone out.
+    #[cfg(test)]
+    pub(super) terminals: Vec<(String, bool)>,
 }
 
 impl PendingTools {
@@ -2413,6 +2423,50 @@ impl PendingTools {
         Self {
             map: std::collections::HashMap::new(),
             app,
+            resolved: std::collections::HashSet::new(),
+            #[cfg(test)]
+            terminals: Vec::new(),
+        }
+    }
+
+    /// Has this id already had its terminal result?
+    fn is_resolved(&self, tool_use_id: &str) -> bool {
+        self.resolved.contains(tool_use_id)
+    }
+
+    /// Record that `tool_use_id` got its terminal result. False when it already had one.
+    fn mark_resolved(&mut self, tool_use_id: &str, stopped: bool) -> bool {
+        let first = self.resolved.insert(tool_use_id.to_string());
+        #[cfg(test)]
+        {
+            if first {
+                self.terminals.push((tool_use_id.to_string(), stopped));
+            }
+        }
+        #[cfg(not(test))]
+        {
+            let _ = stopped;
+        }
+        first
+    }
+
+    /// Close every unanswered durable step as `stopped`: Escape, Stop, the CLI
+    /// closing a turn after an interrupt, the fall back to `--resume`, a dead
+    /// process, a dropped future. Steps that already have a terminal result are skipped.
+    pub(super) fn stop_all(&mut self) {
+        let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
+        for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
+            if !self.mark_resolved(&tool_use_id, true) {
+                continue;
+            }
+            if let Some(handle) = &self.app {
+                crate::agent::tool_logger::emit_step_stopped(
+                    handle,
+                    &tool_use_id,
+                    &label,
+                    elapsed_ms,
+                );
+            }
         }
     }
 }
@@ -2432,10 +2486,25 @@ impl std::ops::DerefMut for PendingTools {
 
 impl Drop for PendingTools {
     fn drop(&mut self) {
-        let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
-        close_as_stopped(&self.app, leftovers);
+        self.stop_all();
+        // A test cannot read a value it has dropped: leave what the drop sent.
+        #[cfg(test)]
+        {
+            if let Ok(mut log) = TEST_DROP_LOG.lock() {
+                log.extend(
+                    self.terminals
+                        .iter()
+                        .filter(|(_, stopped)| *stopped)
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+        }
     }
 }
+
+/// Ids that a dropped [`PendingTools`] closed as stopped (tests only).
+#[cfg(test)]
+pub(super) static TEST_DROP_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Which leftovers owe a `stopped` result, as (tool_use_id, tool name,
 /// elapsed ms): the ones that opened a durable row. Pure, so a test can pin
@@ -2450,16 +2519,6 @@ fn steps_to_stop(leftovers: Vec<(String, PendingTool)>) -> Vec<(String, String, 
             _ => None,
         })
         .collect()
-}
-
-/// Send the terminal `stopped` result for each leftover that opened a durable row.
-fn close_as_stopped(app: &Option<tauri::AppHandle>, leftovers: Vec<(String, PendingTool)>) {
-    let Some(handle) = app else {
-        return;
-    };
-    for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
-        crate::agent::tool_logger::emit_step_stopped(handle, &tool_use_id, &label, elapsed_ms);
-    }
 }
 
 /// Parse a finished tool block's argument stream. A tool with no arguments
@@ -2580,32 +2639,42 @@ pub(super) fn clear_finished_tools(
             .get("tool_use_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // The first terminal result wins. A real result after the synthetic
+        // `stopped` is a late frame, not an orphan: drop it and say so.
+        if pending_tools.is_resolved(tool_use_id) {
+            warn!(
+                "[Step] late tool_result for {} dropped: it already has a terminal result",
+                tool_use_id
+            );
+            continue;
+        }
         let pending = pending_tools.remove(tool_use_id);
         let label = pending
             .as_ref()
             .map(|p| p.label.clone())
             .unwrap_or_else(|| "tool".to_string());
-        if let (
-            Some(handle),
-            Some(PendingTool {
-                started: Some(started),
-                durable: true,
-                ..
-            }),
-        ) = (app_handle, pending.as_ref())
+        if let Some(PendingTool {
+            started: Some(started),
+            durable: true,
+            ..
+        }) = pending.as_ref()
         {
-            crate::agent::tool_logger::emit_step_result(
-                handle,
-                tool_use_id,
-                &label,
-                tool_result_output(block),
-                !block
-                    .get("is_error")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                false,
-                started.elapsed().as_millis() as u64,
-            );
+            if pending_tools.mark_resolved(tool_use_id, false) {
+                if let Some(handle) = app_handle {
+                    crate::agent::tool_logger::emit_step_result(
+                        handle,
+                        tool_use_id,
+                        &label,
+                        tool_result_output(block),
+                        !block
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        false,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+            }
         }
         if let Some(handle) = app_handle {
             crate::agent::tool_logger::emit_tool_pending_cleared(
@@ -2625,9 +2694,8 @@ pub(super) fn clear_pending_tools(
     msg_id: &str,
     pending_tools: &mut PendingTools,
 ) {
-    let stale: Vec<(String, PendingTool)> = pending_tools.drain().collect();
     if let Some(handle) = app_handle {
-        for (tool_use_id, pending) in &stale {
+        for (tool_use_id, pending) in pending_tools.iter() {
             crate::agent::tool_logger::emit_tool_pending_cleared(
                 handle,
                 msg_id,
@@ -2638,7 +2706,7 @@ pub(super) fn clear_pending_tools(
     }
     // The indicator is down; a durable step that never answered is now closed
     // for good, so no row is left ticking.
-    close_as_stopped(app_handle, stale);
+    pending_tools.stop_all();
 }
 
 /// Resolve the `--effort` level to pass the CLI.
@@ -3363,13 +3431,80 @@ mod tests {
         );
 
         // Process exit: whatever is left is what the wind-down closes.
-        let leftovers: Vec<(String, PendingTool)> = pending_tools.drain().collect();
-        let mut owed: Vec<String> = steps_to_stop(leftovers)
-            .into_iter()
-            .map(|(id, _, _)| id)
+        pending_tools.stop_all();
+        let mut owed: Vec<String> = pending_tools
+            .terminals
+            .iter()
+            .filter(|(_, stopped)| *stopped)
+            .map(|(id, _)| id.clone())
             .collect();
         owed.sort();
         assert_eq!(owed, vec!["b".to_string(), "c".to_string()]);
+        // "a" got a real result; exactly one terminal result per request.
+        assert!(pending_tools.terminals.contains(&("a".to_string(), false)));
+        assert_eq!(pending_tools.terminals.len(), 3);
+    }
+
+    /// First terminal result wins. After the synthetic `stopped`, a real
+    /// `tool_result` for the same id (a late frame from a process that was
+    /// still draining) must not write a second terminal row.
+    #[test]
+    fn a_late_real_result_after_a_stopped_one_is_dropped() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "late1",
+            "Bash",
+            serde_json::json!({"command": "sleep 9"}),
+        );
+        pending_tools.stop_all();
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "late1", "content": "done"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+        assert_eq!(pending_tools.terminals, vec![("late1".to_string(), true)]);
+        // And the other order: a real result first, then a wind-down, adds nothing.
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "late2",
+            "Read",
+            serde_json::json!({}),
+        );
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "late2", "content": "ok"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+        pending_tools.stop_all();
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("late1".to_string(), true), ("late2".to_string(), false)]
+        );
+    }
+
+    /// The `--resume` fallback kills the persistent process mid-step and a new
+    /// path answers. Whatever was in flight is closed when the old turn's state
+    /// goes away, whether or not anyone called a wind-down.
+    #[test]
+    fn a_turn_dropped_mid_step_closes_its_steps_as_stopped() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "drop-mid-step-1",
+            "Bash",
+            serde_json::json!({"command": "cargo test"}),
+        );
+        drop(pending_tools);
+        let log = TEST_DROP_LOG.lock().expect("log");
+        assert!(log.iter().any(|id| id == "drop-mid-step-1"));
     }
 
     #[test]

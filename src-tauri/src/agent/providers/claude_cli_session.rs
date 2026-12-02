@@ -2738,6 +2738,53 @@ mod tests {
         assert_eq!(display, "Shown.");
     }
 
+    /// Escape sends an `interrupt`; the CLI closes the turn itself with an
+    /// aborted `result`. A tool that was mid-flight has no `tool_result` and
+    /// never will: the wind-down gives it its one terminal result, `stopped`.
+    #[test]
+    fn an_interrupt_on_the_persistent_session_stops_the_step_in_flight() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "s-done", "name": "Read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a/b.rs\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block":
+                {"type": "tool_use", "id": "s-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-done", "content": "ok" }] } }));
+
+        // Escape: the renderer is muted, the CLI ends the turn aborted.
+        turn.muted = true;
+        let end = turn
+            .feed(
+                &json!({ "type": "result", "subtype": "error_during_execution",
+                "terminal_reason": "aborted_streaming" }),
+            )
+            .expect("ended");
+        assert!(end.aborted);
+        turn.wind_down();
+
+        assert_eq!(
+            turn.pending_tools.terminals,
+            vec![("s-done".to_string(), false), ("s-live".to_string(), true)],
+            "one terminal result each; the unanswered one is stopped"
+        );
+        // A frame the dying process still flushes adds nothing.
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
+        assert_eq!(turn.pending_tools.terminals.len(), 2);
+    }
+
     #[test]
     fn a_stopped_turn_shows_nothing_more_and_ends_aborted() {
         let mut turn = TurnRenderer::new(None, "m".to_string());

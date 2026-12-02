@@ -510,6 +510,15 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
 /// (`close_open_steps`), a stored request with no matching result loads with a
 /// `stopped` result materialized right after it, before the rows reach the
 /// page. A running conversation is left alone: its open step is genuinely open.
+///
+/// **Recomputed on every load, never persisted.** The synthetic `stopped` row
+/// is not written to the store, so a real result that reaches the store later
+/// replaces it on the next load: the store stays the truth, and there is no
+/// window where a "registry says not running" check races a resume that is
+/// still starting. "Running" is the backend turn registry, the flag
+/// `handle_agent_execution_state_transition` writes together with `agent-active`
+/// (`AppState::is_agent_executing`), never a UI flag; it is set when a turn
+/// starts, so a resume that is starting already counts as running.
 pub fn to_ui_messages_for(messages: &[Message], close_open_steps: bool) -> Vec<serde_json::Value> {
     let answered: std::collections::HashSet<&str> = messages
         .iter()

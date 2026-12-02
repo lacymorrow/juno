@@ -69,8 +69,7 @@ pub fn file_label(path: &str) -> String {
 }
 
 struct Scrubber {
-    /// Leading `KEY=value` words of a command segment, after `sudo`/`env`/
-    /// `export` and their flags.
+    /// Leading `KEY=value` words of a segment, after `sudo`/`env`/`export` and their flags.
     assignments: Regex,
     assignment_value: Regex,
     /// `Authorization:` plus an optional scheme (`Bearer`, `Basic`) and the credential.
@@ -79,8 +78,6 @@ struct Scrubber {
     credential_header: Regex,
     header_flag: Regex,
     userinfo: Regex,
-    secret_flag: Regex,
-    basic_user: Regex,
     tokens: Vec<Regex>,
 }
 
@@ -96,9 +93,11 @@ fn scrubber() -> Option<&'static Scrubber> {
             let assign = r#"[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#;
             Some(Scrubber {
                 assignments: build(&format!(
-                    r"(?m)(^|[;&|(]\s*)((?:(?:sudo|env|export|command|nohup|time)(?:\s+-[A-Za-z-]+)*\s+)*)((?:{assign}\s*)+)"
+                    r"^(\s*)((?:(?:sudo|env|export|command|nohup|time)(?:\s+-[A-Za-z-]+)*\s+)*)((?:{assign}\s*)+)"
                 ))?,
-                assignment_value: build(r#"([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#)?,
+                assignment_value: build(
+                    r#"([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#,
+                )?,
                 authorization: build(
                     r#"(?i)\b((?:proxy-)?authorization:[ \t]*)(?:(?:bearer|basic|token|digest)[ \t]+)?[^\s"']+"#,
                 )?,
@@ -107,12 +106,6 @@ fn scrubber() -> Option<&'static Scrubber> {
                 )?,
                 header_flag: build(r#"(-H|--[Hh]eader)(\s+|=)(?:"([^"]*)"|'([^']*)'|(\S+))"#)?,
                 userinfo: build(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@"']+@"#)?,
-                secret_flag: build(
-                    r#"(^|\s)(--(?:token|password|passwd|secret|api-key|apikey|access-token|auth-token|client-secret))(\s+|=)(?:"[^"]*"|'[^']*'|[^\s;&|]+)"#,
-                )?,
-                // `-u user:pass`: only a value with a colon in it, so
-                // `git push -u origin` is untouched.
-                basic_user: build(r#"(^|\s)(-u)(\s+)(?:"[^"]*:[^"]*"|'[^']*:[^']*'|[^\s:;&|"']+:[^\s;&|]*)"#)?,
                 tokens: vec![
                     build(&format!(r"(?i){before}Bearer(?:\s|\\[nrt])+[A-Za-z0-9._~+/=-]{{8,}}"))?,
                     build(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*")?,
@@ -126,9 +119,9 @@ fn scrubber() -> Option<&'static Scrubber> {
         .as_ref()
 }
 
-/// Replace anything shaped like a credential. The same shapes `frontend_log`'s
-/// page-side scrubber knows (`src/lib/forwardLogs.ts`), plus AWS key ids. A
-/// backstop, not a guarantee. If the patterns cannot be built, everything goes.
+/// Replace each token-shaped match with `…`, keeping everything around it.
+/// A backstop, not a guarantee (`-phunter2`, mysql style, is not a shape it
+/// knows: a known residual). If the patterns cannot be built, everything goes.
 pub fn scrub_tokens(text: &str) -> String {
     let Some(scrubber) = scrubber() else {
         return "…".to_string();
@@ -147,7 +140,7 @@ pub fn scrub_tokens(text: &str) -> String {
 /// is itself an assignment or carries a url or `@` is not a safe thing to show.
 fn first_word(command: &str) -> String {
     let word = command.split_whitespace().next().unwrap_or("");
-    if word.is_empty() || (word.contains(['=', '@', ':']) || word.contains("//")) {
+    if word.is_empty() || word.contains(['=', '@', ':']) || word.contains("//") {
         return "command".to_string();
     }
     // A path shows as its last segment.
@@ -157,31 +150,187 @@ fn first_word(command: &str) -> String {
         .to_string()
 }
 
-/// A shell command made safe to show, **before** it is truncated (cutting first
-/// could leave half a token that no pattern matches). The pipeline is ordered,
-/// each step working on the output of the one before (docs/plans/chat-activity.md):
-///
-/// 1. first line only, so a heredoc body or a multi-line `export` never reaches a regex
-/// 2. `KEY=value` prefixes, including after `sudo`/`env` and their flags
-/// 3. header values: `-H`, `--header`, `--header=`, `Authorization:` Bearer or Basic
-/// 4. URL userinfo
-/// 5. secret-bearing flags, `--flag v` and `--flag=v`, quoted values included,
-///    and `-u user:pass`. Short flags like `-p` are NOT on the list: `mkdir -p`,
-///    `cp -p` and `ssh -p 22` would blank useful titles
-/// 6. bare token shapes
-///
-/// If the scrubber cannot run, the title is the first word only: it fails closed.
-/// The full command stays in `tool_args` behind the row disclosure and is never logged.
-pub fn scrub_command(command: &str) -> String {
-    let Some(scrubber) = scrubber() else {
-        return first_word(command);
-    };
+/// Split a line into command segments on `&&`, `||`, `;`, `|` and `&`, **outside
+/// quotes**: a header or password holding a `;` or `|` must stay in one piece,
+/// or its tail would miss the header step and a wrong split would not even read
+/// as a parse failure. Returns each segment with the separator that follows it.
+/// None when a quote or escape is left open, which is a parse failure.
+fn split_segments(line: &str) -> Option<Vec<(String, String)>> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut segment = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                segment.push(c);
+                if c == '\\' && q == '"' {
+                    segment.push(*chars.get(i + 1)?);
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    segment.push(c);
+                }
+                '\\' => {
+                    segment.push(c);
+                    segment.push(*chars.get(i + 1)?);
+                    i += 1;
+                }
+                '&' | '|' | ';' => {
+                    let mut separator = c.to_string();
+                    if matches!(c, '&' | '|') && chars.get(i + 1) == Some(&c) {
+                        separator.push(c);
+                        i += 1;
+                    }
+                    out.push((std::mem::take(&mut segment), separator));
+                }
+                _ => segment.push(c),
+            },
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    out.push((segment, String::new()));
+    Some(out)
+}
 
-    let mut out = command.lines().next().unwrap_or("").to_string();
+/// Whitespace-separated words of a segment as byte spans, quote-aware, so a
+/// quoted value with spaces is one word.
+fn word_spans(segment: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, c) in segment.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c.is_whitespace() => {
+                if let Some(begin) = start.take() {
+                    spans.push((begin, index));
+                }
+            }
+            None => {
+                if start.is_none() {
+                    start = Some(index);
+                }
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '\\' => escaped = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(begin) = start {
+        spans.push((begin, segment.len()));
+    }
+    spans
+}
 
-    out = scrubber
+/// Flags whose name suggests the next word is a secret. Matched by substring
+/// (`--api-key`, `--client-secret`, `--db-password`), not from a fixed list, so
+/// it errs towards hiding a harmless word (`--keyboard-layout`, `--author`):
+/// pinned in the tests as the intended false positives.
+fn is_secret_flag(name: &str) -> bool {
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    // `--no-auth`, `--skip-key-check` are switches, not carriers.
+    const SWITCH_PREFIXES: [&str; 6] = ["no-", "skip-", "disable", "without-", "allow-", "enable"];
+    if SWITCH_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return false;
+    }
+    ["token", "secret", "passw", "key", "auth", "bearer"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+/// Blank the value of every secret-bearing flag in a segment: `--flag v`,
+/// `--flag=v`, quoted values with spaces, and `-u` / `--user name:password`.
+/// A value is only redacted when one follows and is not another flag. Short
+/// flags other than `-u` are left alone: `mkdir -p`, `cp -p`, `ssh -p 22`.
+fn redact_flag_values(segment: &str) -> String {
+    let spans = word_spans(segment);
+    let word = |i: usize| -> &str { &segment[spans[i].0..spans[i].1] };
+    // Per word: Some(replacement) for the whole word.
+    let mut replace: Vec<Option<String>> = vec![None; spans.len()];
+    let mut i = 0;
+    while i < spans.len() {
+        let w = word(i);
+        let (name, inline) = match w.split_once('=') {
+            Some((name, value)) if w.starts_with('-') => (name, Some(value)),
+            _ => (w, None),
+        };
+        let is_user = name == "-u" || name == "--user";
+        let carries =
+            w.starts_with('-') && (is_user || (name.starts_with("--") && is_secret_flag(name)));
+        if carries {
+            match inline {
+                Some(value) if !value.is_empty() => {
+                    if !is_user || value.contains(':') {
+                        replace[i] = Some(format!("{name}=…"));
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(next) = (i + 1 < spans.len()).then(|| word(i + 1)) {
+                        let looks_like_flag = next.starts_with('-');
+                        // `-u user:pass` is a credential only with the colon.
+                        let fits = !is_user || next.contains(':');
+                        if !looks_like_flag && fits {
+                            replace[i + 1] = Some("…".to_string());
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        } else if let Some(attached) = w.strip_prefix("-u") {
+            // `-uuser:pass`, attached.
+            if !w.starts_with("--") && attached.contains(':') {
+                replace[i] = Some("-u…".to_string());
+            }
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0;
+    for (index, (start, end)) in spans.iter().enumerate() {
+        out.push_str(&segment[cursor..*start]);
+        match &replace[index] {
+            Some(text) => out.push_str(text),
+            None => out.push_str(&segment[*start..*end]),
+        }
+        cursor = *end;
+    }
+    out.push_str(&segment[cursor..]);
+    out
+}
+
+/// Header, userinfo and flag steps for one segment, after its env prefix.
+fn scrub_segment(scrubber: &Scrubber, segment: &str) -> String {
+    let mut out = scrubber
         .assignments
-        .replace_all(&out, |caps: &Captures| {
+        .replace_all(segment, |caps: &Captures| {
             let values = scrubber
                 .assignment_value
                 .replace_all(&caps[3], "${1}=…")
@@ -229,15 +378,36 @@ pub fn scrub_command(command: &str) -> String {
         .into_owned();
 
     out = scrubber.userinfo.replace_all(&out, "${1}…@").into_owned();
-    out = scrubber
-        .secret_flag
-        .replace_all(&out, "${1}${2}${3}…")
-        .into_owned();
-    out = scrubber
-        .basic_user
-        .replace_all(&out, "${1}${2}${3}…")
-        .into_owned();
-    scrub_tokens(&out)
+    redact_flag_values(&out)
+}
+
+/// A shell command made safe to show, **before** it is truncated (cutting first
+/// could leave half a token that no pattern matches). The pipeline is ordered,
+/// each step working on the output of the one before (docs/plans/chat-activity.md):
+///
+/// 1. first line only, so a heredoc body or a multi-line `export` never reaches a regex
+/// 2. split into segments on `&&`, `||`, `;`, `|`, quote-aware; on every segment:
+///    `KEY=value` prefixes (also after `sudo`/`env`), header values (`-H`,
+///    `--header`, `--header=`, `Authorization:` Bearer or Basic), URL userinfo,
+///    secret-bearing flags (by name substring) and `-u user:pass`
+/// 3. bare token shapes, each match replaced by `…`, never the whole title
+///
+/// If the scrubber cannot run or the line does not parse (an open quote), the
+/// title is the first word only: it fails closed. The full command stays in
+/// `tool_args` behind the row disclosure and is never logged.
+pub fn scrub_command(command: &str) -> String {
+    let Some(scrubber) = scrubber() else {
+        return first_word(command);
+    };
+    let line = command.lines().next().unwrap_or("");
+    let Some(segments) = split_segments(line) else {
+        return first_word(command);
+    };
+    let joined: String = segments
+        .iter()
+        .map(|(segment, separator)| format!("{}{}", scrub_segment(scrubber, segment), separator))
+        .collect();
+    scrub_tokens(&joined)
 }
 
 /// Host and path of a url: no scheme, no credentials, no query, no fragment.
@@ -570,6 +740,48 @@ mod tests {
             ("tool --secret=abc", "tool --secret=…"),
             ("tool -u admin:pw https://x", "tool -u … https://x"),
             ("tool -u \"a b:pw\" https://x", "tool -u … https://x"),
+            // Every segment gets the steps, not just the first.
+            (
+                "build && export TOKEN=abc && run",
+                "build && export TOKEN=… && run",
+            ),
+            (
+                "a; B_KEY=1 b | C_KEY=2 c || D=3 d",
+                "a; B_KEY=… b | C_KEY=… c || D=… d",
+            ),
+            (
+                "ok && sudo -E env A=1 run --db-password hunter2",
+                "ok && sudo -E env A=… run --db-password …",
+            ),
+            // The splitter is quote-aware: a `;` or `|` inside a value does not
+            // cut the header or password in two.
+            (
+                "curl -H \"X-Token: a;b|c&&d\" https://x",
+                "curl -H \"X-Token: …\" https://x",
+            ),
+            (
+                "tool --password 'a;b c|d' --verbose && next",
+                "tool --password … --verbose && next",
+            ),
+            ("echo 'a;b' | cat", "echo 'a;b' | cat"),
+            // Flags match by name substring: any of token, secret, passw, key,
+            // auth, bearer; `--flag v` and `--flag=v`.
+            ("tool --client-secret abc", "tool --client-secret …"),
+            ("tool --access-token=abc", "tool --access-token=…"),
+            ("tool --bearer abc", "tool --bearer …"),
+            ("tool --user admin:pw --x", "tool --user … --x"),
+            ("tool --user=admin:pw", "tool --user=…"),
+            ("tool --user admin", "tool --user admin"),
+            // The intended false positives (safe failures), pinned so they are a
+            // decision and not an accident.
+            ("tool --keyboard-layout us", "tool --keyboard-layout …"),
+            ("git log --author bob", "git log --author …"),
+            ("tool --monkey 3", "tool --monkey …"),
+            // A switch with no value, or one followed by another flag, swallows nothing.
+            ("tool --no-auth run", "tool --no-auth run"),
+            ("tool --skip-key-check run", "tool --skip-key-check run"),
+            ("tool --token --verbose", "tool --token --verbose"),
+            ("tool --token", "tool --token"),
             // Short flags are not on the list.
             ("mkdir -p build && cp -p a b", "mkdir -p build && cp -p a b"),
             ("ssh -p 22 host", "ssh -p 22 host"),
@@ -633,6 +845,38 @@ mod tests {
         assert_eq!(first_word("FOO_TOKEN=abc123 cmd"), "command");
         assert_eq!(first_word("https://u:p@h/x"), "command");
         assert_eq!(first_word(""), "command");
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_shows_the_first_word_only() {
+        // An open quote is a parse failure, not a command to guess at.
+        assert_eq!(scrub_command("echo \"unterminated TOKEN=abc"), "echo");
+        assert_eq!(scrub_command("echo trailing\\"), "echo");
+        let title = title("Bash", json!({"command": "FOO=\"open KEY=abc"}));
+        assert_eq!(title, "Running `command`");
+    }
+
+    #[test]
+    fn truncation_runs_after_redaction_and_never_splits_the_marker_or_a_secret() {
+        // The secret straddles the 60-character cut. Redaction first means the
+        // cut sees `…`, a single character, so it can neither split the marker
+        // nor leave half a secret.
+        for pad in 30..60 {
+            let secret = "s".repeat(24);
+            let command = format!("{} --token {secret}", "x".repeat(pad));
+            let got = title("Bash", json!({ "command": command }));
+            assert!(!got.contains("sssss"), "pad {pad}: {got}");
+            let shown = got
+                .trim_start_matches("Running `")
+                .trim_end_matches('`')
+                .chars()
+                .count();
+            assert!(shown <= BASH_MAX, "pad {pad}: {shown} chars: {got}");
+        }
+        // Counted in characters, not bytes.
+        let wide = format!("echo {}", "世".repeat(80));
+        let got = title("Bash", json!({ "command": wide }));
+        assert!(got.chars().count() <= "Running ``".chars().count() + BASH_MAX);
     }
 
     #[test]
