@@ -136,6 +136,25 @@ Never in a title: typed text, file contents, env values, tokens. A command is
 the one argument shown, because a person running an agent on their Mac needs to
 see which commands it ran; that is the whole point of the ticket.
 
+**A command title is redacted before it is truncated**, in Rust, because the
+title lands in durable `agent-event` rows, in history, and in every `[Web:]`
+log line (`frontend_log` scrubs token shapes only, LAC-9338). The scrubber
+runs in this order and a unit test feeds it each case:
+
+| Input shape | Title shows |
+|---|---|
+| `FOO_TOKEN=abc123 cmd` (any `KEY=value` prefix) | `FOO_TOKEN=… cmd` |
+| `curl -H "Authorization: Bearer abc"` (`-H`, `--header`, `Authorization:` values) | `curl -H "Authorization: …"` |
+| `git clone https://user:pass@host/x` (URL userinfo) | `git clone https://…@host/x` |
+| `--token abc`, `--password abc`, `-p abc`, `--api-key abc` | `--token …` |
+| a bare token shape (the same regexes `frontend_log` uses) | `…` |
+| `export X=…`, `read -s` lines, heredoc bodies | the first line only |
+
+The full command stays behind the row disclosure as `tool_args`, which is
+already rendered today in debug builds and is never logged. The frontend never
+passes an event or a row to `console.*`; log ids, counts and `shapeOf()`
+(`src/lib/logShape.ts`) only, which the lint gate enforces.
+
 ### The activity block (full-size chat and the bar's chat pane)
 
 Both surfaces render the same component. The bar pane is 360px wide, so rows
@@ -186,10 +205,13 @@ the title. The block does not fold on reply. Folded by hand, the header reads
 │ ✓ Editing cleanup.rs                         0.2s │
 ```
 
-**Interrupted (Escape, Stop Juno, the window closed).** Every row still
-running becomes `stopped` with its elapsed time and a hollow glyph. The header
-reads `Stopped after 12s · 3 steps` and the block stays open; there is no
-reply to fold under.
+**Interrupted (Escape, Stop Juno, the window closed, the CLI process died).**
+Rust sends a terminal result for every step still in flight (`stopped: true`,
+below), so each such row shows a hollow glyph and the elapsed time at which it
+stopped. The header reads `Stopped after 12s · 3 steps` and the block stays
+open; there is no reply to fold under. The frontend infers nothing here: the
+only thing it does on its own when the backend says the turn ended is stop the
+clocks.
 
 ```
 ┌ Stopped after 12s · 3 steps ──────────────────────┐
@@ -202,6 +224,16 @@ reply to fold under.
 the transcript, under the block, never inside it. The block header keeps
 ticking; the running row is the tool waiting on the answer, titled as above
 with "waiting for you" in place of its clock.
+
+**A batch that halts.** The computer toolset stops a batch at the first
+failure. Step 2 fails, step 3 is never requested, so step 3 has no row; the
+failed row's error line says the batch halted. Nothing is drawn for work that
+never started.
+
+**Resumed and reloaded conversations.** Stored rows draw the same block,
+folded. A row without a duration draws no clock and the header drops the time
+(`Worked · 7 steps ›`). A row without a `tool_use_id` (history from before this
+change) merges by today's heuristic, last request without a result.
 
 **Idle (no run).** Nothing new is drawn. The transcript is the person's
 messages and Juno's replies with folded "Worked for…" rows between them. A
@@ -231,7 +263,13 @@ One line, replacing "Working" everywhere a turn is in flight:
 Middle truncation at the look's width, never the end, so `cleanup.rs` survives.
 The step line is `tone: "plain"`; "Thinking…" and "Thought for 2s" are `dim`.
 The clock is the progress indication Lacy asked for: a line that changes every
-second cannot be mistaken for a hang.
+second cannot be mistaken for a hang. "Newest" means the most recent request
+by arrival time, which is the moment its arguments completed (below).
+
+The two-second threshold (a row earns a clock; the bar holds a failed line)
+is one named constant, `STEP_CLOCK_AFTER_MS`, in one frontend file that both
+the block and every look import. Display timing is the page's; the facts are
+not.
 
 `latestTurn` (island, halo, orb, studio) already computes `runningTool` from
 the rows; it gains `startedAt` for the clock and `lastThought` for the
@@ -259,9 +297,29 @@ Rust owns the facts; the page renders. No step logic in TypeScript.
    not by "last row with `success === undefined`" (that heuristic breaks on
    batched tools).
 4. Redaction: `title` never carries typed text or secrets. Bash command text is
-   deliberately shown; everything else is a name, a pattern, a url or a count.
-5. `agent-tool-pending*` emitters: leave for one release, then remove.
-6. No change to `bar-state-update`; the bar derives from rows.
+   deliberately shown after the scrubber in the title section above; everything
+   else is a name, a pattern, a url or a count. A Rust unit test feeds the
+   scrubber every row of that table.
+5. **Every request gets exactly one terminal result, and Rust guarantees it.**
+   On Escape, Stop, turn end, the CLI closing a turn itself after an interrupt,
+   the fallback to the one-shot `--resume` path, or the process dying, Rust
+   emits `tool_call_result { success: false, stopped: true, execution_time_ms }`
+   for every `tool_use_id` still in flight, on both providers and on the
+   persistent session path. The frontend never derives `stopped`. A request
+   that ends a turn with no result is a backend bug, and a test on the CLI
+   parser pins it (a `tool_use` block followed by process exit yields a stopped
+   result).
+6. **The request is emitted when the content block completes**, so a Write or
+   Task whose arguments stream for a while shows nothing until then, and the bar
+   reads "Thinking…" across that gap. Accepted for this pass; the title must be
+   final when it is first shown. If QA measures the gap above 2s on a real
+   turn, emit at block start with "Using Write" and re-send the request with
+   the final title on completion (same `tool_use_id` replaces).
+7. `agent-tool-pending*` emitters: two call sites in `claude_cli.rs`, no
+   frontend listener (grep `agent-tool-pending` under `src/` finds only
+   `constants.generated.ts`). Leave for one release for log parity, then
+   remove.
+8. No change to `bar-state-update`; the bar derives from rows.
 
 ### TypeScript (Frontend Engineer)
 
@@ -269,13 +327,20 @@ Rust owns the facts; the page renders. No step logic in TypeScript.
    request's arrival time onto `ChatMessage`. Merge results by `tool_use_id`.
 2. `ActivityBlock`: groups consecutive thinking and tool rows after the last
    user message; header, fold, clock; folds on the first assistant text chunk
-   unless a row failed; marks unfinished rows `stopped` on `agent-active:false`
-   or `agent-stop-all`.
+   unless a row failed; stops the clocks on `agent-active:false` or
+   `agent-stop-all`. Renders `stopped` rows; never decides them.
 3. Step row: glyph, title, clock or duration, error first line; expands to the
    existing `Tool` content. Delete the `showToolDetails` gate and the
    "Working..." line.
 4. Bar: `latestTurn` gains `startedAt` and `lastThought`; every look's running
    branch shows the line table above; drop "Juno runs X" and "X…" phrasings.
+   Tests that assert the old strings and must change with them:
+   `__tests__/ChatContainerV2.test.tsx`, `__tests__/FloatingBar.test.tsx`,
+   `bar/avatar/__tests__/avatarModel.test.ts`,
+   `bar/island/__tests__/IslandBar.test.tsx`,
+   `bar/island/__tests__/islandModel.test.ts`,
+   `bar/studio/__tests__/VoiceAIBar.test.tsx`,
+   `bar/studio/__tests__/studioModel.test.ts`, `lib/__tests__/pillStatus.test.ts`.
 5. Delete `AgentExecutionProgressIndicator.tsx`.
 6. Nothing in the block is a control except disclosures, which are always
    valid, so this does not collide with LAC-9617 (stale controls); the
@@ -317,3 +382,19 @@ Fails found and fixed in the draft: 4 (no interrupted state was drawn; added),
 toggle crept in; cut).
 Ship as: the two tickets below, the frontend one QA-gated on Lacy.
 Evidence needed: the recording in acceptance 1, stills for 3 to 6.
+
+Fleet rule 15 is the Jobs Standard, `~/.claude/skills/insanely-great/SKILL.md`:
+start from what the person experiences, remove what is not essential, demo
+it. Rule 32 is the fleet's approval rule, `knowledge/sdlc-process.md` in
+`paperclip-company`: Lacy approves taste, voice and money before it merges;
+verifications are QA's to sign.
+
+## The two tickets
+
+| Ticket | Owner | Scope | Gate |
+|---|---|---|---|
+| LAC-9644 | Backend Engineer | Rust section above: durable steps on both providers, `title`, `tool_use_id`, the scrubber and its test, terminal `stopped` results | Code review, LAC-9646 |
+| LAC-9645 | Frontend Engineer | TypeScript section above: the block, the step row, the bar line, the deletions | QA with Lacy's approval, LAC-9647 |
+
+Both are children of LAC-9618, which holds this spec and closes when both have
+shipped in a release that a person has seen.
