@@ -1,0 +1,255 @@
+//! # Search across saved conversations (LAC-9322, CH-42)
+//!
+//! History used to list and delete only. This answers "which chat was that?"
+//! by title and message text. The matching is pure (`search_docs`); the cache
+//! keeps each conversation's searchable text in memory, keyed by `updated_at`,
+//! so a keystroke scans RAM instead of reading 500 files from disk. The cache
+//! warms in the background when History lists, so the first query is as fast
+//! as the rest. A conversation whose `updated_at` moved is re-read on demand.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tauri::AppHandle;
+
+use crate::agent::core::Role;
+use crate::conversation_history::{self, ConversationMeta};
+
+/// Characters of context kept on each side of the match in a snippet.
+const SNIPPET_CONTEXT: usize = 40;
+/// A hit list longer than this is noise; the person types more instead.
+const MAX_HITS: usize = 50;
+
+/// One searchable conversation: a title plus its visible message lines.
+#[derive(Debug, Clone)]
+pub struct SearchDoc {
+    pub meta: ConversationMeta,
+    pub lines: Vec<String>,
+}
+
+/// A conversation that matched. Mirrored by `SearchHit` in HistoryView.tsx.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SearchHit {
+    pub id: String,
+    pub title: String,
+    pub updated_at: u64,
+    pub message_count: usize,
+    /// The matching line, trimmed around the match. Empty for a title-only hit.
+    pub snippet: String,
+    /// Char range of the match inside `snippet`, for highlighting.
+    pub match_start: usize,
+    pub match_len: usize,
+}
+
+fn cache() -> &'static Mutex<HashMap<String, SearchDoc>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SearchDoc>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Lowercase-insensitive char index of `needle` (already lowercased) in `hay`.
+fn find_chars(hay: &str, needle: &str) -> Option<usize> {
+    let hay: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == needle[..])
+}
+
+fn snippet_around(line: &str, at: usize, len: usize) -> (String, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let start = at.saturating_sub(SNIPPET_CONTEXT);
+    let end = (at + len + SNIPPET_CONTEXT).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    s = s.replace('\n', " ");
+    let mut offset = at - start;
+    if start > 0 {
+        s.insert(0, '…');
+        offset += 1;
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    (s, offset)
+}
+
+/// Pure matcher. Title hits and message hits both count; the newest
+/// conversation comes first. Empty query: no hits (the caller shows the list).
+pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
+    let q: String = query.trim().chars().flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let qlen = q.chars().count();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for doc in docs {
+        let line_hit = doc
+            .lines
+            .iter()
+            .find_map(|l| find_chars(l, &q).map(|at| snippet_around(l, at, qlen)));
+        let title_hit = find_chars(&doc.meta.title, &q).is_some();
+        if line_hit.is_none() && !title_hit {
+            continue;
+        }
+        let (snippet, match_start, match_len) = match line_hit {
+            Some((s, off)) => (s, off, qlen),
+            None => (String::new(), 0, 0),
+        };
+        hits.push(SearchHit {
+            id: doc.meta.id.clone(),
+            title: doc.meta.title.clone(),
+            updated_at: doc.meta.updated_at,
+            message_count: doc.meta.message_count,
+            snippet,
+            match_start,
+            match_len,
+        });
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
+    hits.truncate(MAX_HITS);
+    hits
+}
+
+fn build_doc(app: &AppHandle, meta: &ConversationMeta) -> SearchDoc {
+    let lines = conversation_history::load_messages(app, &meta.id)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| matches!(m.role, Role::User | Role::Assistant))
+        .map(|m| {
+            conversation_history::visible_user_text(&m.content)
+                .trim()
+                .to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    SearchDoc {
+        meta: meta.clone(),
+        lines,
+    }
+}
+
+/// Docs for every saved conversation, reading only what the cache lacks or
+/// has gone stale on. Also drops cache entries for deleted conversations.
+fn current_docs(app: &AppHandle) -> Vec<SearchDoc> {
+    let metas = conversation_history::list(app);
+    let mut docs = Vec::with_capacity(metas.len());
+    for meta in &metas {
+        let cached = cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&meta.id).cloned())
+            .filter(|d| d.meta.updated_at == meta.updated_at);
+        let doc = cached.unwrap_or_else(|| {
+            let fresh = build_doc(app, meta);
+            if let Ok(mut c) = cache().lock() {
+                c.insert(meta.id.clone(), fresh.clone());
+            }
+            fresh
+        });
+        docs.push(doc);
+    }
+    if let Ok(mut c) = cache().lock() {
+        c.retain(|id, _| metas.iter().any(|m| &m.id == id));
+    }
+    docs
+}
+
+pub fn search(app: &AppHandle, query: &str) -> Vec<SearchHit> {
+    search_docs(&current_docs(app), query)
+}
+
+/// Fill the cache off the UI path.
+pub fn warm(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            current_docs(&app);
+        })
+        .await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(id: &str, title: &str, updated_at: u64, lines: &[&str]) -> SearchDoc {
+        SearchDoc {
+            meta: ConversationMeta {
+                id: id.into(),
+                title: title.into(),
+                created_at: 0,
+                updated_at,
+                message_count: lines.len(),
+            },
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn empty_query_has_no_hits() {
+        let docs = [doc("a", "Hello", 1, &["hi"])];
+        assert!(search_docs(&docs, "   ").is_empty());
+    }
+
+    #[test]
+    fn matches_message_text_case_insensitively_with_snippet() {
+        let docs = [doc("a", "Trip", 1, &["book the Lisbon flight for May"])];
+        let hits = search_docs(&docs, "LISBON");
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        let shown: String = h
+            .snippet
+            .chars()
+            .skip(h.match_start)
+            .take(h.match_len)
+            .collect();
+        assert_eq!(shown.to_lowercase(), "lisbon");
+    }
+
+    #[test]
+    fn title_only_hit_has_no_snippet() {
+        let docs = [doc("a", "Tax return", 1, &["numbers"])];
+        let hits = search_docs(&docs, "tax");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "");
+    }
+
+    #[test]
+    fn newest_first_and_multibyte_safe() {
+        let docs = [
+            doc("old", "a", 1, &["café plans"]),
+            doc("new", "b", 9, &["más café"]),
+        ];
+        let ids: Vec<_> = search_docs(&docs, "café")
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(ids, vec!["new", "old"]);
+    }
+
+    #[test]
+    fn five_hundred_conversations_scan_fast() {
+        let docs: Vec<_> = (0..500)
+            .map(|i| {
+                let lines: Vec<String> = (0..40)
+                    .map(|j| format!("message {j} of chat {i} about nothing in particular at all"))
+                    .collect();
+                SearchDoc {
+                    meta: ConversationMeta {
+                        id: i.to_string(),
+                        title: format!("chat {i}"),
+                        created_at: 0,
+                        updated_at: i,
+                        message_count: 40,
+                    },
+                    lines,
+                }
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let _ = search_docs(&docs, "zebra");
+        // Generous bound: debug build on a loaded CI runner.
+        assert!(t.elapsed().as_millis() < 1000);
+    }
+}

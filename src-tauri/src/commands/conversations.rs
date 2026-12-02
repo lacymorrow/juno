@@ -10,12 +10,28 @@ use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
 use crate::conversation_seen::{self, Seen};
 use crate::platform::file_panels;
+use crate::conversation_search;
 use crate::state::AppState;
 
 /// Every saved conversation, newest first (metadata only, no message bodies).
 #[tauri::command]
 pub async fn list_conversations(app_handle: AppHandle) -> Result<Vec<ConversationMeta>, String> {
+    // Fill the search cache while the person looks at the list.
+    conversation_search::warm(&app_handle);
     Ok(conversation_history::list(&app_handle))
+}
+
+/// Conversations whose title or message text contains `query`, newest first,
+/// each with the matching line. An empty query returns nothing: the caller
+/// shows the normal list. Reads a cache keyed by `updated_at`, not 500 files.
+#[tauri::command]
+pub async fn search_conversations(
+    app_handle: AppHandle,
+    query: String,
+) -> Result<Vec<conversation_search::SearchHit>, String> {
+    tokio::task::spawn_blocking(move || conversation_search::search(&app_handle, &query))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The active conversation's id, so the history list can highlight it.

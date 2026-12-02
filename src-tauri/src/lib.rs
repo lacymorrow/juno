@@ -44,6 +44,7 @@ pub mod connectivity; // Can Juno answer right now: network and provider health,
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
 pub mod conversation_seen; // Which messages arrived while you were away: the "New" line
+pub mod conversation_search; // Search saved conversations by title and message text (LAC-9322)
 pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
 pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
@@ -703,6 +704,7 @@ pub fn run() {
             commands::triggers::globe_key_needs_setup,
             validate_keyboard_shortcut,
             commands::conversations::list_conversations,
+            commands::conversations::search_conversations,
             commands::conversations::get_current_conversation_id,
             commands::conversations::conversation_seen_commit,
             commands::conversations::conversation_unseen_since,
