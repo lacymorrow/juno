@@ -848,6 +848,7 @@ pub fn run() {
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,
