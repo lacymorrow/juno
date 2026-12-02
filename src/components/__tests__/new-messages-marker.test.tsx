@@ -69,6 +69,31 @@ describe("New messages line", () => {
     });
   });
 
+  it("draws the line above the first reply of a chat that was empty when the window blurred", async () => {
+    // Rust says index 0 (the baseline was an empty conversation).
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "conversation_unseen_since" ? 0 : undefined),
+    );
+    Element.prototype.scrollIntoView = vi.fn();
+    const sent = [{ role: "user", content: "story", timestamp: 1 } as ChatMessage];
+    const replied: ChatMessage[] = [
+      ...sent,
+      { role: "assistant", content: "Once upon a harbor", timestamp: 2, messageId: "a2" },
+    ];
+    const view = render(<ChatContainerV2 {...props([])} />);
+    setFocus(false);
+    expect(invoke).toHaveBeenCalledWith("conversation_seen_commit", { count: 0, tailChars: 0 });
+
+    view.rerender(<ChatContainerV2 {...props(sent)} />);
+    // The first message later gains an id; same chat, not a switch.
+    view.rerender(<ChatContainerV2 {...props(replied)} />);
+    setFocus(true);
+
+    await waitFor(() => expect(screen.getByRole("separator", { name: "New messages" })).toBeTruthy());
+    const line = screen.getByRole("separator", { name: "New messages" });
+    expect(line.nextElementSibling?.textContent ?? line.parentElement?.nextElementSibling?.textContent ?? "").toContain("harbor");
+  });
+
   it("draws no line when Rust finds nothing new", async () => {
     vi.mocked(invoke).mockImplementation(() => Promise.resolve(null));
     render(<ChatContainerV2 {...props(before)} />);

@@ -9,6 +9,22 @@ const tailChars = (conversation: ChatMessage[]): number => {
   return typeof last?.content === "string" ? last.content.length : 0;
 };
 
+/**
+ * The person's own messages are never "new". A watermark taken before their
+ * first message reached the view points at it, so skip forward to the first
+ * reply; none yet means no line.
+ */
+const firstFromOthers = (
+  conversation: ChatMessage[],
+  index: number | null,
+): number | null => {
+  if (typeof index !== "number") return null;
+  for (let i = index; i < conversation.length; i += 1) {
+    if (conversation[i].role !== "user") return i;
+  }
+  return null;
+};
+
 const isAway = () => document.hidden || !document.hasFocus();
 
 /**
@@ -41,10 +57,23 @@ export function useNewMessagesMarker(
   const first = conversation[0];
   const conversationKey = first?.messageId ?? first?.timestamp ?? null;
 
+  // An empty chat gaining its first message is the same conversation, not a
+  // switch: only a key moving from one message to another clears the line.
+  const previousKey = useRef(conversationKey);
+  useEffect(() => {
+    const switched =
+      previousKey.current !== null && previousKey.current !== conversationKey;
+    previousKey.current = conversationKey;
+    if (!switched) return;
+    requestId.current += 1;
+    setMarker(null);
+  }, [conversationKey]);
+
+  // Sending clears the line, whatever the key did.
   useEffect(() => {
     requestId.current += 1;
     setMarker(null);
-  }, [conversationKey, sentCount]);
+  }, [sentCount]);
 
   useEffect(() => {
     away.current = isAway();
@@ -66,7 +95,7 @@ export function useNewMessagesMarker(
       invoke<number | null>(COMMANDS.CONVERSATIONS_CONVERSATION_UNSEEN_SINCE, args)
         .then((index) => {
           if (mine !== requestId.current) return;
-          setMarker(typeof index === "number" ? index : null);
+          setMarker(firstFromOthers(latest.current, index));
         })
         .catch(() => {});
     };

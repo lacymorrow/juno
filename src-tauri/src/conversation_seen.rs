@@ -58,9 +58,9 @@ fn watermarks() -> &'static Mutex<HashMap<String, Seen>> {
 
 /// Record that the person has now seen `now` of conversation `id`.
 pub fn commit(id: &str, now: Seen) {
-    if now.count == 0 {
-        return;
-    }
+    // An empty conversation is committed too: a person who leaves a new chat
+    // right after sending, before the message reached the view, still has a
+    // baseline, and everything that arrives after it is new (LAC-9642).
     let Ok(mut marks) = watermarks().lock() else {
         return;
     };
@@ -117,8 +117,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_conversation_is_never_committed() {
+    fn a_conversation_left_while_empty_marks_the_first_exchange_new() {
+        // Brand-new chat, message sent, window blurred before it was counted.
         commit("seen-test-empty", seen(0, 0));
-        assert_eq!(unseen_since("seen-test-empty", seen(2, 1)), None);
+        assert_eq!(unseen_since("seen-test-empty", seen(2, 400)), Some(0));
     }
 }
