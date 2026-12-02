@@ -549,7 +549,7 @@ export function cliPlanLine(
       return claudeSignedIn ? "Juno is using your Claude subscription." : null;
     case "codex_cli":
       return "Juno is using your Codex subscription.";
-    case "copilot_cli":
+    case "copilot":
       return "Juno is using your Copilot subscription.";
     default:
       return null;
@@ -945,7 +945,7 @@ export default function OnboardingFlow({
   const setCopilotStatus = copilot.setStatus;
   const copilotText = describeCopilotStatus(copilot.status);
   const [copilotImporting, setCopilotImporting] = useState(false);
-  const [cliEmail, setCliEmail] = useState<string | null>(null);
+  const [, setCliEmail] = useState<string | null>(null);
   // Which provider Juno is actually on. Read rather than assumed, because
   // when the Claude CLI is signed in the backend selects it on launch and the
   // "Connect Your AI" step never appears — so this screen is the only place

@@ -12,7 +12,7 @@ describe("the finish screen names the CLI plan, one line", () => {
   it.each([
     ["claude_cli", "Juno is using your Claude subscription."],
     ["codex_cli", "Juno is using your Codex subscription."],
-    ["copilot_cli", "Juno is using your Copilot subscription."],
+    ["copilot", "Juno is using your Copilot subscription."],
   ])("%s", (id, line) => {
     expect(cliPlanLine(id, true)).toBe(line);
   });
