@@ -298,6 +298,11 @@ pub fn install_crypto_provider() {
 /// not a reason to refuse to quit.
 const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();

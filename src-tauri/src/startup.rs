@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-use crate::cli::output::errln;
 use crate::{agent, cli, commands, state};
 
 /// Whether ONNX Runtime's own logging should be turned down.
@@ -58,11 +58,27 @@ fn log_filter(rust_log: &str) -> EnvFilter {
     filter
 }
 
+/// Whether this process was started as a headless CLI command. Quiet on a bad
+/// command line: `handle_cli_processing` parses it again and reports that.
+fn headless_invocation() -> bool {
+    cli::Cli::try_parse().is_ok_and(|cli| cli.is_headless())
+}
+
 /// Initialize enhanced tracing with optimized formatting
 pub fn init_tracing() {
     let filter = log_filter(&std::env::var("RUST_LOG").unwrap_or_default());
 
+    // A headless command's stdout is its result, and `juno ... -o json | jq`
+    // has to parse it, so the log lines go to stderr there. The app and the
+    // legacy flags keep them on stdout.
+    let log_writer = if headless_invocation() {
+        BoxMakeWriter::new(std::io::stderr)
+    } else {
+        BoxMakeWriter::new(std::io::stdout)
+    };
+
     let stdout_layer = fmt::layer()
+        .with_writer(log_writer)
         .with_target(false) // Hide target module names for cleaner output
         .with_thread_ids(false) // Hide thread IDs for cleaner output
         .with_ansi(true) // Enable colors for better readability
@@ -314,7 +330,7 @@ async fn handle_headless_cli_async(
     cli: &cli::Cli,
     _desktop_arc: &Option<Arc<Desktop>>,
 ) -> Result<bool, crate::error_handling::JunoError> {
-    use crate::cli::headless::HeadlessRuntime;
+    use crate::cli::headless::{HeadlessResult, HeadlessRuntime};
 
     // Create minimal Tauri app for CLI operations if needed
     let app_handle = create_minimal_tauri_app().await?;
@@ -322,17 +338,25 @@ async fn handle_headless_cli_async(
     // Create runtime with app handle and CLI options
     let runtime = HeadlessRuntime::new(app_handle.clone(), cli);
 
-    // Execute the CLI command using the headless runtime
-    match runtime.execute_command(cli).await {
-        Ok(result) => {
-            runtime.output_result(&result);
-            Ok(false) // Exit after processing
-        }
-        Err(e) => {
-            errln!("Error executing headless command: {}", e);
-            Ok(false) // Exit after error
-        }
+    // The one place a headless result is printed. A failure goes through the
+    // same formatter, so `--output json` still yields exactly one document.
+    let started = Instant::now();
+    let result = match runtime.execute_command(cli).await {
+        Ok(result) => result,
+        Err(e) => HeadlessResult {
+            success: false,
+            output: String::new(),
+            error: Some(e.to_string()),
+            execution_time: started.elapsed(),
+            agent_state: None,
+            screenshot: None,
+        },
+    };
+    runtime.output_result(&result);
+    if !result.success {
+        cli::output::mark_failed();
     }
+    Ok(false) // Exit after processing
 }
 
 /// Synchronous wrapper for headless CLI handling
@@ -463,6 +487,7 @@ impl StartupSequence {
                 }
             }
             Err(e) => {
+                cli::output::mark_failed();
                 return Err(format!("CLI command failed: {}", e));
             }
         }
