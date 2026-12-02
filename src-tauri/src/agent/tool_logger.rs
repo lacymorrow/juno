@@ -474,6 +474,10 @@ struct ToolCallRequestPayload {
 struct ToolCallResultPayload {
     tool_name: String,
     tool_use_id: Option<String>,
+    /// The step was cut short (Escape, Stop, turn end, process death), not
+    /// finished or failed. Always paired with `success: false`. Rust decides
+    /// this; the frontend never derives it.
+    stopped: bool,
     tool_output: Value, // Keep as Value
     success: bool,
     content: Option<String>,           // Optional descriptive content
@@ -528,10 +532,11 @@ fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
             p.title
         ),
         AgentEventPayload::ToolCallResult(p) => info!(
-            "[Step] result id={} tool={} success={} execution_time_ms={}",
+            "[Step] result id={} tool={} success={} stopped={} execution_time_ms={}",
             p.tool_use_id.as_deref().unwrap_or("-"),
             p.tool_name,
             p.success,
+            p.stopped,
             p.execution_time_ms
                 .map(|ms| ms.to_string())
                 .unwrap_or_else(|| "-".to_string())
@@ -569,6 +574,7 @@ fn sanitize_event_for_logging(event: &AgentEvent) -> AgentEvent {
             AgentEventPayload::ToolCallResult(ToolCallResultPayload {
                 tool_name: payload.tool_name.clone(),
                 tool_use_id: payload.tool_use_id.clone(),
+                stopped: payload.stopped,
                 tool_output: sanitized_tool_output,
                 success: payload.success,
                 content: payload.content.clone(),
@@ -829,6 +835,7 @@ pub fn log_tool_call_result(
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
             tool_use_id: tool_use_id.map(str::to_string),
+            stopped: false,
             tool_output,
             success,
             content,
@@ -860,6 +867,7 @@ pub async fn log_enhanced_tool_call_result(
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
             tool_use_id: None,
+            stopped: false,
             tool_output,
             success,
             content: content
@@ -898,6 +906,7 @@ pub async fn log_enhanced_tool_call_result_with_inputs(
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
             tool_use_id: None,
+            stopped: false,
             tool_output,
             success,
             content: content
@@ -948,6 +957,7 @@ pub fn emit_step_result(
     tool_name: &str,
     tool_output: Value,
     success: bool,
+    stopped: bool,
     execution_time_ms: u64,
 ) {
     emit_agent_event(
@@ -957,6 +967,7 @@ pub fn emit_step_result(
             payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
                 tool_name: tool_name.to_string(),
                 tool_use_id: Some(tool_use_id.to_string()),
+                stopped,
                 tool_output,
                 success,
                 content: None,
@@ -966,6 +977,27 @@ pub fn emit_step_result(
                 notification_level: "standard".to_string(),
             }),
         },
+    );
+}
+
+/// The terminal result for a step that never got one: the turn ended, the
+/// person pressed Escape, the CLI closed the turn itself, or the process died.
+/// Every request gets exactly one terminal result, and Rust is what guarantees
+/// it (LAC-9644); the frontend never derives `stopped`.
+pub fn emit_step_stopped(
+    app_handle: &AppHandle,
+    tool_use_id: &str,
+    tool_name: &str,
+    execution_time_ms: u64,
+) {
+    emit_step_result(
+        app_handle,
+        tool_use_id,
+        tool_name,
+        serde_json::json!({"stopped": true}),
+        false,
+        true,
+        execution_time_ms,
     );
 }
 

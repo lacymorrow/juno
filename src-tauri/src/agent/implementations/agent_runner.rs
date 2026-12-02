@@ -674,6 +674,20 @@ where
                             "Tool '{}' interrupted by cancellation signal during execution (tool {}/{} in batch)",
                             tool_call.name, i + 1, batch.len()
                         );
+                        // The request row is open; close it. Every request
+                        // gets exactly one terminal result (LAC-9644). Not for
+                        // `computer`, which self-logs and has no row of ours.
+                        if tool_call.name != "computer"
+                            && tool_call.name
+                                != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
+                        {
+                            crate::agent::tool_logger::emit_step_stopped(
+                                &self.app_handle,
+                                tool_call.id.as_str(),
+                                &tool_call.name,
+                                step_started.elapsed().as_millis() as u64,
+                            );
+                        }
                         return Ok(false);
                     }
                 }

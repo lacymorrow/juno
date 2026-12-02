@@ -1632,7 +1632,7 @@ impl ClaudeCliBrain {
         // still be assumed already shown rather than emitted twice.
         let mut saw_text_delta = false;
         // Announced tools with no result yet: tool_use_id -> display label.
-        let mut pending_tools: PendingTools = PendingTools::new();
+        let mut pending_tools: PendingTools = PendingTools::new(app_handle.clone());
         // Which assistant message `previous_char_count` is counting. A run of
         // tool calls produces several, each starting from zero.
         let mut fallback_message_id: Option<String> = None;
@@ -2393,7 +2393,73 @@ pub(super) struct PendingTool {
     pub durable: bool,
 }
 
-pub(super) type PendingTools = std::collections::HashMap<String, PendingTool>;
+/// Every tool call announced and not yet answered, plus the means to answer
+/// for any that never are.
+///
+/// **Every durable request gets exactly one terminal result, and this is what
+/// guarantees it** (LAC-9644). A step whose `tool_result` never comes (Escape,
+/// Stop, a turn the CLI closed itself after an interrupt, the fall back to the
+/// one-shot `--resume` path, a dead process, an early `return` on a timeout)
+/// is closed as `stopped` by [`clear_pending_tools`] on the paths that wind a
+/// turn down, and by `Drop` on every other path, a dropped future included.
+pub(super) struct PendingTools {
+    map: std::collections::HashMap<String, PendingTool>,
+    app: Option<tauri::AppHandle>,
+}
+
+impl PendingTools {
+    pub(super) fn new(app: Option<tauri::AppHandle>) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            app,
+        }
+    }
+}
+
+impl std::ops::Deref for PendingTools {
+    type Target = std::collections::HashMap<String, PendingTool>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for PendingTools {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+impl Drop for PendingTools {
+    fn drop(&mut self) {
+        let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
+        close_as_stopped(&self.app, leftovers);
+    }
+}
+
+/// Which leftovers owe a `stopped` result, as (tool_use_id, tool name,
+/// elapsed ms): the ones that opened a durable row. Pure, so a test can pin
+/// "a `tool_use` block, then the process dies, yields a stopped result".
+fn steps_to_stop(leftovers: Vec<(String, PendingTool)>) -> Vec<(String, String, u64)> {
+    leftovers
+        .into_iter()
+        .filter_map(|(id, pending)| match (pending.durable, pending.started) {
+            (true, Some(started)) => {
+                Some((id, pending.label, started.elapsed().as_millis() as u64))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Send the terminal `stopped` result for each leftover that opened a durable row.
+fn close_as_stopped(app: &Option<tauri::AppHandle>, leftovers: Vec<(String, PendingTool)>) {
+    let Some(handle) = app else {
+        return;
+    };
+    for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
+        crate::agent::tool_logger::emit_step_stopped(handle, &tool_use_id, &label, elapsed_ms);
+    }
+}
 
 /// Parse a finished tool block's argument stream. A tool with no arguments
 /// streams an empty string, which is `{}`, not an error.
@@ -2536,6 +2602,7 @@ pub(super) fn clear_finished_tools(
                     .get("is_error")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                false,
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -2557,20 +2624,20 @@ pub(super) fn clear_pending_tools(
     msg_id: &str,
     pending_tools: &mut PendingTools,
 ) {
-    let stale: Vec<(String, String)> = pending_tools
-        .drain()
-        .map(|(id, pending)| (id, pending.label))
-        .collect();
+    let stale: Vec<(String, PendingTool)> = pending_tools.drain().collect();
     if let Some(handle) = app_handle {
-        for (tool_use_id, label) in stale {
+        for (tool_use_id, pending) in &stale {
             crate::agent::tool_logger::emit_tool_pending_cleared(
                 handle,
                 msg_id,
-                &tool_use_id,
-                &label,
+                tool_use_id,
+                &pending.label,
             );
         }
     }
+    // The indicator is down; a durable step that never answered is now closed
+    // for good, so no row is left ticking.
+    close_as_stopped(app_handle, stale);
 }
 
 /// Resolve the `--effort` level to pass the CLI.
@@ -3134,7 +3201,7 @@ mod tests {
     #[test]
     fn streamed_text_blocks_across_a_tool_call_are_separate_paragraphs() {
         let mut blocks = std::collections::HashMap::new();
-        let mut pending_tools = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new(None);
         let mut streamed_messages = std::collections::HashSet::new();
         let mut partial_message_id = None;
         let mut saw_text_delta = false;
@@ -3178,7 +3245,7 @@ mod tests {
     #[test]
     fn a_batch_of_tool_calls_opens_one_step_per_call_and_each_result_closes_its_own() {
         let mut blocks = std::collections::HashMap::new();
-        let mut pending_tools = PendingTools::new();
+        let mut pending_tools = PendingTools::new(None);
         let mut streamed_messages = std::collections::HashSet::new();
         let mut partial_message_id = None;
         let mut saw_text_delta = false;
@@ -3243,9 +3310,70 @@ mod tests {
         assert!(pending_tools.is_empty());
     }
 
+    /// A request must never end a turn without a result. The CLI process dies
+    /// (Escape kills it, or it crashes) after four tool blocks streamed and one
+    /// answered: the three that never got a result owe `stopped`, the
+    /// answered one and the self-logging `computer` do not.
+    #[test]
+    fn a_tool_use_block_followed_by_process_exit_yields_a_stopped_result() {
+        let mut blocks = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new(None);
+        let mut streamed_messages = std::collections::HashSet::new();
+        let mut partial_message_id = None;
+        let mut saw_text_delta = false;
+        let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
+        let mut accumulated = String::new();
+        let mut spoken = Vec::new();
+        let tools = [
+            ("a", "Bash", r#"{"command":"sleep 60"}"#),
+            ("b", "Read", r#"{"file_path":"/x/y.rs"}"#),
+            ("c", "Edit", r#"{"file_path":"/x/z.rs"}"#),
+            ("d", "mcp__juno__computer", r#"{"action":"screenshot"}"#),
+        ];
+        for (index, (id, name, args)) in tools.iter().enumerate() {
+            for event in [
+                serde_json::json!({"type": "content_block_start", "index": index,
+                    "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+                serde_json::json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": args}}),
+                serde_json::json!({"type": "content_block_stop", "index": index}),
+            ] {
+                ClaudeCliBrain::handle_stream_event(
+                    &event,
+                    &None,
+                    "msg",
+                    &mut blocks,
+                    &mut pending_tools,
+                    &mut streamed_messages,
+                    &mut partial_message_id,
+                    &mut saw_text_delta,
+                    &mut tts_stream,
+                    &mut accumulated,
+                    &mut spoken,
+                );
+            }
+        }
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "done"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+
+        // Process exit: whatever is left is what the wind-down closes.
+        let leftovers: Vec<(String, PendingTool)> = pending_tools.drain().collect();
+        let mut owed: Vec<String> = steps_to_stop(leftovers)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        owed.sort();
+        assert_eq!(owed, vec!["b".to_string(), "c".to_string()]);
+    }
+
     #[test]
     fn the_whole_message_fallback_opens_each_step_once() {
-        let mut pending_tools = PendingTools::new();
+        let mut pending_tools = PendingTools::new(None);
         let message = serde_json::json!({"id": "m1", "content": [
             {"type": "text", "text": "Checking."},
             {"type": "tool_use", "id": "t0", "name": "Bash", "input": {"command": "ls"}},

@@ -12,7 +12,9 @@
 //! command line (shown on purpose, first 60 characters, middle-truncated).
 //! The tests at the bottom pin the table and the rule.
 
+use regex::{Captures, Regex};
 use serde_json::Value;
+use std::sync::OnceLock;
 
 /// How many characters of a Bash command a title shows.
 const BASH_MAX: usize = 60;
@@ -66,6 +68,145 @@ pub fn file_label(path: &str) -> String {
     middle_truncate(name, SHORT_MAX)
 }
 
+/// What shows when the scrubber could not be built. Fails closed: a command
+/// that cannot be scrubbed is not shown.
+const UNSCRUBBABLE: &str = "a command";
+
+struct Scrubber {
+    /// `FOO=bar` assignments leading a command segment, with `export`/`env`.
+    assignments: Regex,
+    assignment_value: Regex,
+    header_flag: Regex,
+    auth_header: Regex,
+    userinfo: Regex,
+    secret_flag: Regex,
+    tokens: Vec<Regex>,
+}
+
+fn scrubber() -> Option<&'static Scrubber> {
+    static SCRUBBER: OnceLock<Option<Scrubber>> = OnceLock::new();
+    SCRUBBER
+        .get_or_init(|| {
+            // What may come right before `sk-` or `Bearer`. Same boundary as
+            // `src/lib/forwardLogs.ts`: serialized text writes a newline as
+            // backslash + `n`, and `%3D` can run straight into a key.
+            let before = r"(^|[^A-Za-z0-9]|\\[nrtfb]|%[0-9A-Fa-f]{2})";
+            let build = |pattern: &str| Regex::new(pattern).ok();
+            Some(Scrubber {
+                assignments: build(
+                    r#"(?m)(^|[;&|(]\s*)((?:(?:export|env)\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)\s*)+)"#,
+                )?,
+                assignment_value: build(
+                    r#"([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#,
+                )?,
+                header_flag: build(r#"(-H|--[Hh]eader)(\s+|=)(?:"([^"]*)"|'([^']*)'|(\S+))"#)?,
+                auth_header: build(
+                    r"(?i)\b(proxy-authorization|authorization|x-api-key|set-cookie|cookie):[ \t]*[^\r\n\x22']*",
+                )?,
+                userinfo: build(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@"']+@"#)?,
+                secret_flag: build(
+                    r#"(^|\s)(--(?:token|password|passwd|secret|api-key|apikey|access-token|auth-token|client-secret)|-p)(\s+|=)(?:"[^"]*"|'[^']*'|[^\s;&|]+)"#,
+                )?,
+                tokens: vec![
+                    build(&format!(r"(?i){before}Bearer(?:\s|\\[nrt])+[A-Za-z0-9._~+/=-]{{8,}}"))?,
+                    build(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*")?,
+                    build(&format!(r"{before}sk-[A-Za-z0-9_-]{{8,}}"))?,
+                    build(r"sk_[A-Fa-f0-9]{32,}")?,
+                    build(r"AIza[A-Za-z0-9_-]{20,}")?,
+                    build(r"AKIA[0-9A-Z]{16}")?,
+                ],
+            })
+        })
+        .as_ref()
+}
+
+/// Replace anything shaped like a credential. The same shapes `frontend_log`'s
+/// page-side scrubber knows (`src/lib/forwardLogs.ts`), plus AWS key ids.
+pub fn scrub_tokens(text: &str) -> String {
+    let Some(scrubber) = scrubber() else {
+        return UNSCRUBBABLE.to_string();
+    };
+    scrubber.tokens.iter().fold(text.to_string(), |out, shape| {
+        // Patterns with a boundary capture keep it; the rest are replaced whole.
+        if shape.captures_len() > 1 {
+            shape.replace_all(&out, "${1}…").into_owned()
+        } else {
+            shape.replace_all(&out, "…").into_owned()
+        }
+    })
+}
+
+/// A shell command made safe to show, **before** it is truncated (cutting first
+/// could leave half a token that no pattern matches). Order, from the spec
+/// (docs/plans/chat-activity.md): a multi-line heredoc or `read -s` is cut to
+/// its first line, then `KEY=value` prefixes, header values, URL userinfo,
+/// secret-flag values, and bare token shapes. The full command stays in
+/// `tool_args` behind the row disclosure and is never logged.
+pub fn scrub_command(command: &str) -> String {
+    let Some(scrubber) = scrubber() else {
+        return UNSCRUBBABLE.to_string();
+    };
+
+    let first_line = command.lines().next().unwrap_or("");
+    let trimmed = command.trim_start();
+    let cut = (command.contains("<<") && command.contains('\n'))
+        || trimmed.starts_with("export ")
+        || trimmed.starts_with("read -s")
+        || trimmed.starts_with("read -rs");
+    let mut out = if cut { first_line } else { command }.to_string();
+    // A heredoc's first line can still carry the opener's text; the body is gone.
+    if cut {
+        if let Some((head, _)) = out.split_once("<<") {
+            out = format!("{}<<", head.trim_end());
+        }
+    }
+
+    out = scrubber
+        .assignments
+        .replace_all(&out, |caps: &Captures| {
+            let values = scrubber
+                .assignment_value
+                .replace_all(&caps[2], "${1}=…")
+                .into_owned();
+            format!("{}{}", &caps[1], values)
+        })
+        .into_owned();
+
+    out = scrubber
+        .header_flag
+        .replace_all(&out, |caps: &Captures| {
+            let header = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .or_else(|| caps.get(5))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            // No colon, no header (`ls -h /tmp`, `grep -H x`): leave it.
+            let Some((name, _)) = header.split_once(':') else {
+                return caps[0].to_string();
+            };
+            let quote = if caps.get(3).is_some() {
+                "\""
+            } else if caps.get(4).is_some() {
+                "'"
+            } else {
+                ""
+            };
+            format!("{}{}{quote}{}: …{quote}", &caps[1], &caps[2], name.trim())
+        })
+        .into_owned();
+    out = scrubber
+        .auth_header
+        .replace_all(&out, "${1}: …")
+        .into_owned();
+    out = scrubber.userinfo.replace_all(&out, "${1}…@").into_owned();
+    out = scrubber
+        .secret_flag
+        .replace_all(&out, "${1}${2}${3}…")
+        .into_owned();
+    scrub_tokens(&out)
+}
+
 /// Host and path of a url: no scheme, no credentials, no query, no fragment.
 /// Query strings are where tokens live.
 fn url_label(url: &str) -> String {
@@ -98,32 +239,41 @@ pub fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
         return describe_computer_action(input);
     }
 
-    fn field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
-        input.get(key).and_then(|v| v.as_str())
+    // Every argument is scrubbed for token shapes before it is shortened, so
+    // a key in a search pattern or a url never reaches a title.
+    fn field(input: &Value, key: &str) -> Option<String> {
+        input.get(key).and_then(|v| v.as_str()).map(scrub_tokens)
     }
 
     let described = match label {
-        "Bash" => field(input, "command")
-            .map(|command| format!("Running {}", code_span(&middle_truncate(command, BASH_MAX)))),
-        "Read" => field(input, "file_path").map(|path| format!("Reading {}", file_label(path))),
-        "Write" => field(input, "file_path").map(|path| format!("Writing {}", file_label(path))),
+        "Bash" => input
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(|command| {
+                format!(
+                    "Running {}",
+                    code_span(&middle_truncate(&scrub_command(command), BASH_MAX))
+                )
+            }),
+        "Read" => field(input, "file_path").map(|path| format!("Reading {}", file_label(&path))),
+        "Write" => field(input, "file_path").map(|path| format!("Writing {}", file_label(&path))),
         "Edit" | "NotebookEdit" => {
-            field(input, "file_path").map(|path| format!("Editing {}", file_label(path)))
+            field(input, "file_path").map(|path| format!("Editing {}", file_label(&path)))
         }
         "Glob" | "Grep" => field(input, "pattern").map(|pattern| {
             format!(
                 "Searching for {}",
-                code_span(&middle_truncate(pattern, SHORT_MAX))
+                code_span(&middle_truncate(&pattern, SHORT_MAX))
             )
         }),
-        "WebFetch" => field(input, "url").map(|url| format!("Fetching {}", url_label(url))),
+        "WebFetch" => field(input, "url").map(|url| format!("Fetching {}", url_label(&url))),
         "WebSearch" => field(input, "query").map(|query| {
             format!(
                 "Searching the web for {}",
-                middle_truncate(query, SHORT_MAX)
+                middle_truncate(&query, SHORT_MAX)
             )
         }),
-        "Task" => field(input, "description").map(|what| middle_truncate(what, LONG_MAX)),
+        "Task" => field(input, "description").map(|what| middle_truncate(&what, LONG_MAX)),
         _ => None,
     };
 
@@ -345,6 +495,99 @@ mod tests {
         );
         assert_eq!(got, "Fetching example.com/path/a");
         assert!(!got.contains("sk-live") && !got.contains("pw@"));
+    }
+
+    #[test]
+    fn the_scrubber_is_built() {
+        // A regex that fails to compile would fail closed ("a command"), which
+        // would pass every other test by accident. Pin that it compiled.
+        assert!(scrubber().is_some());
+    }
+
+    #[test]
+    fn the_scrubber_table_every_row() {
+        let cases = [
+            ("FOO_TOKEN=abc123 cmd", "FOO_TOKEN=… cmd"),
+            ("A=1 B=\"x y\" cmd --flag", "A=… B=… cmd --flag"),
+            ("cd /x && API_KEY=value make", "cd /x && API_KEY=… make"),
+            (
+                "curl --header 'X-Api-Key: hunter2' https://example.com",
+                "curl --header 'X-Api-Key: …' https://example.com",
+            ),
+            (
+                "git clone https://user:pass@host/x",
+                "git clone https://…@host/x",
+            ),
+            ("tool --token abc", "tool --token …"),
+            ("tool --password=abc", "tool --password=…"),
+            ("tool --api-key abc", "tool --api-key …"),
+            ("mysql -p hunter2 db", "mysql -p … db"),
+            (
+                "echo Authorization: Basic dXNlcjpwdw==",
+                "echo Authorization: …",
+            ),
+            ("export X=supersecret", "export X=…"),
+            ("read -s PASSWORD", "read -s PASSWORD"),
+            ("cat > f <<'EOF'\nTOKEN=abc\nmore\nEOF", "cat > f <<"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(scrub_command(input), want, "input: {input}");
+        }
+        let header = format!("curl -H \"{}: Bearer placeholder\"", "Authorization");
+        assert_eq!(scrub_command(&header), "curl -H \"Authorization: …\"");
+        // Token-shaped fixtures are assembled at run time so no literal in
+        // this file looks like a credential to the secret scanner.
+        for (prefix, tail) in [
+            ("ghp_", "abcdefghijklmnop1234"),
+            ("sk-", "abcdefghijklmnop"),
+            ("AKIA", "ABCDEFGHIJKLMNOP"),
+        ] {
+            let token = format!("{prefix}{tail}");
+            assert_eq!(scrub_command(&format!("echo {token}")), "echo …");
+        }
+    }
+
+    #[test]
+    fn the_scrubber_leaves_ordinary_commands_alone() {
+        for command in [
+            "git status",
+            "cargo test cleanup -- --nocapture",
+            "ls -h /tmp",
+            "grep -H needle file.txt",
+            "task-list --disk-usage",
+            "echo $((1<<3))",
+        ] {
+            assert_eq!(scrub_command(command), command);
+        }
+    }
+
+    #[test]
+    fn a_secret_never_survives_into_a_bash_title_even_when_truncation_would_cut_it() {
+        let secret = format!("{}{}", "sk-", "live0123456789abcdef");
+        let command = format!("{} --token {secret}", "x".repeat(70));
+        let got = title("Bash", json!({ "command": command }));
+        assert!(!got.contains("live0123"), "{got}");
+        let got = title(
+            "Bash",
+            json!({"command": "FOO_TOKEN=abc123 curl -H 'Authorization: Bearer zzz' https://u:p@h/x"}),
+        );
+        assert!(
+            !got.contains("abc123") && !got.contains("zzz") && !got.contains("u:p"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn other_arguments_lose_token_shapes_too() {
+        let key = format!("{}{}", "sk-", "abcdefghijklmnop");
+        let got = title(
+            "WebSearch",
+            json!({"query": format!("why does {key} fail")}),
+        );
+        assert!(!got.contains("abcdefghijkl"), "{got}");
+        let gh = format!("{}{}", "ghp_", "abcdefghijklmnop1234");
+        let got = title("Grep", json!({ "pattern": gh }));
+        assert!(!got.contains("ghp_"), "{got}");
     }
 
     #[test]

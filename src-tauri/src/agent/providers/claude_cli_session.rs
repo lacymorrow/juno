@@ -1375,11 +1375,12 @@ struct TurnRenderer {
 
 impl TurnRenderer {
     fn new(app: Option<tauri::AppHandle>, msg_id: String) -> Self {
+        let pending_tools = super::claude_cli::PendingTools::new(app.clone());
         Self {
             app,
             msg_id,
             blocks: HashMap::new(),
-            pending_tools: super::claude_cli::PendingTools::new(),
+            pending_tools,
             streamed_messages: std::collections::HashSet::new(),
             partial_message_id: None,
             saw_text_delta: false,
