@@ -2708,6 +2708,11 @@ impl AgentBrain for AnthropicBrain {
         // --- 3. Parse API Response ---
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
             let error_body = response
                 .text()
                 .await
@@ -2718,6 +2723,17 @@ impl AgentBrain for AnthropicBrain {
                 status,
                 error_body
             );
+            // Out of plan, credit or spend cap: not a failure. The turn ends
+            // on a plain line saying when it comes back (LAC-9323). Only the
+            // statuses a provider uses for this, and only when the body says
+            // a limit, so an ordinary 400 or a brief 429 is never taken for one.
+            if let Some(limit) = crate::agent::usage_limit::UsageLimit::from_http(
+                status.as_u16(),
+                &error_body,
+                retry_after,
+            ) {
+                return Err(AgentError::UsageLimit(limit));
+            }
             if matches!(self.endpoint, Endpoint::Copilot { .. })
                 && status == reqwest::StatusCode::UNAUTHORIZED
             {

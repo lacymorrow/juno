@@ -55,6 +55,10 @@ pub enum AgentError {
     /// it carries no prefix.
     #[error("{0}")]
     NoProvider(String),
+    /// The provider's plan, credit or spend cap ran out. Not a failure: the
+    /// turn ends with a plain line saying when it comes back.
+    #[error("Usage limit reached")]
+    UsageLimit(crate::agent::usage_limit::UsageLimit),
 }
 
 impl From<&str> for AgentError {

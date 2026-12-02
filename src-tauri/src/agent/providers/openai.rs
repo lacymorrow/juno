@@ -437,6 +437,11 @@ impl AgentBrain for OpenAIBrain {
                 .await
                 .unwrap_or_else(|_| "Failed to read error body".to_string());
             log::error!("OpenAI API Error: Status {}, Body: {}", status, error_body);
+            if let Some(limit) =
+                crate::agent::usage_limit::UsageLimit::from_http(status.as_u16(), &error_body, None)
+            {
+                return Err(AgentError::UsageLimit(limit));
+            }
             return Err(AgentError::LlmError(format!(
                 "OpenAI API returned error {}: {}",
                 status, error_body

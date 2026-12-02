@@ -13,6 +13,7 @@ pub mod tool_logger;
 pub mod tools;
 pub mod traits; // Tool choice intelligence system
 pub mod tts_tags;
+pub mod usage_limit; // A plan that ran out, and when it resets (LAC-9323)
 pub mod voice_policy; // Whether the prompt asks for speech at all // Shared <TTS> extraction used by every provider
 
 // Re-export commonly used items
