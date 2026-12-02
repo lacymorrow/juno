@@ -150,8 +150,16 @@ mod tests {
             (7, 15, 5),
             (11, 5, 1),
             (5, 0, 1),
+            // Input shorter than the kernel's reach, and padding larger than
+            // the input (JUNO PATCH coverage, LAC-9613).
+            (7, 3, 1),
+            (3, 8, 1),
+            (5, 12, 3),
         ] {
-            for length in [60, 61] {
+            for length in [2, 4, 60, 61] {
+                if length + 2 * padding <= dilation * (kernel - 1) {
+                    continue; // no output at all; see `too_short_input_is_refused`
+                }
                 let x = Tensor::randn(0f32, 1.0, (1, 6, length), &device).unwrap();
                 let weight = Tensor::randn(0f32, 0.2, (4, 6, kernel), &device).unwrap();
                 let bias = Tensor::randn(0f32, 1.0, 4, &device).unwrap();
@@ -167,6 +175,17 @@ mod tests {
                 assert!(off < 1e-4, "{kernel}/{padding}/{dilation}/{length}: {off}");
             }
         }
+    }
+
+    #[test]
+    fn too_short_input_is_refused() {
+        // Candle itself panics here (capacity overflow, seen in CI), so only ours
+        // is asserted: it must error and not wrap around.
+        let device = Device::Cpu;
+        let x = Tensor::randn(0f32, 1.0, (1, 2, 3), &device).unwrap();
+        let weight = Tensor::randn(0f32, 0.2, (2, 2, 5), &device).unwrap();
+        let matrix = conv1d_matrix(&weight, None).unwrap();
+        assert!(conv1d(&x, &matrix, 5, 0, 1).is_err());
     }
 
     #[test]

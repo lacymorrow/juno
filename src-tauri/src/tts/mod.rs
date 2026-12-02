@@ -151,6 +151,9 @@ fn with_queue<R>(f: impl FnOnce(&mut SpeechQueue) -> R) -> R {
 
 /// True when a status string came back instead of audio. Base64 has no
 /// underscore, so the `TTS_` prefix cannot be audio.
+///
+/// `renders_ahead` treats any `Ok` that is not a status as audio, so a new status
+/// string must start with `TTS_` and be added to `statuses_are_told_apart_from_audio`.
 fn is_status_result(result: &str) -> bool {
     result.starts_with("TTS_")
 }
