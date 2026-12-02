@@ -2306,12 +2306,15 @@ mod tests {
                 resample_for_final,
             );
 
-            // The last word lands 150 ms after the release, inside the tail.
+            // The last word lands just after the release, inside the tail. It
+            // is sent early in the tail, not near its end: a sleeping thread on
+            // a loaded CI runner can wake 100 ms late, and at 150 ms that put
+            // the word past the 250 ms deadline and failed this test on main.
             let late = thread::Builder::new()
                 .name("juno-test-late-word".into())
                 .spawn(move || {
                     if talking {
-                        thread::sleep(Duration::from_millis(150));
+                        thread::sleep(Duration::from_millis(20));
                         let _ = tx.send(vec![LAST_WORD; 160]);
                     }
                     // Held until the tail is over, so a `Disconnected` cannot
