@@ -57,6 +57,9 @@ struct Entry {
 }
 
 type Entries = BTreeMap<String, Entry>;
+/// A save slower than this is logged with where the time went.
+const SLOW_SAVE: std::time::Duration = std::time::Duration::from_millis(10);
+
 type Images = BTreeMap<String, Vec<String>>;
 
 /// What a message box should show.
@@ -342,18 +345,31 @@ pub fn save_draft(
     text: String,
     images: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     store_draft(&app, &conversation_id, &text, images.as_deref())?;
+    let stored = started.elapsed();
     // Other windows may be showing the same conversation's box.
-    app.emit(
-        events::messages::DRAFT_CHANGED,
-        Draft {
-            conversation_id,
-            text,
-            images,
-            source: Some(window.label().to_string()),
-        },
-    )
-    .map_err(|e| e.to_string())
+    let announced = app
+        .emit(
+            events::messages::DRAFT_CHANGED,
+            Draft {
+                conversation_id,
+                text,
+                images,
+                source: Some(window.label().to_string()),
+            },
+        )
+        .map_err(|e| e.to_string());
+    // This runs on the main thread once per key, so a slow one is worth a line:
+    // it says which half (the write or the announcement) took the time.
+    let total = started.elapsed();
+    if total > SLOW_SAVE {
+        log::info!(
+            "[Drafts] save_draft took {total:?} (write {stored:?}, announce {:?})",
+            total.saturating_sub(stored)
+        );
+    }
+    announced
 }
 
 #[cfg(test)]
