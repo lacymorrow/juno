@@ -1636,7 +1636,7 @@ async fn execute_agent_internal(
                     warn!("Agent run ended on a usage limit: {:?}", limit);
                     let reply = crate::agent::usage_limit::reply(
                         &limit,
-                        crate::connectivity::current().answerer,
+                        crate::connectivity::current().answerer(),
                         &query,
                         had_images,
                     );

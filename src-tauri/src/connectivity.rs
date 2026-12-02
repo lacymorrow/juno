@@ -126,6 +126,11 @@ impl Default for Health {
 }
 
 impl Health {
+    /// Who answers right now.
+    pub fn answerer(&self) -> Answerer {
+        self.answerer
+    }
+
     pub fn status(&self) -> Status {
         if !self.network_up {
             Status::Offline
