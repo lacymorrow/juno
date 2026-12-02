@@ -50,15 +50,16 @@ static PARTIAL_MESSAGES_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// rebuilt from settings on every single query. Starting a new chat mints a
 /// new conversation id, so a new chat gets no entry here and correctly starts
 /// the CLI fresh; nothing has to be explicitly cleared.
-static CLI_SESSIONS: std::sync::OnceLock<std::sync::Mutex<PendingTools>> =
-    std::sync::OnceLock::new();
+static CLI_SESSIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
 
 /// Conversations to remember a session id for. Well past what one run of the
 /// app will revisit, and bounded so a long-lived process cannot grow this
 /// forever.
 const MAX_TRACKED_SESSIONS: usize = 64;
 
-fn cli_sessions() -> &'static std::sync::Mutex<PendingTools> {
+fn cli_sessions() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     CLI_SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
