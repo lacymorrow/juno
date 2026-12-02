@@ -179,12 +179,11 @@ mod tests {
 
     #[test]
     fn too_short_input_is_refused() {
-        // Same condition candle refuses, and the caller in conv.rs only takes
-        // this path after `applies`, so it must error and not wrap around.
+        // Candle itself panics here (capacity overflow, seen in CI), so only ours
+        // is asserted: it must error and not wrap around.
         let device = Device::Cpu;
         let x = Tensor::randn(0f32, 1.0, (1, 2, 3), &device).unwrap();
         let weight = Tensor::randn(0f32, 0.2, (2, 2, 5), &device).unwrap();
-        assert!(x.conv1d(&weight, 0, 1, 1, 1).is_err());
         let matrix = conv1d_matrix(&weight, None).unwrap();
         assert!(conv1d(&x, &matrix, 5, 0, 1).is_err());
     }
