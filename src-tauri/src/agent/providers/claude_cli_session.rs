@@ -1340,6 +1340,8 @@ struct TurnEnd {
     aborted: bool,
     /// The raw final text, tags included.
     text: Option<String>,
+    /// The turn ended because the plan ran out (LAC-9323).
+    limit: Option<crate::agent::usage_limit::UsageLimit>,
 }
 
 /// Renders one turn's frames: the same frames, through the same one-shot path
@@ -1367,6 +1369,8 @@ struct TurnRenderer {
     /// The person asked the turn to stop. Nothing more reaches the screen or
     /// the speaker; tool indicators still come down.
     muted: bool,
+    /// Set by a limit message; read when the turn's `result` arrives.
+    limit: Option<crate::agent::usage_limit::UsageLimit>,
     /// Which model this turn ran on, for the cost log. Empty when the renderer
     /// was built without one, in which case the turn is not priced — better a
     /// missing row than one attributed to the wrong model.
@@ -1389,6 +1393,7 @@ impl TurnRenderer {
             tts: crate::agent::tts_tags::TtsTagStream::new(),
             spoken: Vec::new(),
             muted: false,
+            limit: None,
             model: String::new(),
         }
     }
@@ -1428,6 +1433,12 @@ impl TurnRenderer {
             "user" => clear_finished_tools(frame, &self.app, &self.msg_id, &mut self.pending_tools),
             "assistant" => {
                 if self.muted {
+                    return None;
+                }
+                // The CLI's own limit message is not an answer; the `result`
+                // that follows ends the turn and carries it out as `limit`.
+                if let Some(limit) = crate::agent::usage_limit::UsageLimit::from_cli_frame(frame) {
+                    self.limit = Some(limit);
                     return None;
                 }
                 let message = frame.get("message")?;
@@ -1494,8 +1505,13 @@ impl TurnRenderer {
                 if aborted {
                     info!("[CliSession] Turn ended as {subtype}/{terminal}");
                 }
+                let limit = self
+                    .limit
+                    .take()
+                    .or_else(|| crate::agent::usage_limit::UsageLimit::from_cli_frame(frame));
                 return Some(TurnEnd {
                     aborted,
+                    limit,
                     text: frame
                         .get("result")
                         .and_then(Value::as_str)
@@ -1794,6 +1810,15 @@ impl TurnFailure {
         }
     }
 
+    /// The plan ran out. The CLI closed the turn itself, so the process is idle.
+    fn usage_limit(limit: crate::agent::usage_limit::UsageLimit) -> Self {
+        Self {
+            error: AgentError::UsageLimit(limit),
+            shown: "Usage limit reached",
+            process_idle: true,
+        }
+    }
+
     fn timed_out() -> Self {
         Self {
             error: AgentError::Timeout(format!(
@@ -2053,6 +2078,9 @@ async fn stream_turn(
                         } else {
                             TurnFailure::cancelled()
                         });
+                    }
+                    if let Some(limit) = done.limit {
+                        break Some(TurnFailure::usage_limit(limit));
                     }
                     final_result = done.text;
                     break None;

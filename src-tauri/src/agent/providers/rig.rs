@@ -171,10 +171,16 @@ impl AgentBrain for RigBrain {
 
         // Check for HTTP errors
         if !response.status().is_success() {
+            let status = response.status().as_u16();
             let error_text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "Could not read error response".to_string());
+            if let Some(limit) =
+                crate::agent::usage_limit::UsageLimit::from_http(status, &error_text, None)
+            {
+                return Err(AgentError::UsageLimit(limit));
+            }
             return Err(AgentError::LlmError(format!(
                 "OpenAI API error: {}",
                 error_text

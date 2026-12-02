@@ -1587,6 +1587,7 @@ impl ClaudeCliBrain {
     fn stream_failure_text(e: &AgentError) -> String {
         match e {
             AgentError::Timeout(_) => "Claude Code stopped responding".to_string(),
+            AgentError::UsageLimit(_) => "Usage limit reached".to_string(),
             other => format!("Error: {}", other),
         }
     }
@@ -1609,6 +1610,8 @@ impl ClaudeCliBrain {
         let mut accumulated_text = String::new();
         let mut previous_char_count: usize = 0;
         let mut final_result: Option<String> = None;
+        // The CLI saying the plan ran out (LAC-9323): kept, never shown.
+        let mut usage_limit: Option<crate::agent::usage_limit::UsageLimit> = None;
         // Shared <TTS> extraction so the CLI speaks like the API provider.
         let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
         let mut spoken_blocks: Vec<String> = Vec::new();
@@ -1712,6 +1715,15 @@ impl ClaudeCliBrain {
                             clear_finished_tools(&parsed, app_handle, msg_id, &mut pending_tools);
                         }
                         "assistant" => {
+                            // The CLI's own "you've hit your limit" message is
+                            // a synthetic assistant turn. It becomes the
+                            // plain reply, not a bubble of provider text.
+                            if let Some(limit) =
+                                crate::agent::usage_limit::UsageLimit::from_cli_frame(&parsed)
+                            {
+                                usage_limit = Some(limit);
+                                continue;
+                            }
                             crate::turn_timing::mark(crate::turn_timing::Stage::LlmFirstToken);
                             // Fallback path. Kept for CLI builds that do not
                             // support --include-partial-messages, where this
@@ -1782,6 +1794,12 @@ impl ClaudeCliBrain {
                             }
                         }
                         "result" => {
+                            if let Some(limit) =
+                                crate::agent::usage_limit::UsageLimit::from_cli_frame(&parsed)
+                            {
+                                usage_limit = Some(limit);
+                                continue;
+                            }
                             // Final result — extract the result text
                             if let Some(result_text) = parsed.get("result").and_then(|v| v.as_str())
                             {
@@ -1823,6 +1841,10 @@ impl ClaudeCliBrain {
         // stopped would stay open in the UI forever.
         close_open_thinking(app_handle, &mut blocks);
         clear_pending_tools(app_handle, msg_id, &mut pending_tools);
+
+        if let Some(limit) = usage_limit {
+            return Err(AgentError::UsageLimit(limit));
+        }
 
         // Flush the parser: a partial tag becomes display text, an unterminated
         // block is still spoken.
