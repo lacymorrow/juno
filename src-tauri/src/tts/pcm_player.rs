@@ -14,6 +14,8 @@
 //!    stream on the speaker chosen in Settings pulls them out, resampled to the
 //!    device's rate. That is how the Speaker setting applies to it.
 //! 2. A stop marks the session stopped, and the next audio callback is silence.
+//! 3. A speaker that disappears mid-line is replaced by the system output at
+//!    once, and the samples it had not taken play there ([`watch`]).
 //!
 //! # What a `say` pid would give, and where it comes from here
 //!
@@ -25,8 +27,8 @@
 //! - Escape: [`stop_all`], reached from the one place every stop goes through
 //!   (`kill_audio_processes`).
 //!
-//! The playback buffer and the session that stop and start race on are plain
-//! Rust, tested without a speaker.
+//! The playback buffer, the session that stop and start race on, and the loop
+//! that watches a line are plain Rust, tested without a speaker.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -36,7 +38,8 @@ use std::time::{Duration, Instant};
 use tauri_plugin_voice_transcription::DeviceChoice;
 
 /// A device that takes no samples for this long, while Juno is not held
-/// silent, has gone away (unplugged mid-sentence) or never started.
+/// silent, has gone quiet without saying so, or never started. A device macOS
+/// reports as gone is replaced without waiting.
 pub const DEVICE_STALL: Duration = Duration::from_secs(5);
 
 /// A render that stopped sending samples without its end marker is treated
@@ -122,6 +125,14 @@ impl PlaybackBuffer {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Give the samples' memory back once a line is over. cpal 0.15 never
+    /// frees a stream opened on a chosen device (its disconnect listener holds
+    /// the stream), so that stream's callback keeps this buffer alive.
+    pub fn release(&mut self) {
+        self.samples = VecDeque::new();
+        self.position = 0.0;
     }
 
     /// The end marker arrived.
@@ -378,6 +389,128 @@ pub enum Spoken {
 }
 
 // ---------------------------------------------------------------------------
+// Watching a line play
+// ---------------------------------------------------------------------------
+
+/// The speaker a line is actually playing on, which is not always the one
+/// asked for. Displays as the log names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedOn {
+    pub name: String,
+    pub uid: String,
+    /// The speaker asked for, when another one is standing in for it.
+    pub fallback_from: Option<String>,
+}
+
+impl std::fmt::Display for OpenedOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.fallback_from {
+            Some(asked) => write!(f, "{} (fallback from {asked})", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// A stream taking a session's samples. Dropping it closes it.
+pub trait Output {
+    fn opened_on(&self) -> &OpenedOn;
+    /// The system said this device no longer exists.
+    fn is_gone(&self) -> bool;
+}
+
+/// What the player thread reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlayerEvent {
+    /// The first samples are in the buffer.
+    Rendering,
+    /// The device played the first frame.
+    Audible {
+        device_open_ms: u128,
+        opened_on: OpenedOn,
+    },
+    /// Done or stopped.
+    Finished,
+    Failed(String),
+}
+
+/// Play `session` to its end, reporting as it goes.
+///
+/// `open(None)` opens the speaker for the line. `open(Some(lost))` opens a
+/// replacement for one that disappeared; the session keeps its position, so
+/// the replacement carries on from the first sample nobody took.
+fn watch<O: Output>(
+    session: &Session,
+    mut open: impl FnMut(Option<&OpenedOn>) -> Result<O, String>,
+    held: impl Fn() -> bool,
+    mut report: impl FnMut(PlayerEvent),
+) {
+    let opening = Instant::now();
+    let mut output = match open(None) {
+        Ok(output) => output,
+        Err(e) => return report(PlayerEvent::Failed(e)),
+    };
+    let device_open_ms = opening.elapsed().as_millis();
+
+    let mut told_rendering = false;
+    let mut told_audible = false;
+    let mut progress = DeviceProgress::new(Instant::now());
+    loop {
+        let (state, received, played, remaining) = {
+            let buffer = session.buffer();
+            (
+                buffer.state(Instant::now()),
+                buffer.received_any(),
+                buffer.played_any(),
+                buffer.remaining(),
+            )
+        };
+        if received && !told_rendering {
+            told_rendering = true;
+            report(PlayerEvent::Rendering);
+        }
+        if played && !told_audible {
+            told_audible = true;
+            report(PlayerEvent::Audible {
+                device_open_ms,
+                opened_on: output.opened_on().clone(),
+            });
+        }
+        if state == PlaybackState::Done {
+            break;
+        }
+        if output.is_gone() {
+            let lost = output.opened_on().clone();
+            // Close the dead stream before its replacement can pull samples.
+            drop(output);
+            output = match open(Some(&lost)) {
+                Ok(output) => output,
+                // A stop that landed while looking for one is not a failure.
+                Err(_) if session.is_stopped() => return report(PlayerEvent::Finished),
+                Err(e) => return report(PlayerEvent::Failed(e)),
+            };
+            progress = DeviceProgress::new(Instant::now());
+            continue;
+        }
+        if progress.stuck(remaining, held(), Instant::now()) {
+            return report(PlayerEvent::Failed(
+                "the speaker stopped taking audio".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Let the last callback's samples leave the device before closing.
+    let heard_to_the_end = {
+        let buffer = session.buffer();
+        buffer.played_any() && !buffer.is_stopped()
+    };
+    if heard_to_the_end {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    drop(output);
+    report(PlayerEvent::Finished);
+}
+
+// ---------------------------------------------------------------------------
 // macOS
 // ---------------------------------------------------------------------------
 
@@ -385,10 +518,16 @@ pub enum Spoken {
 mod mac {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use tauri_plugin_voice_transcription::find_device;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri_plugin_voice_transcription::{device_uid, find_device};
     use tracing::{info, warn};
 
     static SPEAKER: Speaker = Speaker::new();
+
+    /// How often, and how many times, to ask for a system output after a
+    /// speaker disappears. macOS can name the dead one as default for a moment.
+    const REPLACEMENT_RETRY: Duration = Duration::from_millis(25);
+    const REPLACEMENT_ATTEMPTS: u32 = 40;
 
     pub fn stop_all() {
         if SPEAKER.stop_all() {
@@ -396,27 +535,16 @@ mod mac {
         }
     }
 
-    /// What the player thread reports.
-    enum PlayerEvent {
-        /// The first samples are in the buffer.
-        Rendering,
-        /// The device played the first frame.
-        Audible {
-            device_open_ms: u128,
-        },
-        /// Done, stopped, or never started.
-        Finished,
-        Failed(String),
-    }
-
     /// The speaker chosen in Settings, found by its UID, or the system output
     /// when none was chosen or the chosen one is not connected.
-    fn output_device(choice: Option<&DeviceChoice>) -> Option<cpal::Device> {
+    /// The second value is the chosen speaker's name when the system output is
+    /// standing in for it.
+    fn output_device(choice: Option<&DeviceChoice>) -> Option<(cpal::Device, Option<String>)> {
         let host = cpal::default_host();
         if let Some(choice) = choice {
             if let Ok(devices) = host.output_devices() {
                 if let Some(device) = find_device(devices, choice) {
-                    return Some(device);
+                    return Some((device, None));
                 }
             }
             warn!(
@@ -424,13 +552,15 @@ mod mac {
                 choice.label()
             );
         }
-        host.default_output_device()
+        let device = host.default_output_device()?;
+        Some((device, choice.map(DeviceChoice::label)))
     }
 
     fn build_stream<T>(
         device: &cpal::Device,
         config: &cpal::StreamConfig,
         session: Arc<Session>,
+        gone: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String>
     where
         T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -454,10 +584,109 @@ mod mac {
                         }
                     }
                 },
-                |e| warn!("[Player] Output stream error: {e}"),
+                move |e| {
+                    // cpal reports this for a device that was picked by
+                    // identity, not for one opened as the system default.
+                    if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                        gone.store(true, Ordering::SeqCst);
+                    }
+                    warn!("[Player] Output stream error: {e}");
+                },
                 None,
             )
             .map_err(|e| format!("could not open the speaker: {e}"))
+    }
+
+    /// A running cpal stream on one device.
+    struct SpeakerStream {
+        stream: cpal::Stream,
+        gone: Arc<AtomicBool>,
+        opened_on: OpenedOn,
+    }
+
+    impl Output for SpeakerStream {
+        fn opened_on(&self) -> &OpenedOn {
+            &self.opened_on
+        }
+
+        fn is_gone(&self) -> bool {
+            self.gone.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for SpeakerStream {
+        fn drop(&mut self) {
+            // Pause before dropping: a CoreAudio stream on a non-default
+            // device has been seen to keep running after drop (#708).
+            let _ = self.stream.pause();
+        }
+    }
+
+    fn open_stream(
+        device: cpal::Device,
+        fallback_from: Option<String>,
+        session: Arc<Session>,
+    ) -> Result<SpeakerStream, String> {
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("no output format: {e}"))?;
+        let config = supported.config();
+        let gone = Arc::new(AtomicBool::new(false));
+        let flag = gone.clone();
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, session, flag),
+            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, session, flag),
+            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, session, flag),
+            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, session, flag),
+            other => Err(format!("unsupported output format {other:?}")),
+        }?;
+        stream
+            .play()
+            .map_err(|e| format!("could not start the speaker: {e}"))?;
+        let opened_on = OpenedOn {
+            name: device.name().unwrap_or_else(|_| "unnamed".to_string()),
+            uid: device_uid(&device),
+            fallback_from,
+        };
+        Ok(SpeakerStream {
+            stream,
+            gone,
+            opened_on,
+        })
+    }
+
+    /// The system output, to finish a line whose speaker disappeared.
+    fn open_replacement(lost: &OpenedOn, session: &Arc<Session>) -> Result<SpeakerStream, String> {
+        let asked = lost.fallback_from.as_ref().unwrap_or(&lost.name);
+        let mut reason = "no other output device".to_string();
+        for _ in 0..REPLACEMENT_ATTEMPTS {
+            if session.is_stopped() {
+                // Escape: nothing is left to hand over.
+                break;
+            }
+            let device = cpal::default_host()
+                .default_output_device()
+                .filter(|device| device_uid(device) != lost.uid);
+            if let Some(device) = device {
+                match open_stream(device, Some(asked.clone()), session.clone()) {
+                    Ok(output) => {
+                        warn!(
+                            "[Player] Speaker {} disappeared mid-line; continuing on {} with {} samples left",
+                            lost.name,
+                            output.opened_on.name,
+                            session.buffer().remaining()
+                        );
+                        return Ok(output);
+                    }
+                    Err(e) => reason = e,
+                }
+            }
+            std::thread::sleep(REPLACEMENT_RETRY);
+        }
+        Err(format!(
+            "speaker {} disappeared and the system output could not take over: {reason}",
+            lost.name
+        ))
     }
 
     /// One sentence's playback, on its own thread: a cpal stream is not
@@ -467,88 +696,21 @@ mod mac {
         choice: Option<DeviceChoice>,
         events: tokio::sync::mpsc::UnboundedSender<PlayerEvent>,
     ) {
-        let opened = Instant::now();
-        let Some(device) = output_device(choice.as_ref()) else {
-            let _ = events.send(PlayerEvent::Failed("no output device".to_string()));
-            return;
-        };
-        let supported = match device.default_output_config() {
-            Ok(config) => config,
-            Err(e) => {
-                let _ = events.send(PlayerEvent::Failed(format!("no output format: {e}")));
-                return;
-            }
-        };
-        let config = supported.config();
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, session.clone()),
-            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, session.clone()),
-            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, session.clone()),
-            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, session.clone()),
-            other => Err(format!("unsupported output format {other:?}")),
-        };
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(e) => {
-                let _ = events.send(PlayerEvent::Failed(e));
-                return;
-            }
-        };
-        if let Err(e) = stream.play() {
-            let _ = events.send(PlayerEvent::Failed(format!(
-                "could not start the speaker: {e}"
-            )));
-            return;
-        }
-        let device_open_ms = opened.elapsed().as_millis();
-
-        let mut told_rendering = false;
-        let mut told_audible = false;
-        let mut progress = DeviceProgress::new(Instant::now());
-        loop {
-            let (state, received, played, remaining) = {
-                let buffer = session.buffer();
-                (
-                    buffer.state(Instant::now()),
-                    buffer.received_any(),
-                    buffer.played_any(),
-                    buffer.remaining(),
-                )
-            };
-            if received && !told_rendering {
-                told_rendering = true;
-                let _ = events.send(PlayerEvent::Rendering);
-            }
-            if played && !told_audible {
-                told_audible = true;
-                let _ = events.send(PlayerEvent::Audible { device_open_ms });
-            }
-            if state == PlaybackState::Done {
-                break;
-            }
-            if progress.stuck(remaining, crate::tts::is_held_silent(), Instant::now()) {
-                let _ = stream.pause();
-                let _ = events.send(PlayerEvent::Failed(
-                    "the speaker stopped taking audio".to_string(),
-                ));
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // Let the last callback's samples leave the device before closing.
-        if played_and_not_stopped(&session) {
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        // Pause before dropping: a CoreAudio stream on a non-default device
-        // has been seen to keep running after drop (#708).
-        let _ = stream.pause();
-        drop(stream);
-        let _ = events.send(PlayerEvent::Finished);
-    }
-
-    fn played_and_not_stopped(session: &Session) -> bool {
-        let buffer = session.buffer();
-        buffer.played_any() && !buffer.is_stopped()
+        watch(
+            &session,
+            |lost| match lost {
+                Some(lost) => open_replacement(lost, &session),
+                None => {
+                    let (device, fallback_from) =
+                        output_device(choice.as_ref()).ok_or("no output device")?;
+                    open_stream(device, fallback_from, session.clone())
+                }
+            },
+            crate::tts::is_held_silent,
+            |event| {
+                let _ = events.send(event);
+            },
+        );
     }
 
     /// Everything after the first buffer: mark first audio when the device
@@ -559,7 +721,6 @@ mod mac {
         started: Instant,
         engine: &str,
         detail: &str,
-        device: Option<&DeviceChoice>,
         level_source: crate::tts::speech_level::LevelSource,
     ) -> Spoken {
         crate::tts::release_stale_hold();
@@ -568,7 +729,10 @@ mod mac {
         while let Some(event) = rx.recv().await {
             match event {
                 PlayerEvent::Rendering => {}
-                PlayerEvent::Audible { device_open_ms } => {
+                PlayerEvent::Audible {
+                    device_open_ms,
+                    opened_on,
+                } => {
                     crate::turn_timing::mark(crate::turn_timing::Stage::FirstAudio);
                     level = Some(crate::tts::speech_level::begin(
                         level_source.clone(),
@@ -580,9 +744,7 @@ mod mac {
                         started.elapsed().as_millis(),
                         device_open_ms,
                         detail,
-                        device
-                            .map(DeviceChoice::label)
-                            .unwrap_or_else(|| "system".to_string()),
+                        opened_on,
                     );
                 }
                 PlayerEvent::Finished => break,
@@ -596,6 +758,7 @@ mod mac {
         drop(level);
         let stopped = session.is_stopped();
         let heard = session.buffer().played_any();
+        session.buffer().release();
         SPEAKER.end(session);
         if stopped || crate::tts::is_tts_stop_requested() {
             Spoken::Status("TTS_STOPPED_BY_USER")
@@ -652,7 +815,7 @@ mod mac {
             }
         };
         let detail = format!("frames={}", samples.len());
-        play_out(&session, rx, started, engine, &detail, device, level_source).await
+        play_out(&session, rx, started, engine, &detail, level_source).await
     }
 }
 
@@ -884,6 +1047,190 @@ mod tests {
         assert!(!speaker.is_current(&line));
         let mut out = [1.0f32; 4];
         assert_eq!(line.buffer().fill(&mut out, 22_050.0, false), 0);
+    }
+
+    // --- watching a line ---
+
+    /// A speaker that takes `per_tick` samples each time it is looked at, and
+    /// disappears once it has taken `lasts` of them.
+    struct FakeOutput {
+        opened_on: OpenedOn,
+        session: Arc<Session>,
+        heard: Arc<StdMutex<Vec<f32>>>,
+        per_tick: usize,
+        lasts: usize,
+    }
+
+    impl Output for FakeOutput {
+        fn opened_on(&self) -> &OpenedOn {
+            &self.opened_on
+        }
+
+        /// Also stands in for the audio callback: `watch` asks once per
+        /// pass, so each ask is when this fake takes its samples.
+        fn is_gone(&self) -> bool {
+            let mut heard = self.heard.lock().unwrap();
+            if heard.len() >= self.lasts {
+                return true;
+            }
+            let mut out = vec![0.0f32; self.per_tick];
+            let written = self.session.buffer().fill(&mut out, 22_050.0, false);
+            heard.extend_from_slice(&out[..written]);
+            false
+        }
+    }
+
+    fn speaker_named(name: &str, fallback_from: Option<&str>) -> OpenedOn {
+        OpenedOn {
+            name: name.to_string(),
+            uid: format!("uid-{name}"),
+            fallback_from: fallback_from.map(str::to_string),
+        }
+    }
+
+    fn line_of(count: u16) -> (Arc<Session>, Vec<f32>) {
+        let samples: Vec<f32> = (1..=count).map(|n| f32::from(n) / 1_000.0).collect();
+        let session = Arc::new(Session::new());
+        session.push(&samples, 22_050.0);
+        session.finish_render();
+        (session, samples)
+    }
+
+    #[test]
+    fn the_log_names_the_speaker_that_was_opened() {
+        assert_eq!(speaker_named("Desk", None).to_string(), "Desk");
+        assert_eq!(
+            speaker_named("MacBook Pro Speakers", Some("Desk")).to_string(),
+            "MacBook Pro Speakers (fallback from Desk)"
+        );
+    }
+
+    #[test]
+    fn first_audio_reports_the_stand_in_not_the_speaker_asked_for() {
+        let (session, _) = line_of(20);
+        let stand_in = speaker_named("Laptop", Some("Desk"));
+        let mut events = Vec::new();
+        watch(
+            &session,
+            |_| {
+                Ok(FakeOutput {
+                    opened_on: stand_in.clone(),
+                    session: session.clone(),
+                    heard: Arc::default(),
+                    per_tick: 10,
+                    lasts: usize::MAX,
+                })
+            },
+            || false,
+            |event| events.push(event),
+        );
+        let named = events.iter().find_map(|event| match event {
+            PlayerEvent::Audible { opened_on, .. } => Some(opened_on.clone()),
+            _ => None,
+        });
+        assert_eq!(named, Some(stand_in));
+        assert_eq!(events.last(), Some(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_speaker_that_disappears_hands_the_rest_to_another_at_once() {
+        let (session, samples) = line_of(100);
+        let desk = Arc::new(StdMutex::new(Vec::new()));
+        let laptop = Arc::new(StdMutex::new(Vec::new()));
+        let mut asked = Vec::new();
+        let mut events = Vec::new();
+        let started = Instant::now();
+        watch(
+            &session,
+            |lost| {
+                asked.push(lost.cloned());
+                let (opened_on, heard, lasts) = match lost {
+                    None => (speaker_named("Desk", None), desk.clone(), 30),
+                    Some(_) => (
+                        speaker_named("Laptop", Some("Desk")),
+                        laptop.clone(),
+                        usize::MAX,
+                    ),
+                };
+                Ok(FakeOutput {
+                    opened_on,
+                    session: session.clone(),
+                    heard,
+                    per_tick: 10,
+                    lasts,
+                })
+            },
+            || false,
+            |event| events.push(event),
+        );
+        assert!(started.elapsed() < DEVICE_STALL, "no stall wait");
+        assert_eq!(asked, vec![None, Some(speaker_named("Desk", None))]);
+        assert_eq!(*desk.lock().unwrap(), samples[..30]);
+        assert_eq!(*laptop.lock().unwrap(), samples[30..]);
+        assert_eq!(events.last(), Some(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_line_with_nowhere_left_to_play_reports_failure_not_finished() {
+        let (session, _) = line_of(100);
+        let mut events = Vec::new();
+        watch(
+            &session,
+            |lost| match lost {
+                Some(_) => Err("no other output device".to_string()),
+                None => Ok(FakeOutput {
+                    opened_on: speaker_named("Desk", None),
+                    session: session.clone(),
+                    heard: Arc::default(),
+                    per_tick: 10,
+                    lasts: 30,
+                }),
+            },
+            || false,
+            |event| events.push(event),
+        );
+        assert_eq!(
+            events.last(),
+            Some(&PlayerEvent::Failed("no other output device".to_string()))
+        );
+        assert!(!events.contains(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_stop_during_the_handover_is_not_a_failure() {
+        let (session, _) = line_of(100);
+        let mut events = Vec::new();
+        watch(
+            &session,
+            |lost| match lost {
+                Some(_) => {
+                    session.stop();
+                    Err("stopped".to_string())
+                }
+                None => Ok(FakeOutput {
+                    opened_on: speaker_named("Desk", None),
+                    session: session.clone(),
+                    heard: Arc::default(),
+                    per_tick: 10,
+                    lasts: 30,
+                }),
+            },
+            || false,
+            |event| events.push(event),
+        );
+        assert_eq!(events.last(), Some(&PlayerEvent::Finished));
+    }
+
+    #[test]
+    fn a_finished_line_gives_its_memory_back() {
+        let mut buffer = PlaybackBuffer::new();
+        buffer.push(&[0.5; 4_096], 22_050.0, now());
+        buffer.finish_render();
+        buffer.fill(&mut [0.0f32; 5_000], 22_050.0, false);
+        assert!(buffer.samples.capacity() >= 4_096, "draining keeps it");
+        buffer.release();
+        assert_eq!(buffer.samples.capacity(), 0);
+        assert!(buffer.played_any());
     }
 
     #[test]
