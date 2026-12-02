@@ -208,6 +208,10 @@ const FOLD_SKEW_SECS: i64 = 4 * 60 * 60;
 /// its own wall clocks ends the search instead of hanging it.
 const MAX_CANDIDATES: usize = 100_000;
 
+/// How many times [`first_slot_after`] restarts a replaying `cron` iterator.
+/// One restart per fold boundary is all a real schedule needs.
+const MAX_RESTARTS: usize = 8;
+
 /// The first slot of `schedule` that is a real instant strictly after `from`,
 /// counting **both** readings of a repeated wall clock (LAC-9449).
 ///
@@ -261,10 +265,39 @@ fn first_slot_after<Z: TimeZone>(schedule: &Schedule, from: &DateTime<Z>) -> Opt
 
     let mut best: Option<i64> = None;
     let mut last_wall: Option<chrono::NaiveDateTime> = None;
-    for slot in schedule.after(&start).take(MAX_CANDIDATES) {
+    // A real reading of `last_wall`, to restart the iterator from.
+    let mut anchor: Option<DateTime<Z>> = None;
+    let mut rewound = false;
+    let mut restarts = 0;
+    let mut iter = schedule.after(&start);
+    for _ in 0..MAX_CANDIDATES {
+        let Some(slot) = iter.next() else {
+            break;
+        };
         let wall = slot.naive_local();
-        if last_wall.is_some_and(|last| wall <= last) {
-            continue;
+        match last_wall {
+            // The stashed second arm of a wall clock already handled.
+            Some(last) if wall == last => continue,
+            Some(last) if wall < last => {
+                // The iterator resumed from the 02:00 fold boundary's bogus
+                // arm (really 01:00 EST) and is walking the fold again. One
+                // such yield is noise; two in a row mean it is replaying and
+                // would never leave the fold, so restart it from a real
+                // reading of `last`.
+                if rewound {
+                    restarts += 1;
+                    let Some(from_anchor) = anchor.as_ref().filter(|_| restarts <= MAX_RESTARTS)
+                    else {
+                        break;
+                    };
+                    iter = schedule.after(from_anchor);
+                    rewound = false;
+                } else {
+                    rewound = true;
+                }
+                continue;
+            }
+            _ => rewound = false,
         }
         last_wall = Some(wall);
 
@@ -292,6 +325,8 @@ fn first_slot_after<Z: TimeZone>(schedule: &Schedule, from: &DateTime<Z>) -> Opt
             if round_trip && zone.from_utc_datetime(&dt.naive_utc()).naive_local() != wall {
                 continue;
             }
+            // Past the round trip, so a real reading of `wall`.
+            anchor = Some(dt.clone());
             let ts = dt.timestamp();
             if ts > from_ts {
                 best = Some(best.map_or(ts, |b| b.min(ts)));
