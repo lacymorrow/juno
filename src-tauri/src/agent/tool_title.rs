@@ -120,8 +120,8 @@ fn scrubber() -> Option<&'static Scrubber> {
 }
 
 /// Replace each token-shaped match with `…`, keeping everything around it.
-/// A backstop, not a guarantee (`-phunter2`, mysql style, is not a shape it
-/// knows: a known residual). If the patterns cannot be built, everything goes.
+/// A backstop, not a guarantee (the `-p` rules in `redact_flag_values` cover
+/// `mysql`, `sshpass` and `docker login` only). If the patterns cannot be built, everything goes.
 pub fn scrub_tokens(text: &str) -> String {
     let Some(scrubber) = scrubber() else {
         return "…".to_string();
@@ -265,15 +265,50 @@ fn is_secret_flag(name: &str) -> bool {
         .any(|needle| name.contains(needle))
 }
 
+/// Whether `-p` carries a password in this segment: (glued form `-pSECRET`,
+/// separate form `-p SECRET`). `mysql` family: glued only, because a bare `-p`
+/// there prompts. `sshpass` and `docker login`: both. Anything else (`mkdir -p`,
+/// `ssh -p 22`, `psql -p 5432`) is a path or a port and stays as written.
+fn password_p_commands(segment: &str, spans: &[(usize, usize)]) -> (bool, bool) {
+    let word = |i: usize| -> &str { &segment[spans[i].0..spans[i].1] };
+    const PREFIXES: [&str; 6] = ["sudo", "env", "command", "nohup", "time", "exec"];
+    let mut index = 0;
+    while index < spans.len() {
+        let w = word(index);
+        let is_prefix = PREFIXES.contains(&w);
+        let is_leftover_assignment = !w.starts_with('-') && w.contains('=');
+        if !(is_prefix || is_leftover_assignment || w.starts_with('-')) {
+            break;
+        }
+        index += 1;
+    }
+    if index >= spans.len() {
+        return (false, false);
+    }
+    let command = word(index).rsplit('/').next().unwrap_or("");
+    match command {
+        "mysql" | "mysqldump" | "mysqladmin" | "mysqlimport" | "mysqlpump" | "mariadb" => {
+            (true, false)
+        }
+        "sshpass" => (true, true),
+        "docker" | "podman" if index + 1 < spans.len() && word(index + 1) == "login" => {
+            (false, true)
+        }
+        _ => (false, false),
+    }
+}
+
 /// Blank the value of every secret-bearing flag in a segment: `--flag v`,
 /// `--flag=v`, quoted values with spaces, and `-u` / `--user name:password`.
 /// A value is only redacted when one follows and is not another flag. Short
-/// flags other than `-u` are left alone: `mkdir -p`, `cp -p`, `ssh -p 22`.
+/// flags other than `-u` are left alone: `mkdir -p`, `cp -p`, `ssh -p 22`,
+/// except `-p` on `mysql`, `sshpass` and `docker login`, where it is a password.
 fn redact_flag_values(segment: &str) -> String {
     let spans = word_spans(segment);
     let word = |i: usize| -> &str { &segment[spans[i].0..spans[i].1] };
     // Per word: Some(replacement) for the whole word.
     let mut replace: Vec<Option<String>> = vec![None; spans.len()];
+    let (password_p_attached, password_p_separate) = password_p_commands(segment, &spans);
     let mut i = 0;
     while i < spans.len() {
         let w = word(i);
@@ -303,6 +338,19 @@ fn redact_flag_values(segment: &str) -> String {
                         }
                     }
                 }
+            }
+        } else if let Some(attached) = w.strip_prefix("-p") {
+            // `-p` is a port or `mkdir -p` almost everywhere, so only the
+            // commands that read a password from it are touched (LAC-9658).
+            if !attached.is_empty() {
+                // `mysql -phunter2`: the value is glued on.
+                if password_p_attached {
+                    replace[i] = Some("-p…".to_string());
+                }
+            } else if password_p_separate && i + 1 < spans.len() && !word(i + 1).starts_with('-') {
+                // `sshpass -p x`, `docker login -p x`.
+                replace[i + 1] = Some("…".to_string());
+                i += 1;
             }
         } else if let Some(attached) = w.strip_prefix("-u") {
             // `-uuser:pass`, attached.
@@ -785,6 +833,15 @@ mod tests {
             // Short flags are not on the list.
             ("mkdir -p build && cp -p a b", "mkdir -p build && cp -p a b"),
             ("ssh -p 22 host", "ssh -p 22 host"),
+            ("psql -p 5432 db", "psql -p 5432 db"),
+            ("mysql -u root -p", "mysql -u root -p"),
+            // `-p` is a password on these three, and nowhere else.
+            ("mysql -u root -phunter2 db", "mysql -u root -p… db"),
+            ("sudo mysqldump -phunter2 db", "sudo mysqldump -p… db"),
+            ("sshpass -p hunter2 ssh host", "sshpass -p … ssh host"),
+            ("sshpass -phunter2 ssh host", "sshpass -p… ssh host"),
+            ("docker login -u me -p hunter2", "docker login -u me -p …"),
+            ("docker run -p 80:80 img", "docker run -p 80:80 img"),
             ("git push -u origin main", "git push -u origin main"),
             // First line only: a heredoc body never reaches a regex.
             ("cat <<EOF\nTOKEN=abc\nmore\nEOF", "cat <<EOF"),

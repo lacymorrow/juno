@@ -648,6 +648,24 @@ where
             // the result row is what the person watched tick.
             let step_started = std::time::Instant::now();
 
+            // The request row is open from here. Every request gets exactly one
+            // terminal result (LAC-9644), including when this future is dropped
+            // during the pre-check await or a `?` fires before the result is
+            // logged (LAC-9658). Not for `computer`, which self-logs and has no
+            // row of ours.
+            let mut open_step = if tool_call.name != "computer"
+                && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
+            {
+                Some(OpenStep::new(
+                    self.app_handle.clone(),
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    step_started,
+                ))
+            } else {
+                None
+            };
+
             // Look before claiming, and notice when the world changed under
             // this run. Either can decide the call must not run at all.
             let (refusal, watch) = match self.check_before_tool(tool_call).await {
@@ -674,20 +692,8 @@ where
                             "Tool '{}' interrupted by cancellation signal during execution (tool {}/{} in batch)",
                             tool_call.name, i + 1, batch.len()
                         );
-                        // The request row is open; close it. Every request
-                        // gets exactly one terminal result (LAC-9644). Not for
-                        // `computer`, which self-logs and has no row of ours.
-                        if tool_call.name != "computer"
-                            && tool_call.name
-                                != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
-                        {
-                            crate::agent::tool_logger::emit_step_stopped(
-                                &self.app_handle,
-                                tool_call.id.as_str(),
-                                &tool_call.name,
-                                step_started.elapsed().as_millis() as u64,
-                            );
-                        }
+                        // `open_step` still holds the row open, so returning
+                        // drops it and it closes as stopped (LAC-9644).
                         return Ok(false);
                     }
                 }
@@ -722,6 +728,10 @@ where
             if tool_call.name != "computer"
                 && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
             {
+                // The result row is logged below, so the guard has nothing to say.
+                if let Some(step) = open_step.as_mut() {
+                    step.close();
+                }
                 match &tool_result {
                     Ok(result) => {
                         let success = !tool_failed;
@@ -1951,6 +1961,52 @@ where
                 self.transition_state(AgentState::Thinking).await;
                 Ok(AgentAction::Think)
             }
+        }
+    }
+}
+
+/// A tool call's request row, open until its result is logged. Dropping it
+/// while still open (a dropped future, an early `?`, a cancel) emits the
+/// terminal `stopped` result, the way `PendingTools` does on the CLI path.
+struct OpenStep {
+    app: Arc<AppHandle>,
+    tool_use_id: String,
+    tool_name: String,
+    started: std::time::Instant,
+    open: bool,
+}
+
+impl OpenStep {
+    fn new(
+        app: Arc<AppHandle>,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            app,
+            tool_use_id,
+            tool_name,
+            started,
+            open: true,
+        }
+    }
+
+    /// The step got its own terminal result; the guard stands down.
+    fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for OpenStep {
+    fn drop(&mut self) {
+        if self.open {
+            crate::agent::tool_logger::emit_step_stopped(
+                &self.app,
+                &self.tool_use_id,
+                &self.tool_name,
+                self.started.elapsed().as_millis() as u64,
+            );
         }
     }
 }

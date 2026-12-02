@@ -1956,7 +1956,7 @@ impl ClaudeCliBrain {
                                 &announced,
                             );
                         }
-                        pending_tools.insert(
+                        pending_tools.announce(
                             tool_use_id.clone(),
                             PendingTool {
                                 label: label.clone(),
@@ -2429,6 +2429,49 @@ impl PendingTools {
         }
     }
 
+    /// Announce a tool call that has no durable step yet (replaces any entry
+    /// under the same id). Callers cannot reach the map any other way, so the
+    /// durable/stopped bookkeeping stays in this type (LAC-9658).
+    pub(super) fn announce(&mut self, tool_use_id: String, tool: PendingTool) {
+        self.map.insert(tool_use_id, tool);
+    }
+
+    /// The entry for `tool_use_id`, announcing it with `label` first when it is new.
+    fn announced_entry(&mut self, tool_use_id: &str, label: &str) -> &mut PendingTool {
+        self.map
+            .entry(tool_use_id.to_string())
+            .or_insert_with(|| PendingTool {
+                label: label.to_string(),
+                started: None,
+                durable: false,
+            })
+    }
+
+    /// Take `tool_use_id` out of flight because its result arrived.
+    fn finish(&mut self, tool_use_id: &str) -> Option<PendingTool> {
+        self.map.remove(tool_use_id)
+    }
+
+    /// Every unanswered tool call, for taking down their pending indicators.
+    fn iter(&self) -> impl Iterator<Item = (&String, &PendingTool)> {
+        self.map.iter()
+    }
+
+    #[cfg(test)]
+    fn get(&self, tool_use_id: &str) -> Option<&PendingTool> {
+        self.map.get(tool_use_id)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, tool_use_id: &str) -> bool {
+        self.map.contains_key(tool_use_id)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Has this id already had its terminal result?
     fn is_resolved(&self, tool_use_id: &str) -> bool {
         self.resolved.contains(tool_use_id)
@@ -2468,19 +2511,6 @@ impl PendingTools {
                 );
             }
         }
-    }
-}
-
-impl std::ops::Deref for PendingTools {
-    type Target = std::collections::HashMap<String, PendingTool>;
-    fn deref(&self) -> &Self::Target {
-        &self.map
-    }
-}
-
-impl std::ops::DerefMut for PendingTools {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.map
     }
 }
 
@@ -2544,13 +2574,7 @@ pub(super) fn begin_tool_step(
     input: Value,
 ) {
     let label = friendly_tool_name(name).to_string();
-    let entry = pending_tools
-        .entry(tool_use_id.to_string())
-        .or_insert_with(|| PendingTool {
-            label: label.clone(),
-            started: None,
-            durable: false,
-        });
+    let entry = pending_tools.announced_entry(tool_use_id, &label);
     if entry.durable || label == "computer" {
         return;
     }
@@ -2648,7 +2672,7 @@ pub(super) fn clear_finished_tools(
             );
             continue;
         }
-        let pending = pending_tools.remove(tool_use_id);
+        let pending = pending_tools.finish(tool_use_id);
         let label = pending
             .as_ref()
             .map(|p| p.label.clone())
