@@ -70,7 +70,7 @@ pub(crate) fn conv1d(
         for tap in 0..kernel {
             let Some(row) = rows.next() else { break };
             // Output step t reads input step t + offset - padding.
-            let offset = tap * dilation + 1; // DELIBERATE BREAK (LAC-9110 demo), reverted next commit
+            let offset = tap * dilation;
             let first = padding.saturating_sub(offset).min(out_length);
             let end = (length + padding).saturating_sub(offset).min(out_length);
             if first < end {
