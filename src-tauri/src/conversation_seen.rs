@@ -7,11 +7,18 @@
 //! looks (message count, characters in the newest message) and draws the line
 //! where it is told.
 //!
+//! The watermark belongs to the conversation, not to a window: the chat pane
+//! and the bar's chat show the same current conversation and share it. Either
+//! window hiding records what was on screen, and either coming back is told
+//! what is new since. The id is read from `current_conversation_id` when the
+//! command runs. A conversation switch landing between the window event and
+//! that read costs one missing or one spurious line, and the next blur or focus
+//! corrects it, so the id is not threaded through from the page.
+//!
 //! One watermark per conversation, kept in memory for the life of the app. A
 //! watermark that is lost (a restart) just means no line is drawn once, never a
 //! wrong one.
 
-use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -20,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 const MAX_REMEMBERED: usize = 256;
 
 /// How much of a conversation was on screen when the person last had it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
     /// Messages in the conversation.
     pub count: usize,

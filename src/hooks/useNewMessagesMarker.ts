@@ -31,6 +31,10 @@ export function useNewMessagesMarker(
   const latest = useRef(conversation);
   latest.current = conversation;
   const away = useRef(false);
+  // Bumped whenever the line is cleared or a new answer is asked for, so an
+  // `unseen_since` reply that lands after a send, a switch or a second blur
+  // is dropped instead of drawing a line the person has already dismissed.
+  const requestId = useRef(0);
 
   // Which conversation this is, as far as the view can tell: a new chat or a
   // loaded one starts with a different first message.
@@ -38,6 +42,7 @@ export function useNewMessagesMarker(
   const conversationKey = first?.messageId ?? first?.timestamp ?? null;
 
   useEffect(() => {
+    requestId.current += 1;
     setMarker(null);
   }, [conversationKey, sentCount]);
 
@@ -51,13 +56,18 @@ export function useNewMessagesMarker(
       const current = latest.current;
       const args = { count: current.length, tailChars: tailChars(current) };
 
+      const mine = ++requestId.current;
+
       if (nowAway) {
         setMarker(null);
         invoke(COMMANDS.CONVERSATIONS_CONVERSATION_SEEN_COMMIT, args).catch(() => {});
         return;
       }
       invoke<number | null>(COMMANDS.CONVERSATIONS_CONVERSATION_UNSEEN_SINCE, args)
-        .then((index) => setMarker(typeof index === "number" ? index : null))
+        .then((index) => {
+          if (mine !== requestId.current) return;
+          setMarker(typeof index === "number" ? index : null);
+        })
         .catch(() => {});
     };
 

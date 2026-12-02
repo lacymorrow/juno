@@ -88,4 +88,77 @@ describe("New messages line", () => {
     view.rerender(<ChatContainerV2 {...props([...after, msg("user", "thanks", 4)])} />);
     await waitFor(() => expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull());
   });
+  it("drops an answer that lands after the person sent", async () => {
+    let resolve: (value: number) => void = () => {};
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "conversation_unseen_since"
+        ? new Promise<number>((r) => {
+            resolve = r;
+          })
+        : Promise.resolve(undefined),
+    );
+    const view = render(<ChatContainerV2 {...props(before)} />);
+    setFocus(false);
+    view.rerender(<ChatContainerV2 {...props(after)} />);
+    setFocus(true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("conversation_unseen_since", expect.anything()));
+
+    view.rerender(<ChatContainerV2 {...props([...after, msg("user", "thanks", 4)])} />);
+    await act(async () => {
+      resolve(2);
+    });
+    expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
+  });
+
+  it("clears the line when the conversation changes", async () => {
+    const view = render(<ChatContainerV2 {...props(before)} />);
+    setFocus(false);
+    view.rerender(<ChatContainerV2 {...props(after)} />);
+    setFocus(true);
+    await screen.findByRole("separator", { name: "New messages" });
+
+    view.rerender(
+      <ChatContainerV2 {...props([msg("user", "another chat", 10), msg("assistant", "sure", 11)])} />,
+    );
+    await waitFor(() => expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull());
+  });
+
+  describe("scrolling to the line", () => {
+    const scrollIntoView = vi.fn();
+    beforeEach(() => {
+      scrollIntoView.mockReset();
+      Element.prototype.scrollIntoView = scrollIntoView;
+    });
+
+    it("scrolls to the line for a reader at the end", async () => {
+      const view = render(<ChatContainerV2 {...props(before)} />);
+      setFocus(false);
+      view.rerender(<ChatContainerV2 {...props(after)} />);
+      setFocus(true);
+      await screen.findByRole("separator", { name: "New messages" });
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+    });
+
+    it("keeps the place of a reader who scrolled up", async () => {
+      const view = render(<ChatContainerV2 {...props(before)} />);
+      const scroller = document.querySelector("[role='log'] .overflow-y-auto") as HTMLElement | null;
+      expect(scroller).not.toBeNull();
+      if (scroller) {
+        Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2000 });
+        Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+        scroller.scrollTop = 0;
+        // Past the grace window that treats a scroll as our own echo.
+        const now = vi.spyOn(performance, "now").mockReturnValue(1e9);
+        act(() => {
+          scroller.dispatchEvent(new Event("scroll"));
+        });
+        now.mockRestore();
+      }
+      setFocus(false);
+      view.rerender(<ChatContainerV2 {...props(after)} />);
+      setFocus(true);
+      await screen.findByRole("separator", { name: "New messages" });
+      expect(scrollIntoView).not.toHaveBeenCalled();
+    });
+  });
 });
