@@ -774,6 +774,8 @@ export const COMMANDS = {
   CONVERSATIONS_NEW_CONVERSATION: 'new_conversation',
   CONVERSATIONS_DELETE_CONVERSATION: 'delete_conversation',
   CONVERSATIONS_GET_CURRENT_CONVERSATION_ID: 'get_current_conversation_id',
+  CONVERSATIONS_CONVERSATION_SEEN_COMMIT: 'conversation_seen_commit',
+  CONVERSATIONS_CONVERSATION_UNSEEN_SINCE: 'conversation_unseen_since',
   CONVERSATIONS_OPEN_CLAUDE_TURN_CONVERSATION: 'open_claude_turn_conversation',
   CONVERSATIONS_SAVE_CHAT_EXPORT: 'save_chat_export',
   CONVERSATIONS_LOAD_CHAT_IMPORT: 'load_chat_import',

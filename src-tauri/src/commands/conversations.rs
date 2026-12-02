@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
+use crate::conversation_seen::{self, Seen};
 use crate::state::AppState;
 
 /// Every saved conversation, newest first (metadata only, no message bodies).
@@ -20,6 +21,34 @@ pub async fn list_conversations(app_handle: AppHandle) -> Result<Vec<Conversatio
 #[tauri::command]
 pub async fn get_current_conversation_id(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.current_conversation_id.lock().await.clone())
+}
+
+/// The person is leaving the conversation: remember how much of it they saw.
+/// Fails silently by design; a lost mark is one missing "New" line.
+#[tauri::command]
+pub async fn conversation_seen_commit(
+    state: State<'_, AppState>,
+    count: usize,
+    tail_chars: usize,
+) -> Result<(), String> {
+    let id = state.current_conversation_id.lock().await.clone();
+    conversation_seen::commit(&id, Seen { count, tail_chars });
+    Ok(())
+}
+
+/// The person is back: the index of the first message they have not seen, if
+/// any. `count` and `tail_chars` describe the conversation as it is now.
+#[tauri::command]
+pub async fn conversation_unseen_since(
+    state: State<'_, AppState>,
+    count: usize,
+    tail_chars: usize,
+) -> Result<Option<usize>, String> {
+    let id = state.current_conversation_id.lock().await.clone();
+    Ok(conversation_seen::unseen_since(
+        &id,
+        Seen { count, tail_chars },
+    ))
 }
 
 /// Load a past conversation into the live chat: replace the backend messages,
