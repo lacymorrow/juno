@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.323] - 2026-12-02
+
+### Added
+
+- **agent:** every tool call is a durable step with a title, id and duration (LAC-9644) (#1145) (6ee98ada)
+
 ## [0.8.322] - 2026-12-02
 
 ### Fixed
@@ -2071,7 +2077,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.322...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.323...HEAD
+[0.8.323]: https://github.com/lacymorrow/juno/compare/cua-v0.8.322...v0.8.323
 [0.8.322]: https://github.com/lacymorrow/juno/compare/cua-v0.8.321...v0.8.322
 [0.8.320]: https://github.com/lacymorrow/juno/compare/cua-v0.8.319...v0.8.320
 [0.8.319]: https://github.com/lacymorrow/juno/compare/cua-v0.8.318...v0.8.319
