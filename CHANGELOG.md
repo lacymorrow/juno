@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.318] - 2026-12-02
+
+### Fixed
+
+- **voice:** speak faster than real time on Intel Macs and stop waiting between sentences (LAC-9077) (#1064) (4827a6cd)
+- **cost:** move gpt-5.6-sol to its standard rate after the promo ended (LAC-8441) (#1115) (489b07fe)
+
 ## [0.8.317] - 2026-12-02
 
 ### Added
@@ -2043,7 +2050,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.317...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.318...HEAD
+[0.8.318]: https://github.com/lacymorrow/juno/compare/cua-v0.8.317...v0.8.318
 [0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
 [0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
 [0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
