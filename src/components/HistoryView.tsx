@@ -23,6 +23,7 @@ interface SearchHit {
   snippet: string;
   match_start: number;
   match_len: number;
+  message_index: number | null;
 }
 
 /** Highlight the matched span. Ranges are in Unicode chars, not UTF-16 units. */
@@ -56,7 +57,7 @@ function relativeTime(unixSecs: number): string {
 
 interface HistoryViewProps {
   /** Load a past conversation and return to the chat view. */
-  onLoad: (id: string) => void;
+  onLoad: (id: string, messageIndex?: number) => void;
 }
 
 /**
@@ -125,7 +126,7 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
       e.preventDefault();
       setSelected((i) => Math.max(i - 1, 0));
     } else if (e.key === "Enter" && searching && hits[selected]) {
-      onLoad(hits[selected].id);
+      onLoad(hits[selected].id, hits[selected].message_index ?? undefined);
     }
   };
 
@@ -190,7 +191,7 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
               <li key={hit.id}>
                 <button
                   type="button"
-                  onClick={() => onLoad(hit.id)}
+                  onClick={() => onLoad(hit.id, hit.message_index ?? undefined)}
                   className={cn(
                     "flex w-full flex-col rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent/60",
                     i === selected && "bg-accent",

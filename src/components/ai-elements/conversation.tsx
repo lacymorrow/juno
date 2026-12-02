@@ -49,6 +49,8 @@ interface ConversationContextValue {
   scrollToBottom: () => void;
   /** Scroll the "New" line to the top and stop following new content. */
   scrollToNew: () => void;
+  /** Bring one element to the middle and stop pulling the view down. */
+  scrollToElement: (el: Element) => void;
   /** Callback ref for the element that actually scrolls. */
   scrollRef: (el: HTMLDivElement | null) => void;
   /** Callback ref for the message list inside the scroller. */
@@ -121,6 +123,14 @@ function useConversationAutoScroll(): ConversationContextValue {
     selfScrollAt.current = performance.now();
     line.scrollIntoView({ block: "start" });
     setIsAtBottom(distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX);
+  }, []);
+
+  const scrollToElement = useCallback((el: Element) => {
+    // Unpin first: a pinned list answers the next resize by jumping back down.
+    pinned.current = false;
+    selfScrollAt.current = performance.now();
+    el.scrollIntoView({ block: "center" });
+    setIsAtBottom(false);
   }, []);
 
   /** Run after layout, whenever the scroller or the list changes size. */
@@ -207,8 +217,15 @@ function useConversationAutoScroll(): ConversationContextValue {
   );
 
   return useMemo(
-    () => ({ isAtBottom, scrollToBottom, scrollToNew, scrollRef, contentRef }),
-    [isAtBottom, scrollToBottom, scrollToNew, scrollRef, contentRef],
+    () => ({
+      isAtBottom,
+      scrollToBottom,
+      scrollToNew,
+      scrollToElement,
+      scrollRef,
+      contentRef,
+    }),
+    [isAtBottom, scrollToBottom, scrollToNew, scrollToElement, scrollRef, contentRef],
   );
 }
 
@@ -298,6 +315,35 @@ export const ConversationScrollToNew = ({ marker }: { marker: number | null }) =
   useEffect(() => {
     if (marker !== null && wasAtBottom.current) scrollToNew();
   }, [marker, scrollToNew]);
+
+  return null;
+};
+
+/**
+ * Opens the conversation on one message instead of the newest. A search hit is
+ * the reason: the backend names the row it matched (`data-message-index`) and
+ * this centres it. `target.nonce` changes per request, so asking for the same
+ * row twice still scrolls. Place it after `ConversationScrollOnSend` so its
+ * jump to the bottom has already happened when this one runs.
+ */
+export type ConversationScrollToMessageProps = {
+  target: { index: number; nonce: number } | null;
+};
+
+export const ConversationScrollToMessage = ({
+  target,
+}: ConversationScrollToMessageProps) => {
+  const { scrollToElement } = useConversationContext();
+
+  useEffect(() => {
+    if (!target) return;
+    // After layout: the rows of a just-loaded conversation are not measured yet.
+    const frame = requestAnimationFrame(() => {
+      const row = document.querySelector(`[data-message-index="${target.index}"]`);
+      if (row) scrollToElement(row);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [target, scrollToElement]);
 
   return null;
 };

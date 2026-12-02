@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { toast } from "sonner";
@@ -56,6 +56,10 @@ function App() {
   // Initialize custom hooks
   const appState = useAppState();
   const conversation = useConversation();
+  // The row a search hit asked the chat to open on (null: the newest message).
+  const [focusRequest, setFocusRequest] = useState<{ index: number; nonce: number } | null>(
+    null,
+  );
   const { isOnboardingActive } = useOnboardingState();
   const { playError } = useSound();
   const agentSessions = useAgentSessions();
@@ -90,7 +94,7 @@ function App() {
     let mounted = true;
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      const fn = await listen<{ messages: ChatMessage[] }>(
+      const fn = await listen<{ messages: ChatMessage[]; focus_index?: number | null }>(
         EVENTS.MESSAGES_CONVERSATION_LOADED,
         (event) => {
           if (!mounted) return;
@@ -98,6 +102,9 @@ function App() {
           // caller's job (the History row switches to chat itself), so this stays
           // put when the active conversation is merely cleared (e.g. deleted).
           conversation.updateConversation(event.payload?.messages ?? []);
+          // A search hit names the row it matched; open the chat there.
+          const focus = event.payload?.focus_index;
+          setFocusRequest(typeof focus === "number" ? { index: focus, nonce: Date.now() } : null);
         },
       );
       if (mounted) unlisten = fn;
@@ -490,6 +497,7 @@ function App() {
                         backendStatus={appState.serverStatus}
                         onApprovalUpdate={handleApprovalUpdate}
                         onContinuationUpdate={handleContinuationUpdate}
+                        focusRequest={focusRequest}
                       />
 
                       <AgentSessionSwitcher
@@ -514,8 +522,11 @@ function App() {
 
                   {appState.currentView === "history" && (
                     <HistoryView
-                      onLoad={(id) => {
-                        invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
+                      onLoad={(id, messageIndex) => {
+                        invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, {
+                          id,
+                          messageIndex: messageIndex ?? null,
+                        }).catch((err) =>
                           console.error("Failed to load conversation:", err),
                         );
                         appState.setCurrentView("chat");

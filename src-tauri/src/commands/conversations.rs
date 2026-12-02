@@ -76,8 +76,9 @@ pub async fn load_conversation(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    message_index: Option<usize>,
 ) -> Result<(), String> {
-    load_into_live(&app_handle, &state, id).await
+    load_into_live(&app_handle, &state, id, message_index).await
 }
 
 /// Whether `id` is the conversation whose turn is running right now.
@@ -89,6 +90,7 @@ async fn load_into_live(
     app_handle: &AppHandle,
     state: &AppState,
     id: String,
+    focus_index: Option<usize>,
 ) -> Result<(), String> {
     let messages = conversation_history::load_messages(app_handle, &id)?;
     // Queued messages belong to the conversation being left.
@@ -110,7 +112,7 @@ async fn load_into_live(
     );
     *state.current_conversation_id.lock().await = id.clone();
     crate::drafts::show(app_handle, &id);
-    conversation_history::emit_loaded(app_handle, &messages, running_here)
+    conversation_history::emit_loaded_at(app_handle, &messages, running_here, focus_index)
 }
 
 /// Ask for a chat export file and make it the live conversation, under a new
@@ -127,7 +129,7 @@ pub(crate) async fn import_chat(app_handle: &AppHandle, state: &AppState) -> Res
         return Err("Stop the current reply, then import again".to_string());
     }
     let id = conversation_history::create(app_handle, &messages)?;
-    load_into_live(app_handle, state, id).await?;
+    load_into_live(app_handle, state, id, None).await?;
     Ok(true)
 }
 
@@ -153,7 +155,7 @@ pub async fn open_claude_turn_conversation_for(
     if *state.current_conversation_id.lock().await == id {
         return Ok(false);
     }
-    load_into_live(app_handle, state, id).await?;
+    load_into_live(app_handle, state, id, None).await?;
     Ok(true)
 }
 

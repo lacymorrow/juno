@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 
-use crate::agent::core::Role;
 use crate::conversation_history::{self, ConversationMeta};
 
 /// Characters of context kept on each side of the match in a snippet.
@@ -24,7 +23,9 @@ const MAX_HITS: usize = 50;
 #[derive(Debug, Clone)]
 pub struct SearchDoc {
     pub meta: ConversationMeta,
-    pub lines: Vec<String>,
+    /// (ordinal among user and assistant messages, its text). An ordinal, not a
+    /// row index: the loader adds "stopped" rows that would shift a row index.
+    pub lines: Vec<(usize, String)>,
 }
 
 /// A conversation that matched. Mirrored by `SearchHit` in HistoryView.tsx.
@@ -39,6 +40,10 @@ pub struct SearchHit {
     /// Char range of the match inside `snippet`, for highlighting.
     pub match_start: usize,
     pub match_len: usize,
+    /// Ordinal of the matching message among user and assistant messages
+    /// (the loader turns it into a row); `None` for a
+    /// title-only hit (the chat then opens at the newest message as usual).
+    pub message_index: Option<usize>,
 }
 
 fn cache() -> &'static Mutex<HashMap<String, SearchDoc>> {
@@ -86,14 +91,14 @@ pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
         let line_hit = doc
             .lines
             .iter()
-            .find_map(|l| find_chars(l, &q).map(|at| snippet_around(l, at, qlen)));
+            .find_map(|(i, l)| find_chars(l, &q).map(|at| (*i, snippet_around(l, at, qlen))));
         let title_hit = find_chars(&doc.meta.title, &q).is_some();
         if line_hit.is_none() && !title_hit {
             continue;
         }
-        let (snippet, match_start, match_len) = match line_hit {
-            Some((s, off)) => (s, off, qlen),
-            None => (String::new(), 0, 0),
+        let (snippet, match_start, match_len, message_index) = match line_hit {
+            Some((i, (s, off))) => (s, off, qlen, Some(i)),
+            None => (String::new(), 0, 0, None),
         };
         hits.push(SearchHit {
             id: doc.meta.id.clone(),
@@ -103,6 +108,7 @@ pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
             snippet,
             match_start,
             match_len,
+            message_index,
         });
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.updated_at));
@@ -111,16 +117,15 @@ pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
 }
 
 fn build_doc(app: &AppHandle, meta: &ConversationMeta) -> SearchDoc {
-    let lines = conversation_history::load_messages(app, &meta.id)
-        .unwrap_or_default()
+    let messages = conversation_history::load_messages(app, &meta.id).unwrap_or_default();
+    let lines = conversation_history::to_ui_messages(&messages)
         .iter()
-        .filter(|m| matches!(m.role, Role::User | Role::Assistant))
-        .map(|m| {
-            conversation_history::visible_user_text(&m.content)
-                .trim()
-                .to_string()
+        .filter(|row| conversation_history::is_spoken_row(row))
+        .enumerate()
+        .filter_map(|(ordinal, row)| {
+            let text = row.get("content")?.as_str()?.trim();
+            (!text.is_empty()).then(|| (ordinal, text.to_string()))
         })
-        .filter(|l| !l.is_empty())
         .collect();
     SearchDoc {
         meta: meta.clone(),
@@ -182,7 +187,11 @@ mod tests {
                 updated_at,
                 message_count: lines.len(),
             },
-            lines: lines.iter().map(|s| s.to_string()).collect(),
+            lines: lines
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i * 2, s.to_string()))
+                .collect(),
         }
     }
 
@@ -198,6 +207,7 @@ mod tests {
         let hits = search_docs(&docs, "LISBON");
         assert_eq!(hits.len(), 1);
         let h = &hits[0];
+        assert_eq!(h.message_index, Some(0));
         let shown: String = h
             .snippet
             .chars()
@@ -213,6 +223,7 @@ mod tests {
         let hits = search_docs(&docs, "tax");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].snippet, "");
+        assert_eq!(hits[0].message_index, None);
     }
 
     #[test]
@@ -232,8 +243,13 @@ mod tests {
     fn five_hundred_conversations_scan_fast() {
         let docs: Vec<_> = (0..500)
             .map(|i| {
-                let lines: Vec<String> = (0..40)
-                    .map(|j| format!("message {j} of chat {i} about nothing in particular at all"))
+                let lines: Vec<(usize, String)> = (0..40)
+                    .map(|j| {
+                        (
+                            j,
+                            format!("message {j} of chat {i} about nothing in particular at all"),
+                        )
+                    })
                     .collect();
                 SearchDoc {
                     meta: ConversationMeta {
