@@ -299,10 +299,18 @@ impl StartCueGate {
         &mut self,
         standing: Option<crate::state::VoiceSessionId>,
     ) -> Option<VoiceTarget> {
+        // With no session standing, this is a late announcement from one that
+        // already ended (or a source that is not a cue session). It says
+        // nothing about the next press's microphone, so it must not mark it on.
+        standing?;
         self.mic_on = true;
         match self.waiting.take() {
             Some((session, target)) if standing == Some(session) => Some(target),
-            _ => None,
+            Some((session, _)) => {
+                debug!("[Cue] Dropped the start cue for session {session}: another session stands");
+                None
+            }
+            None => None,
         }
     }
 }
@@ -602,6 +610,18 @@ mod tests {
             gate.mic_opened(Some(id(3))),
             None,
             "a different session now stands"
+        );
+    }
+
+    #[test]
+    fn a_late_announcement_with_no_session_does_not_mark_the_next_mic_on() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        assert_eq!(gate.mic_opened(None), None);
+        assert_eq!(
+            gate.cue_due(id(2), VoiceTarget::Dictation),
+            None,
+            "the stale event said nothing about this press's microphone"
         );
     }
 
