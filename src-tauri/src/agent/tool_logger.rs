@@ -820,6 +820,7 @@ pub async fn log_enhanced_tool_call_request(
 }
 
 // Example usage for emitting a tool call result:
+#[allow(clippy::too_many_arguments)]
 pub fn log_tool_call_result(
     app_handle: &AppHandle,
     tool_use_id: Option<&str>,
