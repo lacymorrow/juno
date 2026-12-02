@@ -68,18 +68,19 @@ pub fn file_label(path: &str) -> String {
     middle_truncate(name, SHORT_MAX)
 }
 
-/// What shows when the scrubber could not be built. Fails closed: a command
-/// that cannot be scrubbed is not shown.
-const UNSCRUBBABLE: &str = "a command";
-
 struct Scrubber {
-    /// `FOO=bar` assignments leading a command segment, with `export`/`env`.
+    /// Leading `KEY=value` words of a command segment, after `sudo`/`env`/
+    /// `export` and their flags.
     assignments: Regex,
     assignment_value: Regex,
+    /// `Authorization:` plus an optional scheme (`Bearer`, `Basic`) and the credential.
+    authorization: Regex,
+    /// Other headers that carry credentials.
+    credential_header: Regex,
     header_flag: Regex,
-    auth_header: Regex,
     userinfo: Regex,
     secret_flag: Regex,
+    basic_user: Regex,
     tokens: Vec<Regex>,
 }
 
@@ -92,21 +93,26 @@ fn scrubber() -> Option<&'static Scrubber> {
             // backslash + `n`, and `%3D` can run straight into a key.
             let before = r"(^|[^A-Za-z0-9]|\\[nrtfb]|%[0-9A-Fa-f]{2})";
             let build = |pattern: &str| Regex::new(pattern).ok();
+            let assign = r#"[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#;
             Some(Scrubber {
-                assignments: build(
-                    r#"(?m)(^|[;&|(]\s*)((?:(?:export|env)\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]*)\s*)+)"#,
+                assignments: build(&format!(
+                    r"(?m)(^|[;&|(]\s*)((?:(?:sudo|env|export|command|nohup|time)(?:\s+-[A-Za-z-]+)*\s+)*)((?:{assign}\s*)+)"
+                ))?,
+                assignment_value: build(r#"([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#)?,
+                authorization: build(
+                    r#"(?i)\b((?:proxy-)?authorization:[ \t]*)(?:(?:bearer|basic|token|digest)[ \t]+)?[^\s"']+"#,
                 )?,
-                assignment_value: build(
-                    r#"([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s;&|]*)"#,
+                credential_header: build(
+                    r#"(?i)\b((?:x-api-key|x-auth-token|set-cookie|cookie):[ \t]*)[^"'\r\n]*"#,
                 )?,
                 header_flag: build(r#"(-H|--[Hh]eader)(\s+|=)(?:"([^"]*)"|'([^']*)'|(\S+))"#)?,
-                auth_header: build(
-                    r"(?i)\b(proxy-authorization|authorization|x-api-key|set-cookie|cookie):[ \t]*[^\r\n\x22']*",
-                )?,
                 userinfo: build(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@"']+@"#)?,
                 secret_flag: build(
-                    r#"(^|\s)(--(?:token|password|passwd|secret|api-key|apikey|access-token|auth-token|client-secret)|-p)(\s+|=)(?:"[^"]*"|'[^']*'|[^\s;&|]+)"#,
+                    r#"(^|\s)(--(?:token|password|passwd|secret|api-key|apikey|access-token|auth-token|client-secret))(\s+|=)(?:"[^"]*"|'[^']*'|[^\s;&|]+)"#,
                 )?,
+                // `-u user:pass`: only a value with a colon in it, so
+                // `git push -u origin` is untouched.
+                basic_user: build(r#"(^|\s)(-u)(\s+)(?:"[^"]*:[^"]*"|'[^']*:[^']*'|[^\s:;&|"']+:[^\s;&|]*)"#)?,
                 tokens: vec![
                     build(&format!(r"(?i){before}Bearer(?:\s|\\[nrt])+[A-Za-z0-9._~+/=-]{{8,}}"))?,
                     build(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*")?,
@@ -121,10 +127,11 @@ fn scrubber() -> Option<&'static Scrubber> {
 }
 
 /// Replace anything shaped like a credential. The same shapes `frontend_log`'s
-/// page-side scrubber knows (`src/lib/forwardLogs.ts`), plus AWS key ids.
+/// page-side scrubber knows (`src/lib/forwardLogs.ts`), plus AWS key ids. A
+/// backstop, not a guarantee. If the patterns cannot be built, everything goes.
 pub fn scrub_tokens(text: &str) -> String {
     let Some(scrubber) = scrubber() else {
-        return UNSCRUBBABLE.to_string();
+        return "…".to_string();
     };
     scrubber.tokens.iter().fold(text.to_string(), |out, shape| {
         // Patterns with a boundary capture keep it; the rest are replaced whole.
@@ -136,42 +143,63 @@ pub fn scrub_tokens(text: &str) -> String {
     })
 }
 
+/// The first word of a command, for when the scrubber cannot run. A word that
+/// is itself an assignment or carries a url or `@` is not a safe thing to show.
+fn first_word(command: &str) -> String {
+    let word = command.split_whitespace().next().unwrap_or("");
+    if word.is_empty() || (word.contains(['=', '@', ':']) || word.contains("//")) {
+        return "command".to_string();
+    }
+    // A path shows as its last segment.
+    word.rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("command")
+        .to_string()
+}
+
 /// A shell command made safe to show, **before** it is truncated (cutting first
-/// could leave half a token that no pattern matches). Order, from the spec
-/// (docs/plans/chat-activity.md): a multi-line heredoc or `read -s` is cut to
-/// its first line, then `KEY=value` prefixes, header values, URL userinfo,
-/// secret-flag values, and bare token shapes. The full command stays in
-/// `tool_args` behind the row disclosure and is never logged.
+/// could leave half a token that no pattern matches). The pipeline is ordered,
+/// each step working on the output of the one before (docs/plans/chat-activity.md):
+///
+/// 1. first line only, so a heredoc body or a multi-line `export` never reaches a regex
+/// 2. `KEY=value` prefixes, including after `sudo`/`env` and their flags
+/// 3. header values: `-H`, `--header`, `--header=`, `Authorization:` Bearer or Basic
+/// 4. URL userinfo
+/// 5. secret-bearing flags, `--flag v` and `--flag=v`, quoted values included,
+///    and `-u user:pass`. Short flags like `-p` are NOT on the list: `mkdir -p`,
+///    `cp -p` and `ssh -p 22` would blank useful titles
+/// 6. bare token shapes
+///
+/// If the scrubber cannot run, the title is the first word only: it fails closed.
+/// The full command stays in `tool_args` behind the row disclosure and is never logged.
 pub fn scrub_command(command: &str) -> String {
     let Some(scrubber) = scrubber() else {
-        return UNSCRUBBABLE.to_string();
+        return first_word(command);
     };
 
-    let first_line = command.lines().next().unwrap_or("");
-    let trimmed = command.trim_start();
-    let cut = (command.contains("<<") && command.contains('\n'))
-        || trimmed.starts_with("export ")
-        || trimmed.starts_with("read -s")
-        || trimmed.starts_with("read -rs");
-    let mut out = if cut { first_line } else { command }.to_string();
-    // A heredoc's first line can still carry the opener's text; the body is gone.
-    if cut {
-        if let Some((head, _)) = out.split_once("<<") {
-            out = format!("{}<<", head.trim_end());
-        }
-    }
+    let mut out = command.lines().next().unwrap_or("").to_string();
 
     out = scrubber
         .assignments
         .replace_all(&out, |caps: &Captures| {
             let values = scrubber
                 .assignment_value
-                .replace_all(&caps[2], "${1}=…")
+                .replace_all(&caps[3], "${1}=…")
                 .into_owned();
-            format!("{}{}", &caps[1], values)
+            format!("{}{}{}", &caps[1], &caps[2], values)
         })
         .into_owned();
 
+    // Authorization first: its scheme and credential are two words, which the
+    // generic header rule below cannot see across.
+    out = scrubber
+        .authorization
+        .replace_all(&out, "${1}…")
+        .into_owned();
+    out = scrubber
+        .credential_header
+        .replace_all(&out, "${1}…")
+        .into_owned();
     out = scrubber
         .header_flag
         .replace_all(&out, |caps: &Captures| {
@@ -181,10 +209,14 @@ pub fn scrub_command(command: &str) -> String {
                 .or_else(|| caps.get(5))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            // No colon, no header (`ls -h /tmp`, `grep -H x`): leave it.
-            let Some((name, _)) = header.split_once(':') else {
+            // No colon, no header (`ls -h /tmp`, `grep -H x`); already
+            // redacted by the rules above: leave it.
+            let Some((name, value)) = header.split_once(':') else {
                 return caps[0].to_string();
             };
+            if value.trim().is_empty() || value.trim() == "…" {
+                return caps[0].to_string();
+            }
             let quote = if caps.get(3).is_some() {
                 "\""
             } else if caps.get(4).is_some() {
@@ -195,13 +227,14 @@ pub fn scrub_command(command: &str) -> String {
             format!("{}{}{quote}{}: …{quote}", &caps[1], &caps[2], name.trim())
         })
         .into_owned();
-    out = scrubber
-        .auth_header
-        .replace_all(&out, "${1}: …")
-        .into_owned();
+
     out = scrubber.userinfo.replace_all(&out, "${1}…@").into_owned();
     out = scrubber
         .secret_flag
+        .replace_all(&out, "${1}${2}${3}…")
+        .into_owned();
+    out = scrubber
+        .basic_user
         .replace_all(&out, "${1}${2}${3}…")
         .into_owned();
     scrub_tokens(&out)
@@ -450,9 +483,9 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_line_command_is_one_line_and_cannot_close_the_code_span() {
+    fn only_the_first_line_of_a_command_is_shown_and_it_cannot_close_the_code_span() {
         let got = title("Bash", json!({"command": "echo `whoami`\nls"}));
-        assert_eq!(got, "Running `echo 'whoami' ls`");
+        assert_eq!(got, "Running `echo 'whoami'`");
     }
 
     #[test]
@@ -499,8 +532,9 @@ mod tests {
 
     #[test]
     fn the_scrubber_is_built() {
-        // A regex that fails to compile would fail closed ("a command"), which
-        // would pass every other test by accident. Pin that it compiled.
+        // A regex that fails to compile would fail closed (first word only),
+        // which would pass the "secret is gone" assertions by accident. Pin
+        // that it compiled.
         assert!(scrubber().is_some());
     }
 
@@ -508,8 +542,15 @@ mod tests {
     fn the_scrubber_table_every_row() {
         let cases = [
             ("FOO_TOKEN=abc123 cmd", "FOO_TOKEN=… cmd"),
+            ("sudo env API_KEY=abc cmd", "sudo env API_KEY=… cmd"),
+            ("sudo -E env A=1 B=\"x y\" cmd", "sudo -E env A=… B=… cmd"),
             ("A=1 B=\"x y\" cmd --flag", "A=… B=… cmd --flag"),
             ("cd /x && API_KEY=value make", "cd /x && API_KEY=… make"),
+            ("export X=supersecret", "export X=…"),
+            (
+                "curl --header=Authorization:Basic abc https://x",
+                "curl --header=Authorization:… https://x",
+            ),
             (
                 "curl --header 'X-Api-Key: hunter2' https://example.com",
                 "curl --header 'X-Api-Key: …' https://example.com",
@@ -519,24 +560,45 @@ mod tests {
                 "git clone https://…@host/x",
             ),
             ("tool --token abc", "tool --token …"),
-            ("tool --password=abc", "tool --password=…"),
-            ("tool --api-key abc", "tool --api-key …"),
-            ("mysql -p hunter2 db", "mysql -p … db"),
+            ("tool --token=abc", "tool --token=…"),
+            ("tool --token \"a b\"", "tool --token …"),
             (
-                "echo Authorization: Basic dXNlcjpwdw==",
-                "echo Authorization: …",
+                "tool --password 'a b c' --verbose",
+                "tool --password … --verbose",
             ),
-            ("export X=supersecret", "export X=…"),
-            ("read -s PASSWORD", "read -s PASSWORD"),
-            ("cat > f <<'EOF'\nTOKEN=abc\nmore\nEOF", "cat > f <<"),
+            ("tool --api-key abc", "tool --api-key …"),
+            ("tool --secret=abc", "tool --secret=…"),
+            ("tool -u admin:pw https://x", "tool -u … https://x"),
+            ("tool -u \"a b:pw\" https://x", "tool -u … https://x"),
+            // Short flags are not on the list.
+            ("mkdir -p build && cp -p a b", "mkdir -p build && cp -p a b"),
+            ("ssh -p 22 host", "ssh -p 22 host"),
+            ("git push -u origin main", "git push -u origin main"),
+            // First line only: a heredoc body never reaches a regex.
+            ("cat <<EOF\nTOKEN=abc\nmore\nEOF", "cat <<EOF"),
+            ("read -s PASSWORD\nhunter2", "read -s PASSWORD"),
         ];
         for (input, want) in cases {
             assert_eq!(scrub_command(input), want, "input: {input}");
         }
-        let header = format!("curl -H \"{}: Bearer placeholder\"", "Authorization");
-        assert_eq!(scrub_command(&header), "curl -H \"Authorization: …\"");
-        // Token-shaped fixtures are assembled at run time so no literal in
-        // this file looks like a credential to the secret scanner.
+        // Fixtures that look like a credential are assembled at run time so no
+        // literal in this file trips the secret scanner.
+        let header = format!(
+            "curl -H \"{}: Bearer placeholder\" https://x",
+            "Authorization"
+        );
+        assert_eq!(
+            scrub_command(&header),
+            "curl -H \"Authorization: …\" https://x"
+        );
+        let basic = format!(
+            "curl -H '{}: Basic cGxhY2Vob2xkZXI=' https://x",
+            "Authorization"
+        );
+        assert_eq!(
+            scrub_command(&basic),
+            "curl -H 'Authorization: …' https://x"
+        );
         for (prefix, tail) in [
             ("ghp_", "abcdefghijklmnop1234"),
             ("sk-", "abcdefghijklmnop"),
@@ -544,6 +606,7 @@ mod tests {
         ] {
             let token = format!("{prefix}{tail}");
             assert_eq!(scrub_command(&format!("echo {token}")), "echo …");
+            assert_eq!(scrub_command(&token), "…");
         }
     }
 
@@ -556,9 +619,20 @@ mod tests {
             "grep -H needle file.txt",
             "task-list --disk-usage",
             "echo $((1<<3))",
+            "make CC=gcc",
         ] {
             assert_eq!(scrub_command(command), command);
         }
+    }
+
+    #[test]
+    fn failing_closed_shows_the_first_word_only() {
+        assert_eq!(first_word("cargo test --lib"), "cargo");
+        assert_eq!(first_word("/usr/bin/git status"), "git");
+        // An assignment, a url or a user@host is not safe to show as "the command".
+        assert_eq!(first_word("FOO_TOKEN=abc123 cmd"), "command");
+        assert_eq!(first_word("https://u:p@h/x"), "command");
+        assert_eq!(first_word(""), "command");
     }
 
     #[test]
@@ -569,10 +643,10 @@ mod tests {
         assert!(!got.contains("live0123"), "{got}");
         let got = title(
             "Bash",
-            json!({"command": "FOO_TOKEN=abc123 curl -H 'Authorization: Bearer zzz' https://u:p@h/x"}),
+            json!({"command": "FOO_TOKEN=abc123 tool -u me:pw https://u:p@h/x"}),
         );
         assert!(
-            !got.contains("abc123") && !got.contains("zzz") && !got.contains("u:p"),
+            !got.contains("abc123") && !got.contains("me:pw") && !got.contains("u:p"),
             "{got}"
         );
     }

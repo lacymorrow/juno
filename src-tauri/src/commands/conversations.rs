@@ -48,7 +48,7 @@ async fn load_into_live(
     }
     claude_cli_own_turn::conversation_opened(app_handle, &id);
     *state.current_conversation_id.lock().await = id;
-    conversation_history::emit_loaded(app_handle, &messages)
+    conversation_history::emit_loaded(app_handle, &messages, state.is_agent_executing())
 }
 
 /// Ask for a chat export file and make it the live conversation, under a new
@@ -124,7 +124,7 @@ pub async fn delete_conversation(
     let is_current = { *state.current_conversation_id.lock().await == id };
     if is_current {
         new_conversation(state).await?;
-        conversation_history::emit_loaded(&app_handle, &[])?;
+        conversation_history::emit_loaded(&app_handle, &[], false)?;
     }
     Ok(())
 }
