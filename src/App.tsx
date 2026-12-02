@@ -13,6 +13,7 @@ import type { ChatMessage, ResponseExportInput } from "@/types/chat";
 import { AppHeader } from "@/components/AppHeader";
 import DevToolsPanel from "@/components/DevToolsPanel";
 import { ModalSystem } from "@/components/ModalSystem";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { PermissionsFlow } from "@/components/PermissionsFlow";
 import { HistoryView } from "@/components/HistoryView";
 import {
@@ -40,6 +41,7 @@ import { useDictationStateEvents } from "@/hooks/useDictationStateEvents";
 import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { useUpdater } from "@/hooks/useUpdater";
+import { useChatDocumentTheme } from "@/hooks/useSystemTheme";
 
 /**
  * One id per recurring notice. Sonner replaces a toast that reuses an id, so a
@@ -51,6 +53,8 @@ const TOAST_IDS = {
 } as const;
 
 function App() {
+  useChatDocumentTheme();
+
   // Initialize custom hooks
   const appState = useAppState();
   const conversation = useConversation();
@@ -121,7 +125,9 @@ function App() {
       const hasImages = Boolean(images && images.length > 0);
       if (!appState.canSubmit || (!query && !hasImages)) return;
 
-      console.log("🚀 Submitting query:", query);
+      console.log(
+        `🚀 Submitting query: ${query.length} chars, ${images?.length ?? 0} images`,
+      );
       conversation.setQuery("");
 
       try {
@@ -247,7 +253,9 @@ function App() {
   useShortcutEvents({
     onAgentModeShortcut: useCallback(
       (payload: any) => {
-        console.log("Agent mode shortcut event received:", payload);
+        console.log(
+          `Agent mode shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+        );
         if (payload.state === "pressed" && !payload.test_mode) {
           // The press edge can arrive more than once for a single key gesture:
           // the backend emits one event per enabled trigger bound to the combo,
@@ -267,7 +275,9 @@ function App() {
       [setIsAgentModeActive],
     ),
     onDictationInputShortcut: useCallback((payload: any) => {
-      console.log("Dictation input shortcut event received:", payload);
+      console.log(
+        `Dictation input shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+      );
       if (payload.state === "pressed" && !payload.test_mode) {
         // Don't toggle local state - the backend will handle it and emit events
         // The frontend will update based on those events
@@ -299,10 +309,6 @@ function App() {
       },
       [setDictationState, setIsDictationActive],
     ),
-    onInputChanged: useCallback((state: any) => {
-      console.log("Dictation input state changed:", state);
-      // Update input state tracking - could be used for visual feedback
-    }, []),
   });
 
   // Load app metadata on startup
@@ -321,10 +327,6 @@ function App() {
           open_settings: string;
         };
         appState.setKeyboardShortcuts(shortcuts);
-
-        // Initialize cloud connector event listeners (but don't start connection yet)
-        // The connection will be started when user clicks "Start Connector" in settings
-        console.log("🌐 Cloud connector event listeners initialized");
 
         console.log(`🚀 Juno AI v${version} initialized`);
       } catch (error) {
@@ -421,7 +423,9 @@ function App() {
 
       if (!appState.canSubmit) return;
 
-      console.log("🚀 Auto-submitting example prompt:", trimmedPrompt);
+      console.log(
+        `🚀 Auto-submitting example prompt: ${trimmedPrompt.length} chars`,
+      );
       pendingTimers.current.push(
         setTimeout(() => {
           void handleSubmit(trimmedPrompt);
@@ -472,15 +476,17 @@ function App() {
   return (
     <div className="flex flex-col h-screen bg-background overflow-hidden antialiased">
       {/* Header - Fixed to include required props for model/agent selection */}
-      <AppHeader
-        currentView={appState.currentView}
-        onViewChange={appState.setCurrentView}
-        onToggleDevPanel={appState.toggleDevPanel}
-        serverStatus={appState.serverStatus}
-        isProcessing={appState.isProcessing}
-        isDevPanelOpen={appState.isDevPanelOpen}
-        onNewChat={handleNewChat}
-      />
+      <RecoverableBoundary surface="header" resetKeys={[appState.currentView, appState.serverStatus]}>
+        <AppHeader
+          currentView={appState.currentView}
+          onViewChange={appState.setCurrentView}
+          onToggleDevPanel={appState.toggleDevPanel}
+          serverStatus={appState.serverStatus}
+          isProcessing={appState.isProcessing}
+          isDevPanelOpen={appState.isDevPanelOpen}
+          onNewChat={handleNewChat}
+        />
+      </RecoverableBoundary>
 
       {/* Main Content */}
       <div className="flex-1 min-h-0">
@@ -490,51 +496,61 @@ function App() {
             <div className="flex flex-col h-full">
               {/* Content Area */}
               <div className="flex-1 min-h-0 px-0 pt-0 pb-4">
-                {appState.currentView === "chat" && (
-                  <div className="flex flex-col h-full">
-                    <ChatContainer
-                      conversation={conversation.conversation}
-                      copiedMessageId={appState.copiedMessageId}
-                      onCopyResponse={handleCopyResponse}
-                      onShareResponse={conversation.handleShareResponse}
-                      onExamplePromptSelect={handleExamplePromptSelect}
-                      backendStatus={appState.serverStatus}
-                      onApprovalUpdate={handleApprovalUpdate}
-                      onContinuationUpdate={handleContinuationUpdate}
-                    />
-
-                    <AgentSessionSwitcher
-                      sessions={agentSessions.sessions}
-                      onFocus={agentSessions.focusSession}
-                      onCancel={agentSessions.cancelSession}
-                    />
-
-                    <div className="px-3">
-                      <ChatInput
-                        query={conversation.query}
-                        isProcessing={appState.isProcessing}
-                        canSubmit={appState.canSubmit && !isOnboardingActive}
-                        onQueryChange={conversation.setQuery}
-                        onSubmit={handleSubmit}
-                        onStop={handleStop}
-                        placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                <RecoverableBoundary
+                  key={appState.currentView}
+                  surface={`view ${appState.currentView}`}
+                  resetKeys={[conversation.conversation]}
+                >
+                  {appState.currentView === "chat" && (
+                    <div className="flex flex-col h-full">
+                      <ChatContainer
+                        conversation={conversation.conversation}
+                        copiedMessageId={appState.copiedMessageId}
+                        onCopyResponse={handleCopyResponse}
+                        onShareResponse={conversation.handleShareResponse}
+                        onExamplePromptSelect={handleExamplePromptSelect}
+                        backendStatus={appState.serverStatus}
+                        onApprovalUpdate={handleApprovalUpdate}
+                        onContinuationUpdate={handleContinuationUpdate}
                       />
+
+                      <AgentSessionSwitcher
+                        sessions={agentSessions.sessions}
+                        onFocus={agentSessions.focusSession}
+                        onCancel={agentSessions.cancelSession}
+                      />
+
+                      <div className="px-3">
+                        <ChatInput
+                          query={conversation.query}
+                          isProcessing={appState.isProcessing}
+                          canSubmit={appState.canSubmit && !isOnboardingActive}
+                          onQueryChange={conversation.setQuery}
+                          onSubmit={handleSubmit}
+                          onStop={handleStop}
+                          placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {appState.currentView === "permissions" && <PermissionsFlow />}
+                  {appState.currentView === "permissions" && (
+                    <div className="h-full overflow-y-auto px-4 pt-4">
+                      <PermissionsFlow />
+                    </div>
+                  )}
 
-                {appState.currentView === "history" && (
-                  <HistoryView
-                    onLoad={(id) => {
-                      invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
-                        console.error("Failed to load conversation:", err),
-                      );
-                      appState.setCurrentView("chat");
-                    }}
-                  />
-                )}
+                  {appState.currentView === "history" && (
+                    <HistoryView
+                      onLoad={(id) => {
+                        invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
+                          console.error("Failed to load conversation:", err),
+                        );
+                        appState.setCurrentView("chat");
+                      }}
+                    />
+                  )}
+                </RecoverableBoundary>
               </div>
             </div>
           </ResizablePanel>
@@ -544,7 +560,9 @@ function App() {
             <>
               <ResizableHandle />
               <ResizablePanel defaultSize={42} minSize={25} maxSize={70}>
-                <DevToolsPanel />
+                <RecoverableBoundary surface="developer panel" resetOnFocus>
+                  <DevToolsPanel />
+                </RecoverableBoundary>
               </ResizablePanel>
             </>
           )}
@@ -552,24 +570,34 @@ function App() {
       </div>
 
       {/* Overlays */}
-      <ClickVisualizer />
-      <CommandOverlay />
-      <KeyPressOverlay />
+      <RecoverableBoundary surface="overlays" resetKeys={[conversation.conversation]}>
+        <ClickVisualizer />
+        <CommandOverlay />
+        <KeyPressOverlay />
+      </RecoverableBoundary>
       {/* Inline tool approval is now handled in ChatMessageV2 */}
 
       {/* Modal System - Fixed to match expected props */}
-      <ModalSystem
-        activeModal={appState.activeModal}
-        onClose={() => appState.setActiveModal(null)}
-        feedbackData={appState.feedbackData}
-        onFeedbackDataChange={appState.handleFeedbackDataChange}
-        conversation={conversation.conversation}
-        isExporting={false}
-        isImporting={false}
-        keyboardShortcuts={appState.keyboardShortcuts}
-        onUpdateConversation={conversation.updateConversation}
-        onAddSystemMessage={conversation.addSystemMessage}
-      />
+      {/* A dialog that cannot draw is closed, so asking for it again is a
+          change that retries it. */}
+      <RecoverableBoundary
+        surface="dialogs"
+        resetKeys={[appState.activeModal]}
+        onGiveUp={() => appState.setActiveModal(null)}
+      >
+        <ModalSystem
+          activeModal={appState.activeModal}
+          onClose={() => appState.setActiveModal(null)}
+          feedbackData={appState.feedbackData}
+          onFeedbackDataChange={appState.handleFeedbackDataChange}
+          conversation={conversation.conversation}
+          isExporting={false}
+          isImporting={false}
+          keyboardShortcuts={appState.keyboardShortcuts}
+          onUpdateConversation={conversation.updateConversation}
+          onAddSystemMessage={conversation.addSystemMessage}
+        />
+      </RecoverableBoundary>
     </div>
   );
 }

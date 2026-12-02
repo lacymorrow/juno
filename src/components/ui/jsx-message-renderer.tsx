@@ -89,6 +89,7 @@ import {
   Target,
 } from "lucide-react";
 import * as React from "react";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { Alert, AlertDescription, AlertTitle } from "./alert";
 import { Badge } from "./badge";
 import { Button } from "./button";
@@ -310,49 +311,6 @@ const availableComponents: Record<string, React.ComponentType<any>> = Object.fro
   ]),
 );
 
-interface ComponentErrorBoundaryProps {
-  /** Markup being rendered; a change clears a previous failure. */
-  jsx: string;
-  fallback: React.ReactNode;
-  children: React.ReactNode;
-}
-
-interface ComponentErrorBoundaryState {
-  hasError: boolean;
-}
-
-/**
- * Catches a component that throws while rendering (bad props from the agent,
- * say) so one broken card never takes the whole conversation down. It resets
- * when the markup changes instead of being remounted, so a streaming card
- * keeps its animation state between chunks and gets another chance when more
- * markup arrives.
- */
-class ComponentErrorBoundary extends React.Component<
-  ComponentErrorBoundaryProps,
-  ComponentErrorBoundaryState
-> {
-  state: ComponentErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): ComponentErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error) {
-    console.warn("Agent component failed to render:", error.message);
-  }
-
-  componentDidUpdate(prev: ComponentErrorBoundaryProps) {
-    if (this.state.hasError && prev.jsx !== this.props.jsx) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  render() {
-    return this.state.hasError ? this.props.fallback : this.props.children;
-  }
-}
-
 /**
  * Renders one agent component block.
  *
@@ -379,14 +337,17 @@ export function JsxMessageRenderer({
 
   return (
     <div className={cn("jsx-message-content agent-content", className)}>
-      <ComponentErrorBoundary jsx={jsx} fallback={fallback}>
+      {/* One broken card (bad props from the agent, say) never takes the
+          conversation down. New markup gets another chance without a remount
+          of a healthy card, so streaming keeps its animation state. */}
+      <RecoverableBoundary surface="agent card" resetKeys={[jsx]} fallback={fallback}>
         <JsxRenderer
           jsx={jsx}
           components={availableComponents}
           fixIncompleteJsx={true}
           renderError={renderError}
         />
-      </ComponentErrorBoundary>
+      </RecoverableBoundary>
     </div>
   );
 }

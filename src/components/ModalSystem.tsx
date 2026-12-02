@@ -73,6 +73,15 @@ interface ModalSystemProps {
   onAddSystemMessage: (content: string) => void;
 }
 
+/** What `save_chat_export` and `load_chat_import` answer with. */
+interface FileChoice {
+  success: boolean;
+  path?: string;
+  data?: string;
+  /** Absent when the person pressed Cancel in the panel. */
+  error?: string;
+}
+
 export function ModalSystem({
   activeModal,
   onClose,
@@ -92,7 +101,9 @@ export function ModalSystem({
     }
 
     try {
-      console.log("📝 Submitting feedback:", feedbackData);
+      console.log(
+        `📝 Submitting feedback: type=${feedbackData.type}, ${feedbackData.title.length}-char title, ${feedbackData.description.length}-char description`,
+      );
 
       // A bug or a feature goes to the matching GitHub issue form, named by
       // template so the prefills survive, with the version and the OS filled
@@ -156,15 +167,14 @@ export function ModalSystem({
       };
 
       // Use backend command to handle file save dialog and writing
-      const result = (await invoke(COMMANDS.CONVERSATIONS_SAVE_CHAT_EXPORT, {
-        data: JSON.stringify(exportData, null, 2),
-      })) as { success: boolean; path?: string; error?: string };
+      const result = await invoke<FileChoice>(
+        COMMANDS.CONVERSATIONS_SAVE_CHAT_EXPORT,
+        { data: JSON.stringify(exportData, null, 2) }
+      );
 
-      if (result.success && result.path) {
+      if (result.error) throw new Error(result.error);
+      if (result.success) {
         onAddSystemMessage(`✅ Chat exported successfully to: ${result.path}`);
-        console.log("✅ Chat exported successfully to:", result.path);
-      } else {
-        throw new Error(result.error || "Export failed");
       }
     } catch (error) {
       console.error("❌ Failed to export chat:", error);
@@ -177,13 +187,11 @@ export function ModalSystem({
   const handleImportChat = async () => {
     try {
       // Use backend command to handle file open dialog and reading
-      const result = (await invoke(COMMANDS.CONVERSATIONS_LOAD_CHAT_IMPORT)) as {
-        success: boolean;
-        data?: string;
-        error?: string;
-        messageCount?: number;
-      };
+      const result = await invoke<FileChoice>(
+        COMMANDS.CONVERSATIONS_LOAD_CHAT_IMPORT
+      );
 
+      if (result.error) throw new Error(result.error);
       if (result.success && result.data) {
         const importData: ChatExport = JSON.parse(result.data);
 
@@ -195,35 +203,24 @@ export function ModalSystem({
           throw new Error("Invalid chat export format");
         }
 
-        // Confirm import with user
-        const confirmImport = window.confirm(
-          `Import ${
-            result.messageCount || importData.conversation.length
-          } messages? This will replace your current conversation.`
+        // No second confirmation: this dialog already warns that the file
+        // replaces the conversation, and `window.confirm` never shows in the
+        // macOS webview, so asking there silently refused every import.
+        const importedMessages = importData.conversation.map((msg) => ({
+          ...msg,
+          timestamp: msg.timestamp || Date.now(),
+        }));
+
+        onUpdateConversation(importedMessages);
+        onAddSystemMessage(
+          `✅ Chat imported successfully. Loaded ${importedMessages.length} messages.`
         );
-
-        if (confirmImport) {
-          // Add timestamps to imported messages if missing
-          const importedMessages = importData.conversation.map((msg) => ({
-            ...msg,
-            timestamp: msg.timestamp || Date.now(),
-          }));
-
-          onUpdateConversation(importedMessages);
-          onAddSystemMessage(
-            `✅ Chat imported successfully. Loaded ${importedMessages.length} messages.`
-          );
-          console.log("✅ Chat imported successfully:", importData);
-        }
-      } else {
-        if (result.error && !result.error.includes("cancelled")) {
-          throw new Error(result.error);
-        }
-        // User cancelled - no error needed
       }
     } catch (error) {
       console.error("❌ Failed to import chat:", error);
-      onAddSystemMessage(`Failed to import chat: ${error}`);
+      // A parse error quotes the file, so it is not repeated here.
+      const reason = error instanceof SyntaxError ? "the file is not valid JSON" : error;
+      onAddSystemMessage(`Failed to import chat: ${reason}`);
     } finally {
       onClose();
     }
@@ -235,13 +232,14 @@ export function ModalSystem({
     switch (activeModal) {
       case "help":
         return (
-          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-w-2xl max-h-[80vh] overflow-y-auto">
+          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-h-[80vh] overflow-y-auto">
             <div className="flex justify-between items-center mb-4">
               <h2 className="text-xl font-bold text-gray-900 dark:text-white">
                 Help & Documentation
               </h2>
               <button
                 onClick={onClose}
+                aria-label="Close"
                 className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
               >
                 <svg
@@ -345,13 +343,14 @@ export function ModalSystem({
 
       case "feedback":
         return (
-          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-w-md">
+          <div className="bg-white dark:bg-gray-800 rounded-lg p-6">
             <div className="flex justify-between items-center mb-4">
               <h2 className="text-xl font-bold text-gray-900 dark:text-white">
                 Submit Feedback
               </h2>
               <button
                 onClick={onClose}
+                aria-label="Close"
                 className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
               >
                 <svg
@@ -473,13 +472,14 @@ export function ModalSystem({
 
       case "export":
         return (
-          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-w-md">
+          <div className="bg-white dark:bg-gray-800 rounded-lg p-6">
             <div className="flex justify-between items-center mb-4">
               <h2 className="text-xl font-bold text-gray-900 dark:text-white">
                 Export Chat
               </h2>
               <button
                 onClick={onClose}
+                aria-label="Close"
                 className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
               >
                 <svg
@@ -531,13 +531,14 @@ export function ModalSystem({
 
       case "import":
         return (
-          <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-w-md">
+          <div className="bg-white dark:bg-gray-800 rounded-lg p-6">
             <div className="flex justify-between items-center mb-4">
               <h2 className="text-xl font-bold text-gray-900 dark:text-white">
                 Import Chat
               </h2>
               <button
                 onClick={onClose}
+                aria-label="Close"
                 className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
               >
                 <svg
@@ -591,7 +592,14 @@ export function ModalSystem({
 
   return (
     <Dialog open={!!activeModal} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent aria-labelledby="modal-system-title" aria-describedby="modal-system-description" className="max-w-2xl">
+      {/* Each view draws its own card and close button, so the dialog adds
+          neither: no padding around the card and no second X. */}
+      <DialogContent
+        aria-labelledby="modal-system-title"
+        aria-describedby="modal-system-description"
+        showCloseButton={false}
+        className={`overflow-hidden p-0 ${activeModal === "help" ? "sm:max-w-2xl" : "sm:max-w-md"}`}
+      >
         {/* Provide hidden, consistent labelling for assistive tech */}
         <DialogHeader className="sr-only">
           <DialogTitle id="modal-system-title">Application modal</DialogTitle>

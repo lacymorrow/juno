@@ -56,7 +56,9 @@ codegen-units = 1
 # nothing in the builds people actually run. `tool_logger.rs` now fails the
 # build if this is changed back.
 panic = "unwind"
-strip = true
+# Debug info only. `true` also drops function names, and then every frame of the
+# backtrace the panic hook logs (`crash_marker.rs`) reads `<unknown>`.
+strip = "debuginfo"
 
 # `block` 0.1.6 (unmaintained, pulled in by cocoa/objc) trips the
 # `uninhabited_static` future-incompat lint that will become a hard error

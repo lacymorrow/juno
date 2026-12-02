@@ -8,7 +8,7 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
-import { useSystemTheme } from "@/hooks/useSystemTheme";
+import { useDocumentTheme } from "@/hooks/useSystemTheme";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
@@ -24,12 +24,13 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { revealRow } from "./revealRow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import {
   GeneralSettings,
   VoiceSettings,
@@ -269,6 +270,14 @@ export function searchRows(query: string, showAdvanced = true): SettingsRowEntry
   });
 }
 
+/**
+ * Calls the section's render inside the boundary, so a throw while building
+ * its element is contained like a throw inside it.
+ */
+function SettingsPane({ render }: { render: () => ReactNode }) {
+  return <>{render()}</>;
+}
+
 export default function ModularSettingsWindow() {
   return (
     <AdvancedSettingsProvider>
@@ -298,19 +307,7 @@ function SettingsWindowContent() {
       .close()
       .catch((error) => console.error("Settings: could not close:", error));
   });
-  const theme = useSystemTheme();
-
-  // The same class on the document, because a menu is not drawn inside this
-  // component. Radix portals its content to `document.body`, which is outside
-  // the `.dark` div below, so a popover opened in a dark settings window came
-  // out white: white sheet, black text, over a black window. Nobody had caught
-  // it because this window had exactly one menu and it was rarely opened. Each
-  // Tauri window owns its own document, so this cannot reach another window.
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
-    return () => root.classList.remove("dark");
-  }, [theme]);
+  const theme = useDocumentTheme();
 
   const contentRef = useRef<HTMLDivElement>(null);
   const { advanced, loading: advancedLoading, setAdvanced } =
@@ -577,7 +574,15 @@ function SettingsWindowContent() {
               <h1 className="pb-4 pt-1 text-[22px] font-bold tracking-tight">
                 {current?.name}
               </h1>
-              <Fragment key={paneVersion}>{renderCategoryContent()}</Fragment>
+              {/* Keyed by section, so leaving a broken one and coming back
+                  starts it fresh; new values from Rust try it again too. */}
+              <RecoverableBoundary
+                key={selectedCategory}
+                surface={`settings ${selectedCategory}`}
+                resetKeys={[paneVersion, settings]}
+              >
+                <SettingsPane key={paneVersion} render={renderCategoryContent} />
+              </RecoverableBoundary>
             </div>
           </div>
         </main>

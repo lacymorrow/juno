@@ -109,20 +109,15 @@ mentions signing, so the failure looks like a corrupt download.
 
 `.github/workflows/release-tauri.yml` signs with `APPLE_CERTIFICATE`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` and `APPLE_TEAM_ID`, and
-then picks **exactly one** notarization credential set and exports only that
-one, because Tauri documents no precedence for having both:
+notarizes with an **App Store Connect API key**: all three of
+`APPLE_API_ISSUER`, `APPLE_API_KEY` and `APPLE_API_KEY_P8_B64`, which live in
+the `release` environment (LAC-6333). It is the only notarization path in CI.
+The app-specific-password path (`APPLE_ID` + `APPLE_PASSWORD`) was removed in
+LAC-8494.
 
-- **App Store Connect API key** — all three of `APPLE_API_ISSUER`,
-  `APPLE_API_KEY`, `APPLE_API_KEY_P8_B64`. This is the live path (LAC-6333),
-  and they live in the `release` environment.
-- **App-specific password** — `APPLE_ID` + `APPLE_PASSWORD`, used only when
-  none of the three API secrets are set. `APPLE_PASSWORD` was **deleted**
-  in LAC-7723, so this branch is unreachable today; the code is kept as a
-  documented shape if a real app-specific password is ever wanted again.
-
-A partial API trio is rejected outright rather than falling back silently.
-With no secrets set the step exports nothing and the release build comes out
-unsigned.
+With none of the three API secrets and no signing identity, the release build
+comes out unsigned. Any other incomplete combination fails the signing step and
+names the missing secrets.
 
 ### Locally
 
@@ -205,7 +200,7 @@ resolves a repo-scoped secret (measured, run 42114623977).
 Of the ten names first listed here, three are done, six still hold a real value
 at repo scope, and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` holds an empty one, so
 it has nothing to move. Deleting the repo-scoped copy of any of the six breaks
-no workflow job except the guard itself, which reddens rung 3 by design until the name moves to `ENV_ONLY`: every consumer of every name in the table declares
+no workflow job except the guard itself, which reddens by design until the guard is updated to match: every consumer of every name in the table declares
 `environment: release`, re-verified against `origin/main` on 2026-11-09
 (`build-tauri`, `build-demo`, `release`, `homebrew`). Read the per-row status
 below rather than this count, and the guard rather than either.
@@ -226,7 +221,7 @@ what is declared here. After moving a secret, move its name from `PENDING` to
 |--------|--------------|
 | `TAURI_SIGNING_PRIVATE_KEY` | **The updater trust root.** The app verifies only the minisign `pubkey` in `tauri.conf.json`, so this key alone can hand every install a malicious update. Read only by `release-tauri.yml`. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Decrypts the above. **Nothing to move**: the stored value is empty, so the updater key carries no passphrase (unchanged since 2026-09-21). Already `ENV_ONLY` in the guard, which still bites the case that matters — a real passphrase stored at repo scope reddens rung 1. Deleting the empty repo-scoped copy is optional and changes nothing to the build: `release-tauri.yml` maps it into `env:` with `${{ secrets.… }}`, and an undefined secret evaluates to the empty string, so the bundler sees the same empty variable either way. It is left in place only because there is no material here to protect. |
-| `APPLE_ID` | Notarization (app-specific-password path). Read only by `release-tauri.yml` and `demo-build.yml`, both main-only. Still `PENDING`: it is an Apple ID email address, not secret material, so there is little to protect, and the branch that reads it is unreachable while the API trio is set. |
+| `APPLE_ID` | **Not moving.** An Apple ID email address, not secret material (LAC-8701). No workflow reads it since LAC-8494 except the guard, which asserts the repo-scoped copy is present (`REPO_SCOPED_NOT_SECRET`). Deleting the secret reddens rung 2 until the name and its probe are removed from the guard. |
 | `APPLE_PASSWORD` | **Done** (LAC-7723, PR #982): **deleted**, not moved. The App Store Connect API key replaced it, and the value that had been stored could not authenticate anyway — seven consecutive 401s, and the signing step's shape check printed `APPLE_PASSWORD is 18 characters` on four runs, where an app-specific password is always exactly 19. `ENV_ONLY` in the guard so that storing a value under this name at repo scope again reddens rung 1, which would otherwise silently re-arm a notarization path nobody watches. |
 | `RELEASE_SSH_KEY` | **A direct write to `main`.** The deploy key provisioned to bypass the `main` ruleset (see `docs/rules/branch-protection.md`). Read only by the `release` job of `release-every-merge.yml`, which now declares `environment: release` (LAC-7170). |
 | `NPM_TOKEN` | Publishes `juno-cua`. Same job, same reason. |
@@ -290,7 +285,7 @@ Tags both `v0.X.Y` (main app) and `cua-v0.X.Y` (CLI). A tag push starts nothing:
 
 `npm publish --access public` from `packages/juno-cua`. Updates `lacymorrow/homebrew-tap/Formula/juno-cua.rb` with new SHAs and version, commits, pushes.
 
-The formula rewrite is three pattern substitutions against a file in a repo this one does not control, so `scripts/update-homebrew-formula.sh` proves on disk that all three landed (version, both `cua-v*` download urls, both checksums) **before** anything is committed. A pattern that matches nothing — the formula reformatted, renamed, or grown a third platform block — fails the job rather than publishing a release whose tap still serves the previous version (LAC-7401). A red `Update Homebrew formula` step naming one of those means the formula's shape changed and the script needs updating, not that the release is broken; nothing was pushed to the tap. Tested by `scripts/__tests__/update-homebrew-formula.test.sh` in CI. The suite runs twice: on ubuntu in `release-report`, and on `macos-latest` in `homebrew-formula-macos`, because the release's own `homebrew` job runs on macOS and "the pattern matched nothing" is exactly where BSD and GNU tools diverge.
+The formula rewrite is three pattern substitutions against a file in a repo this one does not control, so `scripts/update-homebrew-formula.sh` proves on disk that all three landed (version, both `cua-v*` download urls, both checksums) **before** anything is committed. It also proves each checksum is in the *right* platform block, which presence alone cannot: the two checksums are keyed to the `juno-cua-darwin-arm64.tar.gz` / `-x64.tar.gz` url above each one rather than to the order they appear in, so reordering the tap's `if Hardware::CPU.*` blocks keeps working instead of silently swapping the two SHAs (LAC-7748). A red `checksum in the wrong place` means a url no longer names the archive its block installs. A pattern that matches nothing — the formula reformatted, renamed, or grown a third platform block — fails the job rather than publishing a release whose tap still serves the previous version (LAC-7401). A red `Update Homebrew formula` step naming one of those means the formula's shape changed and the script needs updating, not that the release is broken; nothing was pushed to the tap. Tested by `scripts/__tests__/update-homebrew-formula.test.sh` in CI. The suite runs twice: on ubuntu in `release-report`, and on `macos-latest` in `homebrew-formula-macos`, because the release's own `homebrew` job runs on macOS and "the pattern matched nothing" is exactly where BSD and GNU tools diverge.
 
 The `homebrew` job reads that script from the **run's ref** (main), not from the built tree, because the rewriter is release *tooling* versioned with the workflow that calls it. A release dispatched from a branch that does not have the script therefore fails with `No such file`, which is the intended failure: pinning the rewriter to an older built tree would silently run that tree's version of it against today's tap.
 

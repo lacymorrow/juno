@@ -107,6 +107,7 @@ async fn create_exec(input: Value, app_handle: AppHandle) -> Result<Value, Strin
         last_run_at: None,
         next_run_at: Some(next_run_at),
         last_result: None,
+        missed_run_grace_secs: scheduler::DEFAULT_MISSED_RUN_GRACE_SECS,
     };
 
     with_automations(&app_handle, |automations| {
