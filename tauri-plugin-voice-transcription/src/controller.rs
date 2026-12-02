@@ -2273,7 +2273,7 @@ mod tests {
         // chunk or two already in flight when the release was seen could be
         // here: 160 to 320 samples. The bar is 100 ms, well clear of that
         // leak and with room for a loaded machine to miss a few wakeups; the
-        // literal "the word ends 150 ms after the release" case is pinned
+        // literal "the word ends after the release" case is pinned
         // without a scheduler in `the_tail_ends_on_its_deadline_...`.
         //
         // If this ever flakes, widen the upper bound; do not lower the lower
@@ -2306,12 +2306,15 @@ mod tests {
                 resample_for_final,
             );
 
-            // The last word lands 150 ms after the release, inside the tail.
+            // The last word lands 50 ms after the release, inside the tail.
+            // That leaves 200 ms of slack before the deadline, so a loaded
+            // runner that wakes this thread late still delivers it in time
+            // (150 ms left only 100 ms and flaked, LAC-9579).
             let late = thread::Builder::new()
                 .name("juno-test-late-word".into())
                 .spawn(move || {
                     if talking {
-                        thread::sleep(Duration::from_millis(150));
+                        thread::sleep(Duration::from_millis(50));
                         let _ = tx.send(vec![LAST_WORD; 160]);
                     }
                     // Held until the tail is over, so a `Disconnected` cannot
