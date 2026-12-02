@@ -333,7 +333,7 @@ describe("VoiceAIBar (Studio)", () => {
     ];
     rerender(<VoiceAIBar />);
     expect(posture()).toBe("work");
-    expect(screen.getByTestId("studio-line")).toHaveTextContent("Juno runs open the page in Safari");
+    expect(screen.getByTestId("studio-line")).toHaveTextContent("open the page in Safari");
     expect(screen.getByTestId("studio-line").getAttribute("data-tone")).toBe("direction");
 
     chat.messages = [

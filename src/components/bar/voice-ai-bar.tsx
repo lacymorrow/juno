@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -263,6 +264,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
 
   // ── The current take ──
   const script = useMemo(() => scriptFor(chat.messages), [chat.messages]);
+  const stepText = useStepLine(script);
   const key = answerKey(script);
   const { spoken, visible } = replyChannels(script.answer);
   const streaming = !!script.answer?.isStreaming;
@@ -512,7 +514,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: script.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
   });
   // What the engine has committed so far, for the teleprompter's split.
@@ -640,7 +642,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
               </div>
             ) : working && !script.approval ? (
               <p className="m-0 text-[12px] italic text-black/45">
-                {script.runningTool ? `Juno runs ${script.runningTool}` : "Juno is working"}
+                {stepText ?? "Thinking…"}
               </p>
             ) : null}
           </div>

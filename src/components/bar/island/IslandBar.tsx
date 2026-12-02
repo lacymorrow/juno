@@ -9,6 +9,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -319,6 +320,7 @@ export function IslandBar() {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -951,7 +953,7 @@ export function IslandBar() {
     working,
     // An empty chat (opened from the hover capsule before any turn) asks, it does not follow up.
     answerShown: face === "answer" || face === "component" || (face === "chat" && hasTurn),
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
   });
 
@@ -1221,7 +1223,7 @@ export function IslandBar() {
                     {spokenText}
                   </p>
                 ) : working && !turn.approval ? (
-                  <p className="text-white/45">{turn.runningTool || "Working…"}</p>
+                  <p className="text-white/45">{stepText ?? "Thinking…"}</p>
                 ) : null}
                 {visibleText && spokenText && spokenOpen && (
                   <p
