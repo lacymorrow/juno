@@ -951,6 +951,8 @@ pub struct TurnRequest<'a> {
     pub thread: ThreadConfig,
     pub conversation_id: &'a str,
     pub query: &'a str,
+    /// Sent instead of `query` on a thread that has no turns yet.
+    pub opening: &'a str,
     /// This turn's pictures, as base64 data URLs.
     pub images: &'a [String],
     pub app_handle: &'a tauri::AppHandle,
@@ -1005,6 +1007,10 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
     // Whatever arrived while no turn was listening belongs to nobody.
     while events.try_recv().is_ok() {}
 
+    let input = match origin {
+        Origin::Warm => req.query,
+        Origin::Spare | Origin::Cold => req.opening,
+    };
     crate::turn_timing::note_llm(origin.timing_label(), &req.thread.model);
     crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
     let started = server
@@ -1012,7 +1018,7 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": turn_input(req.query, req.images),
+                "input": turn_input(input, req.images),
                 "model": req.thread.model,
             }),
         )

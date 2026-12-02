@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
+use crate::platform::file_panels;
 use crate::state::AppState;
 
 /// Every saved conversation, newest first (metadata only, no message bodies).
@@ -48,6 +49,27 @@ async fn load_into_live(
     claude_cli_own_turn::conversation_opened(app_handle, &id);
     *state.current_conversation_id.lock().await = id;
     conversation_history::emit_loaded(app_handle, &messages)
+}
+
+/// Ask for a chat export file and make it the live conversation, under a new
+/// id, so the next message is answered with it in context. The conversation
+/// that was on screen stays in history. Cancelling the panel changes nothing.
+#[tauri::command]
+pub async fn import_chat(app_handle: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let choice = file_panels::choose_chat_file(app_handle.clone()).await?;
+    if let Some(error) = choice.error {
+        return Err(error);
+    }
+    let Some(data) = choice.data else {
+        return Ok(());
+    };
+    let messages = conversation_history::parse_chat_export(&data)?;
+    // A reply still in flight would be recorded in the imported chat.
+    if state.is_agent_executing() {
+        return Err("Stop the current reply, then import again".to_string());
+    }
+    let id = conversation_history::create(&app_handle, &messages)?;
+    load_into_live(&app_handle, &state, id).await
 }
 
 /// Open the conversation Claude last ran a turn of its own in while another

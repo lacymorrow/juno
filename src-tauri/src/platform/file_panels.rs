@@ -2,9 +2,8 @@
 //!
 //! The share sheet already runs an `NSSavePanel` for a single response. Chat
 //! export and import need the same two panels for a whole conversation, and
-//! had neither: the menu items called `save_chat_export` and `load_chat_import`,
-//! commands that were never written, so Export Chat and Import Chat did
-//! nothing at all and said nothing about it.
+//! had neither: the menu items called commands that were never written, so
+//! Export Chat and Import Chat did nothing at all and said nothing about it.
 //!
 //! Everything AppKit runs on the main thread; the commands only dispatch.
 
@@ -146,9 +145,9 @@ pub async fn save_chat_export(app: tauri::AppHandle, data: String) -> Result<Fil
     .await
 }
 
-/// Read back a file the person chooses.
-#[tauri::command]
-pub async fn load_chat_import(app: tauri::AppHandle) -> Result<FileChoice, String> {
+/// Read back a file the person chooses. `commands::conversations::import_chat`
+/// decides what it means.
+pub async fn choose_chat_file(app: tauri::AppHandle) -> Result<FileChoice, String> {
     run_on_main(app, || {
         // SAFETY: dispatched to the main thread just above.
         #[cfg(target_os = "macos")]

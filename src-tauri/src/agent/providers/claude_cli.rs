@@ -109,6 +109,7 @@ pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
 use crate::agent::providers::{claude_cli_session, cli_approval, juno_mcp};
 use crate::agent::traits::AgentBrain;
+use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
 
 /// Claude CLI model aliases — these map directly to `--model` flag values.
@@ -2233,7 +2234,16 @@ impl AgentBrain for ClaudeCliBrain {
         message_id: Option<String>,
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
-        let query = Self::extract_query(messages);
+        let mut query = Self::extract_query(messages);
+        // No session to resume means the CLI knows nothing of this chat yet.
+        let conversation = conversation_id_for(&app_handle).await;
+        if conversation.as_deref().and_then(resume_id_for).is_none() {
+            let opening = conversation_history::with_earlier_turns(messages, &query);
+            if opening != query {
+                info!("[ClaudeCLI] New session: sending the earlier turns with this message");
+                query = opening;
+            }
+        }
         let images = Self::extract_images(messages);
         let result = self
             .run_streaming(&query, &images, app_handle, message_id, cancel_rx)
