@@ -31,7 +31,12 @@ static TTS_LAST_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
 /// How long after Juno stops speaking an overheard "send it" still counts as
 /// her own voice (room reverb, transcriber lag), not the person's.
-pub const POST_SPEECH_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+///
+/// Capture unmutes the instant playback ends, so tail audio is captured at
+/// about end+0.3s, but a pause-split fragment can be delivered 2.5s or more
+/// later (LAC-6492). The window is tested at delivery, so it has to outlast
+/// that lag.
+pub const POST_SPEECH_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(4000);
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -41,8 +46,16 @@ fn now_unix_ms() -> u64 {
 }
 
 /// Pure rule behind [`heard_own_voice_recently`].
-fn within_echo_window(playing: bool, last_end_ms: u64, now_ms: u64, window_ms: u64) -> bool {
-    playing || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < window_ms)
+fn within_echo_window(
+    playing: bool,
+    queued: bool,
+    last_end_ms: u64,
+    now_ms: u64,
+    window_ms: u64,
+) -> bool {
+    // `playing` drops between chunks while the next one renders, so a queued
+    // chunk counts as speaking too.
+    playing || queued || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < window_ms)
 }
 
 /// True while Juno speaks and for a short tail afterwards. An ambient
@@ -51,6 +64,7 @@ fn within_echo_window(playing: bool, last_end_ms: u64, now_ms: u64, window_ms: u
 pub fn heard_own_voice_recently() -> bool {
     within_echo_window(
         is_tts_playing(),
+        with_queue(|queue| queue.is_busy()),
         TTS_LAST_ENDED_MS.load(Ordering::SeqCst),
         now_unix_ms(),
         POST_SPEECH_ECHO_WINDOW.as_millis() as u64,
@@ -2334,11 +2348,14 @@ pub async fn set_supertonic_settings_command(
 mod tests {
     #[test]
     fn echo_window_covers_playback_and_a_short_tail_only() {
-        assert!(within_echo_window(true, 0, 10_000, 1_500));
-        assert!(within_echo_window(false, 9_000, 10_000, 1_500));
-        assert!(!within_echo_window(false, 8_000, 10_000, 1_500));
+        assert!(within_echo_window(true, false, 0, 10_000, 4_000));
+        assert!(within_echo_window(false, false, 8_000, 10_000, 4_000));
+        // A fragment delivered just outside the window is not echo.
+        assert!(!within_echo_window(false, false, 5_999, 10_000, 4_000));
+        // Between chunks: not playing, tail long expired, queue still busy.
+        assert!(within_echo_window(false, true, 1_000, 10_000, 4_000));
         // Never spoke: not in the window.
-        assert!(!within_echo_window(false, 0, 10, 1_500));
+        assert!(!within_echo_window(false, false, 0, 10, 4_000));
     }
 
     use super::*;
