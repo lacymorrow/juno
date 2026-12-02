@@ -454,6 +454,13 @@ struct ThinkingPayload {
 #[derive(Clone, Debug, Serialize)]
 struct ToolCallRequestPayload {
     tool_name: String,
+    /// One verb phrase for the row ("Reading cleanup.rs"), from
+    /// `agent::tool_title`. Empty for `computer`, whose AX title the frontend
+    /// still builds. Never carries typed text, file contents or tokens.
+    title: String,
+    /// The provider's id for this call; the result row carries the same one so
+    /// the frontend merges by id, not by "last row with no success yet".
+    tool_use_id: Option<String>,
     tool_args: Value,        // Keep as Value for flexibility
     content: Option<String>, // Optional descriptive content
     // NEW: Dynamic tool metadata for intelligent notifications
@@ -466,6 +473,11 @@ struct ToolCallRequestPayload {
 #[derive(Clone, Debug, Serialize)]
 struct ToolCallResultPayload {
     tool_name: String,
+    tool_use_id: Option<String>,
+    /// The step was cut short (Escape, Stop, turn end, process death), not
+    /// finished or failed. Always paired with `success: false`. Rust decides
+    /// this; the frontend never derives it.
+    stopped: bool,
     tool_output: Value, // Keep as Value
     success: bool,
     content: Option<String>,           // Optional descriptive content
@@ -509,11 +521,32 @@ struct StreamEndPayload {
 }
 
 fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
-    // Use sanitized version for logging to prevent base64 console spam
-    info!(
-        "Emitting agent-event: {:?}",
-        sanitize_event_for_logging(&event)
-    );
+    // Step rows log one compact line: what ran, how long, did it work. Their
+    // arguments and output can hold file contents, commands and tokens, and
+    // this line lands in ~/Library/Logs/Juno for a week.
+    match &event.payload {
+        AgentEventPayload::ToolCallRequest(p) => info!(
+            "[Step] request id={} tool={} title={:?}",
+            p.tool_use_id.as_deref().unwrap_or("-"),
+            p.tool_name,
+            p.title
+        ),
+        AgentEventPayload::ToolCallResult(p) => info!(
+            "[Step] result id={} tool={} success={} stopped={} execution_time_ms={}",
+            p.tool_use_id.as_deref().unwrap_or("-"),
+            p.tool_name,
+            p.success,
+            p.stopped,
+            p.execution_time_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ),
+        // Use sanitized version for logging to prevent base64 console spam
+        _ => info!(
+            "Emitting agent-event: {:?}",
+            sanitize_event_for_logging(&event)
+        ),
+    }
     if let Err(e) = app_handle.emit(events::agent::EVENT, event) {
         warn!("Failed to emit agent-event: {}", e);
     }
@@ -540,6 +573,8 @@ fn sanitize_event_for_logging(event: &AgentEvent) -> AgentEvent {
 
             AgentEventPayload::ToolCallResult(ToolCallResultPayload {
                 tool_name: payload.tool_name.clone(),
+                tool_use_id: payload.tool_use_id.clone(),
+                stopped: payload.stopped,
                 tool_output: sanitized_tool_output,
                 success: payload.success,
                 content: payload.content.clone(),
@@ -570,6 +605,8 @@ fn sanitize_event_for_logging(event: &AgentEvent) -> AgentEvent {
 
             AgentEventPayload::ToolCallRequest(ToolCallRequestPayload {
                 tool_name: payload.tool_name.clone(),
+                title: payload.title.clone(),
+                tool_use_id: payload.tool_use_id.clone(),
                 tool_args: sanitized_tool_args,
                 content: payload.content.clone(),
                 tool_category: payload.tool_category.clone(),
@@ -731,6 +768,7 @@ pub fn emit_tool_pending_cleared(
 // Example usage for emitting a tool call request:
 pub fn log_tool_call_request(
     app_handle: &AppHandle,
+    tool_use_id: Option<&str>,
     tool_name: &str,
     tool_args: Value,
     content: Option<String>,
@@ -739,6 +777,8 @@ pub fn log_tool_call_request(
         event_type: "tool_call_request".to_string(),
         payload: AgentEventPayload::ToolCallRequest(ToolCallRequestPayload {
             tool_name: tool_name.to_string(),
+            title: super::tool_title::step_title(tool_name, &tool_args),
+            tool_use_id: tool_use_id.map(str::to_string),
             tool_args,
             content,
             tool_category: None,
@@ -766,6 +806,8 @@ pub async fn log_enhanced_tool_call_request(
         event_type: "tool_call_request".to_string(),
         payload: AgentEventPayload::ToolCallRequest(ToolCallRequestPayload {
             tool_name: tool_name.to_string(),
+            title: super::tool_title::step_title(tool_name, &tool_args),
+            tool_use_id: None,
             tool_args,
             content: content.or_else(|| tool_metadata.generate_start_message()),
             tool_category: Some(tool_metadata.category),
@@ -780,22 +822,26 @@ pub async fn log_enhanced_tool_call_request(
 // Example usage for emitting a tool call result:
 pub fn log_tool_call_result(
     app_handle: &AppHandle,
+    tool_use_id: Option<&str>,
     tool_name: &str,
     tool_output: Value,
     success: bool,
     content: Option<String>,
     screenshot_base64: Option<String>,
+    execution_time_ms: Option<u64>,
 ) {
     let event = AgentEvent {
         event_type: "tool_call_result".to_string(),
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
+            tool_use_id: tool_use_id.map(str::to_string),
+            stopped: false,
             tool_output,
             success,
             content,
             screenshot_base64,
             tool_category: None,
-            execution_time_ms: None,
+            execution_time_ms,
             notification_level: "standard".to_string(),
         }),
     };
@@ -820,6 +866,8 @@ pub async fn log_enhanced_tool_call_result(
         event_type: "tool_call_result".to_string(),
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
+            tool_use_id: None,
+            stopped: false,
             tool_output,
             success,
             content: content
@@ -857,6 +905,8 @@ pub async fn log_enhanced_tool_call_result_with_inputs(
         event_type: "tool_call_result".to_string(),
         payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
             tool_name: tool_name.to_string(),
+            tool_use_id: None,
+            stopped: false,
             tool_output,
             success,
             content: content
@@ -868,6 +918,87 @@ pub async fn log_enhanced_tool_call_result_with_inputs(
         }),
     };
     emit_agent_event(app_handle, event);
+}
+
+/// A tool call whose arguments are final: one durable row, keyed by the
+/// provider's `tool_use_id`. The Claude CLI provider's path (both the one-shot
+/// and the persistent session); the API provider goes through
+/// `log_tool_call_request`.
+pub fn emit_step_request(
+    app_handle: &AppHandle,
+    tool_use_id: &str,
+    tool_name: &str,
+    tool_args: Value,
+    title: String,
+) {
+    emit_agent_event(
+        app_handle,
+        AgentEvent {
+            event_type: "tool_call_request".to_string(),
+            payload: AgentEventPayload::ToolCallRequest(ToolCallRequestPayload {
+                tool_name: tool_name.to_string(),
+                title,
+                tool_use_id: Some(tool_use_id.to_string()),
+                tool_args,
+                content: None,
+                tool_category: None,
+                tool_description: None,
+                notification_level: "standard".to_string(),
+                estimated_duration: None,
+            }),
+        },
+    );
+}
+
+/// The matching result, with the measured wall-clock duration.
+pub fn emit_step_result(
+    app_handle: &AppHandle,
+    tool_use_id: &str,
+    tool_name: &str,
+    tool_output: Value,
+    success: bool,
+    stopped: bool,
+    execution_time_ms: u64,
+) {
+    emit_agent_event(
+        app_handle,
+        AgentEvent {
+            event_type: "tool_call_result".to_string(),
+            payload: AgentEventPayload::ToolCallResult(ToolCallResultPayload {
+                tool_name: tool_name.to_string(),
+                tool_use_id: Some(tool_use_id.to_string()),
+                stopped,
+                tool_output,
+                success,
+                content: None,
+                screenshot_base64: None,
+                tool_category: None,
+                execution_time_ms: Some(execution_time_ms),
+                notification_level: "standard".to_string(),
+            }),
+        },
+    );
+}
+
+/// The terminal result for a step that never got one: the turn ended, the
+/// person pressed Escape, the CLI closed the turn itself, or the process died.
+/// Every request gets exactly one terminal result, and Rust is what guarantees
+/// it (LAC-9644); the frontend never derives `stopped`.
+pub fn emit_step_stopped(
+    app_handle: &AppHandle,
+    tool_use_id: &str,
+    tool_name: &str,
+    execution_time_ms: u64,
+) {
+    emit_step_result(
+        app_handle,
+        tool_use_id,
+        tool_name,
+        serde_json::json!({"stopped": true}),
+        false,
+        true,
+        execution_time_ms,
+    );
 }
 
 /// Tool metadata for dynamic notification generation
