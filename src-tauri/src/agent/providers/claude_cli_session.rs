@@ -1353,7 +1353,7 @@ struct TurnRenderer {
     // Partial-message bookkeeping, exactly as the one-shot `process_stream`
     // keeps it. Fresh per turn: block indices and message ids restart.
     blocks: HashMap<u64, super::claude_cli::StreamBlock>,
-    pending_tools: HashMap<String, String>,
+    pending_tools: super::claude_cli::PendingTools,
     streamed_messages: std::collections::HashSet<String>,
     partial_message_id: Option<String>,
     saw_text_delta: bool,
@@ -1379,7 +1379,7 @@ impl TurnRenderer {
             app,
             msg_id,
             blocks: HashMap::new(),
-            pending_tools: HashMap::new(),
+            pending_tools: super::claude_cli::PendingTools::new(),
             streamed_messages: std::collections::HashSet::new(),
             partial_message_id: None,
             saw_text_delta: false,
@@ -1445,6 +1445,11 @@ impl TurnRenderer {
                 if already_streamed {
                     return None;
                 }
+                super::claude_cli::begin_whole_message_tool_steps(
+                    message,
+                    &self.app,
+                    &mut self.pending_tools,
+                );
                 if self.fallback_message_id != message_id {
                     self.fallback_message_id = message_id;
                     self.previous_chars = 0;

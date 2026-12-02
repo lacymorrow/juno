@@ -50,16 +50,15 @@ static PARTIAL_MESSAGES_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// rebuilt from settings on every single query. Starting a new chat mints a
 /// new conversation id, so a new chat gets no entry here and correctly starts
 /// the CLI fresh; nothing has to be explicitly cleared.
-static CLI_SESSIONS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, String>>,
-> = std::sync::OnceLock::new();
+static CLI_SESSIONS: std::sync::OnceLock<std::sync::Mutex<PendingTools>> =
+    std::sync::OnceLock::new();
 
 /// Conversations to remember a session id for. Well past what one run of the
 /// app will revisit, and bounded so a long-lived process cannot grow this
 /// forever.
 const MAX_TRACKED_SESSIONS: usize = 64;
 
-fn cli_sessions() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+fn cli_sessions() -> &'static std::sync::Mutex<PendingTools> {
     CLI_SESSIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -108,6 +107,7 @@ pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -
 
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
 use crate::agent::providers::{claude_cli_session, cli_approval, juno_mcp};
+use crate::agent::tool_title::{describe_tool_call, friendly_tool_name, step_title};
 use crate::agent::traits::AgentBrain;
 use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
@@ -1632,8 +1632,7 @@ impl ClaudeCliBrain {
         // still be assumed already shown rather than emitted twice.
         let mut saw_text_delta = false;
         // Announced tools with no result yet: tool_use_id -> display label.
-        let mut pending_tools: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut pending_tools: PendingTools = PendingTools::new();
         // Which assistant message `previous_char_count` is counting. A run of
         // tool calls produces several, each starting from zero.
         let mut fallback_message_id: Option<String> = None;
@@ -1742,6 +1741,14 @@ impl ClaudeCliBrain {
                                         "Claude CLI assistant message already streamed as deltas; skipping whole-message diff"
                                     );
                                 } else {
+                                    // No partial stream: the finished
+                                    // message is the first sight of its tool
+                                    // calls, so open their rows here.
+                                    begin_whole_message_tool_steps(
+                                        message,
+                                        app_handle,
+                                        &mut pending_tools,
+                                    );
                                     // Each assistant message diffs from its
                                     // own zero. Without this reset the second
                                     // message in a tool loop is measured
@@ -1867,7 +1874,7 @@ impl ClaudeCliBrain {
         app_handle: &Option<tauri::AppHandle>,
         msg_id: &str,
         blocks: &mut std::collections::HashMap<u64, StreamBlock>,
-        pending_tools: &mut std::collections::HashMap<String, String>,
+        pending_tools: &mut PendingTools,
         streamed_messages: &mut std::collections::HashSet<String>,
         partial_message_id: &mut Option<String>,
         saw_text_delta: &mut bool,
@@ -1948,7 +1955,14 @@ impl ClaudeCliBrain {
                                 &announced,
                             );
                         }
-                        pending_tools.insert(tool_use_id.clone(), label.clone());
+                        pending_tools.insert(
+                            tool_use_id.clone(),
+                            PendingTool {
+                                label: label.clone(),
+                                started: None,
+                                durable: false,
+                            },
+                        );
                         blocks.insert(
                             index,
                             StreamBlock::ToolUse {
@@ -2065,10 +2079,24 @@ impl ClaudeCliBrain {
             "content_block_stop" => {
                 // A tool block stays in `pending_tools` on purpose: its
                 // arguments are complete but the action has not run yet.
-                if let Some(StreamBlock::Thinking { thinking_id, text }) = blocks.remove(&index) {
-                    if let Some(handle) = app_handle {
-                        crate::agent::tool_logger::emit_thinking_end(handle, thinking_id, text);
+                match blocks.remove(&index) {
+                    Some(StreamBlock::Thinking { thinking_id, text }) => {
+                        if let Some(handle) = app_handle {
+                            crate::agent::tool_logger::emit_thinking_end(handle, thinking_id, text);
+                        }
                     }
+                    // Arguments are final, so the title is too: this is the
+                    // one place the step becomes a durable row.
+                    Some(StreamBlock::ToolUse {
+                        tool_use_id,
+                        name,
+                        partial_json,
+                        ..
+                    }) => {
+                        let input = final_tool_input(&partial_json);
+                        begin_tool_step(app_handle, pending_tools, &tool_use_id, &name, input);
+                    }
+                    None => {}
                 }
             }
             "message_stop" => {
@@ -2354,6 +2382,111 @@ pub(super) fn close_open_thinking(
     }
 }
 
+/// A tool call announced but not yet answered.
+pub(super) struct PendingTool {
+    /// The name a person would say, for the transient indicator.
+    pub label: String,
+    /// When the durable request row went out; the result row's duration is
+    /// measured from here. None until the block's arguments are final.
+    pub started: Option<std::time::Instant>,
+    /// A durable `tool_call_request` row exists, so a result row must follow.
+    pub durable: bool,
+}
+
+pub(super) type PendingTools = std::collections::HashMap<String, PendingTool>;
+
+/// Parse a finished tool block's argument stream. A tool with no arguments
+/// streams an empty string, which is `{}`, not an error.
+fn final_tool_input(partial_json: &str) -> Value {
+    let trimmed = partial_json.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(trimmed)
+        .unwrap_or_else(|_| parse_partial_json(trimmed).unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// Open the durable row for a tool call whose arguments are final, and start
+/// its clock. Skips `computer`: Juno's own MCP server writes that row itself
+/// with richer metadata (AX fields, screenshot). Calling it twice for one id
+/// is a no-op, so the whole-message fallback cannot double a streamed row.
+pub(super) fn begin_tool_step(
+    app_handle: &Option<tauri::AppHandle>,
+    pending_tools: &mut PendingTools,
+    tool_use_id: &str,
+    name: &str,
+    input: Value,
+) {
+    let label = friendly_tool_name(name).to_string();
+    let entry = pending_tools
+        .entry(tool_use_id.to_string())
+        .or_insert_with(|| PendingTool {
+            label: label.clone(),
+            started: None,
+            durable: false,
+        });
+    if entry.durable || label == "computer" {
+        return;
+    }
+    entry.durable = true;
+    entry.started = Some(std::time::Instant::now());
+    if let Some(handle) = app_handle {
+        crate::agent::tool_logger::emit_step_request(
+            handle,
+            tool_use_id,
+            &label,
+            input.clone(),
+            step_title(name, &input),
+        );
+    }
+}
+
+/// The text of a `tool_result` block, bounded: it ends up on a row the person
+/// can expand, not in the model's context. Content is a string or an array of
+/// blocks; only text is kept.
+fn tool_result_output(block: &Value) -> Value {
+    const MAX_CHARS: usize = 4000;
+    let text = match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    Value::String(text.chars().take(MAX_CHARS).collect())
+}
+
+/// Fallback for a `claude` without `--include-partial-messages`: tool calls
+/// arrive only inside the finished `assistant` message, with arguments whole.
+pub(super) fn begin_whole_message_tool_steps(
+    message: &Value,
+    app_handle: &Option<tauri::AppHandle>,
+    pending_tools: &mut PendingTools,
+) {
+    let Some(content) = message.get("content").and_then(|c| c.as_array()) else {
+        return;
+    };
+    for block in content {
+        let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
+            continue;
+        }
+        let (Some(id), Some(name)) = (
+            block.get("id").and_then(|v| v.as_str()),
+            block.get("name").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let input = block
+            .get("input")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        begin_tool_step(app_handle, pending_tools, id, name, input);
+    }
+}
+
 /// Take down the indicator of every tool whose result is in this `user` frame.
 ///
 /// Tool results come back as a `user` turn. The action is over, so whatever
@@ -2363,7 +2496,7 @@ pub(super) fn clear_finished_tools(
     frame: &Value,
     app_handle: &Option<tauri::AppHandle>,
     msg_id: &str,
-    pending_tools: &mut std::collections::HashMap<String, String>,
+    pending_tools: &mut PendingTools,
 ) {
     let Some(content) = frame
         .get("message")
@@ -2380,9 +2513,32 @@ pub(super) fn clear_finished_tools(
             .get("tool_use_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let label = pending_tools
-            .remove(tool_use_id)
+        let pending = pending_tools.remove(tool_use_id);
+        let label = pending
+            .as_ref()
+            .map(|p| p.label.clone())
             .unwrap_or_else(|| "tool".to_string());
+        if let (
+            Some(handle),
+            Some(PendingTool {
+                started: Some(started),
+                durable: true,
+                ..
+            }),
+        ) = (app_handle, pending.as_ref())
+        {
+            crate::agent::tool_logger::emit_step_result(
+                handle,
+                tool_use_id,
+                &label,
+                tool_result_output(block),
+                !block
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                started.elapsed().as_millis() as u64,
+            );
+        }
         if let Some(handle) = app_handle {
             crate::agent::tool_logger::emit_tool_pending_cleared(
                 handle,
@@ -2399,9 +2555,12 @@ pub(super) fn clear_finished_tools(
 pub(super) fn clear_pending_tools(
     app_handle: &Option<tauri::AppHandle>,
     msg_id: &str,
-    pending_tools: &mut std::collections::HashMap<String, String>,
+    pending_tools: &mut PendingTools,
 ) {
-    let stale: Vec<(String, String)> = pending_tools.drain().collect();
+    let stale: Vec<(String, String)> = pending_tools
+        .drain()
+        .map(|(id, pending)| (id, pending.label))
+        .collect();
     if let Some(handle) = app_handle {
         for (tool_use_id, label) in stale {
             crate::agent::tool_logger::emit_tool_pending_cleared(
@@ -2536,36 +2695,6 @@ pub(crate) fn exit_code_label(status: &std::process::ExitStatus) -> String {
         .unwrap_or_else(|| status.to_string())
 }
 
-/// The tool as a person would say it.
-///
-/// MCP tools reach the CLI as `mcp__<server>__<tool>`; nobody needs to read
-/// the plumbing, they need to read "computer".
-fn friendly_tool_name(raw: &str) -> &str {
-    raw.rsplit("__").next().unwrap_or(raw)
-}
-
-/// Shorten text for a one-line indicator without ever byte-slicing it.
-fn truncate_for_display(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    format!(
-        "{}...",
-        trimmed
-            .chars()
-            .take(max_chars.saturating_sub(3))
-            .collect::<String>()
-    )
-}
-
-/// The last path segment of a file path, for a shorter indicator.
-fn file_label(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let name = if name.is_empty() { path } else { name };
-    truncate_for_display(name, 40)
-}
-
 /// Best-effort parse of tool arguments that are still arriving.
 ///
 /// `input_json_delta` hands the arguments over a few characters at a time,
@@ -2660,110 +2789,6 @@ fn truncate_at_last_comma(fragment: &str) -> Option<String> {
     }
 
     last_comma.map(|position| fragment.chars().take(position).collect())
-}
-
-/// Say what a tool is about to do, in the words a person would use.
-///
-/// Returns None only when there is nothing useful to say yet, which leaves
-/// whatever was announced at `content_block_start` standing.
-fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
-    let label = friendly_tool_name(tool_name);
-
-    if label == "computer" {
-        return describe_computer_action(input);
-    }
-
-    fn field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
-        input.get(key).and_then(|v| v.as_str())
-    }
-
-    let described = match label {
-        "Bash" => field(input, "command")
-            .map(|command| format!("Running {}", truncate_for_display(command, 60))),
-        "Read" => field(input, "file_path").map(|path| format!("Reading {}", file_label(path))),
-        "Write" => field(input, "file_path").map(|path| format!("Writing {}", file_label(path))),
-        "Edit" | "NotebookEdit" => {
-            field(input, "file_path").map(|path| format!("Editing {}", file_label(path)))
-        }
-        "Glob" | "Grep" => field(input, "pattern")
-            .map(|pattern| format!("Searching for {}", truncate_for_display(pattern, 40))),
-        "WebFetch" => {
-            field(input, "url").map(|url| format!("Fetching {}", truncate_for_display(url, 60)))
-        }
-        "WebSearch" => field(input, "query")
-            .map(|query| format!("Searching the web for {}", truncate_for_display(query, 40))),
-        "Task" => field(input, "description").map(|what| truncate_for_display(what, 60)),
-        _ => None,
-    };
-
-    // No recognised arguments is not nothing: the tool's own name is still
-    // more than the blank screen this replaces.
-    Some(described.unwrap_or_else(|| format!("Using {}", label)))
-}
-
-/// Say what Juno's own desktop tool is about to do. Action names match the
-/// vocabulary in `agent::tools::anthropic_computer_use`.
-fn describe_computer_action(input: &Value) -> Option<String> {
-    let action = input.get("action").and_then(|v| v.as_str())?;
-
-    let point = |key: &str| -> Option<String> {
-        let coordinate = input.get(key)?.as_array()?;
-        let x = coordinate.first()?.as_f64()?;
-        let y = coordinate.get(1)?.as_f64()?;
-        Some(format!("({}, {})", x.round() as i64, y.round() as i64))
-    };
-    let at = point("coordinate");
-    // "Clicking (640, 60)" once the point has arrived, plain "Clicking"
-    // until then.
-    let with_point = |verb: &str| match &at {
-        Some(place) => format!("{} {}", verb, place),
-        None => verb.to_string(),
-    };
-    let text = input.get("text").and_then(|v| v.as_str());
-
-    let described = match action {
-        "screenshot" => "Taking a screenshot".to_string(),
-        "cursor_position" => "Finding the cursor".to_string(),
-        "mouse_move" => with_point("Moving to"),
-        "left_click" => with_point("Clicking"),
-        "right_click" => with_point("Right-clicking"),
-        "middle_click" => with_point("Middle-clicking"),
-        "double_click" => with_point("Double-clicking"),
-        "triple_click" => with_point("Triple-clicking"),
-        "left_mouse_down" => with_point("Pressing the mouse at"),
-        "left_mouse_up" => with_point("Releasing the mouse at"),
-        "left_click_drag" => {
-            let from = point("start_coordinate").or_else(|| point("coordinate"));
-            match (from, point("end_coordinate")) {
-                (Some(start), Some(end)) => format!("Dragging {} to {}", start, end),
-                _ => with_point("Dragging to"),
-            }
-        }
-        "scroll" => {
-            let direction = input
-                .get("scroll_direction")
-                .and_then(|v| v.as_str())
-                .unwrap_or("down");
-            format!("Scrolling {}", direction)
-        }
-        "type" => match text {
-            Some(typed) => format!("Typing \"{}\"", truncate_for_display(typed, 30)),
-            None => "Typing".to_string(),
-        },
-        "key" => match text {
-            Some(key) => format!("Pressing {}", truncate_for_display(key, 30)),
-            None => "Pressing a key".to_string(),
-        },
-        "hold_key" => match text {
-            Some(key) => format!("Holding {}", truncate_for_display(key, 30)),
-            None => "Holding a key".to_string(),
-        },
-        "wait" => "Waiting".to_string(),
-        "zoom" => "Zooming in".to_string(),
-        other => format!("Running {}", other),
-    };
-
-    Some(described)
 }
 
 /// Extract text content from a Claude CLI assistant message JSON object.
@@ -3144,6 +3169,126 @@ mod tests {
         assert_eq!(
             accumulated,
             "Redoing it in the Calculator window.\n\nThat went into Zed instead."
+        );
+    }
+
+    /// Four tool calls in one message (a batch): each becomes a durable step
+    /// when its arguments finish, `computer` excepted (its MCP server writes
+    /// that row), and each result retires exactly its own id.
+    #[test]
+    fn a_batch_of_tool_calls_opens_one_step_per_call_and_each_result_closes_its_own() {
+        let mut blocks = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new();
+        let mut streamed_messages = std::collections::HashSet::new();
+        let mut partial_message_id = None;
+        let mut saw_text_delta = false;
+        let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
+        let mut accumulated = String::new();
+        let mut spoken = Vec::new();
+
+        let tools = [
+            ("t0", "Bash", r#"{"command":"git status"}"#),
+            ("t1", "Read", r#"{"file_path":"/a/cleanup.rs"}"#),
+            ("t2", "Grep", r#"{"pattern":"TurnTiming"}"#),
+            ("t3", "mcp__juno__computer", r#"{"action":"screenshot"}"#),
+        ];
+        let mut events =
+            vec![serde_json::json!({"type": "message_start", "message": {"id": "m1"}})];
+        for (index, (id, name, args)) in tools.iter().enumerate() {
+            events.push(
+                serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            );
+            events.push(
+                serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": args}}),
+            );
+            events.push(serde_json::json!({"type": "content_block_stop", "index": index}));
+        }
+        for event in &events {
+            ClaudeCliBrain::handle_stream_event(
+                event,
+                &None,
+                "msg",
+                &mut blocks,
+                &mut pending_tools,
+                &mut streamed_messages,
+                &mut partial_message_id,
+                &mut saw_text_delta,
+                &mut tts_stream,
+                &mut accumulated,
+                &mut spoken,
+            );
+        }
+
+        for id in ["t0", "t1", "t2"] {
+            let pending = pending_tools.get(id).expect("announced");
+            assert!(pending.durable, "{id} opened a durable row");
+            assert!(pending.started.is_some(), "{id} has a clock");
+        }
+        let computer = pending_tools.get("t3").expect("announced");
+        assert!(!computer.durable, "computer writes its own row");
+
+        // The results arrive in a different order; each closes only itself.
+        let user_frame = |id: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+        };
+        clear_finished_tools(&user_frame("t1"), &None, "msg", &mut pending_tools);
+        assert!(!pending_tools.contains_key("t1"));
+        assert!(pending_tools.contains_key("t0") && pending_tools.contains_key("t2"));
+        for id in ["t0", "t2", "t3"] {
+            clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
+        }
+        assert!(pending_tools.is_empty());
+    }
+
+    #[test]
+    fn the_whole_message_fallback_opens_each_step_once() {
+        let mut pending_tools = PendingTools::new();
+        let message = serde_json::json!({"id": "m1", "content": [
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "t0", "name": "Bash", "input": {"command": "ls"}},
+            {"type": "mcp_tool_use", "id": "t1", "name": "mcp__x__y", "input": {}}]});
+        begin_whole_message_tool_steps(&message, &None, &mut pending_tools);
+        let first = pending_tools
+            .get("t0")
+            .and_then(|p| p.started)
+            .expect("t0 started");
+        assert!(pending_tools.get("t1").is_some_and(|p| p.durable));
+        // `assistant` frames repeat per message: a second sighting must not
+        // restart the clock or open a second row.
+        begin_whole_message_tool_steps(&message, &None, &mut pending_tools);
+        assert_eq!(pending_tools.get("t0").and_then(|p| p.started), Some(first));
+    }
+
+    #[test]
+    fn tool_arguments_and_results_are_read_defensively() {
+        assert_eq!(final_tool_input(""), serde_json::json!({}));
+        assert_eq!(final_tool_input("  "), serde_json::json!({}));
+        assert_eq!(
+            final_tool_input(r#"{"command":"ls"}"#),
+            serde_json::json!({"command": "ls"})
+        );
+        // Truncated stream: the repaired prefix, never a panic.
+        assert_eq!(
+            final_tool_input(r#"{"command":"ls","timeout":"#),
+            serde_json::json!({"command": "ls"})
+        );
+
+        let text = serde_json::json!({"content": "x".repeat(10_000)});
+        assert_eq!(
+            tool_result_output(&text)
+                .as_str()
+                .map(|s| s.chars().count()),
+            Some(4000)
+        );
+        let blocks = serde_json::json!({"content": [
+            {"type": "text", "text": "a"}, {"type": "image", "source": {}}, {"type": "text", "text": "b"}]});
+        assert_eq!(tool_result_output(&blocks), serde_json::json!("a\nb"));
+        assert_eq!(
+            tool_result_output(&serde_json::json!({})),
+            serde_json::json!("")
         );
     }
 
@@ -4023,7 +4168,7 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         let bash = serde_json::json!({"command": "ls -la /tmp"});
         assert_eq!(
             describe_tool_call("Bash", &bash).as_deref(),
-            Some("Running ls -la /tmp")
+            Some("Running `ls -la /tmp`")
         );
 
         let read = serde_json::json!({"file_path": "/Users/x/repo/src/main.rs"});
@@ -4037,14 +4182,6 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
             describe_tool_call("Mystery", &serde_json::json!({})).as_deref(),
             Some("Using Mystery")
         );
-    }
-
-    #[test]
-    fn long_text_is_truncated_by_characters_not_bytes() {
-        let long = "🌍".repeat(50);
-        let shortened = truncate_for_display(&long, 10);
-        assert_eq!(shortened.chars().count(), 10);
-        assert!(shortened.ends_with("..."));
     }
 
     #[test]
