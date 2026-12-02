@@ -253,6 +253,25 @@ jobs:
       - name: Test the voice plugin
         run: cargo test --manifest-path tauri-plugin-voice-transcription/Cargo.toml
 
+      # The vendored any-tts is excluded from the workspace, so `cargo test` at
+      # the root never builds its `#[cfg(test)]` code. Its conv and AdaIN
+      # rewrites are numerical, and a candle or any-tts bump can break them
+      # without a compile error (LAC-9613, review of #1064). Run them in a copy
+      # with an empty `[workspace]`, seeded with the root Cargo.lock so candle
+      # resolves to the version Juno ships. Its own target dir keeps the
+      # feature set (no metal) from evicting the app's cache.
+      - name: Test the vendored any-tts
+        run: |
+          set -euo pipefail
+          copy="$RUNNER_TEMP/any-tts"
+          rm -rf "$copy"
+          cp -R vendor/any-tts "$copy"
+          cp Cargo.lock "$copy/Cargo.lock"
+          printf '\n[workspace]\n' >> "$copy/Cargo.toml"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/any-tts-target" \
+            cargo test --release --manifest-path "$copy/Cargo.toml" --lib \
+            --no-default-features --features kokoro,download layers::
+
       # A member crate too, so the step above never ran its tests. Filtered to
       # the element listing: the crate's other tests include ones that drive a
       # live desktop.
