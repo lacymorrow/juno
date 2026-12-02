@@ -495,7 +495,36 @@ pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
 /// reloaded conversation drops straight into the UI. The backend keeps only
 /// role/content/tool-calls, so a reload shows text, tool calls and results, but
 /// not thinking blocks or per-tool screenshots (those are frontend-only).
+///
+/// Steps are left as stored: a request with no result stays open. Use
+/// [`to_ui_messages_for`] when the conversation is not running.
 pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    to_ui_messages_for(messages, false)
+}
+
+/// [`to_ui_messages`], optionally closing the steps nobody will ever answer.
+///
+/// Every request gets exactly one terminal result, and Rust guarantees it
+/// (LAC-9644). The one case the live emitters cannot cover is Juno itself
+/// quitting or crashing mid-step. So when the conversation is **not running**
+/// (`close_open_steps`), a stored request with no matching result loads with a
+/// `stopped` result materialized right after it, before the rows reach the
+/// page. A running conversation is left alone: its open step is genuinely open.
+///
+/// **Recomputed on every load, never persisted.** The synthetic `stopped` row
+/// is not written to the store, so a real result that reaches the store later
+/// replaces it on the next load: the store stays the truth, and there is no
+/// window where a "registry says not running" check races a resume that is
+/// still starting. "Running" is the backend turn registry, the flag
+/// `handle_agent_execution_state_transition` writes together with `agent-active`
+/// (`AppState::is_agent_executing`), never a UI flag; it is set when a turn
+/// starts, so a resume that is starting already counts as running.
+pub fn to_ui_messages_for(messages: &[Message], close_open_steps: bool) -> Vec<serde_json::Value> {
+    let answered: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| matches!(m.role, Role::Tool))
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
     let mut out = Vec::new();
     for m in messages {
         match m.role {
@@ -515,7 +544,21 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
                             "tool_name": call.name,
                             "tool_args": call.input,
                             "tool_id": call.id,
+                            "tool_use_id": call.id,
+                            "title": crate::agent::tool_title::step_title(&call.name, &call.input),
                         }));
+                        if close_open_steps && !answered.contains(call.id.as_str()) {
+                            out.push(serde_json::json!({
+                                "role": "tool_call_result",
+                                "content": "",
+                                "tool_name": call.name,
+                                "tool_output": { "stopped": true },
+                                "tool_id": call.id,
+                                "tool_use_id": call.id,
+                                "success": false,
+                                "stopped": true,
+                            }));
+                        }
                     }
                 }
             }
@@ -525,6 +568,7 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
                 "tool_name": m.name,
                 "tool_output": m.content,
                 "tool_id": m.tool_call_id,
+                "tool_use_id": m.tool_call_id,
                 "success": true,
             })),
         }
@@ -533,10 +577,17 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
 }
 
 /// Emit the reloaded conversation to the frontend so it repopulates the chat.
-pub fn emit_loaded(app: &AppHandle, messages: &[Message]) -> Result<(), String> {
+///
+/// `agent_running`: a turn is in flight, so an unanswered step is still open.
+/// Otherwise it is closed as `stopped` on the way out (see [`to_ui_messages_for`]).
+pub fn emit_loaded(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+) -> Result<(), String> {
     app.emit(
         events::messages::CONVERSATION_LOADED,
-        serde_json::json!({ "messages": to_ui_messages(messages) }),
+        serde_json::json!({ "messages": to_ui_messages_for(messages, !agent_running) }),
     )
     .map_err(|e| e.to_string())
 }
@@ -910,5 +961,63 @@ mod tests {
         let ui = to_ui_messages(&file.messages);
         assert_eq!(ui.len(), 1);
         assert_eq!(ui[0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_stored_request_with_no_result_loads_as_stopped_when_nothing_is_running() {
+        let mut assistant = msg(Role::Assistant, "");
+        assistant.tool_calls = Some(vec![
+            crate::agent::core::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "git status"}),
+            },
+            crate::agent::core::ToolCall {
+                id: "t2".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "/a/b.rs"}),
+            },
+        ]);
+        let mut answered = msg(Role::Tool, "clean");
+        answered.tool_call_id = Some("t1".into());
+        answered.name = Some("Bash".into());
+        let history = [msg(Role::User, "hi"), assistant, answered];
+
+        // Not running: t2 never got a result, so one is materialized for it.
+        let ui = to_ui_messages_for(&history, true);
+        let results: Vec<_> = ui
+            .iter()
+            .filter(|row| row["role"] == "tool_call_result")
+            .collect();
+        assert_eq!(results.len(), 2, "one result per request: {ui:?}");
+        let stopped = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t2")
+            .expect("t2 closed");
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(stopped["success"], false);
+        let answered_row = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1")
+            .expect("t1 kept");
+        assert!(
+            answered_row.get("stopped").is_none(),
+            "a real result stays real"
+        );
+        // Requests carry the shared title.
+        let request = ui
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1" && row["role"] == "tool_call_request")
+            .expect("request row");
+        assert_eq!(request["title"], "Running `git status`");
+
+        // Running: the open step is genuinely open, so it is left alone.
+        let live = to_ui_messages_for(&history, false);
+        assert_eq!(
+            live.iter()
+                .filter(|row| row["role"] == "tool_call_result")
+                .count(),
+            1
+        );
     }
 }

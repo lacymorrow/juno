@@ -637,11 +637,16 @@ where
             {
                 crate::agent::tool_logger::log_tool_call_request(
                     &self.app_handle,
+                    Some(tool_call.id.as_str()),
                     &tool_call.name,
                     tool_call.input.clone(),
                     Some(format!("Executing batched tool: {}", tool_call.name)),
                 );
             }
+
+            // The step's clock starts when its row opens, so the duration on
+            // the result row is what the person watched tick.
+            let step_started = std::time::Instant::now();
 
             // Look before claiming, and notice when the world changed under
             // this run. Either can decide the call must not run at all.
@@ -669,6 +674,20 @@ where
                             "Tool '{}' interrupted by cancellation signal during execution (tool {}/{} in batch)",
                             tool_call.name, i + 1, batch.len()
                         );
+                        // The request row is open; close it. Every request
+                        // gets exactly one terminal result (LAC-9644). Not for
+                        // `computer`, which self-logs and has no row of ours.
+                        if tool_call.name != "computer"
+                            && tool_call.name
+                                != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
+                        {
+                            crate::agent::tool_logger::emit_step_stopped(
+                                &self.app_handle,
+                                tool_call.id.as_str(),
+                                &tool_call.name,
+                                step_started.elapsed().as_millis() as u64,
+                            );
+                        }
                         return Ok(false);
                     }
                 }
@@ -734,21 +753,25 @@ where
 
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             result.output.clone(),
                             success,
                             Some(status_message),
                             screenshot_base64,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                     Err(error) => {
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             serde_json::json!({"error": error.to_string()}),
                             false,
                             Some(format!("Batched tool {} failed: {}", tool_call.name, error)),
                             None,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                 }
