@@ -39,6 +39,7 @@ import {
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { UI, COMMANDS } from "@/lib/constants.generated";
+import { ReplyContext } from "@/components/ui/reply-context";
 
 export type { ChatMessage } from "@/types/chat";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
@@ -64,6 +65,14 @@ interface ChatMessageProps {
    * only it can see the turn; this component only draws it.
    */
   screenshots?: TurnScreenshot[];
+  /**
+   * Whether this reply is still the latest word in the conversation (see
+   * `isCurrentReply`). The container decides, because only it can see what
+   * came after. Agent-rendered controls that continue the conversation go
+   * inert in a reply that is not. Defaults to current, so a bubble drawn on
+   * its own (a test, a gallery) keeps its buttons live.
+   */
+  isCurrent?: boolean;
 }
 
 // Compact accordion for TTS spoken content
@@ -326,9 +335,13 @@ function ContinuationActions({
     );
   }
 
+  // Pending. Rust settles this row on every way the question can end (an
+  // answer from either window, Escape, the timeout), so these two buttons are
+  // only ever on screen while a run is actually waiting on them.
   return (
     <div className="flex items-center gap-2 mt-1.5">
       <button
+        type="button"
         onClick={handleStop}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-destructive/10 text-destructive hover:bg-destructive/20 transition-colors"
       >
@@ -336,6 +349,7 @@ function ContinuationActions({
         Stop
       </button>
       <button
+        type="button"
         onClick={handleContinue}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-muted hover:bg-muted/80 text-muted-foreground transition-colors"
       >
@@ -645,6 +659,7 @@ export function ChatMessageComponent({
   onApprovalUpdate,
   onContinuationUpdate,
   screenshots,
+  isCurrent = true,
 }: ChatMessageProps) {
   const copied = copiedMessageId === `copy-${index}`;
   const exportInput = (): ResponseExportInput => ({
@@ -769,7 +784,11 @@ export function ChatMessageComponent({
           // Only the live stream sets `isJsx`; a reply reopened from History
           // arrives without it, so the content has to be asked too.
           (msg.isJsx || hasMixedContent(msg.content)) ? (
-          <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
+          // The components inside read whether this reply is still current;
+          // QueryButton and Form go inert once the conversation has moved on.
+          <ReplyContext.Provider value={{ current: isCurrent }}>
+            <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
+          </ReplyContext.Provider>
         ) : msg.role === "assistant" && msg.content ? (
           <MessageResponse>{msg.content}</MessageResponse>
         ) : msg.role === "user" ? (

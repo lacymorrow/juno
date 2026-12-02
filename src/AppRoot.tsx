@@ -36,6 +36,9 @@ const AppearancePreview = lazy(() => import("./bar-harness/AppearancePreview"));
 // Every agent-rendered component in every state, on each chat surface. Dev
 // only, unlinked; the bench behind docs/plans/component-redesign-audit.md.
 const ComponentGallery = lazy(() => import("./bar-harness/ComponentGallery"));
+// The transcript on a scripted conversation: which controls stay live as the
+// conversation moves on (LAC-9617). Dev only, unlinked.
+const TranscriptPreview = lazy(() => import("./bar-harness/TranscriptPreview"));
 
 /** Windows with a title bar. The rest are transparent and rest at nothing. */
 const TITLED_PATHS = ["/", "/settings", "/onboarding"];
@@ -135,6 +138,7 @@ export function AppRoot() {
                   }
                 />
                 {transparent("/__component-gallery", <ComponentGallery />)}
+                {transparent("/__transcript-preview", <TranscriptPreview />)}
                 {/* Unlinked diagnostic bench; not reachable through normal UI. */}
                 {transparent("/__bar-harness", <BarStateHarness />)}
               </Routes>

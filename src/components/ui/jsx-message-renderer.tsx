@@ -4,6 +4,7 @@ import {
   OpenButton,
   CopyButton,
   CliSetupButton,
+  InertButton,
 } from "@/components/ui/agent-actions";
 import {
   AnimatedCard,
@@ -93,7 +94,6 @@ import * as React from "react";
 import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { Alert, AlertDescription, AlertTitle } from "./alert";
 import { Badge } from "./badge";
-import { Button } from "./button";
 import {
   Card,
   CardAction,
@@ -142,7 +142,10 @@ const registry = {
   h6: (props: React.HTMLAttributes<HTMLHeadingElement>) => <h6 {...props} />,
 
   // UI Components
-  Button,
+  // A bare <Button> cannot be bound to anything from markup, so it is drawn
+  // disabled rather than as a button that does nothing when pressed. The
+  // buttons that work are QueryButton, OpenButton and CopyButton below.
+  Button: InertButton,
   Card,
   CardAction,
   CardContent,

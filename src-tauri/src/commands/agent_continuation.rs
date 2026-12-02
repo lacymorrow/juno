@@ -135,16 +135,22 @@ impl ContinuationManager {
                 execution_id
             );
             self.cleanup_request(&request_id).await;
+            // The question is over, so the row that asked it must settle. Only
+            // an answer used to be reported; a stop left Stop and Continue on
+            // screen with nothing behind them.
+            emit_resolution(app_handle, &request_id, false, None, "cancelled");
             return Err(AgentError::Terminated);
         };
         match answer {
             Ok(Ok(response)) => {
-                // Clean up the request
+                // Clean up the request. The answer was reported by the command
+                // that delivered it.
                 self.cleanup_request(&request_id).await;
                 return Ok(response);
             }
             Ok(Err(_)) => {
                 error!("Oneshot channel error while waiting for continuation");
+                emit_resolution(app_handle, &request_id, false, None, "dropped");
             }
             Err(_) => {
                 warn!(
@@ -153,6 +159,7 @@ impl ContinuationManager {
                 );
                 // Don't clean up immediately on timeout - allow a grace period for late responses
                 // The request will be cleaned up when a response comes or when the manager is reset
+                emit_resolution(app_handle, &request_id, false, None, "timeout");
             }
         }
 
@@ -160,13 +167,18 @@ impl ContinuationManager {
         Ok(None)
     }
 
-    /// Respond to a continuation request
+    /// Respond to a continuation request.
+    ///
+    /// Returns whether a run was still waiting on the answer. `false` means
+    /// the question had already ended (timed out, or the run was stopped) and
+    /// the answer went nowhere; the caller reports that rather than a
+    /// continuation that never happened.
     pub async fn respond_to_continuation(
         &self,
         request_id: String,
         approved: bool,
         additional_steps: Option<u32>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let response = ContinuationResponse {
             request_id: request_id.clone(),
             approved,
@@ -180,14 +192,17 @@ impl ContinuationManager {
         }
 
         // Notify waiting agent
-        {
+        let delivered = {
             let mut notifiers = self.continuation_notifiers.lock().await;
             if let Some(tx) = notifiers.remove(&request_id) {
                 if tx.send(Some(response.clone())).is_err() {
                     warn!("Failed to send continuation response: receiver dropped (agent may have timed out)");
-                    // Don't return error - this is expected if agent timed out
-                    // Clean up the orphaned request
+                    // Not an error: expected when the agent timed out. Clean
+                    // up the orphaned request.
                     self.cleanup_request(&request_id).await;
+                    false
+                } else {
+                    true
                 }
             } else {
                 warn!(
@@ -196,14 +211,15 @@ impl ContinuationManager {
                 );
                 // Clean up orphaned request
                 self.cleanup_request(&request_id).await;
+                false
             }
-        }
+        };
 
         info!(
-            "Continuation response sent for request {}: approved={}, additional_steps={:?}",
-            request_id, approved, additional_steps
+            "Continuation response for request {}: approved={}, additional_steps={:?}, delivered={}",
+            request_id, approved, additional_steps, delivered
         );
-        Ok(())
+        Ok(delivered)
     }
 
     /// Get pending continuation requests
@@ -227,6 +243,45 @@ impl ContinuationManager {
             notifiers.remove(request_id);
         }
         debug!("Cleaned up continuation request {}", request_id);
+    }
+}
+
+/// The event payload that settles a continuation row in every window.
+///
+/// `approved` is what the row shows (Continued or Stopped); `reason` says how
+/// the question ended, for the log: `answered`, `cancelled` (the run was
+/// stopped while asking), `timeout`, `dropped` (the waiting side went away),
+/// or `expired` (an answer arrived after the question had ended).
+fn resolution_payload(
+    request_id: &str,
+    approved: bool,
+    additional_steps: Option<u32>,
+    reason: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "request_id": request_id,
+        "approved": approved,
+        "additional_steps": additional_steps,
+        "reason": reason,
+    })
+}
+
+/// Tell every window how a continuation question ended. The frontend settles
+/// the Stop / Continue row on this, so it has to fire on every path out of
+/// the question, not only on an answer.
+fn emit_resolution(
+    app_handle: &AppHandle,
+    request_id: &str,
+    approved: bool,
+    additional_steps: Option<u32>,
+    reason: &str,
+) {
+    let payload = resolution_payload(request_id, approved, additional_steps, reason);
+    if let Err(e) = app_handle.emit(events::continuation::AGENT_RESPONSE, payload) {
+        warn!(
+            "Failed to emit agent-continuation-response ({}) for {}: {}",
+            reason, request_id, e
+        );
     }
 }
 
@@ -292,20 +347,26 @@ pub async fn respond_to_agent_continuation(
     );
 
     let manager = get_continuation_manager();
-    manager
+    let delivered = manager
         .respond_to_continuation(request_id.clone(), approved, additional_steps)
         .await?;
 
-    // Emit event to notify other parts of the application
-    let event_data = serde_json::json!({
-        "request_id": request_id,
-        "approved": approved,
-        "additional_steps": additional_steps
-    });
-
-    if let Err(e) = app_handle.emit(events::continuation::AGENT_RESPONSE, event_data) {
-        warn!("Failed to emit agent-continuation-response event: {}", e);
+    if !delivered {
+        // The question had already ended (timed out, or the run was stopped),
+        // so nothing continued. Settle the row as stopped in every window and
+        // say so, rather than reporting a continuation that never happened.
+        emit_resolution(&app_handle, &request_id, false, None, "expired");
+        return Err("That question has ended; the run is no longer waiting.".to_string());
     }
+
+    // Tell every window the question was answered, and how.
+    emit_resolution(
+        &app_handle,
+        &request_id,
+        approved,
+        additional_steps,
+        "answered",
+    );
 
     let message = if approved {
         "Agent continuation approved".to_string()
@@ -383,5 +444,51 @@ mod tests {
         drop(cancel_tx);
         let ended = wait_for_answer(answer_rx, Duration::from_millis(30), cancel_rx).await;
         assert!(matches!(ended, Some(Err(_))), "only the timeout ends it");
+    }
+
+    /// The row in every window settles on this payload, so the two fields it
+    /// reads have to be there under these names on every path out.
+    #[test]
+    fn a_resolution_names_the_request_and_how_it_ended() {
+        let v = resolution_payload("req-1", false, None, "timeout");
+        assert_eq!(v["request_id"], "req-1");
+        assert_eq!(v["approved"], false);
+        assert!(v["additional_steps"].is_null());
+        assert_eq!(v["reason"], "timeout");
+
+        let v = resolution_payload("req-2", true, Some(20), "answered");
+        assert_eq!(v["approved"], true);
+        assert_eq!(v["additional_steps"], 20);
+    }
+
+    /// An answer to a question nobody is waiting on must say so. It used to
+    /// return Ok and announce an approval, so a stale Continue read as
+    /// "Continued" with no run behind it.
+    #[tokio::test]
+    async fn an_answer_to_an_ended_question_is_not_delivered() {
+        let manager = ContinuationManager::new();
+        let delivered = manager
+            .respond_to_continuation("gone".to_string(), true, Some(20))
+            .await
+            .expect("responding never errors");
+        assert!(!delivered);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_waiting_question_is_delivered() {
+        let manager = ContinuationManager::new();
+        let (tx, rx) = oneshot::channel();
+        manager
+            .continuation_notifiers
+            .lock()
+            .await
+            .insert("live".to_string(), tx);
+        let delivered = manager
+            .respond_to_continuation("live".to_string(), false, None)
+            .await
+            .expect("responding never errors");
+        assert!(delivered);
+        let answer = rx.await.expect("the waiting side gets the answer");
+        assert!(matches!(answer, Some(ref r) if !r.approved));
     }
 }

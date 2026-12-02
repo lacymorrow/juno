@@ -22,16 +22,17 @@ vi.mock("@/hooks/useEventListener", () => ({
 function renderBackendEvents() {
   const setIsProcessing = vi.fn();
   const setConversationWithPruning = vi.fn();
+  const addSystemMessage = vi.fn();
   renderHook(() =>
     useBackendEvents({
-      addSystemMessage: vi.fn(),
+      addSystemMessage,
       addAssistantMessage: vi.fn(),
       setConversationWithPruning,
       setIsProcessing,
       setServerStatus: vi.fn(),
     }),
   );
-  return { setIsProcessing, setConversationWithPruning };
+  return { setIsProcessing, setConversationWithPruning, addSystemMessage };
 }
 
 describe("useBackendEvents: unified submission state", () => {
@@ -189,6 +190,72 @@ describe("useBackendEvents: an approval question always settles", () => {
   it("ignores a resolution with no tool_id instead of rewriting the transcript", () => {
     const { setConversationWithPruning } = renderBackendEvents();
     handlers.get("tool-approval-resolved")?.({ resolution: "denied" });
+    expect(setConversationWithPruning).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The same dead control, one row down (LAC-9617).
+ *
+ * "Stop or continue?" settled only when the person pressed one of its two
+ * buttons in this window. Escape, the five-minute timeout, and an answer
+ * given in the other window all left the row pending, with two live buttons
+ * that pressed into nothing. Rust now reports every ending on
+ * `agent-continuation-response`, and this is the half that lands it.
+ */
+describe("useBackendEvents: a continuation question always settles", () => {
+  beforeEach(() => {
+    handlers.clear();
+  });
+
+  const pendingRow = {
+    role: "system",
+    content: "Agent reached step 20/20. Stop or continue?",
+    continuation_request_id: "req-1",
+    continuation_state: "pending",
+  };
+
+  function resolve(payload: unknown) {
+    const { setConversationWithPruning, addSystemMessage } = renderBackendEvents();
+    handlers.get("agent-continuation-response")?.(payload);
+    const updater = setConversationWithPruning.mock.calls[0]?.[0] as
+      | ((prev: unknown[]) => unknown[])
+      | undefined;
+    return { updater, addSystemMessage };
+  }
+
+  it("settles a stopped run (Escape, timeout, an expired answer) to Stopped", () => {
+    for (const reason of ["cancelled", "timeout", "expired"]) {
+      handlers.clear();
+      const { updater } = resolve({ request_id: "req-1", approved: false, additional_steps: null, reason });
+      expect(updater?.([pendingRow])).toEqual([{ ...pendingRow, continuation_state: "stopped" }]);
+    }
+  });
+
+  it("settles an answered yes to Continued, from whichever window answered", () => {
+    const { updater } = resolve({ request_id: "req-1", approved: true, additional_steps: 20, reason: "answered" });
+    expect(updater?.([pendingRow])).toEqual([{ ...pendingRow, continuation_state: "continued" }]);
+  });
+
+  it("does not append a second line saying what the row already says", () => {
+    const { addSystemMessage } = resolve({ request_id: "req-1", approved: true, additional_steps: 20 });
+    expect(addSystemMessage).not.toHaveBeenCalled();
+  });
+
+  it("leaves other rows and already-settled rows alone", () => {
+    const settled = { ...pendingRow, continuation_request_id: "req-0", continuation_state: "continued" };
+    const other = { role: "user", content: "hi" };
+    const { updater } = resolve({ request_id: "req-1", approved: false });
+    expect(updater?.([settled, other, pendingRow])).toEqual([
+      settled,
+      other,
+      { ...pendingRow, continuation_state: "stopped" },
+    ]);
+  });
+
+  it("ignores a resolution with no request_id", () => {
+    const { setConversationWithPruning } = renderBackendEvents();
+    handlers.get("agent-continuation-response")?.({ approved: false });
     expect(setConversationWithPruning).not.toHaveBeenCalled();
   });
 });
