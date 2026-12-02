@@ -112,8 +112,10 @@ describe("settleBarSnap", () => {
 
 import { invoke } from "@tauri-apps/api/core";
 import {
-  displayFollowTarget,
+  barRehomeSettled,
   isBarDragging,
+  rehomeDisplay,
+  resetBarRehome,
   startBarDrag,
   steadyWells,
   useBarDisplayFollow,
@@ -627,6 +629,21 @@ describe("Rust carries the window with the cursor for the whole drag", () => {
   });
 });
 
+/**
+ * Where a cursor hop sends the bar: the display `rehomeDisplay` picks, and the
+ * chosen slot's well there. Null when the bar stays.
+ */
+function displayFollowTarget(
+  rects: ReturnType<typeof monitorsInPoints>,
+  slot: { fx: number; fy: number },
+  at: { x: number; y: number },
+  currentDisplay: number,
+  wells: ReturnType<typeof steadyWells>,
+) {
+  const to = rehomeDisplay(rects, { cursor: at, follow: true, displaysChanged: false }, currentDisplay);
+  return to < 0 ? null : wellForSlot(slot, to, wells);
+}
+
 describe("display follow on mixed desks", () => {
   // A 2x laptop with a 1x display right of, left of and above it, as Tauri
   // reports them; the cursor arrives from Rust in points.
@@ -683,6 +700,41 @@ const SMALL: TauriMonitor = {
 };
 /** The quarter-point column, bottom row: a well the 5K has and the laptop has not. */
 const QUARTER = { fx: 0.25, fy: 1 };
+
+describe("rehomeDisplay: which display the bar belongs on", () => {
+  const rects = monitorsInPoints([BIG, SMALL]);
+  const on = (i: number) => ({
+    x: rects[i].position.x + rects[i].size.width / 2,
+    y: rects[i].position.y + rects[i].size.height / 2,
+  });
+  const hop = (i: number) => ({ cursor: on(i), follow: true, displaysChanged: false });
+
+  it("follows the cursor to the other display, and stays when already there", () => {
+    expect(rehomeDisplay(rects, hop(1), 0)).toBe(1);
+    expect(rehomeDisplay(rects, hop(1), 1)).toBe(-1);
+  });
+
+  it("fetches a bar that is on no display", () => {
+    expect(rehomeDisplay(rects, hop(1), -1)).toBe(1);
+    const still = { cursor: on(1), follow: false, displaysChanged: true };
+    expect(rehomeDisplay(rects, still, -1)).toBe(1);
+    // The cursor on no display either: the first one.
+    expect(rehomeDisplay(rects, { ...still, cursor: { x: -99999, y: -99999 } }, -1)).toBe(0);
+  });
+
+  it("re-places the bar where it is when the displays changed", () => {
+    expect(rehomeDisplay(rects, { cursor: on(1), follow: false, displaysChanged: true }, 0)).toBe(0);
+    expect(rehomeDisplay(rects, { cursor: on(1), follow: true, displaysChanged: true }, 1)).toBe(1);
+  });
+
+  it("leaves a bar that does not follow alone on a plain cursor hop", () => {
+    expect(rehomeDisplay(rects, { cursor: on(1), follow: false, displaysChanged: false }, 0)).toBe(-1);
+  });
+
+  it("does nothing with no displays to choose from", () => {
+    expect(rehomeDisplay([], hop(0), -1)).toBe(-1);
+  });
+});
 
 describe("a well the other display does not have", () => {
   const rects = monitorsInPoints([BIG, SMALL]);
@@ -748,9 +800,77 @@ describe("useBarDisplayFollow keeps the chosen well across a hop", () => {
     resetSteady();
     resetDockSlots();
     monitors = [BIG, SMALL];
+    resetBarRehome();
+    win.position = { x: 700, y: 400 };
     vi.mocked(invoke).mockReset();
-    vi.mocked(invoke).mockImplementation(async () => {});
+    // The window goes where `set_bar_frame` puts it, as the real one does:
+    // the hop reads the bar's display from the window, not from memory.
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "set_bar_frame") {
+        const { x, y } = args as { x: number; y: number };
+        win.position = { x, y };
+      }
+    });
     registerSteady(label, SPEC);
+  });
+
+  afterEach(async () => {
+    await barRehomeSettled();
+    win.position = { x: 700, y: 400 };
+  });
+
+  it("comes back from a display that is gone, though its layout names a live index", async () => {
+    // On the laptop (index 1) when the 5K was pulled: the list is renumbered,
+    // the laptop is index 0, and macOS left the window off every display. The
+    // layout still says index 1, which used to read as "already there".
+    const chosen = wellAt({ fx: 0.5, fy: 1 }, 1);
+    setSteadyLayout(label, steadyLayout(chosen, rects[1], SPEC));
+    setDockSlot(label, { fx: 0.5, fy: 1 });
+    monitors = [{ position: { x: 0, y: 0 }, size: SMALL.size, scaleFactor: SMALL.scaleFactor }];
+    win.position = { x: -9000, y: -9000 };
+    const alone = monitorsInPoints(monitors);
+    const home = wellForSlot({ fx: 0.5, fy: 1 }, 0, steadyWells(alone, SPEC))!;
+
+    renderHook(() => useBarDisplayFollow());
+    await until(() => listeners.has("bar-displays-changed"));
+    fireEvent("bar-displays-changed", { x: 100, y: 100, follow: false });
+    await until(() => positionsSet().some((p) => p.x === home.x && p.y === home.y));
+    expect(getSteady(label)?.layout?.monitorIndex).toBe(0);
+    expect(getSteady(label)?.hidden).toBe(false);
+  });
+
+  it("re-homes on a display change even while the look is busy", async () => {
+    setSteadyLayout(label, steadyLayout(wellAt(QUARTER, 0), rects[0], SPEC));
+    setDockSlot(label, QUARTER);
+    win.position = { x: -9000, y: -9000 };
+    renderHook(() => useBarDisplayFollow(true));
+    await until(() => listeners.has("bar-displays-changed"));
+    // Paused: a cursor hop is ignored...
+    fireEvent("bar-cursor-display-changed", midOf(1));
+    await barRehomeSettled();
+    expect(positionsSet()).toEqual([]);
+    // ...but a bar on no display is fetched, to where the cursor is.
+    fireEvent("bar-displays-changed", { ...midOf(1), follow: true });
+    const onSmall = wellAt({ fx: 0.5, fy: 1 }, 1);
+    await until(() => positionsSet().some((p) => p.x === onSmall.x && p.y === onSmall.y));
+  });
+
+  it("ends beside the cursor when it crosses and comes straight back", async () => {
+    const chosen = wellAt(QUARTER, 0);
+    setSteadyLayout(label, steadyLayout(chosen, rects[0], SPEC));
+    win.position = { ...steadyLayout(chosen, rects[0], SPEC).origin };
+    setDockSlot(label, QUARTER);
+    renderHook(() => useBarDisplayFollow());
+    await until(() => listeners.has("bar-cursor-display-changed"));
+
+    // The second hop arrives while the first is still moving the window. It
+    // used to read the display the bar was leaving and do nothing.
+    fireEvent("bar-cursor-display-changed", midOf(1));
+    fireEvent("bar-cursor-display-changed", midOf(0));
+    await barRehomeSettled();
+    expect(getSteady(label)?.layout?.monitorIndex).toBe(0);
+    expect(getSteady(label)?.hidden).toBe(false);
+    expect(getDockSlot(label)).toEqual(QUARTER);
   });
 
   it("hops to the nearest well there and home to the one it was dragged to", async () => {

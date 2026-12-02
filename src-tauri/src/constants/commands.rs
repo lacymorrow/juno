@@ -397,6 +397,7 @@ pub mod bar {
     pub const DRAG_RELEASED: &str = "bar_drag_released";
     pub const ORDER_ABOVE_SNAP_WELLS: &str = "bar_order_above_snap_wells";
     pub const ENSURE_SNAP_WELLS_OVERLAYS: &str = "ensure_snap_wells_overlays";
+    pub const PLACE_SNAP_WELLS_OVERLAY: &str = "place_snap_wells_overlay";
     pub const SHOW_BAR_WHEN_READY: &str = "show_bar_when_ready";
     pub const SET_BAR_PANE_OPEN: &str = "set_bar_pane_open";
     pub const UI_GET_BAR_CONFIG: &str = "ui_get_bar_config";
