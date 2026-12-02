@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.317] - 2026-12-02
+
+### Added
+
+- **computer-use:** tell the model why a browser's tab list is short (LAC-9308) (#1126) (3207b7bf)
+- **computer-use:** list only the active tab of a long browser tab strip (LAC-9308) (#1113) (87a21c5d)
+- **logging:** record panics and runs that ended without quitting (LAC-9316) (#1091) (99c326f2)
+
+### Fixed
+
+- **settings:** undo the provider switch when the model fails to save, surface errors (LAC-8469) (#1037) (b37607d0)
+- **gemini:** swap retired image and computer-use ids (LAC-9556) (#1127) (87c4d6f4)
+- **onboarding:** setup key check reads billing refusals and keeps Anthropic keys from OpenAI (LAC-9512) (#1121) (80de227a)
+- **cli:** exit quietly when the headless CLI's reader goes away (LAC-9441) (#1106) (2c633b7f)
+- **updater:** hold builds this Mac's macOS is too old to open (LAC-9436) (#1120) (7ea2f460)
+- **voice:** stop dictation ending a sentence at every pause (LAC-6492) (#1047) (a41e3833)
+- **probe:** say why the microphone did not answer instead of blaming permission (LAC-9434) (#1111) (33252766)
+- **anthropic:** explain the data-retention 400 on Covered Models (LAC-8398) (#1023) (264f1bd1)
+- **dictation:** keep capturing for 250 ms after the key comes up (LAC-9298) (#1108) (9a197f2d)
+- **scheduler:** stop the DST fall-back preview stepping backwards (LAC-9440) (#1105) (60c869c1)
+- **providers:** make Gemini tool calls and plain answers work (LAC-9426) (#1101) (ceea8e71)
+- **scheduler:** keep the skip note when a finite schedule ends (LAC-9385) (#1092) (47f75058)
+- **providers:** send attached pictures to Gemini and Codex (LAC-9343) (#1099) (4751bc25)
+- **cost:** bill OpenAI cache writes at the write rate (LAC-9275) (#1096) (4368b6ea)
+- **logs:** let a bare RUST_LOG level override the info default (LAC-9337) (#1097) (90ccb522)
+- **onboarding:** drop the lookbehind from the pasted-key patterns (LAC-9399) (#1098) (a062c325)
+- **logs:** keep content and token shapes out of the forwarded log (LAC-9348) (#1086) (e9583feb)
+
 ## [0.8.316] - 2026-12-01
 
 ### Fixed
@@ -2015,7 +2043,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.316...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.317...HEAD
+[0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
 [0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
 [0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
 [0.8.312]: https://github.com/lacymorrow/juno/compare/cua-v0.8.311...v0.8.312
