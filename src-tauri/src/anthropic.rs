@@ -11,6 +11,7 @@ use crate::agent::implementations::{
 };
 use crate::agent::prompts::PromptManager;
 // use crate::agent::providers::anthropic::ToolChoice;
+use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
 use crate::agent::providers::config::AgentMode;
 use crate::agent::providers::factory::BrainFactory;
 use crate::agent::tools::{
@@ -93,11 +94,14 @@ impl AgentExecutionQueue {
 
     /// Run the query once the run before it has ended, unless a newer query
     /// replaced it while it waited.
+    ///
+    /// `Err` means the run never got its turn. A run that started and failed is
+    /// `Ok(QueryOutcome::Failed)`: it has already told the person.
     async fn execute_query(
         &self,
         query: QueuedQuery,
         state: tauri::State<'_, AppState>,
-    ) -> Result<(), String> {
+    ) -> Result<QueryOutcome, String> {
         let guard = match self
             .coordinator
             .start_latest(query.ticket, query.id.clone(), TURN_HANDOVER_WAIT)
@@ -109,7 +113,7 @@ impl AgentExecutionQueue {
                     "Query {} was replaced by a newer one before it started",
                     query.id
                 );
-                return Ok(());
+                return Ok(QueryOutcome::Cancelled);
             }
             StartOutcome::TimedOut => {
                 warn!(
@@ -140,18 +144,16 @@ impl AgentExecutionQueue {
 
         // Handle execution result
         match result {
-            Ok(()) => {
-                info!(
-                    "Agent execution completed successfully for query ID: {}",
-                    query.id
-                );
+            Ok(outcome) => {
+                info!("Agent execution ended for query ID: {}", query.id);
+                Ok(outcome)
             }
+            // Setup failed before the agent loop could start.
             Err(e) => {
                 error!("Agent execution failed for query {}: {}", query.id, e);
+                Ok(QueryOutcome::Failed(FAILED_REPLY.to_string()))
             }
         }
-
-        Ok(())
     }
 }
 
@@ -174,6 +176,64 @@ pub struct SubmitQueryResult {
     // never travel back out with the text.
     pub agent_state: String, // Send final state to frontend
     pub screenshot_data: Option<serde_json::Value>, // Optional screenshot data from the session
+}
+
+/// How an accepted query ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryOutcome {
+    /// Answered by the agent or locally, or there was nothing to run.
+    Completed,
+    /// Stopped, or replaced by a newer query. Not a failure.
+    Cancelled,
+    /// The request was not carried out. Holds the reply the person was given,
+    /// never the raw error (headless runs excepted, where the error is the reply).
+    Failed(String),
+    /// Nothing happened: an approval was waiting, or the run that asked for one
+    /// was still going. Only an unattended query ends this way, and its caller
+    /// decides when to try again.
+    Deferred,
+}
+
+/// Who is behind a query, which decides what it may do to a waiting approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuerySource {
+    /// A person typed, spoke or clicked it. It can answer an approval.
+    Person,
+    /// Juno started it on its own (an automation, a timer). Its text may be
+    /// anything, including model-written "send it", so it never answers,
+    /// denies or corrects an approval. It does not start while one is waiting
+    /// or while the run that asked is still going. That is checked once, on the
+    /// way in.
+    Unattended,
+}
+
+/// Whether this query must not run yet. A query that runs replaces the turn in
+/// progress, which would end its wait for approval or cut off what was approved.
+async fn held_for_approval(state: &AppState, source: QuerySource) -> bool {
+    source == QuerySource::Unattended && state.unattended_must_wait().await
+}
+
+/// What this query's text does to the waiting approvals.
+async fn approval_reply(state: &AppState, text: &str, source: QuerySource) -> PendingAnswer {
+    match source {
+        QuerySource::Person => {
+            cli_approval::answer_pending_approval(state, text, AnswerSource::Deliberate).await
+        }
+        QuerySource::Unattended => PendingAnswer::NotAnAnswer,
+    }
+}
+
+impl QueryOutcome {
+    /// Classifies a finished agent run. Read from the agent's result and not
+    /// from the reply's `agent_state`: a lost connection or a signed-out
+    /// account ends the chat turn as "Finished", yet nothing was done.
+    fn of_run(result: &Result<String, AgentError>, reply: &str) -> Self {
+        match result {
+            Ok(_) => Self::Completed,
+            Err(AgentError::Terminated) => Self::Cancelled,
+            Err(_) => Self::Failed(reply.to_string()),
+        }
+    }
 }
 
 // --- Helper Functions ---
@@ -336,6 +396,36 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    run_query(query, images, QuerySource::Person, state, app_handle)
+        .await
+        .map(|_| ())
+}
+
+/// The way in for queries nobody is behind (scheduled automations, timers).
+/// Returns how the run ended, or [`QueryOutcome::Deferred`] without having done
+/// anything while [`AppState::unattended_must_wait`].
+pub(crate) async fn run_unattended_query(
+    query: String,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
+    run_query(query, None, QuerySource::Unattended, state, app_handle).await
+}
+
+/// The body of [`submit_query`], also reporting how the run ended.
+async fn run_query(
+    query: String,
+    images: Option<Vec<String>>,
+    source: QuerySource,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
+    // Ahead of everything else: the lines below reset state the waiting turn
+    // is still using.
+    if held_for_approval(&state, source).await {
+        return Ok(QueryOutcome::Deferred);
+    }
+
     info!("Received query for event-driven processing: {}", query);
 
     // --- Rate limiting check for AI operations ---
@@ -357,7 +447,7 @@ pub async fn submit_query(
     let trimmed_query = query.trim();
     if trimmed_query.is_empty() {
         warn!("Received empty or whitespace-only query, ignoring");
-        return Ok(());
+        return Ok(QueryOutcome::Completed);
     }
 
     // One task, however many model requests its tool loop takes. Opened after
@@ -379,7 +469,7 @@ pub async fn submit_query(
     );
 
     // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
-    // Every query source funnels through here, including the push-to-talk /
+    // Every query a person is behind funnels through here, including the push-to-talk /
     // hotkey and cloud-voice transcripts. While a connector send is waiting on
     // its approval sheet, a short spoken (or typed) yes/no resolves it through
     // the same approve/deny state the sheet buttons use, instead of starting a
@@ -391,14 +481,11 @@ pub async fn submit_query(
     // the Send button. A bare yes leaves it waiting and Juno says the phrase;
     // anything else said here is a correction the waiting gate hands back to
     // the agent, so nothing is sent and the message is redone.
-    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
-    match cli_approval::answer_pending_approval(&state, trimmed_query, AnswerSource::Deliberate)
-        .await
-    {
+    match approval_reply(&state, trimmed_query, source).await {
         PendingAnswer::NotAnAnswer => {}
         PendingAnswer::Answered => {
             info!("Query answered a pending tool approval: {}", trimmed_query);
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
         PendingAnswer::SayThePhrase(line) => {
             info!("A bare yes to a waiting send; asking for the phrase");
@@ -407,7 +494,7 @@ pub async fn submit_query(
                 let state = app.state::<AppState>();
                 let _ = crate::tts::invoke_tts(line, state, app.clone()).await;
             });
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
 
@@ -449,26 +536,20 @@ pub async fn submit_query(
         // interpretation.
         if crate::agent::local_intents::try_handle_local_intent(&app_handle, trimmed_query).await {
             info!("Query handled locally as a local intent: {}", trimmed_query);
-            // No agent run will start, so nothing further will ever say this
-            // ended, and every surface that switched to a working state when
-            // the query was accepted would sit there. The flag is already
-            // false here, so this only closes the announcement. Capture closes
-            // itself when the microphone shuts, which has already happened by
-            // the time a spoken command reaches this line.
-            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-                &app_handle,
-                false,
-                None,
-                None,
-            )
-            .await
+            // This query starts no agent run, so with nothing else running
+            // nothing further will ever say it ended, and every surface that
+            // switched to a working state when the query was accepted would
+            // sit there. A run already in progress keeps going and says so
+            // itself. Capture closes itself when the microphone shuts, which
+            // has already happened by the time a spoken command reaches here.
+            if let Err(e) = crate::state_management::announce_idle_unless_running(&app_handle).await
             {
                 warn!(
                     "Failed to announce that a locally handled query is done: {}",
                     e
                 );
             }
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
 
@@ -484,8 +565,9 @@ pub async fn submit_query(
         if crate::cli::headless::is_headless_mode() {
             return Err(reply.spoken);
         }
+        let spoken = reply.spoken.clone();
         crate::agent::local_intents::emit_reply(&app_handle, reply).await;
-        return Ok(());
+        return Ok(QueryOutcome::Failed(spoken));
     }
 
     // --- Smart routing (beta, off by default) ---
@@ -512,14 +594,15 @@ pub async fn submit_query(
 
     // Runs once the previous run (if any) has stopped, or not at all when a
     // newer query replaced this one while it waited.
-    if let Err(e) = queue.execute_query(queued, state.clone()).await {
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, trimmed_query, &e).await;
+    match queue.execute_query(queued, state.clone()).await {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            if !crate::cli::headless::is_headless_mode() {
+                report_submission_failure(&app_handle, trimmed_query, &e).await;
+            }
+            Err(e)
         }
-        return Err(e);
     }
-
-    Ok(())
 }
 
 /// Broadcast that a query has been accepted for execution.
@@ -669,7 +752,7 @@ async fn execute_agent_internal(
     route: Option<crate::agent::router::RoutePlan>,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<QueryOutcome, String> {
     // Generate a unique execution ID for this agent run
     let execution_id = uuid::Uuid::new_v4().to_string();
     // Whether "Send again" can resend the whole request, should a lost
@@ -1551,7 +1634,7 @@ async fn execute_agent_internal(
     }
 
     // --- Process Agent Result ---
-    let final_response = match agent_result {
+    let final_response = match &agent_result {
         Ok(message) => {
             crate::connectivity::record_provider_answer();
             // Note: Success sound will be played after TTS completes (or immediately if TTS is disabled)
@@ -1761,7 +1844,7 @@ async fn execute_agent_internal(
     // The frontend reconstructs the complete response from the streaming events
     info!("Final response text: \"{}\"", final_response.text);
 
-    Ok(())
+    Ok(QueryOutcome::of_run(&agent_result, &final_response.text))
 }
 
 /// Register delegation tools that allow the orchestrator to communicate with specialized agents
@@ -2288,7 +2371,118 @@ pub async fn clear_conversation_history(state: State<'_, AppState>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::is_jsx_content;
+    use super::{
+        approval_reply, held_for_approval, is_jsx_content, AgentError, AppState, PendingAnswer,
+        QueryOutcome, QuerySource, FAILED_REPLY,
+    };
+    use crate::agent::tools::mac_apps::send;
+    use crate::state::ToolApprovalRequest;
+    use serde_json::json;
+
+    /// One of each kind of approval, since each is answered by its own rules.
+    fn waiting_approvals() -> [ToolApprovalRequest; 3] {
+        let ask = |id: &str, tool: &str| {
+            ToolApprovalRequest::new(id.into(), tool.into(), json!({}), "An ask".into())
+        };
+        [
+            ask("send", "send_message").with_message(json!({})),
+            ask("permission", "list_reminders").with_permission(json!({})),
+            ask("tool", "run_terminal_command"),
+        ]
+    }
+
+    /// LAC-9486: a scheduled run that fired while an approval waited was taken
+    /// as the answer: it denied the ask, or became a "correction" to a send,
+    /// or approved it if the words happened to say so.
+    #[tokio::test]
+    async fn an_unattended_query_never_answers_denies_or_corrects_an_approval() {
+        let state = AppState::new(None);
+        for request in waiting_approvals() {
+            let id = request.tool_id.clone();
+            for text in [
+                "send it",
+                "continue",
+                "yes",
+                "no",
+                "check my mail and summarise it",
+            ] {
+                state.clear_pending_tool_approvals().await;
+                state.add_pending_tool_approval(request.clone()).await;
+
+                assert!(held_for_approval(&state, QuerySource::Unattended).await);
+                assert_eq!(
+                    approval_reply(&state, text, QuerySource::Unattended).await,
+                    PendingAnswer::NotAnAnswer,
+                    "{id}: {text}"
+                );
+                assert_eq!(
+                    state.get_tool_approval_status(&id).await,
+                    None,
+                    "{id}: {text}"
+                );
+                assert_eq!(send::take_correction(&id), None, "{id}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_is_never_held_and_still_answers() {
+        let state = AppState::new(None);
+        let [send_ask, ..] = waiting_approvals();
+        state.add_pending_tool_approval(send_ask).await;
+
+        assert!(!held_for_approval(&state, QuerySource::Person).await);
+        assert_eq!(
+            approval_reply(&state, "send it", QuerySource::Person).await,
+            PendingAnswer::Answered
+        );
+        assert_eq!(state.get_tool_approval_status("send").await, Some(true));
+        // Answered but not yet collected: that turn is about to send.
+        assert!(held_for_approval(&state, QuerySource::Unattended).await);
+    }
+
+    #[tokio::test]
+    async fn an_unattended_query_runs_when_nothing_is_waiting() {
+        let state = AppState::new(None);
+        assert!(!held_for_approval(&state, QuerySource::Unattended).await);
+
+        // A request left behind by a waiter that was dropped holds nothing up.
+        let [mut abandoned, ..] = waiting_approvals();
+        abandoned.timeout_seconds = 0;
+        abandoned.asked_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(31))
+            .expect("the test machine has been up for half a minute");
+        state.add_pending_tool_approval(abandoned).await;
+        assert!(!held_for_approval(&state, QuerySource::Unattended).await);
+    }
+
+    /// LAC-9465: a run that failed inside the agent loop reached its caller as
+    /// a plain success.
+    #[test]
+    fn a_failed_run_is_reported_as_failed_with_the_reply_not_the_error() {
+        for error in [
+            AgentError::LlmError("401 Unauthorized".into()),
+            AgentError::ToolError("boom".into()),
+            AgentError::MaxStepsReached,
+        ] {
+            assert_eq!(
+                QueryOutcome::of_run(&Err(error), FAILED_REPLY),
+                QueryOutcome::Failed(FAILED_REPLY.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_is_cancelled_and_an_answer_is_completed() {
+        assert_eq!(
+            QueryOutcome::of_run(&Err(AgentError::Terminated), "cancelled"),
+            QueryOutcome::Cancelled
+        );
+        assert_eq!(
+            QueryOutcome::of_run(&Ok("done".into()), "done"),
+            QueryOutcome::Completed
+        );
+    }
 
     /// `next_turn_system_prompt` builds the prompt the warm spare is started
     /// with before any turn has listed its tools. That only matches the turn's

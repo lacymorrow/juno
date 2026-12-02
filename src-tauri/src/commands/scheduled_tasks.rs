@@ -167,7 +167,11 @@ pub async fn run_scheduled_task_now(app: AppHandle, id: String) -> Result<(), St
         .find(|a| a.id == id)
         .ok_or_else(|| format!("No scheduled automation with id '{}'", id))?;
 
-    scheduler::fire_automation(&app, &mut automation).await;
+    if !scheduler::fire_automation(&app, &mut automation).await {
+        return Err(
+            "Juno is on a task that needs your approval. Run this again when it's done.".into(),
+        );
+    }
     // Merge the result by id instead of saving the pre-run snapshot: the agent
     // run above can take minutes, during which the user may edit other automations.
     let (last_run_at, last_result) = (automation.last_run_at, automation.last_result);
@@ -178,9 +182,13 @@ pub async fn run_scheduled_task_now(app: AppHandle, id: String) -> Result<(), St
     })
     .await?;
 
-    match result.as_deref() {
-        Some(r) if r.starts_with("error") => Err(r.to_string()),
-        _ => Ok(()),
+    // The prefix marks the stored record; the toast gets the reason alone.
+    match result
+        .as_deref()
+        .and_then(|r| r.strip_prefix(scheduler::ERROR_PREFIX))
+    {
+        Some(reason) => Err(reason.to_string()),
+        None => Ok(()),
     }
 }
 
