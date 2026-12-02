@@ -2785,7 +2785,10 @@ mod tests {
             );
         }
         let default = Provider::Gemini.default_model();
-        assert!(!RETIRED_GEMINI_IDS.contains(&default), "{default} is retired");
+        assert!(
+            !RETIRED_GEMINI_IDS.contains(&default),
+            "{default} is retired"
+        );
         assert!(Provider::Gemini
             .model_definitions()
             .iter()

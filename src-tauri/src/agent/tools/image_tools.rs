@@ -545,7 +545,8 @@ mod tests {
     #[test]
     fn gemini_image_model_is_not_retired() {
         assert!(
-            !crate::agent::providers::types::RETIRED_GEMINI_IDS.contains(&super::GEMINI_IMAGE_MODEL),
+            !crate::agent::providers::types::RETIRED_GEMINI_IDS
+                .contains(&super::GEMINI_IMAGE_MODEL),
             "GEMINI_IMAGE_MODEL names a shut-down id"
         );
     }
