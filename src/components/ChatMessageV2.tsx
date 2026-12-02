@@ -36,7 +36,7 @@ import {
   Image as ImageIcon,
   ImageOff,
 } from "lucide-react";
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { UI, COMMANDS } from "@/lib/constants.generated";
 import { ReplyContext } from "@/components/ui/reply-context";
@@ -672,6 +672,11 @@ export function ChatMessageComponent({
   /** Which standing yes this row was answered with, if it was. Display only. */
   const [grantedLabel, setGrantedLabel] = useState<string | null>(null);
 
+  // One object per change, not per render: the stream re-renders this bubble
+  // on every chunk, and a fresh value each time would re-render every parsed
+  // component under it for nothing.
+  const replyContext = useMemo(() => ({ current: isCurrent }), [isCurrent]);
+
   // Inline tool approval handlers — visual feedback via Confirmation component
   const handleApprove = useCallback(async (toolId: string) => {
     try {
@@ -786,7 +791,7 @@ export function ChatMessageComponent({
           (msg.isJsx || hasMixedContent(msg.content)) ? (
           // The components inside read whether this reply is still current;
           // QueryButton and Form go inert once the conversation has moved on.
-          <ReplyContext.Provider value={{ current: isCurrent }}>
+          <ReplyContext.Provider value={replyContext}>
             <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
           </ReplyContext.Provider>
         ) : msg.role === "assistant" && msg.content ? (
