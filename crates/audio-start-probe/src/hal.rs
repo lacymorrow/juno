@@ -1,5 +1,6 @@
-//! The two CoreAudio device properties the probe needs and cpal does not
-//! expose: a device's nominal sample rate, and the rates it will accept.
+//! The CoreAudio device properties the probe needs and cpal does not expose: a
+//! device's nominal sample rate, the rates it will accept, and whether any
+//! client is running it.
 //!
 //! Reading the rate back after setting it is what makes the format-mismatch
 //! row worth anything. Without it the probe would report a mismatch it may
@@ -7,10 +8,10 @@
 //! refuses it outright while another client holds the device running.
 
 use coreaudio::sys::{
-    kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyNominalSampleRate,
-    kAudioObjectPropertyElementMaster, kAudioObjectPropertyScopeGlobal, AudioObjectGetPropertyData,
-    AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectSetPropertyData, AudioValueRange,
+    kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyDeviceIsRunningSomewhere,
+    kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyElementMaster,
+    kAudioObjectPropertyScopeGlobal, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
+    AudioObjectID, AudioObjectPropertyAddress, AudioObjectSetPropertyData, AudioValueRange,
 };
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -67,6 +68,29 @@ pub fn nominal_rate(device: AudioObjectID) -> Result<f64, String> {
     };
     check(status, "read the device's sample rate")?;
     Ok(rate)
+}
+
+/// Is any process on this Mac running IO on the device?
+///
+/// Tells "another client has the microphone going" apart from "coreaudiod is
+/// not answering us". It needs no microphone grant. A client that built a
+/// stream and left it stopped does not count.
+pub fn running_somewhere(device: AudioObjectID) -> Result<bool, String> {
+    let address = address(kAudioDevicePropertyDeviceIsRunningSomewhere);
+    let mut running: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut running as *mut u32).cast::<c_void>(),
+        )
+    };
+    check(status, "read whether the device is running")?;
+    Ok(running != 0)
 }
 
 /// The discrete rates the device accepts.

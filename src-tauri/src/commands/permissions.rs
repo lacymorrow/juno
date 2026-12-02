@@ -703,7 +703,11 @@ pub async fn restart_app_after_permissions(app: AppHandle) -> Result<(), String>
     // Give a moment for the user to see any completion messages
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
-    app.restart();
+    // `request_restart`, not `restart()`: it always delivers `RunEvent::Exit`,
+    // so exit cleanup and `crash_marker::clean_exit` run. The command resolves
+    // just before the app exits.
+    app.request_restart();
+    Ok(())
 }
 
 /// Prompt user about app restart after permissions

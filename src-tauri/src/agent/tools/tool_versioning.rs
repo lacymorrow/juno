@@ -18,7 +18,7 @@ use std::collections::HashMap;
 /// declared per model in `agent::providers::types` — not duplicated here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApiVersion {
-    /// Computer Use API 2025-01-24 (Sonnet 4.5, Haiku 4.5)
+    /// Computer Use API 2025-01-24 (Haiku 4.5)
     Computer20250124,
     /// Computer Use API 2025-11-24 (Opus 4.5 and the 5 generation)
     Computer20251124,
