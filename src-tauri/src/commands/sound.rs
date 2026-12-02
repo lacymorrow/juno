@@ -241,8 +241,33 @@ pub fn play_start_cue(app: &AppHandle, session: crate::state::VoiceSession) {
 fn cue_when_mic_is_on(app: &AppHandle, session: crate::state::VoiceSession) {
     if let Some(target) = with_gate(|gate| gate.cue_due(session.id, session.target)).flatten() {
         play_cue(app, Cue::Listening(target));
+        return;
     }
+    // The microphone has not announced itself. A press that starts no new
+    // recording (one already running, or a start that never answers) never
+    // will, so a late tick beats no tick.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(START_CUE_FALLBACK).await;
+        let standing = app
+            .try_state::<crate::state::AppState>()
+            .and_then(|state| state.current_voice_session())
+            .map(|session| session.id);
+        if let Some(target) = with_gate(|gate| gate.give_up_waiting(session.id, standing)).flatten()
+        {
+            info!(
+                "[Cue] No microphone announcement for session {}; playing the start cue late",
+                session.id
+            );
+            play_cue(&app, Cue::Listening(target));
+        }
+    });
 }
+
+/// How long a start cue waits for the microphone's announcement before it
+/// plays anyway. Past the 2.4 s worst start measured, so a slow device is
+/// still waited for.
+const START_CUE_FALLBACK: std::time::Duration = std::time::Duration::from_millis(2_500);
 
 /// The microphone of the standing session just opened (the plugin's
 /// `DICTATION_STARTED`, sent from the audio thread once the device is open).
@@ -291,6 +316,22 @@ impl StartCueGate {
         }
         self.waiting = Some((session, target));
         None
+    }
+
+    /// The wait has run out. Plays the cue only if it is still this session's
+    /// and the session still stands.
+    fn give_up_waiting(
+        &mut self,
+        session: crate::state::VoiceSessionId,
+        standing: Option<crate::state::VoiceSessionId>,
+    ) -> Option<VoiceTarget> {
+        match self.waiting {
+            Some((waiting, target)) if waiting == session && standing == Some(session) => {
+                self.waiting = None;
+                Some(target)
+            }
+            _ => None,
+        }
     }
 
     /// The microphone opened. `standing` is the session open right now, if
@@ -610,6 +651,33 @@ mod tests {
             gate.mic_opened(Some(id(3))),
             None,
             "a different session now stands"
+        );
+    }
+
+    #[test]
+    fn a_cue_whose_microphone_never_answers_plays_late_once() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert_eq!(
+            gate.give_up_waiting(id(1), Some(id(1))),
+            Some(VoiceTarget::Dictation)
+        );
+        assert_eq!(gate.give_up_waiting(id(1), Some(id(1))), None, "once");
+    }
+
+    #[test]
+    fn a_fallback_for_an_ended_or_replaced_session_plays_nothing() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert_eq!(gate.give_up_waiting(id(1), None), None, "session ended");
+        gate.session_began();
+        gate.cue_due(id(2), VoiceTarget::Dictation);
+        assert_eq!(gate.give_up_waiting(id(1), Some(id(2))), None, "old timer");
+        assert!(
+            gate.mic_opened(Some(id(2))).is_some(),
+            "the new cue is intact"
         );
     }
 
