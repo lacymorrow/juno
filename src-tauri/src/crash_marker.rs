@@ -298,4 +298,55 @@ mod tests {
         assert!(summary.starts_with("panic in thread 'main' at src/x.rs:1:2: é"));
         assert_eq!(summary.matches('é').count(), MAX_MESSAGE_CHARS);
     }
+
+    /// `restart()` skips `RunEvent::Exit` when called on the main thread, which
+    /// would skip exit cleanup and leave the run marker behind, so the next
+    /// launch reports a crash. `request_restart()` always delivers the event.
+    #[test]
+    fn restart_commands_use_request_restart() {
+        for (name, src) in [
+            ("commands/updates.rs", include_str!("commands/updates.rs")),
+            (
+                "commands/permissions.rs",
+                include_str!("commands/permissions.rs"),
+            ),
+        ] {
+            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let code: String = production
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code.contains(".restart()") && !code.contains(".restart(\n"),
+                "{name} calls restart(), which skips RunEvent::Exit on the main thread; use request_restart()"
+            );
+            assert!(
+                code.contains("request_restart()"),
+                "{name} must relaunch through request_restart()"
+            );
+        }
+    }
+
+    /// `strip = true` or `"symbols"` drops function names, and every frame of the
+    /// backtrace the panic hook logs then reads `<unknown>`. No other test sees it.
+    #[test]
+    fn release_profile_keeps_function_names() {
+        let manifest = include_str!("../../Cargo.toml");
+        let release = manifest
+            .split_once("[profile.release]")
+            .map(|(_, rest)| rest)
+            .expect("workspace Cargo.toml has [profile.release]");
+        let release = release.split("\n[").next().unwrap_or(release);
+        let strip = release
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .find(|l| l.starts_with("strip"))
+            .expect("[profile.release] sets strip explicitly");
+        let value = strip.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+        assert!(
+            value != "true" && value != "\"symbols\"",
+            "[profile.release] strip = {value} drops function names from panic backtraces; use \"debuginfo\""
+        );
+    }
 }

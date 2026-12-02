@@ -34,6 +34,11 @@ grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
 grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
 # Panics (with backtrace), and runs that ended without quitting (crash_marker.rs)
 grep -A40 '\[Crash\]' ~/Library/Logs/Juno/juno-$(date +%F).log
+# Panic text is logged as written: the first 500 characters of the message,
+# unredacted. So no payloads in `panic!`/`assert!` messages, and a slicing error
+# quotes the string. `running.json` holds the text until the next launch, which
+# logs it again. `.github/ISSUE_TEMPLATE/bug_report.yml` asks people to paste
+# logs into a public issue.
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev
