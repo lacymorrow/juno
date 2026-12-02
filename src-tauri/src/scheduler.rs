@@ -202,9 +202,10 @@ fn zone_time<Z: TimeZone>(zone: &Z, secs: u64) -> Option<DateTime<Z>> {
 const FOLD_SKEW_SECS: i64 = 4 * 60 * 60;
 
 /// Hard stop on candidate wall clocks examined by one [`first_slot_after`]
-/// call. Real schedules need a few hundred at most (a per-second cron over
-/// the eight-hour window); this exists so a zone that misreports its own wall
-/// clocks ends the search instead of hanging it.
+/// call. The real worst case is a per-second cron: the walk covers the
+/// [`FOLD_SKEW_SECS`] look-behind plus the skew-sized stop window, about 14k
+/// wall clocks, well under the cap. The cap exists so a zone that misreports
+/// its own wall clocks ends the search instead of hanging it.
 const MAX_CANDIDATES: usize = 100_000;
 
 /// The first slot of `schedule` that is a real instant strictly after `from`,
@@ -278,13 +279,17 @@ fn first_slot_after<Z: TimeZone>(schedule: &Schedule, from: &DateTime<Z>) -> Opt
         // another wall clock's instant (the 02:00 fold boundary). A `Single`
         // is taken as given, which keeps the spring-forward boundaries as they
         // were: 02:00 resolves to the instant that renders as 03:00.
-        let readings = match slot.timezone().from_local_datetime(&wall) {
+        let zone = slot.timezone();
+        let readings = match zone.from_local_datetime(&wall) {
             chrono::MappedLocalTime::Single(dt) => [Some((dt, false)), None],
             chrono::MappedLocalTime::Ambiguous(a, b) => [Some((a, true)), Some((b, true))],
             chrono::MappedLocalTime::None => [None, None],
         };
         for (dt, round_trip) in readings.into_iter().flatten() {
-            if round_trip && dt.naive_local() != wall {
+            // `dt.naive_local()` would be a tautology: chrono builds each arm
+            // from (utc, offset), so it always shows the requested wall clock.
+            // Re-render the instant through the zone to see what it really is.
+            if round_trip && zone.from_utc_datetime(&dt.naive_utc()).naive_local() != wall {
                 continue;
             }
             let ts = dt.timestamp();
