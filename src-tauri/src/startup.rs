@@ -13,6 +13,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+use crate::cli::output::errln;
 use crate::{agent, cli, commands, state};
 
 /// Whether ONNX Runtime's own logging should be turned down.
@@ -65,6 +66,9 @@ pub fn init_tracing() {
         .with_target(false) // Hide target module names for cleaner output
         .with_thread_ids(false) // Hide thread IDs for cleaner output
         .with_ansi(true) // Enable colors for better readability
+        // Otherwise a closed stdout is reported with `eprintln!`, which panics
+        // when stderr went down the same pipe. The file layer still reports.
+        .log_internal_errors(false)
         .compact(); // Use compact format instead of full
 
     // The same lines, uncolored, in ~/Library/Logs/Juno. A Dock launch has no stdout.
@@ -82,6 +86,9 @@ pub fn init_tracing() {
         .with(stdout_layer)
         .with(file_layer)
         .init();
+
+    // As soon as there is a log for a panic to go to.
+    crate::crash_marker::install_panic_hook();
 }
 
 /// Enhanced environment variable loading for both development and production builds
@@ -322,7 +329,7 @@ async fn handle_headless_cli_async(
             Ok(false) // Exit after processing
         }
         Err(e) => {
-            eprintln!("Error executing headless command: {}", e);
+            errln!("Error executing headless command: {}", e);
             Ok(false) // Exit after error
         }
     }

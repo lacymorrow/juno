@@ -18,6 +18,13 @@
 //!   and leaves `last_result` alone: finishing is not failing.
 //! - Cron parsing uses the `cron` crate (6/7-field expressions with seconds).
 //!   Standard 5-field expressions are accepted and normalized by prepending `0 `.
+//! - Every "next run" is an instant strictly later than the moment it was
+//!   computed from, and every preview is strictly increasing. Both come from
+//!   [`first_slot_after`] rather than from the `cron` iterator, which during
+//!   the DST fall-back hour yields the two readings of each repeated wall
+//!   clock on alternating calls and so is not sorted. That cost a real false
+//!   "runs too often" in the preview; for a single reschedule the guard is
+//!   latent today. [`first_slot_after`] has the measurements (LAC-9440).
 //!
 //! Used by: `commands/scheduled_tasks.rs` (user CRUD), `agent/tools/schedule_tools.rs`
 //! (agent self-scheduling from natural language).
@@ -184,16 +191,85 @@ fn zone_time<Z: TimeZone>(zone: &Z, secs: u64) -> Option<DateTime<Z>> {
     DateTime::from_timestamp(i64::try_from(secs).ok()?, 0).map(|utc| utc.with_timezone(zone))
 }
 
+/// The first slot of `schedule` that is a real instant strictly after `from`.
+///
+/// `.find`, not `.next()`. The `cron` iterator walks wall-clock fields and
+/// resolves each candidate through the zone. In the fall-back fold one wall
+/// clock names two instants, and the iterator yields the **first arm** of
+/// chrono's `Ambiguous`, stashing the second for the following call
+/// (`cron-0.17.0`, `schedule.rs:466` and `:555`). So it answers "which wall
+/// clock comes next", not "which instant", and for one hour a year those
+/// differ. Which arm that is depends entirely on how the zone orders the pair,
+/// and that is where this needs stating precisely, because the two readings
+/// pull in opposite directions:
+///
+/// - **What chrono 0.4.45 actually does.** `MappedLocalTime::Ambiguous`'s own
+///   docs promise `(earliest, latest)`, and `Local` delivers the reverse. Both
+///   implementations order the pair by *smaller* UTC offset first, which is
+///   the *later* instant: the transition-table path at
+///   `offset/local/tz_info/timezone.rs:252-256` and the POSIX-rule path at
+///   `rule.rs:268`, `:280`, `:305`, `:333`. It holds in both hemispheres and
+///   for negative DST too. So the arm the iterator yields first is already the
+///   only reading still ahead of `from`, and a single call cannot answer into
+///   the past. Measured against real `chrono::Local` under
+///   `TZ=America/New_York`: across both 2026 transitions, every 30s for three
+///   hours either side, four cron expressions, `.next()` returned an instant
+///   at or before the question **zero** times, and `.next()` and `.find`
+///   disagreed **zero** times. For a single reschedule this guard is therefore
+///   latent, and the commit that added it claimed otherwise.
+/// - **What the crate's docs promise.** Under the documented order the first
+///   arm is the *earlier* instant: asked at 01:00:30 EST for the next `*/15`,
+///   `.next()` answers 01:15 EDT, forty-five minutes behind the question.
+///   Stored as `next_run_at` that is instantly due, and the tick loop would
+///   fire an unattended agent turn every cycle until the local clock passed
+///   the repeated hour, with `MIN_INTERVAL_SECS` powerless because the
+///   schedule itself was never too frequent. That is a live hazard the moment
+///   chrono makes its implementation match its documentation, which is the
+///   likelier direction of any fix. `Eastern2026` in the tests models this
+///   order deliberately, and it is the only zone where this function changes
+///   an answer.
+///
+/// What is **not** latent is the preview. `preview_next_runs` walks the same
+/// schedule repeatedly, so it used to see the buffered second arm as its next
+/// entry and stepped an hour backwards on every other entry; see
+/// [`runs_after`] for what that cost. Chaining through this function instead
+/// keeps the sequence sorted under either arm order.
+///
+/// Costs one extra iteration, for one hour a year, and nothing on any other
+/// call: outside the fold the first slot the iterator yields already satisfies
+/// the predicate. The rejected arm is not recomputed either, because the
+/// iterator had already buffered it.
+///
+/// Both DST directions stay intact. A wall clock inside the spring-forward gap
+/// resolves to `MappedLocalTime::None`, which the crate skips internally
+/// (`LocalResult::None => continue`), so a `None` reaching us still means the
+/// schedule ran out rather than that one candidate was unrepresentable.
+fn first_slot_after<Z: TimeZone>(schedule: &Schedule, from: &DateTime<Z>) -> Option<u64> {
+    schedule
+        .after(from)
+        // `DateTime` compares instants, not wall clocks, which is the whole
+        // point: inside the fold the two candidates render identically.
+        .find(|slot| slot > from)
+        .map(|dt| dt.timestamp().max(0) as u64)
+}
+
 /// The next run time (Unix seconds) for `expr` strictly after `after`, reading
 /// cron slots as wall-clock times in `zone`.
+///
+/// "Strictly after" is a real guarantee and it is asserted here rather than
+/// assumed of the `cron` crate: it is delivered by [`first_slot_after`]. On
+/// chrono 0.4.45 the crate happens to satisfy it unaided, so this is insurance
+/// and not a bug fix, which is the correction LAC-9442 asked for. The
+/// guarantee is worth asserting because every caller leans on it: `tick`
+/// stores the result as `next_run_at` and fires when that time arrives, so an
+/// answer behind the clock is a run that fires immediately and keeps firing.
 ///
 /// Taking `after` as an argument rather than reading the clock is what makes
 /// rescheduling testable: the answer is a function of the arguments alone.
 fn next_run_after<Z: TimeZone>(expr: &str, after: u64, zone: &Z) -> Result<u64, NoNextRun> {
     let schedule = parse_cron(expr).map_err(NoNextRun::Unparseable)?;
     zone_time(zone, after)
-        .and_then(|from| schedule.after(&from).next())
-        .map(|dt| dt.timestamp().max(0) as u64)
+        .and_then(|from| first_slot_after(&schedule, &from))
         .ok_or(NoNextRun::Finished)
 }
 
@@ -202,29 +278,74 @@ pub fn compute_next_run(expr: &str) -> Result<u64, String> {
     next_run_after(expr, now_secs(), &Local).map_err(|e| e.message(expr))
 }
 
+/// The next `count` run times for `expr` after `after`, read in `zone`.
+///
+/// Chained through [`first_slot_after`] rather than read off the `cron` crate's
+/// own iterator, so this is the very sequence the scheduler will walk: each
+/// entry is where the tick loop lands having just run the one before it. One
+/// definition of "the next run", shared by the loop and the preview.
+///
+/// **This is the live half of LAC-9440.** The crate's iterator yields *both*
+/// readings of every repeated wall clock, on alternating calls, so a sequence
+/// read straight off it zig-zags by an hour. Measured against real
+/// `chrono::Local` under `TZ=America/New_York`, `*/15` asked from 00:50 EDT on
+/// 2026-11-01 gave 01:00 EST, 01:00 EDT, 01:15 EST, 01:15 EDT, 01:30 EST:
+/// every second entry an hour behind the one before it. That made
+/// `validate_cron_interval` read the backwards step as a gap, `saturating_sub`
+/// it to `0`, and reject a perfectly legal fifteen-minute schedule as "runs
+/// too often" for the whole repeated hour. Chaining fixes it under either arm
+/// order, because every entry is required to be strictly greater than the one
+/// it was computed from.
+///
+/// The preview is also the only place a user can see this, which is why the
+/// fix is worth having even though the single-reschedule guard in
+/// [`first_slot_after`] is latent.
+///
+/// Fewer than `count` entries means the schedule ran out (a year-limited cron).
+fn runs_after<Z: TimeZone>(
+    expr: &str,
+    after: u64,
+    count: usize,
+    zone: &Z,
+) -> Result<Vec<u64>, String> {
+    let schedule = parse_cron(expr)?;
+    let mut runs = Vec::with_capacity(count);
+    let mut from = after;
+    for _ in 0..count {
+        let Some(next) = zone_time(zone, from).and_then(|dt| first_slot_after(&schedule, &dt))
+        else {
+            break;
+        };
+        runs.push(next);
+        from = next;
+    }
+    Ok(runs)
+}
+
 /// Returns the next `count` run times for a cron expression (for UI preview).
 pub fn preview_next_runs(expr: &str, count: usize) -> Result<Vec<u64>, String> {
-    Ok(parse_cron(expr)?
-        .upcoming(Local)
-        .take(count)
-        .map(|dt| dt.timestamp().max(0) as u64)
-        .collect())
+    runs_after(expr, now_secs(), count, &Local)
+}
+
+/// Whether consecutive entries of `runs` are at least `MIN_INTERVAL_SECS`
+/// apart. Split from the clock so a test can hand it a sequence directly.
+fn runs_are_far_enough_apart(runs: &[u64]) -> bool {
+    runs.windows(2)
+        .all(|pair| pair[1].saturating_sub(pair[0]) >= MIN_INTERVAL_SECS)
 }
 
 /// Rejects cron expressions whose upcoming runs are closer together than
 /// `MIN_INTERVAL_SECS`. Checked at create/update time by both the user CRUD
 /// commands and the agent tool.
 pub fn validate_cron_interval(expr: &str) -> Result<(), String> {
-    let runs = preview_next_runs(expr, 3)?;
-    for pair in runs.windows(2) {
-        if pair[1].saturating_sub(pair[0]) < MIN_INTERVAL_SECS {
-            return Err(format!(
-                "That schedule runs too often. Runs need to be at least {} seconds apart.",
-                MIN_INTERVAL_SECS
-            ));
-        }
+    if runs_are_far_enough_apart(&preview_next_runs(expr, 3)?) {
+        Ok(())
+    } else {
+        Err(format!(
+            "That schedule runs too often. Runs need to be at least {} seconds apart.",
+            MIN_INTERVAL_SECS
+        ))
     }
-    Ok(())
 }
 
 /// Loads all automations from the Tauri Store.
@@ -258,6 +379,11 @@ pub fn load_automations(app: &AppHandle) -> Result<Vec<ScheduledAutomation>, Str
 /// store lock, saving only when the closure reports the list dirty. All
 /// read-modify-write cycles on the store must go through this — a bare
 /// `load_automations`/`save_automations` pair races with concurrent writers.
+///
+/// The closure returns `(value, dirty)`: `value` is handed back to the caller,
+/// and the list is persisted and an `automations-changed` event emitted only
+/// when `dirty` is true. Reporting `false` after mutating the list silently
+/// discards the change.
 pub async fn with_automations<T, F>(app: &AppHandle, mutate: F) -> Result<T, String>
 where
     F: FnOnce(&mut Vec<ScheduledAutomation>) -> Result<(T, bool), String>,
@@ -449,6 +575,63 @@ fn heal_missing_next_run<Z: TimeZone>(cron: &str, now: u64, zone: &Z) -> Missing
     }
 }
 
+/// Whether `automation` still needs healing, and how. `None` means leave it be.
+///
+/// Read from the **stored** record under the store lock, never from the
+/// snapshot at the top of the tick. A tick can sit for minutes inside an
+/// earlier automation's agent run, and in that window the user may fix this
+/// one in Settings. Deciding on the snapshot judged a record that no longer
+/// existed in that state, and wrote the verdict anyway: a corrected cron was
+/// disabled for the fault in the expression it replaced, and because a
+/// finished schedule writes no note (`Disable(None)`, LAC-9385) it was
+/// disabled with nothing on screen to say why.
+///
+/// The two conditions are the arm's own preconditions, so re-reading them is
+/// what makes the decision and the write agree on one snapshot of the world.
+fn heal_decision<Z: TimeZone>(
+    automation: &ScheduledAutomation,
+    now: u64,
+    zone: &Z,
+) -> Option<MissingNextRun> {
+    (automation.enabled && automation.next_run_at.is_none())
+        .then(|| heal_missing_next_run(&automation.cron, now, zone))
+}
+
+/// What a heal wrote, read back off the record it was written to so the log
+/// names what the store holds rather than the tick's snapshot of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Healed {
+    outcome: MissingNextRun,
+    name: String,
+    cron: String,
+}
+
+/// Heals the automation with `id` in `automations`, in place. `None` means
+/// nothing was written, and is the answer in all three of the cases that make
+/// this worth being a function: the record is gone, the user gave it a next
+/// run, or the user disabled it.
+///
+/// A function rather than a closure inside `tick` so the tests reach it. A
+/// test against `heal_decision` alone passes whether the tick hands it the
+/// stored record or its own stale snapshot, which is the entire defect, so the
+/// lookup and the write have to be inside what a test can call (LAC-9442).
+fn heal_stored<Z: TimeZone>(
+    automations: &mut [ScheduledAutomation],
+    id: &str,
+    now: u64,
+    zone: &Z,
+) -> Option<Healed> {
+    let stored = automations.iter_mut().find(|a| a.id == id)?;
+    let outcome = heal_decision(stored, now, zone)?;
+    let healed = Healed {
+        outcome: outcome.clone(),
+        name: stored.name.clone(),
+        cron: stored.cron.clone(),
+    };
+    outcome.apply(stored);
+    Some(healed)
+}
+
 /// One scheduler cycle: fire every enabled, due automation and reschedule it,
 /// skipping runs that are past their grace window.
 ///
@@ -472,20 +655,38 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
             None => {
                 // Heal automations persisted without a next run (e.g. older
                 // versions), or left without one by a finished schedule.
-                let outcome = heal_missing_next_run(&automation.cron, now_secs(), &Local);
-                if let MissingNextRun::Disable(note) = &outcome {
+                //
+                // Decided against the stored record inside the store lock, so
+                // the decision and the write see one snapshot of the world;
+                // see `heal_decision` for what deciding on the tick's snapshot
+                // cost. Reported from what was written rather than from the
+                // snapshot too, so a rename made meanwhile is what the log
+                // names.
+                let healed = with_automations(app, |automations| {
+                    let healed = heal_stored(automations, &automation.id, now_secs(), &Local);
+                    let wrote = healed.is_some();
+                    Ok((healed, wrote))
+                })
+                .await?;
+                if let Some(Healed {
+                    outcome: MissingNextRun::Disable(note),
+                    name,
+                    cron,
+                }) = healed
+                {
                     match note {
-                        Some(error) => warn!(
-                            "Disabling automation '{}' with unparseable cron: {}",
-                            automation.name, error
-                        ),
+                        Some(error) => {
+                            warn!(
+                                "Disabling automation '{}' with unparseable cron: {}",
+                                name, error
+                            )
+                        }
                         None => info!(
                             "Disabling finished automation '{}': cron '{}' has no occurrences left",
-                            automation.name, automation.cron
+                            name, cron
                         ),
                     }
                 }
-                update_automation(app, &automation.id, |a| outcome.apply(a)).await?;
             }
             Some(next_run) if next_run <= now => {
                 // Claim the id so a concurrent "Run now" (or a fire still in
@@ -882,14 +1083,30 @@ mod tests {
         assert_eq!(a.next_run_at, Some(NINE_AM + DAY));
     }
 
-    // ---- A zone with DST (LAC-9385) ----
+    // ---- Two zones with DST (LAC-9385, re-scoped by LAC-9442) ----
     //
     // The cases above all run in UTC, where no wall-clock time is missing or
-    // repeated. These use a zone where both happen, because the cron iterator
+    // repeated. These use zones where both happen, because the cron iterator
     // walks local wall-clock fields: `next_after` builds each candidate with
     // `with_ymd_and_hms` and acts on the `MappedLocalTime` it gets back.
+    //
+    // There are **two** of them, and which one a case uses is the whole of
+    // what LAC-9442 corrected. A fold hands back two instants for one wall
+    // clock, the `cron` iterator takes whichever arm comes first, and chrono's
+    // documentation and chrono's code disagree about which that is. A fixture
+    // can only model one of them, so modelling the documentation makes every
+    // case built on it a statement about a chrono that does not exist.
+    //
+    // - [`EasternAsLocal2026`] is what `chrono::Local` really does. Any case
+    //   claiming production behaviour belongs here.
+    // - [`Eastern2026`] is the order `MappedLocalTime::Ambiguous`'s own docs
+    //   promise. Cases on it describe a chrono that could exist tomorrow, and
+    //   say so.
+    //
+    // They share one window arithmetic and differ by one line, so the
+    // difference stays legible: see [`eastern_arms`].
 
-    /// The offset of [`Eastern2026`]: -05:00 standard, -04:00 daylight.
+    /// The offset of the Eastern test zones: -05:00 standard, -04:00 daylight.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct EasternOffset(chrono::FixedOffset);
 
@@ -912,14 +1129,6 @@ mod tests {
         EasternOffset(chrono::FixedOffset::east_opt(seconds_east).expect("a real offset"))
     }
 
-    /// A zone carrying US Eastern's two 2026 transitions, so these cases need
-    /// no tzdata dependency. Only what they turn on is modelled, and
-    /// `the_test_zone_has_a_gap_and_a_fold` asserts both halves: 02:00–03:00
-    /// on 2026-03-08 never happens, and 01:00–02:00 on 2026-11-01 happens
-    /// twice. If that test fails, nothing else in this section means anything.
-    #[derive(Debug, Clone, Copy)]
-    struct Eastern2026;
-
     /// A UTC wall clock as a `NaiveDateTime`, for the transition instants.
     fn utc_naive(year: i32, month: u32, day: u32, hour: u32) -> chrono::NaiveDateTime {
         chrono::NaiveDate::from_ymd_opt(year, month, day)
@@ -927,91 +1136,285 @@ mod tests {
             .expect("a real date")
     }
 
-    impl Eastern2026 {
-        /// 2026-03-08 02:00 EST (07:00 UTC), when clocks jump to 03:00 EDT.
-        fn spring_forward() -> chrono::NaiveDateTime {
-            utc_naive(2026, 3, 8, 7)
-        }
-
-        /// 2026-11-01 02:00 EDT (06:00 UTC), when clocks fall back to 01:00 EST.
-        fn fall_back() -> chrono::NaiveDateTime {
-            utc_naive(2026, 11, 1, 6)
-        }
+    /// 2026-03-08 02:00 EST (07:00 UTC), when clocks jump to 03:00 EDT.
+    fn spring_forward() -> chrono::NaiveDateTime {
+        utc_naive(2026, 3, 8, 7)
     }
 
-    impl TimeZone for Eastern2026 {
-        type Offset = EasternOffset;
+    /// 2026-11-01 02:00 EDT (06:00 UTC), when clocks fall back to 01:00 EST.
+    fn fall_back() -> chrono::NaiveDateTime {
+        utc_naive(2026, 11, 1, 6)
+    }
 
-        fn from_offset(_: &EasternOffset) -> Self {
-            Eastern2026
-        }
+    /// The local wall clocks a transition makes ambiguous or impossible, as a
+    /// pair of seconds-since-epoch readings of the wall clock itself.
+    ///
+    /// Both ends are the same instant read through the two offsets, which is
+    /// how chrono derives them (`transition_start` and `transition_end` in
+    /// `tz_info/timezone.rs`).
+    fn transition_wall_clocks(at: chrono::NaiveDateTime) -> (i64, i64) {
+        let utc = at.and_utc().timestamp();
+        (utc + i64::from(STANDARD), utc + i64::from(DAYLIGHT))
+    }
 
-        fn offset_from_local_date(
-            &self,
-            local: &chrono::NaiveDate,
-        ) -> chrono::MappedLocalTime<EasternOffset> {
-            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).expect("midnight exists"))
-        }
+    /// Which offsets a local wall clock can be read in, transcribed from
+    /// chrono 0.4.45 rather than reasoned out, boundaries included.
+    ///
+    /// `later_first` is the one thing the two zones disagree about. Everything
+    /// below it is shared, which is deliberate: the arm order has to be the
+    /// only variable, or a case that behaves differently between the zones
+    /// tells you nothing about why.
+    ///
+    /// Three details are chrono's and not obvious, and all three are asserted
+    /// by [`the_local_shaped_zone_matches_chrono`]:
+    ///
+    /// 1. The fold is **inclusive at both ends**
+    ///    (`timezone.rs:247-249`), so 02:00 on fall-back day is ambiguous
+    ///    even though it happens once. Its second arm is 02:00 read at the
+    ///    daylight offset, an instant whose wall clock is really 01:00
+    ///    standard. chrono offers a reading that does not name the wall clock
+    ///    asked about, and anything walking both arms has to allow for it.
+    /// 2. The gap is **exclusive at both ends** (`timezone.rs:274-280`), so
+    ///    02:00 on spring-forward day resolves, at the standard offset.
+    /// 3. 02:00 standard and 03:00 daylight on spring-forward day are the
+    ///    same instant, and chrono returns that instant for both wall clocks.
+    ///
+    /// The offset is derived from where the wall clock sits, never by
+    /// resolving a guess and checking it. A check that can reject its own
+    /// guess can hand back a `DateTime` whose rendered wall clock is not the
+    /// one requested, and the `cron` iterator then walks from a time it never
+    /// asked for and can fail to terminate.
+    fn eastern_arms(
+        local: &chrono::NaiveDateTime,
+        later_first: bool,
+    ) -> chrono::MappedLocalTime<EasternOffset> {
+        let wall = local.and_utc().timestamp();
+        let (fold_lo, fold_hi) = transition_wall_clocks(fall_back());
+        let (gap_lo, gap_hi) = transition_wall_clocks(spring_forward());
 
-        fn offset_from_local_datetime(
-            &self,
-            local: &chrono::NaiveDateTime,
-        ) -> chrono::MappedLocalTime<EasternOffset> {
-            // A wall clock names an instant only if that instant really is in
-            // the offset we assumed. That single rule is what makes the
-            // spring-forward hour impossible and the fall-back hour double.
-            let candidate = |seconds_east: i32| -> Option<EasternOffset> {
-                let utc = local
-                    .checked_sub_signed(chrono::TimeDelta::seconds(i64::from(seconds_east)))?;
-                (self.offset_from_utc_datetime(&utc).0.local_minus_utc() == seconds_east)
-                    .then(|| eastern_offset(seconds_east))
-            };
-            match (candidate(DAYLIGHT), candidate(STANDARD)) {
-                // For one wall clock, -04:00 is the earlier instant, and
-                // chrono wants `Ambiguous(earliest, latest)`.
-                (Some(daylight), Some(standard)) => {
-                    chrono::MappedLocalTime::Ambiguous(daylight, standard)
-                }
-                (Some(only), None) | (None, Some(only)) => chrono::MappedLocalTime::Single(only),
-                (None, None) => chrono::MappedLocalTime::None,
-            }
-        }
-
-        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> EasternOffset {
-            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).expect("midnight exists"))
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> EasternOffset {
-            if *utc >= Self::spring_forward() && *utc < Self::fall_back() {
-                eastern_offset(DAYLIGHT)
+        if (fold_lo..=fold_hi).contains(&wall) {
+            let (standard, daylight) = (eastern_offset(STANDARD), eastern_offset(DAYLIGHT));
+            // The one line the two zones differ by. `standard` is the later
+            // instant: the further-west offset puts the same wall clock later
+            // in UTC.
+            return if later_first {
+                chrono::MappedLocalTime::Ambiguous(standard, daylight)
             } else {
-                eastern_offset(STANDARD)
-            }
+                chrono::MappedLocalTime::Ambiguous(daylight, standard)
+            };
+        }
+        if wall > gap_lo && wall < gap_hi {
+            return chrono::MappedLocalTime::None;
+        }
+        let seconds_east = if wall <= gap_lo || wall > fold_hi {
+            STANDARD
+        } else {
+            DAYLIGHT
+        };
+        chrono::MappedLocalTime::Single(eastern_offset(seconds_east))
+    }
+
+    fn eastern_offset_from_utc(utc: &chrono::NaiveDateTime) -> EasternOffset {
+        if *utc >= spring_forward() && *utc < fall_back() {
+            eastern_offset(DAYLIGHT)
+        } else {
+            eastern_offset(STANDARD)
         }
     }
 
+    /// Declares the two zones. Only [`eastern_arms`]'s `later_first` differs,
+    /// and a `TimeZone` impl is five methods, so writing it twice by hand
+    /// would bury the one line that matters in forty that do not.
+    macro_rules! eastern_zone {
+        ($(#[$doc:meta])* $name:ident, $later_first:expr) => {
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy)]
+            struct $name;
+
+            impl TimeZone for $name {
+                type Offset = EasternOffset;
+
+                fn from_offset(_: &EasternOffset) -> Self {
+                    $name
+                }
+
+                fn offset_from_local_date(
+                    &self,
+                    local: &chrono::NaiveDate,
+                ) -> chrono::MappedLocalTime<EasternOffset> {
+                    self.offset_from_local_datetime(
+                        &local.and_hms_opt(0, 0, 0).expect("midnight exists"),
+                    )
+                }
+
+                fn offset_from_local_datetime(
+                    &self,
+                    local: &chrono::NaiveDateTime,
+                ) -> chrono::MappedLocalTime<EasternOffset> {
+                    eastern_arms(local, $later_first)
+                }
+
+                fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> EasternOffset {
+                    eastern_offset_from_utc(&utc.and_hms_opt(0, 0, 0).expect("midnight exists"))
+                }
+
+                fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> EasternOffset {
+                    eastern_offset_from_utc(utc)
+                }
+            }
+        };
+    }
+
+    eastern_zone!(
+        /// US Eastern's 2026 transitions with the fold arms in the order
+        /// `MappedLocalTime::Ambiguous`'s docs promise, `(earliest, latest)`.
+        ///
+        /// **Not what `chrono::Local` does today.** This is the chrono the
+        /// docs describe, kept because it is the order a fix would move chrono
+        /// to, and under it `first_slot_after` is the difference between a next
+        /// run in the future and one forty-five minutes in the past. Every
+        /// case on this zone says in its own words that it describes that
+        /// chrono and not this one.
+        Eastern2026,
+        false
+    );
+
+    eastern_zone!(
+        /// The same zone with the fold arms in the order `chrono::Local`
+        /// really hands them back, `(later, earlier)`.
+        ///
+        /// Production shape. `chrono::Local` orders the pair by smaller UTC
+        /// offset on both of its implementations
+        /// (`offset/local/tz_info/timezone.rs:252-256` and `rule.rs:268`,
+        /// `:280`, `:305`, `:333`), which is the later instant first,
+        /// contradicting the documented order. Verified against real
+        /// `chrono::Local` under `TZ=America/New_York`: 7,688 comparisons
+        /// across both 2026 transitions, every 30s for three hours either
+        /// side, four cron expressions, four operations each, and no
+        /// differences.
+        ///
+        /// It cannot be verified that way in CI, because `Local` is whatever
+        /// the runner's `TZ` says and no test may depend on that. What CI can
+        /// check is that this zone's arms are ordered the way chrono's source
+        /// orders them, which is `the_local_shaped_zone_matches_chrono`.
+        EasternAsLocal2026,
+        true
+    );
+
+    /// Both zones have the gap and the fold, and agree on everything except
+    /// the arm order. If this fails, nothing else in this section means
+    /// anything.
     #[test]
-    fn the_test_zone_has_a_gap_and_a_fold() {
-        // 02:30 on spring-forward day never happens.
-        assert!(matches!(
-            Eastern2026.with_ymd_and_hms(2026, 3, 8, 2, 30, 0),
-            chrono::MappedLocalTime::None
-        ));
-        // 01:30 on fall-back day happens twice, an hour apart, earlier first.
-        let chrono::MappedLocalTime::Ambiguous(earlier, later) =
+    fn the_test_zones_have_a_gap_and_a_fold() {
+        for name in ["documented", "as-local"] {
+            // 02:30 on spring-forward day never happens.
+            let gap = chrono::NaiveDate::from_ymd_opt(2026, 3, 8)
+                .and_then(|d| d.and_hms_opt(2, 30, 0))
+                .expect("a real date");
+            assert!(
+                matches!(
+                    eastern_arms(&gap, name == "as-local"),
+                    chrono::MappedLocalTime::None
+                ),
+                "{name}: 02:30 on spring-forward day should not exist"
+            );
+            // An ordinary winter day resolves once, at the standard offset.
+            let winter = chrono::NaiveDate::from_ymd_opt(2026, 1, 5)
+                .and_then(|d| d.and_hms_opt(9, 0, 0))
+                .expect("a real date");
+            assert_eq!(
+                eastern_arms(&winter, name == "as-local").single(),
+                Some(eastern_offset(STANDARD)),
+                "{name}: an ordinary winter morning is unambiguous"
+            );
+        }
+
+        // 01:30 on fall-back day happens twice, an hour apart, and the two
+        // zones hand the pair back in opposite orders.
+        let chrono::MappedLocalTime::Ambiguous(first, second) =
             Eastern2026.with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
         else {
             panic!("01:30 on fall-back day should be ambiguous");
         };
-        assert_eq!(earlier.timestamp() as u64, utc_secs(2026, 11, 1, 5, 30));
-        assert_eq!(later.timestamp() as u64, utc_secs(2026, 11, 1, 6, 30));
-        // An ordinary winter day resolves once, at the standard offset.
+        assert_eq!(first.timestamp() as u64, utc_secs(2026, 11, 1, 5, 30));
+        assert_eq!(second.timestamp() as u64, utc_secs(2026, 11, 1, 6, 30));
+
+        let chrono::MappedLocalTime::Ambiguous(first, second) =
+            EasternAsLocal2026.with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+        else {
+            panic!("01:30 on fall-back day should be ambiguous");
+        };
+        assert_eq!(first.timestamp() as u64, utc_secs(2026, 11, 1, 6, 30));
+        assert_eq!(second.timestamp() as u64, utc_secs(2026, 11, 1, 5, 30));
+    }
+
+    /// The fidelity check: [`EasternAsLocal2026`] is ordered the way chrono
+    /// 0.4.45 orders a fold, and the three boundary behaviours in
+    /// [`eastern_arms`]'s docs are chrono's and not conveniences.
+    ///
+    /// This is the test the previous round of LAC-9440 did not have, and its
+    /// absence is why four cases shipped describing behaviour production does
+    /// not have. It asserts a property of the fixture, not of the scheduler,
+    /// because the fixture is what was wrong.
+    #[test]
+    fn the_local_shaped_zone_matches_chrono() {
+        // Ordered by smaller UTC offset, which is the later instant. That is
+        // the rule both of chrono's `Local` paths apply, in both hemispheres
+        // and for negative DST, and it is the reverse of the documented
+        // `(earliest, latest)`.
+        let chrono::MappedLocalTime::Ambiguous(first, second) =
+            EasternAsLocal2026.with_ymd_and_hms(2026, 11, 1, 1, 15, 0)
+        else {
+            panic!("01:15 on fall-back day should be ambiguous");
+        };
+        assert!(
+            first > second,
+            "chrono::Local yields the later arm first, whatever its docs say"
+        );
+        assert!(
+            first.offset().0.local_minus_utc() < second.offset().0.local_minus_utc(),
+            "and it is the smaller offset that comes first"
+        );
+
+        // 1. The fold is inclusive at both ends, so 02:00 is ambiguous even
+        //    though it happens once, and its second arm names 01:00 EST.
+        let chrono::MappedLocalTime::Ambiguous(first, second) =
+            EasternAsLocal2026.with_ymd_and_hms(2026, 11, 1, 2, 0, 0)
+        else {
+            panic!("chrono treats 02:00 on fall-back day as ambiguous");
+        };
+        assert_eq!(first.timestamp() as u64, utc_secs(2026, 11, 1, 7, 0)); // 02:00 EST
         assert_eq!(
-            Eastern2026
-                .with_ymd_and_hms(2026, 1, 5, 9, 0, 0)
+            second.timestamp() as u64,
+            utc_secs(2026, 11, 1, 6, 0),
+            "the second arm is really 01:00 EST, an hour before the wall clock asked about"
+        );
+
+        // 2. The gap is exclusive at both ends.
+        assert_eq!(
+            EasternAsLocal2026
+                .with_ymd_and_hms(2026, 3, 8, 2, 0, 0)
                 .single()
                 .map(|dt| dt.timestamp() as u64),
-            Some(utc_secs(2026, 1, 5, 14, 0))
+            Some(utc_secs(2026, 3, 8, 7, 0)),
+            "02:00 on spring-forward day resolves, at the standard offset"
+        );
+        assert!(matches!(
+            EasternAsLocal2026.with_ymd_and_hms(2026, 3, 8, 2, 0, 1),
+            chrono::MappedLocalTime::None
+        ));
+        assert!(matches!(
+            EasternAsLocal2026.with_ymd_and_hms(2026, 3, 8, 2, 59, 59),
+            chrono::MappedLocalTime::None
+        ));
+
+        // 3. And those two boundary wall clocks are the same instant.
+        assert_eq!(
+            EasternAsLocal2026
+                .with_ymd_and_hms(2026, 3, 8, 3, 0, 0)
+                .single()
+                .map(|dt| dt.timestamp() as u64),
+            Some(utc_secs(2026, 3, 8, 7, 0))
         );
     }
 
@@ -1071,42 +1474,658 @@ mod tests {
         );
     }
 
-    /// The fall-back fold is lenient, and this pins how much.
+    // ---- The fall-back fold (LAC-9440, re-scoped by LAC-9442) ----
+    //
+    // Three separate things happen in the repeated hour, and the first round
+    // of this work ran them together and described all three as one defect.
+    // Kept apart here, each on the zone that actually exhibits it:
+    //
+    // 1. **Live, fixed.** The preview stepped an hour backwards on every other
+    //    entry, which made `validate_cron_interval` reject a legal schedule.
+    //    Happens under either arm order. Cases on [`EasternAsLocal2026`].
+    // 2. **Latent, guarded.** A single reschedule answering into the past.
+    //    Needs the arm order chrono documents but does not implement, so it
+    //    cannot happen today. Cases on [`Eastern2026`], each saying so.
+    // 3. **Live, not fixed here.** The whole first pass of the repeated hour
+    //    is skipped. Pre-existing, out of this PR's scope, and filed as
+    //    LAC-9449 with the 02:00 trap written up. Pinned below so a future
+    //    change to the arm handling cannot alter it unnoticed.
+
+    /// Walks `0 */15 * * * *` from `from` until the answers pass `end`,
+    /// asserting every step advances, and returns the slots.
     ///
-    /// Asked for the first slot after 01:15 EST, the iterator reads the wall
-    /// clock, finds 01:30 that same day, and hands back the **ambiguous
-    /// earlier** instant — 01:30 EDT, forty-five minutes *before* the time
-    /// asked about. So a slot up to an hour older than the grace window can
-    /// still fire. Once a year, in the lenient direction, and accepted: a red
-    /// here means the `cron` crate changed, not that Juno broke.
+    /// **The step cap is the point.** The walk is driven by the `cron`
+    /// iterator through the zone, and a zone that can hand back a `DateTime`
+    /// whose rendered wall clock is not the one requested makes that iterator
+    /// walk from a time it never asked for, which can stop the walk ever
+    /// reaching `end`. Both test zones round-trip exactly, so neither does
+    /// this. A plain `while at < end` loop would then hang a CI job for its
+    /// whole timeout and report nothing; measured, by making
+    /// [`eastern_arms`]'s fold window exclusive at the top. With the cap the
+    /// same mistake is a named failure in milliseconds.
     ///
-    /// The grace has to be short for the two instants to straddle the window,
-    /// which is why this case uses five minutes rather than the default.
+    /// Thirty-two is roughly twice the slots between the fold and `end`.
+    fn walk_until<Z: TimeZone>(end: u64, from: u64, zone: &Z) -> Vec<u64> {
+        const MAX_STEPS: usize = 32;
+        let mut at = from;
+        let mut slots = Vec::new();
+        for step in 0..=MAX_STEPS {
+            assert!(step < MAX_STEPS, "walk did not reach {end}: {slots:?}");
+            let next = next_run_after("0 */15 * * * *", at, zone).expect("a slot");
+            assert!(next > at, "{next} did not advance past {at}");
+            slots.push(next);
+            at = next;
+            if at >= end {
+                break;
+            }
+        }
+        slots
+    }
+
+    /// The live defect, and the regression test for it (Rule 27).
+    ///
+    /// `preview_next_runs` used to read the `cron` iterator directly. That
+    /// iterator yields both readings of a repeated wall clock on alternating
+    /// calls, so its sequence zig-zags by an hour, and the interval check reads
+    /// a backwards step as a gap of zero through `saturating_sub`. A user
+    /// creating a perfectly legal `*/15` automation during the repeated hour
+    /// was told "that schedule runs too often".
+    ///
+    /// The raw sequence is asserted here as a negative control rather than
+    /// described, so this case cannot pass vacuously if the crate's ordering
+    /// ever changes: if the iterator stops zig-zagging, the first half of this
+    /// test fails and says so.
     #[test]
-    fn the_fall_back_fold_can_fire_a_slot_older_than_the_grace() {
+    fn the_preview_stepped_backwards_in_the_fold_and_no_longer_does() {
+        let from = utc_secs(2026, 11, 1, 4, 50); // 00:50 EDT, before the fold
+
+        // What the crate's own iterator produces, which is what shipped.
+        let schedule = parse_cron("0 */15 * * * *").expect("a schedule");
+        let start = zone_time(&EasternAsLocal2026, from).expect("a real instant");
+        let raw: Vec<u64> = schedule
+            .after(&start)
+            .take(5)
+            .map(|dt| dt.timestamp().max(0) as u64)
+            .collect();
+        assert_eq!(
+            raw,
+            vec![
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST
+                utc_secs(2026, 11, 1, 5, 0),  // 01:00 EDT, an hour back
+                utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
+                utc_secs(2026, 11, 1, 5, 15), // 01:15 EDT, an hour back
+                utc_secs(2026, 11, 1, 6, 30), // 01:30 EST
+            ],
+            "the crate's iterator alternates between the two readings"
+        );
+        assert!(!raw.windows(2).all(|w| w[0] < w[1]), "and so is not sorted");
+        assert!(
+            !runs_are_far_enough_apart(&raw),
+            "which the interval check reads as runs zero seconds apart"
+        );
+
+        // What chaining through `first_slot_after` produces instead.
+        let chained = runs_after("0 */15 * * * *", from, 5, &EasternAsLocal2026).expect("slots");
+        assert_eq!(
+            chained,
+            vec![
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST
+                utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
+                utc_secs(2026, 11, 1, 6, 30), // 01:30 EST
+                utc_secs(2026, 11, 1, 6, 45), // 01:45 EST
+                utc_secs(2026, 11, 1, 7, 0),  // 02:00 EST
+            ]
+        );
+        assert!(chained.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            runs_are_far_enough_apart(&chained),
+            "and a legal schedule is accepted: {:?}",
+            chained
+        );
+    }
+
+    /// The same defect through the public entry point rather than the helper,
+    /// because what the user met was an error message.
+    ///
+    /// `validate_cron_interval` reads the real clock, so it cannot be pointed
+    /// at the fold. What it can do is prove the rejection comes from
+    /// `runs_are_far_enough_apart` over a preview sequence, which is the path
+    /// the fold used to poison. The fold itself is the case above.
+    #[test]
+    fn the_interval_check_rejects_only_a_short_gap() {
+        // The shape the fold produced: a step backwards, read as zero.
+        let fold = utc_secs(2026, 11, 1, 6, 15); // 01:15 EST
+        assert!(!runs_are_far_enough_apart(&[fold, fold - HOUR + 900]));
+        // A legal quarter-hourly schedule, and a sub-minute one.
+        assert!(runs_are_far_enough_apart(&[fold, fold + 900, fold + 1800]));
+        assert!(!runs_are_far_enough_apart(&[fold, fold + 30]));
+        // A gap of exactly the minimum is allowed.
+        assert!(runs_are_far_enough_apart(&[fold, fold + MIN_INTERVAL_SECS]));
+        assert!(validate_cron_interval("0 */15 * * * *").is_ok());
+        assert!(validate_cron_interval("*/30 * * * * *").is_err());
+    }
+
+    /// A single reschedule inside the fold is **already** forward under the
+    /// arm order `chrono::Local` really uses, so [`first_slot_after`] changes
+    /// no answer here.
+    ///
+    /// Recorded rather than left implicit: the first round of LAC-9440 claimed
+    /// this case re-fired an automation every tick, and it does not. Measured
+    /// against real `chrono::Local` under `TZ=America/New_York`, across both
+    /// 2026 transitions every 30s for three hours either side and four cron
+    /// expressions, `.next()` and `.find` never disagreed and `.next()` never
+    /// answered at or before the question.
+    #[test]
+    fn rescheduling_in_the_fold_is_already_forward_under_the_real_arm_order() {
+        let from = utc_secs(2026, 11, 1, 6, 0) + 30; // 01:00:30 EST, second pass
+
+        // The arm the iterator offers first is the later one, so it is ahead
+        // of the question before anything skips anything.
+        let chrono::MappedLocalTime::Ambiguous(offered, _) =
+            EasternAsLocal2026.with_ymd_and_hms(2026, 11, 1, 1, 15, 0)
+        else {
+            panic!("01:15 on fall-back day should be ambiguous");
+        };
+        assert_eq!(offered.timestamp() as u64, utc_secs(2026, 11, 1, 6, 15));
+        assert!(offered.timestamp() as u64 > from);
+
+        assert_eq!(
+            next_run_after("0 */15 * * * *", from, &EasternAsLocal2026),
+            Ok(utc_secs(2026, 11, 1, 6, 15)),
+            "01:15 EST, and the guard did not have to reject anything"
+        );
+    }
+
+    /// Walking the chain the tick loop walks leaves the repeated hour rather
+    /// than circling inside it, and every gap respects the minimum interval.
+    ///
+    /// `MIN_INTERVAL_SECS` is the invariant a backwards answer would break,
+    /// and not by making the schedule too frequent: by making consecutive
+    /// answers equal or backwards, which no check at create time can see.
+    #[test]
+    fn rescheduling_through_the_fold_always_moves_forward() {
+        let end = utc_secs(2026, 11, 1, 8, 0); // 03:00 EST, well clear of the fold
+        let from = utc_secs(2026, 11, 1, 6, 0) + 30; // 01:00:30 EST, second pass
+        let slots = walk_until(end, from, &EasternAsLocal2026);
+        assert!(
+            *slots.last().expect("at least one slot") >= end,
+            "the walk left the repeated hour rather than circling inside it"
+        );
+        // `walk_until` proves the sequence is strictly increasing, so
+        // distinctness is already covered. The interval check says more,
+        // because `> 0` and `>= MIN_INTERVAL_SECS` are different claims.
+        assert!(
+            runs_are_far_enough_apart(&slots),
+            "every gap respects the minimum interval: {:?}",
+            slots
+        );
+    }
+
+    /// A daily job in the fold runs **once**, at the second reading of its
+    /// wall clock, whichever side of the fold the reschedule happens on.
+    ///
+    /// The first round of this work pinned "may run twice, and at most twice".
+    /// That is reachable only under the documented arm order, and is pinned
+    /// there instead; under `chrono::Local` the earlier reading is never
+    /// offered, so there is nothing to double-fire.
+    #[test]
+    fn a_daily_job_runs_once_in_the_fold() {
+        let est = utc_secs(2026, 11, 1, 6, 30); // 01:30 EST
+        let tomorrow = utc_secs(2026, 11, 2, 6, 30); // 01:30 EST on the 2nd
+
+        // From before the fold, the answer is the EST reading. The EDT one
+        // (01:30 EDT, an hour earlier) is simply never offered.
+        assert_eq!(
+            next_run_after(
+                "0 30 1 * * *",
+                utc_secs(2026, 11, 1, 4, 0),
+                &EasternAsLocal2026
+            ),
+            Ok(est)
+        );
+        // From inside the repeated hour, the same answer.
+        assert_eq!(
+            next_run_after(
+                "0 30 1 * * *",
+                utc_secs(2026, 11, 1, 6, 0) + 30,
+                &EasternAsLocal2026
+            ),
+            Ok(est)
+        );
+        // And from just after it, tomorrow. One run, not two.
+        assert_eq!(
+            next_run_after("0 30 1 * * *", est + 5, &EasternAsLocal2026),
+            Ok(tomorrow)
+        );
+    }
+
+    /// A run that came due before the fold is still skipped, because the scan
+    /// looks forwards.
+    ///
+    /// The first round pinned this as a case where the fold made the grace
+    /// window lenient by an hour. It does not, under the real arm order: the
+    /// only 01:30 the scan is offered is the EST one, which is ahead of `now`.
+    /// The lenient case needs the documented order and is pinned there.
+    ///
+    /// The grace has to be short for the two readings to straddle the window,
+    /// which is why this uses five minutes rather than the default.
+    #[test]
+    fn a_stale_run_is_skipped_in_the_fold() {
         let grace = 5 * 60;
         let now = utc_secs(2026, 11, 1, 6, 20); // 01:20 EST, the second pass
         let window_start = now - grace; // 01:15 EST
         assert_eq!(window_start, utc_secs(2026, 11, 1, 6, 15));
 
-        // The slot the scan hands back predates the window it was scanning.
-        let slot = next_run_after("0 30 1 * * *", window_start - 1, &Eastern2026).expect("a slot");
-        assert_eq!(slot, utc_secs(2026, 11, 1, 5, 30)); // 01:30 EDT
-        assert!(
-            slot < window_start - 1,
-            "the fold hands back an earlier instant"
-        );
-        // Strictly, the only 01:30 after the window opens is 01:30 EST, which
-        // is still ten minutes away — a strict iterator would skip.
-        assert!(utc_secs(2026, 11, 1, 6, 30) > now);
+        let slot =
+            next_run_after("0 30 1 * * *", window_start - 1, &EasternAsLocal2026).expect("a slot");
+        assert_eq!(slot, utc_secs(2026, 11, 1, 6, 30)); // 01:30 EST
+        assert!(slot > window_start - 1, "a scan must look forwards");
+        assert!(slot > now, "and it is not due yet, so nothing fires");
 
-        // Due yesterday, far outside the grace, so the early return cannot be
-        // what fires this.
+        // Due the previous day, far outside the five-minute grace, so the
+        // early return cannot be what decides this.
         let due = utc_secs(2026, 10, 31, 5, 30); // 01:30 EDT on the 31st
         assert!(due < window_start);
         assert_eq!(
-            late_run_decision("0 30 1 * * *", due, grace, now, &Eastern2026),
-            DueRun::Fire
+            late_run_decision("0 30 1 * * *", due, grace, now, &EasternAsLocal2026),
+            DueRun::Skip
         );
+    }
+
+    /// The defect this PR does **not** fix, pinned as it stands: the first
+    /// pass of the repeated hour is skipped outright.
+    ///
+    /// `*/15` walked from 00:45 EDT jumps straight to 01:00 EST, a gap of
+    /// seventy-five minutes, and fires four times in the repeated hour instead
+    /// of eight. A daily 01:30 lands on the EST reading. Pre-existing, and the
+    /// fix is not a one-line arm swap, so it is LAC-9449 rather than a hunk
+    /// here: `chrono::Local` reports the wall clock 02:00 as ambiguous with a
+    /// second arm that is really 01:00 EST, so arms have to be round-tripped
+    /// through the zone before one can be chosen.
+    ///
+    /// Asserted so that a change to the arm handling cannot start replaying
+    /// that hour without a red test to discuss it at. A red here is LAC-9449
+    /// being fixed, not a regression.
+    #[test]
+    fn the_first_pass_of_the_repeated_hour_is_skipped_lac_9449() {
+        let before = utc_secs(2026, 11, 1, 4, 45); // 00:45 EDT, first pass
+        let runs = runs_after("0 */15 * * * *", before, 4, &EasternAsLocal2026).expect("slots");
+        assert_eq!(
+            runs,
+            vec![
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST, not 01:00 EDT
+                utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
+                utc_secs(2026, 11, 1, 6, 30), // 01:30 EST
+                utc_secs(2026, 11, 1, 6, 45), // 01:45 EST
+            ]
+        );
+        assert_eq!(
+            runs[0] - before,
+            75 * 60,
+            "seventy-five minutes for a quarter-hourly schedule"
+        );
+
+        // From inside the first pass, the same skip: the next answer is in the
+        // second pass, not fifteen minutes later.
+        assert_eq!(
+            next_run_after(
+                "0 */15 * * * *",
+                utc_secs(2026, 11, 1, 5, 0), // 01:00 EDT
+                &EasternAsLocal2026
+            ),
+            Ok(utc_secs(2026, 11, 1, 6, 15)), // 01:15 EST
+        );
+    }
+
+    // ---- The same hour under the arm order chrono documents ----
+    //
+    // Every case below runs on [`Eastern2026`], whose fold arms are ordered
+    // `(earliest, latest)` as `MappedLocalTime::Ambiguous`'s docs promise and
+    // as `chrono::Local` does not. **None of them describes Juno's behaviour
+    // today.** They describe what happens if chrono is changed to match its
+    // own documentation, which is the likelier direction of any fix, and they
+    // are what [`first_slot_after`] exists for.
+
+    /// Under the documented arm order, taking the iterator's first answer
+    /// reschedules into the past, and [`first_slot_after`] is what stops it.
+    ///
+    /// Asked at 01:00:30 EST for the next `*/15`, the iterator offers 01:15
+    /// EDT, forty-five minutes behind the question. Stored as `next_run_at`
+    /// that is instantly due, so the tick loop would fire an unattended agent
+    /// turn every cycle until the local clock passed the repeated hour, with
+    /// `MIN_INTERVAL_SECS` powerless because the schedule was never too
+    /// frequent.
+    #[test]
+    fn under_the_documented_arm_order_the_fold_would_reschedule_into_the_past() {
+        let from = utc_secs(2026, 11, 1, 6, 0) + 30; // 01:00:30 EST, second pass
+
+        // The arm the iterator would take first, proven present rather than
+        // described.
+        let chrono::MappedLocalTime::Ambiguous(offered, other) =
+            Eastern2026.with_ymd_and_hms(2026, 11, 1, 1, 15, 0)
+        else {
+            panic!("01:15 on fall-back day should be ambiguous");
+        };
+        assert_eq!(offered.timestamp() as u64, utc_secs(2026, 11, 1, 5, 15));
+        assert!(
+            (offered.timestamp() as u64) < from,
+            "the first arm is forty-five minutes behind the question"
+        );
+
+        // And the answer the guard gives instead: the only reading still ahead.
+        assert_eq!(
+            next_run_after("0 */15 * * * *", from, &Eastern2026),
+            Ok(utc_secs(2026, 11, 1, 6, 15))
+        );
+        assert_eq!(other.timestamp() as u64, utc_secs(2026, 11, 1, 6, 15));
+    }
+
+    /// With the guard in place, the documented order also walks forward out of
+    /// the fold, so the fix holds under both orders rather than only the one
+    /// it was written against.
+    #[test]
+    fn under_the_documented_arm_order_rescheduling_still_moves_forward() {
+        let end = utc_secs(2026, 11, 1, 8, 0); // 03:00 EST
+        let from = utc_secs(2026, 11, 1, 6, 0) + 30; // 01:00:30 EST
+        let slots = walk_until(end, from, &Eastern2026);
+        assert!(runs_are_far_enough_apart(&slots), "{:?}", slots);
+        assert!(
+            *slots.last().expect("at least one slot") >= end,
+            "the walk left the fold"
+        );
+    }
+
+    /// Under the documented order the repeated hour **is** replayed when the
+    /// walk starts in the first pass, which is the opposite of what Juno does
+    /// today (see `the_first_pass_of_the_repeated_hour_is_skipped_lac_9449`).
+    ///
+    /// The first round of this work asserted the skip on this zone and called
+    /// it production behaviour. It is neither: on this zone the hour replays,
+    /// and the skip is on the other one.
+    #[test]
+    fn under_the_documented_arm_order_the_repeated_hour_is_replayed() {
+        let runs = runs_after(
+            "0 */15 * * * *",
+            utc_secs(2026, 11, 1, 5, 0), // 01:00 EDT, first pass
+            5,
+            &Eastern2026,
+        )
+        .expect("slots");
+        assert_eq!(
+            runs,
+            vec![
+                utc_secs(2026, 11, 1, 5, 15), // 01:15 EDT
+                utc_secs(2026, 11, 1, 5, 30), // 01:30 EDT
+                utc_secs(2026, 11, 1, 5, 45), // 01:45 EDT
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST, the hour again
+                utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
+            ]
+        );
+        assert!(runs.windows(2).all(|w| w[0] < w[1]), "and still sorted");
+    }
+
+    /// Under the documented order a daily 01:30 job becomes reachable twice on
+    /// fall-back day, and at most twice.
+    ///
+    /// Not today's behaviour: `a_daily_job_runs_once_in_the_fold` is. Kept
+    /// because it is the decision LAC-9440 asked for and LAC-9442 accepted,
+    /// and whoever fixes LAC-9449 will have to make it again. 01:30 genuinely
+    /// happens twice, so a second run needs the reschedule to land inside the
+    /// repeated hour before 01:30 EST: a wake, a launch, a long run ending
+    /// there, or a save in Settings. Accepted, because the alternative is
+    /// dropping a run the user asked for, and bounded, because from 01:30 EST
+    /// the next answer is tomorrow.
+    #[test]
+    fn under_the_documented_arm_order_a_daily_job_can_run_twice_but_no_more() {
+        let edt = utc_secs(2026, 11, 1, 5, 30); // 01:30 EDT
+        let est = utc_secs(2026, 11, 1, 6, 30); // 01:30 EST, an hour later
+        let tomorrow = utc_secs(2026, 11, 2, 6, 30);
+
+        // Firing at 01:30 EDT and rescheduling at once goes to tomorrow.
+        assert_eq!(
+            next_run_after("0 30 1 * * *", edt + 5, &Eastern2026),
+            Ok(tomorrow)
+        );
+        // Rescheduling from earlier in the repeated hour takes the second one.
+        assert_eq!(
+            next_run_after(
+                "0 30 1 * * *",
+                utc_secs(2026, 11, 1, 6, 0) + 30,
+                &Eastern2026
+            ),
+            Ok(est)
+        );
+        // And from there it is tomorrow, so twice is the ceiling.
+        assert_eq!(
+            next_run_after("0 30 1 * * *", est + 5, &Eastern2026),
+            Ok(tomorrow)
+        );
+    }
+
+    /// Under the documented order the fold would make the grace window lenient
+    /// by an hour, and the guard is what keeps it honest.
+    ///
+    /// The scan asks for the first slot after the window opened. The iterator
+    /// offers 01:30 EDT, forty-five minutes *before* the window it was
+    /// scanning, so a run due the previous day would fire against a
+    /// five-minute grace. Taking the other reading gives 01:30 EST, ten
+    /// minutes ahead of `now`, so nothing falls inside the window.
+    #[test]
+    fn under_the_documented_arm_order_the_grace_window_would_be_lenient() {
+        let grace = 5 * 60;
+        let now = utc_secs(2026, 11, 1, 6, 20); // 01:20 EST
+        let window_start = now - grace; // 01:15 EST
+
+        let chrono::MappedLocalTime::Ambiguous(offered, _) =
+            Eastern2026.with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+        else {
+            panic!("01:30 on fall-back day should be ambiguous");
+        };
+        assert_eq!(offered.timestamp() as u64, utc_secs(2026, 11, 1, 5, 30));
+        assert!(
+            (offered.timestamp() as u64) < window_start,
+            "the offered slot predates the window being scanned"
+        );
+
+        let slot = next_run_after("0 30 1 * * *", window_start - 1, &Eastern2026).expect("a slot");
+        assert_eq!(slot, utc_secs(2026, 11, 1, 6, 30));
+        assert!(slot > now);
+
+        let due = utc_secs(2026, 10, 31, 5, 30); // 01:30 EDT on the 31st
+        assert_eq!(
+            late_run_decision("0 30 1 * * *", due, grace, now, &Eastern2026),
+            DueRun::Skip
+        );
+    }
+
+    /// The preview defect is not an artefact of one arm order: the crate's
+    /// iterator is unsorted under the documented order too, just with
+    /// different entries, and chaining fixes both.
+    #[test]
+    fn under_the_documented_arm_order_the_preview_is_also_unsorted() {
+        let from = utc_secs(2026, 11, 1, 4, 50); // 00:50 EDT
+        let schedule = parse_cron("0 */15 * * * *").expect("a schedule");
+        let start = zone_time(&Eastern2026, from).expect("a real instant");
+        let raw: Vec<u64> = schedule
+            .after(&start)
+            .take(3)
+            .map(|dt| dt.timestamp().max(0) as u64)
+            .collect();
+        assert_eq!(
+            raw,
+            vec![
+                utc_secs(2026, 11, 1, 5, 0),  // 01:00 EDT
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST
+                utc_secs(2026, 11, 1, 5, 15), // 01:15 EDT, back again
+            ]
+        );
+        assert!(!raw.windows(2).all(|w| w[0] < w[1]));
+
+        let chained = runs_after("0 */15 * * * *", from, 3, &Eastern2026).expect("slots");
+        assert!(chained.windows(2).all(|w| w[0] < w[1]), "{:?}", chained);
+        assert!(runs_are_far_enough_apart(&chained));
+    }
+
+    /// A finite schedule still ends rather than repeating its last slot.
+    #[test]
+    fn a_finished_schedule_runs_out_of_preview_entries() {
+        let runs = runs_after(FINISHED_CRON, NINE_AM - 1, 3, &chrono::Utc).expect("slots");
+        assert_eq!(runs, vec![NINE_AM], "one slot, and no more");
+    }
+
+    // ---- Healing decided on the stored record (LAC-9440) ----
+
+    /// The heal arm re-reads its own preconditions, so an edit that landed
+    /// while an earlier automation in the same tick was running wins.
+    #[test]
+    fn healing_skips_an_automation_that_no_longer_needs_it() {
+        let now = NINE_AM + HOUR;
+        assert_eq!(
+            heal_decision(&automation(true, None), now, &chrono::Utc),
+            Some(MissingNextRun::Reschedule(NINE_AM + DAY)),
+            "enabled with no next run is the arm's own case"
+        );
+        assert_eq!(
+            heal_decision(&automation(true, Some(NINE_AM + DAY)), now, &chrono::Utc),
+            None,
+            "the user gave it a next run meanwhile"
+        );
+        assert_eq!(
+            heal_decision(&automation(false, None), now, &chrono::Utc),
+            None,
+            "the user disabled it meanwhile"
+        );
+    }
+
+    /// The case that bit, in full. A finished schedule disables *without* a
+    /// note (`Disable(None)`, LAC-9385), so a verdict reached on the tick's
+    /// stale snapshot and applied minutes later turned off an automation the
+    /// user had just fixed, with nothing on screen to explain it.
+    #[test]
+    fn healing_does_not_silently_disable_an_automation_the_user_just_fixed() {
+        let now = NINE_AM + HOUR;
+
+        // The snapshot taken at the top of the tick: a year-limited cron that
+        // has run out. On its own it reads as finished, and finished is silent.
+        let mut stale = automation(true, None);
+        stale.cron = FINISHED_CRON.into();
+        assert_eq!(
+            heal_decision(&stale, now, &chrono::Utc),
+            Some(MissingNextRun::Disable(None))
+        );
+
+        // What the store actually holds by the time the tick takes the lock:
+        // the user replaced the expression, and it has runs left.
+        let mut fixed = stale.clone();
+        fixed.cron = "0 9 * * *".into();
+        fixed.next_run_at = Some(NINE_AM + DAY);
+        assert_eq!(heal_decision(&fixed, now, &chrono::Utc), None);
+
+        // Applying the snapshot's verdict anyway is the defect, in three lines.
+        let mut clobbered = fixed.clone();
+        MissingNextRun::Disable(None).apply(&mut clobbered);
+        assert!(!clobbered.enabled, "disabled despite being fixed");
+        assert_eq!(clobbered.last_result, None, "and nothing says why");
+    }
+
+    /// The stale cron is read too, not just the stale state: a corrected
+    /// expression was disabled for the fault in the one it replaced, and that
+    /// fault *is* reported, so the note named an expression no longer stored.
+    #[test]
+    fn healing_reads_the_stored_cron_not_the_snapshot() {
+        let mut stored = automation(true, None);
+        stored.cron = "0 9 * * *".into();
+        assert_eq!(
+            heal_decision(&stored, NINE_AM, &chrono::Utc),
+            Some(MissingNextRun::Reschedule(NINE_AM + DAY)),
+            "the stored expression is live and gets rescheduled"
+        );
+        // The snapshot's expression would have disabled it instead.
+        assert!(matches!(
+            heal_missing_next_run("not a cron", NINE_AM, &chrono::Utc),
+            MissingNextRun::Disable(Some(_))
+        ));
+    }
+
+    /// The wiring, which the cases above cannot reach (LAC-9442).
+    ///
+    /// Every assertion above calls `heal_decision` directly, so all of them
+    /// pass whether `tick` hands it the stored record or its own stale
+    /// snapshot. That is the entire defect. `heal_stored` is the lookup and
+    /// the write together, which is what `tick` now calls and what these pin:
+    /// the record is found by id, the decision is read off *that* record, and
+    /// the write lands on it.
+    #[test]
+    fn heal_stored_writes_to_the_record_it_decided_on() {
+        let now = NINE_AM + HOUR;
+        let mut stored = vec![automation(true, None)];
+        let id = stored[0].id.clone();
+
+        let healed = heal_stored(&mut stored, &id, now, &chrono::Utc).expect("a heal");
+        assert_eq!(healed.outcome, MissingNextRun::Reschedule(NINE_AM + DAY));
+        assert_eq!(healed.name, stored[0].name, "reported from the record");
+        assert_eq!(healed.cron, stored[0].cron);
+        assert_eq!(
+            stored[0].next_run_at,
+            Some(NINE_AM + DAY),
+            "and the write landed on it"
+        );
+
+        // Idempotent: it now has a next run, so there is nothing left to do.
+        assert_eq!(heal_stored(&mut stored, &id, now, &chrono::Utc), None);
+    }
+
+    /// An edit that landed while the tick was inside an earlier automation's
+    /// agent run is respected, and nothing is written.
+    #[test]
+    fn heal_stored_leaves_an_edited_record_alone() {
+        let now = NINE_AM + HOUR;
+
+        // The user replaced a finished expression and gave it a next run.
+        let mut stale = automation(true, None);
+        stale.cron = FINISHED_CRON.into();
+        let id = stale.id.clone();
+        let mut stored = vec![stale.clone()];
+        stored[0].cron = "0 9 * * *".into();
+        stored[0].next_run_at = Some(NINE_AM + DAY);
+
+        assert_eq!(heal_stored(&mut stored, &id, now, &chrono::Utc), None);
+        assert!(stored[0].enabled, "not disabled for the old expression");
+        assert_eq!(stored[0].next_run_at, Some(NINE_AM + DAY));
+        assert_eq!(stored[0].last_result, None);
+
+        // The tick's own snapshot still says to disable it, silently, which is
+        // what makes deciding on the stored record load-bearing rather than
+        // tidy.
+        assert_eq!(
+            heal_decision(&stale, now, &chrono::Utc),
+            Some(MissingNextRun::Disable(None))
+        );
+
+        // The user disabling it instead is also a no-write.
+        let mut disabled = vec![automation(false, None)];
+        let disabled_id = disabled[0].id.clone();
+        assert_eq!(
+            heal_stored(&mut disabled, &disabled_id, now, &chrono::Utc),
+            None
+        );
+        assert_eq!(disabled[0].next_run_at, None);
+    }
+
+    /// A record deleted in Settings while the tick was running is not
+    /// resurrected, and the tick is told nothing was written.
+    #[test]
+    fn heal_stored_ignores_a_deleted_record() {
+        let mut stored = vec![automation(true, None)];
+        let gone = format!("{}-deleted", stored[0].id);
+        assert_eq!(
+            heal_stored(&mut stored, &gone, NINE_AM + HOUR, &chrono::Utc),
+            None
+        );
+        assert_eq!(stored[0].next_run_at, None, "the survivor is untouched");
+
+        // And an empty store is not a panic.
+        let mut empty: Vec<ScheduledAutomation> = Vec::new();
+        assert_eq!(heal_stored(&mut empty, &gone, NINE_AM, &chrono::Utc), None);
     }
 }
