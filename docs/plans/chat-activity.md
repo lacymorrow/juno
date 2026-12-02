@@ -144,19 +144,27 @@ a unit test feeds it every row of the table:
 
 1. **First line only.** Everything from the first newline on is dropped, so a
    heredoc body, a `read -s` prompt or a multi-line `export` never reaches a
-   regex.
-2. **Environment prefixes.** Every leading `KEY=value` word, including after
-   `sudo`, `env` and their flags, keeps the key and loses the value.
-3. **Header values.** `-H`, `--header`, `--header=` and any `Authorization:`
+   regex. A `\`-continued command is one line to the shell and many to us; we
+   keep the first.
+2. **Split into segments** on `&&`, `||`, `;` and `|`, and run steps 3 to 6
+   on every segment, so `cmd && export TOKEN=x` is covered.
+3. **Environment prefixes.** Every `KEY=value` word at the start of a segment,
+   including after `sudo`, `env`, `export` and their flags, keeps the key and
+   loses the value.
+4. **Header values.** `-H`, `--header`, `--header=` and any `Authorization:`
    value, `Bearer` or `Basic`, quoted or not, loses the value.
-4. **URL userinfo.** `scheme://user:pass@host` becomes `scheme://…@host`.
-5. **Secret-bearing flags.** `--token`, `--password`, `--api-key`, `--secret`,
-   `-u user:pass`, in both `--flag value` and `--flag=value` form, with a
-   quoted value that may contain spaces. Short flags such as `-p` are **not**
-   on the list: `mkdir -p`, `cp -p` and `ssh -p 22` would blank useful titles.
-6. **Bare token shapes**, the same regexes `frontend_log` uses. A backstop,
-   not a guarantee.
-7. **Truncate** to 60 characters, in the middle.
+5. **URL userinfo.** `scheme://user:pass@host` becomes `scheme://…@host`.
+6. **Secret-bearing flags**, matched by **name**, not by a fixed list: any
+   long flag whose name contains `token`, `secret`, `passw`, `key`, `auth` or
+   `bearer`, plus `-u` / `--user` with a `name:password` value, in both
+   `--flag value` and `--flag=value` form, with a quoted value that may contain
+   spaces. Short flags other than `-u` are **not** matched: `mkdir -p`,
+   `cp -p` and `ssh -p 22` would blank useful titles, and `-p<pass>` is left to
+   step 7.
+7. **Bare token shapes**, the same regexes `frontend_log` uses, **replace the
+   match** with `…`; the rest of the title stays. A backstop, not a guarantee.
+8. **Truncate** to 60 characters, counted in characters and never bytes
+   (string safety rule in CLAUDE.md), in the middle.
 
 If any step fails to parse the line, the title is the first word only. The
 scrubber fails closed.
@@ -169,10 +177,12 @@ scrubber fails closed.
 | `curl --header=Authorization:Basic abc https://x` | `curl --header=Authorization:… https://x` |
 | `git clone https://user:pass@host/x` | `git clone https://…@host/x` |
 | `tool --token abc`, `tool --token=abc`, `tool --token "a b"` | `tool --token …` |
-| `curl` with a `-u` user and password, then a url | `curl -u … https://x` |
+| `tool --client-secret abc`, `tool --access-token=abc`, `tool --passwd abc` | `tool --client-secret …` and so on |
+| `curl -u alice:hunter2 https://x` <!-- gitleaks:allow, documentation of the scrubber --> | `curl -u … https://x` |
 | `mkdir -p build && cp -p a b` | unchanged |
+| `build && export TOKEN=abc && run` | `build && export TOKEN=… && run` |
 | `cat <<EOF` + body | `cat <<EOF` |
-| a bare provider-key shape anywhere in the line | `…` |
+| `echo <provider-key shape> > f` | `echo … > f` |
 
 The full command stays behind the row disclosure as `tool_args`, which is
 already rendered today in debug builds. **Known residual:** `tool_args` is
@@ -180,7 +190,8 @@ persisted to the conversation store unredacted, as it is today. It is the
 person's own command on their own Mac, and the Claude CLI already keeps the
 same text in its own transcript under `~/.claude/projects`, so this pass does
 not change it; it is recorded here so nobody reads "redacted title" as
-"redacted history". The frontend never passes an event or a row to the console
+"redacted history", and tracked as its own ticket (LAC-9649) because history
+can be exported, and the CLI-transcript argument covers one provider only. The frontend never passes an event or a row to the console
 logger; log ids, counts and `shapeOf()` (`src/lib/logShape.ts`) only, which the
 lint gate enforces.
 
@@ -266,7 +277,10 @@ change) merges by today's heuristic, last request without a result. A request
 with no result in a conversation that is not running (the app quit or crashed
 mid-step, so Rust could not emit the terminal result) is materialized as
 `stopped` by Rust when the history is loaded, before the rows reach the page.
-The frontend still infers nothing; a stored row never spins.
+"Not running" is the backend's turn registry, the same truth `agent-active`
+is emitted from, never a UI flag, so a resume that is starting while the
+history loads is "running" and gets its real result. The frontend still
+infers nothing; a stored row never spins.
 
 **Idle (no run).** Nothing new is drawn. The transcript is the person's
 messages and Juno's replies with folded "Worked for…" rows between them. A
@@ -344,7 +358,13 @@ Rust owns the facts; the page renders. No step logic in TypeScript.
    result). The one case Rust cannot emit for, Juno itself quitting or
    crashing mid-step, is closed on history load (the resumed-conversations
    state above): the loader materializes `stopped` for any request without a
-   result in a conversation that is not running.
+   result in a conversation that is not running. **Terminal results are
+   idempotent: the first terminal result for a `tool_use_id` wins.** A real
+   result arriving after a synthetic `stopped` (a late CLI frame) is dropped
+   and logged; the row never flips. Three parser tests pin the paths most
+   likely to leak a spinner: `tool_use` then process exit (one-shot), an
+   interrupt on the persistent session, and the fallback to `--resume`
+   mid-step.
 6. **The request is emitted when the content block completes**, so a Write or
    Task whose arguments stream for a while shows nothing until then, and the bar
    reads "Thinking…" across that gap. Accepted for this pass; the title must be
