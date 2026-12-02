@@ -13,13 +13,17 @@ fn scalar_like(tensor: &Tensor, value: f32) -> Result<Tensor> {
 
 /// 1D convolution layer.
 pub struct Conv1d {
-    weight: Tensor,
+    /// `None` once `cpu_matrix` holds the weights: see `weight()`.
+    weight: Option<Tensor>,
     bias: Option<Tensor>,
     stride: usize,
     padding: usize,
     dilation: usize,
     groups: usize,
+    kernel: usize,
     /// JUNO PATCH (LAC-9077): weight and bias as one matrix, for the CPU path.
+    /// When this is set it is the only copy of the weights (LAC-9110), so a
+    /// loaded vocoder does not hold every convolution twice.
     cpu_matrix: Option<Tensor>,
 }
 
@@ -65,6 +69,12 @@ impl Conv1d {
         } else {
             None
         };
+        // The matrix replaces the weight; `weight()` rebuilds it on demand.
+        let weight = if cpu_matrix.is_some() {
+            None
+        } else {
+            Some(weight)
+        };
         Ok(Self {
             weight,
             bias,
@@ -72,6 +82,7 @@ impl Conv1d {
             padding,
             dilation,
             groups,
+            kernel: kernel_size,
             cpu_matrix,
         })
     }
@@ -81,16 +92,18 @@ impl Conv1d {
         // JUNO PATCH (LAC-9077): see `layers::cpu`.
         if let Some(matrix) = &self.cpu_matrix {
             if cpu::applies(x) && x.dim(0)? == 1 {
-                let kernel = self.weight.dim(2)?;
-                return cpu::conv1d(x, matrix, kernel, self.padding, self.dilation);
+                return cpu::conv1d(x, matrix, self.kernel, self.padding, self.dilation);
             }
         }
+        // Batch above one, or a dtype the CPU path does not take: candle's own
+        // convolution, with the weight cut back out of the matrix if need be.
+        let weight = self.weight()?;
         let out = if self.groups == 1 {
-            x.conv1d(&self.weight, self.padding, self.stride, self.dilation, 1)?
+            x.conv1d(&weight, self.padding, self.stride, self.dilation, 1)?
         } else {
             // candle supports groups parameter
             x.conv1d(
-                &self.weight,
+                &weight,
                 self.padding,
                 self.stride,
                 self.dilation,
@@ -106,9 +119,14 @@ impl Conv1d {
         }
     }
 
-    /// Get a reference to the weight tensor.
-    pub fn weight(&self) -> &Tensor {
-        &self.weight
+    /// The weight, `[out, in / groups, kernel]`. A layer that runs on the CPU
+    /// keeps only its matrix, so this copies the weight back out of it.
+    pub fn weight(&self) -> Result<Tensor> {
+        match (&self.weight, &self.cpu_matrix) {
+            (Some(weight), _) => Ok(weight.clone()),
+            (None, Some(matrix)) => cpu::conv1d_weight(matrix, self.kernel),
+            (None, None) => candle_core::bail!("Conv1d holds no weight"),
+        }
     }
 }
 
@@ -469,6 +487,129 @@ mod tests {
 
         let out = norm.forward(&x).unwrap();
         assert_eq!(out.dims(), &[2, 16, 100]);
+    }
+
+    fn largest_difference(a: &Tensor, b: &Tensor) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    /// JUNO PATCH coverage (LAC-9110): the unpadded-then-trimmed transposed
+    /// convolution must equal candle's own padded call, bias included.
+    #[test]
+    fn conv_transpose_trim_matches_padded_candle_call() {
+        let device = Device::Cpu;
+        // (stride, kernel, padding): Kokoro's upsamplers are 10/20/5 and 6/12/3.
+        for (stride, kernel, padding) in [
+            (1, 3, 1),
+            (2, 4, 1),
+            (3, 7, 2),
+            (6, 12, 3),
+            (10, 20, 5),
+            (4, 8, 0),
+        ] {
+            for length in [1, 2, 9, 31] {
+                let x = Tensor::randn(0f32, 1.0, (1, 5, length), &device).unwrap();
+                let weight = Tensor::randn(0f32, 0.3, (5, 3, kernel), &device).unwrap();
+                let bias = Tensor::randn(0f32, 1.0, 3, &device).unwrap();
+
+                let theirs = x
+                    .conv_transpose1d(&weight, padding, 0, stride, 1, 1)
+                    .unwrap()
+                    .broadcast_add(&bias.reshape((1, 3, 1)).unwrap())
+                    .unwrap();
+                let layer = ConvTranspose1d {
+                    weight,
+                    bias: Some(bias),
+                    stride,
+                    padding,
+                    output_padding: 0,
+                    groups: 1,
+                };
+                let ours = layer.forward(&x).unwrap();
+
+                let off = largest_difference(&ours, &theirs);
+                assert!(off < 1e-4, "{stride}/{kernel}/{padding}/{length}: {off}");
+            }
+        }
+    }
+
+    /// The patched `modulated_on_cpu` must equal `forward(x) * (1 + gamma) +
+    /// beta` when the norm has its own affine weight and bias too.
+    #[test]
+    fn modulated_on_cpu_matches_forward_with_affine_norm() {
+        let device = Device::Cpu;
+        for batch in [1, 2] {
+            for affine in [true, false] {
+                let (channels, length) = (6, 257);
+                let x = Tensor::randn(0.5f32, 2.0, (batch, channels, length), &device).unwrap();
+                let gamma = Tensor::randn(0f32, 0.4, (batch, channels, 1), &device).unwrap();
+                let beta = Tensor::randn(0f32, 1.0, (batch, channels, 1), &device).unwrap();
+                let norm = InstanceNorm1d {
+                    weight: affine.then(|| Tensor::randn(1f32, 0.3, channels, &device).unwrap()),
+                    bias: affine.then(|| Tensor::randn(0f32, 0.5, channels, &device).unwrap()),
+                    eps: 1e-5,
+                };
+
+                let theirs = norm
+                    .forward(&x)
+                    .unwrap()
+                    .broadcast_mul(&(&gamma + 1.0).unwrap())
+                    .unwrap()
+                    .broadcast_add(&beta)
+                    .unwrap();
+                let ours = norm.modulated_on_cpu(&x, &gamma, &beta).unwrap();
+
+                let off = largest_difference(&ours, &theirs);
+                assert!(off < 1e-4, "batch {batch}, affine {affine}: {off}");
+            }
+        }
+    }
+
+    /// LAC-9110: a CPU `Conv1d` keeps one copy of its weights. The matrix has
+    /// to answer for both the fast path and the batch-above-one fallback.
+    #[test]
+    fn cpu_conv1d_keeps_one_weight_and_still_serves_every_batch() {
+        let device = Device::Cpu;
+        let (inputs, outputs, kernel, padding, dilation) = (4, 3, 5, 4, 2);
+        let weight = Tensor::randn(0f32, 0.3, (outputs, inputs, kernel), &device).unwrap();
+        let bias = Tensor::randn(0f32, 1.0, outputs, &device).unwrap();
+        let layer = Conv1d {
+            weight: None,
+            bias: Some(bias.clone()),
+            stride: 1,
+            padding,
+            dilation,
+            groups: 1,
+            kernel,
+            cpu_matrix: Some(cpu::conv1d_matrix(&weight, Some(&bias)).unwrap()),
+        };
+
+        assert!(layer.weight.is_none(), "the weight must not be held twice");
+        let rebuilt = layer.weight().unwrap();
+        assert_eq!(rebuilt.dims(), weight.dims());
+        assert!(largest_difference(&rebuilt, &weight) < 1e-6);
+
+        for batch in [1, 3] {
+            let x = Tensor::randn(0f32, 1.0, (batch, inputs, 40), &device).unwrap();
+            let theirs = x
+                .conv1d(&weight, padding, 1, dilation, 1)
+                .unwrap()
+                .broadcast_add(&bias.reshape((1, outputs, 1)).unwrap())
+                .unwrap();
+            let ours = layer.forward(&x).unwrap();
+            let off = largest_difference(&ours, &theirs);
+            assert!(off < 1e-4, "batch {batch}: {off}");
+        }
     }
 
     #[test]

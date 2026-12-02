@@ -252,4 +252,127 @@ mod tests {
         let output = lstm.forward(&input).unwrap();
         assert_eq!(output.dims(), &[2, 10, hidden]);
     }
+
+    fn sigmoid(v: f32) -> f32 {
+        1.0 / (1.0 + (-v).exp())
+    }
+
+    /// Upstream's arithmetic, one scalar at a time: `gates = W_ih x + b_ih +
+    /// W_hh h + b_hh`, split input, forget, cell, output. Nothing here shares
+    /// code with the layer, so it is the reference the transposed-once matmul
+    /// has to reproduce (JUNO PATCH coverage, LAC-9110).
+    #[allow(clippy::too_many_arguments)]
+    fn reference_direction(
+        input: &[Vec<f32>],
+        w_ih: &[Vec<f32>],
+        w_hh: &[Vec<f32>],
+        b_ih: &[f32],
+        b_hh: &[f32],
+        hidden: usize,
+        reverse: bool,
+    ) -> Vec<Vec<f32>> {
+        let mut h = vec![0f32; hidden];
+        let mut c = vec![0f32; hidden];
+        let mut out = vec![vec![0f32; hidden]; input.len()];
+        let steps: Vec<usize> = if reverse {
+            (0..input.len()).rev().collect()
+        } else {
+            (0..input.len()).collect()
+        };
+        for t in steps {
+            let mut gates = vec![0f32; 4 * hidden];
+            for (g, gate) in gates.iter_mut().enumerate() {
+                *gate = b_ih[g] + b_hh[g];
+                *gate += w_ih[g]
+                    .iter()
+                    .zip(&input[t])
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>();
+                *gate += w_hh[g].iter().zip(&h).map(|(a, b)| a * b).sum::<f32>();
+            }
+            for k in 0..hidden {
+                let i = sigmoid(gates[k]);
+                let f = sigmoid(gates[hidden + k]);
+                let g = gates[2 * hidden + k].tanh();
+                let o = sigmoid(gates[3 * hidden + k]);
+                c[k] = f * c[k] + i * g;
+                h[k] = o * c[k].tanh();
+            }
+            out[t] = h.clone();
+        }
+        out
+    }
+
+    #[test]
+    fn bidirectional_output_matches_the_scalar_reference() {
+        let device = Device::Cpu;
+        let (hidden, input_size, seq, batch) = (7, 5, 9, 2);
+        let rows = |n: usize, m: usize| Tensor::randn(0f32, 0.4, (n, m), &device).unwrap();
+        let vec1 = |n: usize| Tensor::randn(0f32, 0.4, n, &device).unwrap();
+        let (w_ih, w_hh, b_ih, b_hh) = (
+            rows(4 * hidden, input_size),
+            rows(4 * hidden, hidden),
+            vec1(4 * hidden),
+            vec1(4 * hidden),
+        );
+        let (w_ih_r, w_hh_r, b_ih_r, b_hh_r) = (
+            rows(4 * hidden, input_size),
+            rows(4 * hidden, hidden),
+            vec1(4 * hidden),
+            vec1(4 * hidden),
+        );
+        let lstm = Lstm {
+            layers: vec![LstmLayer {
+                weight_ih: w_ih.clone(),
+                weight_hh: w_hh.clone(),
+                bias_ih: b_ih.clone(),
+                bias_hh: b_hh.clone(),
+                weight_ih_rev: Some(w_ih_r.clone()),
+                weight_hh_rev: Some(w_hh_r.clone()),
+                bias_ih_rev: Some(b_ih_r.clone()),
+                bias_hh_rev: Some(b_hh_r.clone()),
+                hidden_size: hidden,
+            }],
+            bidirectional: true,
+            hidden_size: hidden,
+        };
+
+        let input = Tensor::randn(0f32, 1.0, (batch, seq, input_size), &device).unwrap();
+        let output = lstm.forward(&input).unwrap();
+        assert_eq!(output.dims(), &[batch, seq, 2 * hidden]);
+        let got = output.to_vec3::<f32>().unwrap();
+
+        let matrix = |t: &Tensor| t.to_vec2::<f32>().unwrap();
+        let vector = |t: &Tensor| t.to_vec1::<f32>().unwrap();
+        let samples = input.to_vec3::<f32>().unwrap();
+        for (b, sample) in samples.iter().enumerate() {
+            let forward = reference_direction(
+                sample,
+                &matrix(&w_ih),
+                &matrix(&w_hh),
+                &vector(&b_ih),
+                &vector(&b_hh),
+                hidden,
+                false,
+            );
+            let backward = reference_direction(
+                sample,
+                &matrix(&w_ih_r),
+                &matrix(&w_hh_r),
+                &vector(&b_ih_r),
+                &vector(&b_hh_r),
+                hidden,
+                true,
+            );
+            for t in 0..seq {
+                let want: Vec<f32> = forward[t].iter().chain(&backward[t]).copied().collect();
+                for (k, (a, e)) in got[b][t].iter().zip(&want).enumerate() {
+                    assert!(
+                        (a - e).abs() < 1e-4,
+                        "batch {b}, step {t}, unit {k}: {a} vs {e}"
+                    );
+                }
+            }
+        }
+    }
 }

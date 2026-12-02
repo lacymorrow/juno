@@ -26,6 +26,17 @@ pub(crate) fn conv1d_matrix(weight: &Tensor, bias: Option<&Tensor>) -> Result<Te
     Tensor::cat(&[&flat, &bias], 1)?.contiguous()
 }
 
+/// The weight `[out, in, kernel]` back out of `conv1d_matrix`'s matrix, for the
+/// shapes the CPU path does not take (a batch above one).
+pub(crate) fn conv1d_weight(matrix: &Tensor, kernel: usize) -> Result<Tensor> {
+    let (outputs, columns) = matrix.dims2()?;
+    let inputs = (columns - 1) / kernel.max(1);
+    matrix
+        .narrow(1, 0, inputs * kernel)?
+        .contiguous()?
+        .reshape((outputs, inputs, kernel))
+}
+
 /// `conv1d` plus bias for `x` of shape `[1, in, length]`, stride 1, one group.
 ///
 /// Row `i * kernel + j` of the input matrix is input channel `i` shifted by
