@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.320] - 2026-12-02
+
+### Fixed
+
+- **tts:** name the speaker opened and fail over when one disappears (LAC-9186) (#1070) (970039a1)
+- **scheduler:** walk the first pass of the DST fall-back hour (LAC-9449) (#1138) (d26620ad)
+
 ## [0.8.319] - 2026-12-02
 
 ### Fixed
@@ -2058,7 +2065,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.319...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.320...HEAD
+[0.8.320]: https://github.com/lacymorrow/juno/compare/cua-v0.8.319...v0.8.320
 [0.8.319]: https://github.com/lacymorrow/juno/compare/cua-v0.8.318...v0.8.319
 [0.8.318]: https://github.com/lacymorrow/juno/compare/cua-v0.8.317...v0.8.318
 [0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
