@@ -183,7 +183,10 @@ static GPU: GpuHealth = GpuHealth::new();
 
 /// Intel Macs speak on the CPU. On their AMD GPUs macOS's shader compiler
 /// crashes on one of candle's Metal kernels, every time (LAC-9074).
-const GPU_SUPPORTED: bool = !cfg!(all(target_os = "macos", target_arch = "x86_64"));
+///
+/// LAC-9118 A/B branch: Apple Silicon also speaks on the CPU (with Accelerate),
+/// to be measured in the installed app against Metal on main.
+const GPU_SUPPORTED: bool = !cfg!(target_os = "macos");
 
 // -- the first download ------------------------------------------------------
 //

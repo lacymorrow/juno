@@ -147,6 +147,11 @@ any-tts = { version = "0.1", default-features = false, features = ["kokoro", "do
 # candle multiplies matrices with Apple's Accelerate there (LAC-9077).
 any-tts = { version = "0.1", default-features = false, features = ["accelerate"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+# LAC-9118 A/B: Apple Silicon also gets Accelerate, so Kokoro can run on the CPU
+# there. Metal stays compiled in; kokoro.rs decides which device speaks.
+any-tts = { version = "0.1", default-features = false, features = ["accelerate"] }
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # CPU-only fallback for non-macOS (no Metal framework available)
 any-tts = { version = "0.1", default-features = false, features = ["kokoro", "download"] }
