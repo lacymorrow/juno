@@ -154,6 +154,78 @@ pub fn resolve_target(name: &str) -> Option<Resolved> {
         .or_else(|| Pane::from_name(name).map(Resolved::Pane))
 }
 
+/// A setting a `juno://` link may *propose* a value for. The link only opens
+/// the pane and draws the offer; the person's press is what changes anything.
+///
+/// This list is the whole allowlist: a setting is not suggestible unless it has
+/// a variant here that names its legal options. Never add security,
+/// permissions, providers, keys, auto-approval, or anything under Advanced
+/// that widens what Juno may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Suggestible {
+    /// The row in Settings > Models. Options are the headline rows' tier keys
+    /// (`commands::stt_models::Tier::key`), which every Mac has.
+    DictationModel,
+}
+
+impl Suggestible {
+    pub const ALL: [Suggestible; 1] = [Suggestible::DictationModel];
+
+    /// What the Settings window calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Suggestible::DictationModel => "dictation-model",
+        }
+    }
+
+    pub fn pane(self) -> Pane {
+        match self {
+            Suggestible::DictationModel => Pane::Models,
+        }
+    }
+
+    /// The values a link may propose. "fast" is left out on purpose: it is the
+    /// least accurate model, and no link should be able to nudge someone onto
+    /// it (LAC-6448).
+    pub fn options(self) -> &'static [&'static str] {
+        match self {
+            Suggestible::DictationModel => &["balanced", "accurate"],
+        }
+    }
+}
+
+/// One allowlisted proposal. Both halves come from the table above, never from
+/// the text of a link. Serialized to the Settings window as-is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Suggestion {
+    #[serde(serialize_with = "suggestible_id")]
+    pub setting: Suggestible,
+    pub option: &'static str,
+}
+
+fn suggestible_id<S: serde::Serializer>(
+    setting: &Suggestible,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(setting.id())
+}
+
+/// The proposal `option` names on `pane`, ignoring case. `None` when nothing
+/// on that pane opted in to that option; callers just open the pane.
+pub fn resolve_suggestion(pane: Pane, option: &str) -> Option<Suggestion> {
+    let wanted = option.trim();
+    Suggestible::ALL
+        .into_iter()
+        .filter(|setting| setting.pane() == pane)
+        .find_map(|setting| {
+            setting
+                .options()
+                .iter()
+                .find(|known| known.eq_ignore_ascii_case(wanted))
+                .map(|&option| Suggestion { setting, option })
+        })
+}
+
 /// What a setting takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueKind {
@@ -1364,5 +1436,70 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    /// The whole allowlist, spelled out. Making anything else suggestible has
+    /// to change this test, where a reviewer sees it.
+    #[test]
+    fn only_the_dictation_model_is_suggestible() {
+        assert_eq!(Suggestible::ALL, [Suggestible::DictationModel]);
+        let model = Suggestible::DictationModel;
+        assert_eq!(model.pane(), Pane::Models);
+        assert_eq!(model.options(), ["balanced", "accurate"]);
+    }
+
+    #[test]
+    fn no_suggestible_setting_is_guarded_or_hidden() {
+        for setting in Suggestible::ALL {
+            let pane = setting.pane();
+            assert!(!pane.advanced(), "{setting:?} is behind advanced settings");
+            assert!(
+                !matches!(
+                    pane,
+                    Pane::Security | Pane::Providers | Pane::Tools | Pane::Network
+                ),
+                "{setting:?} sits on a pane a link must never propose changes on"
+            );
+        }
+    }
+
+    /// Every option is a headline row on both architectures, so the window has
+    /// somewhere to draw the offer.
+    #[test]
+    fn every_dictation_option_is_a_tier_on_every_mac() {
+        use crate::commands::stt_models::{catalog_for_arch, tier_for};
+        for arch in ["aarch64", "x86_64"] {
+            for option in Suggestible::DictationModel.options() {
+                assert!(
+                    catalog_for_arch(arch)
+                        .iter()
+                        .any(|def| tier_for(arch, def.id).is_some_and(|t| t.key == *option)),
+                    "{option} names no model on {arch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn suggestions_resolve_only_on_their_own_pane() {
+        assert_eq!(
+            resolve_suggestion(Pane::Models, " Balanced "),
+            Some(Suggestion {
+                setting: Suggestible::DictationModel,
+                option: "balanced",
+            })
+        );
+        assert_eq!(resolve_suggestion(Pane::Models, "fast"), None);
+        assert_eq!(resolve_suggestion(Pane::Models, ""), None);
+        assert_eq!(resolve_suggestion(Pane::Security, "balanced"), None);
+    }
+
+    #[test]
+    fn a_suggestion_reaches_the_window_by_id() {
+        let suggestion = resolve_suggestion(Pane::Models, "balanced");
+        assert_eq!(
+            serde_json::to_value(suggestion).ok(),
+            Some(json!({ "setting": "dictation-model", "option": "balanced" }))
+        );
     }
 }

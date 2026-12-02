@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -13,6 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import ModelsSettings from "../ModelsSettings";
 import { AdvancedSettingsProvider } from "../../AdvancedSettingsContext";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
+import type { SettingSuggestion } from "../../types";
 import type { SttModelInfo, SttModelsStatus } from "@/hooks/useSttModels";
 
 const invokeMock = vi.mocked(invoke);
@@ -460,5 +462,166 @@ describe("LAC-6448: a downgrade is never silent, and never forced", () => {
     mockBackend(() => status(arm64Models()));
     await mount();
     expect(screen.queryByTestId("model-quality-notice")).toBeNull();
+  });
+});
+
+describe("a link's offer", () => {
+  const offer = { setting: "dictation-model", option: "balanced" } as const;
+
+  async function mountOffer(models: SttModelInfo[], option = "balanced") {
+    mockBackend(() => status(models));
+    const done = vi.fn();
+    render(
+      <AdvancedSettingsProvider>
+        <ModelsSettings suggestion={{ ...offer, option }} onSuggestionDone={done} />
+      </AdvancedSettingsProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("model-row-tiny-en")).toBeInTheDocument());
+    return done;
+  }
+
+  /** Every call that changes something. Drawing an offer must make none. */
+  function writes() {
+    const changing: string[] = [
+      COMMANDS.STT_MODELS_USE,
+      COMMANDS.STT_MODELS_DOWNLOAD,
+      COMMANDS.STT_MODELS_DELETE,
+    ];
+    return invokeMock.mock.calls.filter(([command]) => changing.includes(command));
+  }
+
+  function offeredRows(): string[] {
+    return screen
+      .getAllByTestId(/^model-row-/)
+      .filter((el) => el.hasAttribute("data-offered"))
+      .map((el) => el.getAttribute("data-testid")!.replace("model-row-", ""));
+  }
+
+  it("marks the row, shows one button, and changes nothing by itself", async () => {
+    const done = await mountOffer(arm64Models());
+    expect(offeredRows()).toEqual(["parakeet-ctc"]);
+    expect(
+      screen.getByRole("button", { name: "Download and use: Balanced" }),
+    ).toHaveTextContent("Download and use");
+    expect(writes()).toEqual([]);
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it("follows the tier to this Mac's own model", async () => {
+    await mountOffer(intelModels());
+    expect(offeredRows()).toEqual(["large-v3-turbo"]);
+  });
+
+  it("downloads and activates on one press, and ends the offer", async () => {
+    const done = await mountOffer(arm64Models());
+    fireEvent.click(screen.getByRole("button", { name: "Download and use: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toEqual([
+      COMMANDS.STT_MODELS_DOWNLOAD,
+      { modelId: "parakeet-ctc", activate: true },
+    ]);
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("uses a downloaded model through the same command a hand pick does", async () => {
+    const models = arm64Models();
+    models[1].downloaded = true;
+    const done = await mountOffer(models);
+    const button = screen.getByRole("button", { name: "Use Balanced" });
+    expect(button).toHaveTextContent("Use Balanced");
+    expect(writes()).toEqual([]);
+    fireEvent.click(button);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toEqual([COMMANDS.STT_MODELS_USE, { modelId: "parakeet-ctc" }]);
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("ends when the person picks a different model, which downloads as usual", async () => {
+    const done = await mountOffer(arm64Models());
+    fireEvent.click(screen.getByRole("button", { name: "Download: Most accurate" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]).toEqual([
+      COMMANDS.STT_MODELS_DOWNLOAD,
+      { modelId: "large-v3", activate: false },
+    ]);
+    expect(done).toHaveBeenCalled();
+  });
+
+  it("shows nothing extra when the offered model is already in use", async () => {
+    const models = arm64Models();
+    models[0].active = false;
+    Object.assign(models[1], { downloaded: true, active: true });
+    const done = await mountOffer(models);
+    await waitFor(() => expect(done).toHaveBeenCalled());
+    expect(offeredRows()).toEqual([]);
+    expect(screen.queryByRole("button", { name: /Use Balanced|Download and use/ })).toBeNull();
+    expect(writes()).toEqual([]);
+  });
+
+  it("shows nothing for an option no row answers to", async () => {
+    const done = await mountOffer(arm64Models(), "nope");
+    expect(offeredRows()).toEqual([]);
+    expect(screen.queryByRole("button", { name: /Download and use/ })).toBeNull();
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it("keeps the promise to switch when a failed download is retried", async () => {
+    mockBackend(() => status(arm64Models()));
+    function Window() {
+      const [suggestion, setSuggestion] = useState<SettingSuggestion | null>(offer);
+      return (
+        <AdvancedSettingsProvider>
+          <ModelsSettings suggestion={suggestion} onSuggestionDone={() => setSuggestion(null)} />
+        </AdvancedSettingsProvider>
+      );
+    }
+    render(<Window />);
+    fireEvent.click(await screen.findByRole("button", { name: "Download and use: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(offeredRows()).toEqual([]);
+
+    const errorListener = () =>
+      vi.mocked(listen).mock.calls.find(([name]) => name === EVENTS.STT_MODELS_DOWNLOAD_ERROR);
+    await waitFor(() => expect(errorListener()).toBeDefined());
+    act(() => {
+      errorListener()?.[1]({
+        event: EVENTS.STT_MODELS_DOWNLOAD_ERROR,
+        id: 1,
+        payload: { model_id: "parakeet-ctc", error: "No luck.", cancelled: false },
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Try again: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(2));
+    expect(writes()[1]).toEqual(writes()[0]);
+  });
+
+  it("forgets that promise once the download lands", async () => {
+    mockBackend(() => status(arm64Models()));
+    function Window() {
+      const [suggestion, setSuggestion] = useState<SettingSuggestion | null>(offer);
+      return (
+        <AdvancedSettingsProvider>
+          <ModelsSettings suggestion={suggestion} onSuggestionDone={() => setSuggestion(null)} />
+        </AdvancedSettingsProvider>
+      );
+    }
+    render(<Window />);
+    fireEvent.click(await screen.findByRole("button", { name: "Download and use: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+
+    const completeListener = () =>
+      vi.mocked(listen).mock.calls.find(([name]) => name === EVENTS.STT_MODELS_DOWNLOAD_COMPLETE);
+    await waitFor(() => expect(completeListener()).toBeDefined());
+    act(() => {
+      completeListener()?.[1]({
+        event: EVENTS.STT_MODELS_DOWNLOAD_COMPLETE,
+        id: 1,
+        payload: { model_id: "parakeet-ctc", activated: true },
+      });
+    });
+    // Removed afterwards and downloaded again by hand: no switch this time.
+    fireEvent.click(await screen.findByRole("button", { name: "Download: Balanced" }));
+    await waitFor(() => expect(writes()).toHaveLength(2));
+    expect(writes()[1][1]).toEqual({ modelId: "parakeet-ctc", activate: false });
   });
 });

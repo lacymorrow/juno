@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 
@@ -72,6 +72,8 @@ export interface SttDownloadError {
 	modelId: string;
 	error: string;
 	cancelled: boolean;
+	/** This download was going to take over, so retrying it should too. */
+	activate?: boolean;
 }
 
 /** A model that just became active without a tap on Use (a download landed). */
@@ -96,6 +98,9 @@ export function useSttModels() {
 	const [actionError, setActionError] = useState<{ modelId: string; error: string } | null>(null);
 	const [lastChange, setLastChange] = useState<SttModelChanged | null>(null);
 	const [online, setOnline] = useState(readOnline);
+	// The model whose download in flight was asked to take over. Forgotten as
+	// soon as that download ends; a failure carries it on `downloadError`.
+	const useWhenDone = useRef<string | null>(null);
 
 	const reload = useCallback(async () => {
 		try {
@@ -132,6 +137,7 @@ export function useSttModels() {
 	useEventListener<{ model_id: string; activated: boolean }>(
 		EVENTS.STT_MODELS_DOWNLOAD_COMPLETE,
 		() => {
+			useWhenDone.current = null;
 			setProgress(null);
 			setDownloadError(null);
 			reload();
@@ -141,11 +147,14 @@ export function useSttModels() {
 	useEventListener<{ model_id: string; error: string; cancelled: boolean }>(
 		EVENTS.STT_MODELS_DOWNLOAD_ERROR,
 		(payload) => {
+			const activate = !payload.cancelled && useWhenDone.current === payload.model_id;
+			useWhenDone.current = null;
 			setProgress(null);
 			setDownloadError({
 				modelId: payload.model_id,
 				error: payload.error,
 				cancelled: payload.cancelled,
+				activate,
 			});
 			reload();
 		},
@@ -156,16 +165,22 @@ export function useSttModels() {
 		reload();
 	});
 
+	/**
+	 * `activate` makes the model take over as soon as it lands; without it the
+	 * row waits at Use.
+	 */
 	const download = useCallback(
-		async (modelId: string) => {
+		async (modelId: string, activate = false) => {
+			useWhenDone.current = activate ? modelId : null;
 			setDownloadError(null);
 			setActionError(null);
 			try {
-				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate: false });
+				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
-				setDownloadError({ modelId, error: DOWNLOAD_DID_NOT_START, cancelled: false });
+				useWhenDone.current = null;
+				setDownloadError({ modelId, error: DOWNLOAD_DID_NOT_START, cancelled: false, activate });
 			}
 		},
 		[reload],

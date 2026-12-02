@@ -60,7 +60,9 @@ vi.mock("../index", async () => {
     TriggersSettings: stub("triggers"),
     VoiceSettings: VoiceStub,
     AIProviderSettings: stub("ai"),
-    ModelsSettings: stub("models"),
+    ModelsSettings: ({ suggestion }: { suggestion?: { option: string } | null }) => (
+      <div data-testid="section-models">{suggestion?.option ?? "no offer"}</div>
+    ),
     ToolsSettings: stub("tools"),
     AutomationsSettings: stub("automations"),
     NetworkSettings: stub("network"),
@@ -293,6 +295,39 @@ describe("the agent points the Settings window", () => {
       });
     });
     expect(await screen.findByTestId("section-advanced")).toBeTruthy();
+  });
+});
+
+describe("a suggest link's offer", () => {
+  const nav = {
+    pane: "models",
+    row: null,
+    reload: false,
+    suggest: { setting: "dictation-model", option: "balanced" },
+  };
+
+  it("reaches Models in a window the link opened, with nothing written", async () => {
+    backend(nav);
+    render(<ModularSettingsWindow />);
+    await waitFor(() =>
+      expect(screen.getByTestId("section-models")).toHaveTextContent("balanced"),
+    );
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands).not.toContain(COMMANDS.STT_MODELS_USE);
+    expect(commands).not.toContain(COMMANDS.STT_MODELS_DOWNLOAD);
+  });
+
+  it("is gone after leaving the pane", async () => {
+    backend(nav);
+    render(<ModularSettingsWindow />);
+    await waitFor(() =>
+      expect(screen.getByTestId("section-models")).toHaveTextContent("balanced"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    await screen.findByTestId("section-general");
+    fireEvent.click(screen.getByRole("button", { name: "Models" }));
+    expect(await screen.findByTestId("section-models")).toHaveTextContent("no offer");
   });
 });
 

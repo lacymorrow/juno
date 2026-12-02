@@ -30,3 +30,13 @@ export interface SettingsSectionProps {
   onNavigateToChat?: () => void;
   onNavigateToPermissions?: () => void;
 }
+
+/**
+ * An offer a `juno://settings/<pane>?suggest=` link asked the window to draw.
+ * Rust only sends options on its allowlist. It is display state: nothing
+ * changes until the person presses the offer's button.
+ */
+export interface SettingSuggestion {
+  setting: "dictation-model";
+  option: string;
+}
