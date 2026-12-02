@@ -164,9 +164,12 @@ pub fn detect_codex_cli() -> Result<PathBuf, AgentError> {
         }
     }
 
-    Err(AgentError::ConfigurationError(
-        "Codex CLI (codex) not found. Install it from https://github.com/openai/codex".to_string(),
-    ))
+    Err(AgentError::CliSetup {
+        tool: "codex".to_string(),
+        problem: "missing".to_string(),
+        message: "Codex CLI (codex) not found. Install it from https://github.com/openai/codex"
+            .to_string(),
+    })
 }
 
 /// Quick check: is the Codex CLI binary available? (No auth check.)
@@ -288,10 +291,12 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
         }
         Ok(())
     } else {
-        Err(AgentError::ConfigurationError(
-            "Codex CLI is not logged in with ChatGPT. Run `codex login` to authenticate."
+        Err(AgentError::CliSetup {
+            tool: "codex".to_string(),
+            problem: "signed_out".to_string(),
+            message: "Codex CLI is not logged in with ChatGPT. Run `codex login` to authenticate."
                 .to_string(),
-        ))
+        })
     }
 }
 

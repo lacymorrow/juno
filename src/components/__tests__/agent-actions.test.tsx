@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { Actions, OpenButton, QueryButton } from "@/components/ui/agent-actions";
+import { Actions, CliSetupButton, OpenButton, QueryButton } from "@/components/ui/agent-actions";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -93,5 +93,31 @@ describe("Actions", () => {
     const button = screen.getByRole("button", { name: "Go" });
     expect(button).toHaveAttribute("data-size", "card");
     expect(button.querySelector("svg")).toBeNull();
+  });
+});
+
+describe("CliSetupButton", () => {
+  beforeEach(() => mockedInvoke.mockReset());
+
+  it("runs the setup in Rust and sends the refused message again", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen" } } : undefined,
+    );
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" primary />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
+        query: "what is on my screen",
+      }),
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude" });
+  });
+
+  it("says to try again when sign in did not finish, and sends nothing", async () => {
+    mockedInvoke.mockResolvedValue("still_signed_out");
+    render(<CliSetupButton tool="codex" problem="signed_out" label="Sign in" />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText(/try again/i)).toBeTruthy();
+    expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", expect.anything());
   });
 });

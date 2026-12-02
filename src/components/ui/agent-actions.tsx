@@ -205,6 +205,68 @@ export function OpenButton({ url, path, app, label, primary, className }: OpenBu
 }
 
 // ============================================================
+// CliSetupButton — sign in to, or install, the AI tool (LAC-9324)
+// ============================================================
+
+interface CliSetupButtonProps extends ButtonCommonProps {
+  /** Which tool: "claude" or "codex" */
+  tool: string;
+  /** What is wrong: "missing" or "signed_out" */
+  problem?: string;
+  label?: string;
+}
+
+type CliSetupOutcome =
+  | { ready: { retry: string | null } }
+  | "still_signed_out"
+  | "install_failed";
+
+/**
+ * Display only: Rust installs the tool or runs its sign-in, waits for the
+ * browser, reads the sign-in state from the tool, and hands back the message
+ * to send again. This button just asks and sends it.
+ */
+export function CliSetupButton({ tool, problem, label, primary, className }: CliSetupButtonProps) {
+  const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
+  const missing = problem === "missing";
+
+  const handleClick = useCallback(async () => {
+    setStatus("working");
+    try {
+      const outcome = await invoke<CliSetupOutcome>("cli_setup_run", { tool });
+      if (typeof outcome === "object" && "ready" in outcome) {
+        setStatus("idle");
+        if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry);
+        return;
+      }
+      setStatus("retry");
+    } catch {
+      setStatus("retry");
+    }
+  }, [tool]);
+
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "working"}
+        className={className}
+      >
+        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (label ?? "Sign in")}
+      </Button>
+      {status === "retry" && (
+        <span className="text-[11px] text-muted-foreground">
+          {missing ? "That didn't finish. Try again." : "Not signed in yet. Try again."}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================
 // CopyButton — copy text to clipboard
 // ============================================================
 

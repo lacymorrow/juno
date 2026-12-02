@@ -214,9 +214,12 @@ pub fn detect_claude_cli() -> Result<PathBuf, AgentError> {
         }
     }
 
-    Err(AgentError::ConfigurationError(
-        "Claude CLI (claude) not found. Install it from https://claude.ai/code".to_string(),
-    ))
+    Err(AgentError::CliSetup {
+        tool: "claude".to_string(),
+        problem: "missing".to_string(),
+        message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+            .to_string(),
+    })
 }
 
 /// Quick check: is the Claude CLI binary available? (No auth check — just existence.)
@@ -740,6 +743,13 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
     check_auth_status(&binary_path).await
 }
 
+/// Ask the CLI afresh whether it is signed in, ignoring the session cache.
+/// Used after the sign-in button has run (LAC-9324).
+pub(crate) async fn refresh_sign_in() -> bool {
+    AUTH_VERIFIED.store(false, Ordering::Relaxed);
+    check_cli_auth_status().await.is_ok()
+}
+
 /// Check Claude CLI authentication status by running `claude auth status`.
 /// Caches the result for the session — only runs the subprocess once.
 /// Returns Ok(()) if authenticated, or an error with details.
@@ -785,9 +795,12 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
                 Ok(())
             } else {
                 remember_sign_in(SignIn::SignedOut);
-                Err(AgentError::ConfigurationError(
-                    "Claude CLI is not logged in. Run `claude login` to authenticate.".to_string(),
-                ))
+                Err(AgentError::CliSetup {
+                    tool: "claude".to_string(),
+                    problem: "signed_out".to_string(),
+                    message: "Claude CLI is not logged in. Run `claude login` to authenticate."
+                        .to_string(),
+                })
             }
         }
         Err(_) => {

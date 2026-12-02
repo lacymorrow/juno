@@ -55,6 +55,16 @@ pub enum AgentError {
     /// it carries no prefix.
     #[error("{0}")]
     NoProvider(String),
+    /// A CLI provider is missing or signed out, and the person can fix it
+    /// with one button (LAC-9324). `tool` and `problem` are the ids in
+    /// `providers::cli_setup`; `message` is the diagnostic for logs and the
+    /// headless CLI.
+    #[error("{message}")]
+    CliSetup {
+        tool: String,
+        problem: String,
+        message: String,
+    },
 }
 
 impl From<&str> for AgentError {
