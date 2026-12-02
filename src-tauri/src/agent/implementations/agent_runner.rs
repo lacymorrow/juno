@@ -1969,7 +1969,7 @@ where
 /// while still open (a dropped future, an early `?`, a cancel) emits the
 /// terminal `stopped` result, the way `PendingTools` does on the CLI path.
 struct OpenStep {
-    app: Arc<AppHandle>,
+    emit_stopped: Box<dyn Fn(&str, &str, u64) + Send>,
     tool_use_id: String,
     tool_name: String,
     started: std::time::Instant,
@@ -1983,8 +1983,25 @@ impl OpenStep {
         tool_name: String,
         started: std::time::Instant,
     ) -> Self {
+        Self::with_sink(
+            Box::new(move |id, name, ms| {
+                crate::agent::tool_logger::emit_step_stopped(&app, id, name, ms)
+            }),
+            tool_use_id,
+            tool_name,
+            started,
+        )
+    }
+
+    /// The sink is injectable so a test can observe the stop without an app.
+    fn with_sink(
+        emit_stopped: Box<dyn Fn(&str, &str, u64) + Send>,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
         Self {
-            app,
+            emit_stopped,
             tool_use_id,
             tool_name,
             started,
@@ -2001,8 +2018,7 @@ impl OpenStep {
 impl Drop for OpenStep {
     fn drop(&mut self) {
         if self.open {
-            crate::agent::tool_logger::emit_step_stopped(
-                &self.app,
+            (self.emit_stopped)(
                 &self.tool_use_id,
                 &self.tool_name,
                 self.started.elapsed().as_millis() as u64,
@@ -2777,5 +2793,45 @@ mod batch_halt_tests {
             !production.contains("clear_memory()"),
             "the runner must keep memory append-only"
         );
+    }
+
+    #[test]
+    fn open_step_dropped_open_emits_stopped_once() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = log.clone();
+        let step = OpenStep::with_sink(
+            Box::new(move |id, _, _| {
+                if let Ok(mut l) = sink.lock() {
+                    l.push(id.to_string());
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        drop(step);
+        assert_eq!(
+            log.lock().map(|l| l.clone()).unwrap_or_default(),
+            vec!["t1"]
+        );
+    }
+
+    #[test]
+    fn open_step_closed_emits_nothing() {
+        let log = Arc::new(std::sync::Mutex::new(0u32));
+        let sink = log.clone();
+        let mut step = OpenStep::with_sink(
+            Box::new(move |_, _, _| {
+                if let Ok(mut n) = sink.lock() {
+                    *n += 1;
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        step.close();
+        drop(step);
+        assert_eq!(log.lock().map(|n| *n).unwrap_or(99), 0);
     }
 }

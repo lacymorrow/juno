@@ -35,6 +35,11 @@ pub async fn load_conversation(
     load_into_live(&app_handle, &state, id).await
 }
 
+/// Whether `id` is the conversation whose turn is running right now.
+fn owns_running_turn(executing: bool, owner: Option<&str>, id: &str) -> bool {
+    executing && owner.map_or(true, |owner| owner == id)
+}
+
 async fn load_into_live(
     app_handle: &AppHandle,
     state: &AppState,
@@ -51,11 +56,11 @@ async fn load_into_live(
     // open. Opening another one while a turn runs elsewhere must still close
     // its own crashed steps, so compare ids, not the global flag (LAC-9658).
     // A run with no recorded owner keeps the old answer: assume it is this one.
-    let running_here = state.is_agent_executing()
-        && match state.executing_conversation_id() {
-            Some(owner) => owner == id,
-            None => true,
-        };
+    let running_here = owns_running_turn(
+        state.is_agent_executing(),
+        state.executing_conversation_id().as_deref(),
+        &id,
+    );
     *state.current_conversation_id.lock().await = id;
     conversation_history::emit_loaded(app_handle, &messages, running_here)
 }
@@ -136,4 +141,18 @@ pub async fn delete_conversation(
         conversation_history::emit_loaded(&app_handle, &[], false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owns_running_turn_tests {
+    use super::owns_running_turn;
+
+    #[test]
+    fn table() {
+        assert!(owns_running_turn(true, Some("a"), "a"));
+        assert!(!owns_running_turn(true, Some("a"), "b"));
+        assert!(owns_running_turn(true, None, "b"));
+        assert!(!owns_running_turn(false, Some("a"), "a"));
+        assert!(!owns_running_turn(false, None, "a"));
+    }
 }

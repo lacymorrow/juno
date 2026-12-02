@@ -121,7 +121,8 @@ fn scrubber() -> Option<&'static Scrubber> {
 
 /// Replace each token-shaped match with `…`, keeping everything around it.
 /// A backstop, not a guarantee (the `-p` rules in `redact_flag_values` cover
-/// `mysql`, `sshpass` and `docker login` only). If the patterns cannot be built, everything goes.
+/// `mysql`, `sshpass` and `docker login` only). If the patterns cannot be
+/// built, everything goes.
 pub fn scrub_tokens(text: &str) -> String {
     let Some(scrubber) = scrubber() else {
         return "…".to_string();
@@ -272,6 +273,7 @@ fn is_secret_flag(name: &str) -> bool {
 fn password_p_commands(segment: &str, spans: &[(usize, usize)]) -> (bool, bool) {
     let word = |i: usize| -> &str { &segment[spans[i].0..spans[i].1] };
     const PREFIXES: [&str; 6] = ["sudo", "env", "command", "nohup", "time", "exec"];
+    const PREFIX_VALUE_FLAGS: [&str; 8] = ["-u", "-g", "-C", "-D", "-R", "-T", "-U", "-S"];
     let mut index = 0;
     while index < spans.len() {
         let w = word(index);
@@ -281,6 +283,10 @@ fn password_p_commands(segment: &str, spans: &[(usize, usize)]) -> (bool, bool) 
             break;
         }
         index += 1;
+        // `sudo -u root mysql`: the flag's value is not the command.
+        if PREFIX_VALUE_FLAGS.contains(&w) {
+            index += 1;
+        }
     }
     if index >= spans.len() {
         return (false, false);
@@ -291,8 +297,19 @@ fn password_p_commands(segment: &str, spans: &[(usize, usize)]) -> (bool, bool) 
             (true, false)
         }
         "sshpass" => (true, true),
-        "docker" | "podman" if index + 1 < spans.len() && word(index + 1) == "login" => {
-            (false, true)
+        "docker" | "podman" => {
+            // `docker -H host login -p x`: skip global flags and their values.
+            const GLOBAL_VALUE_FLAGS: [&str; 6] =
+                ["-H", "--host", "-c", "--context", "-l", "--log-level"];
+            let mut j = index + 1;
+            while j < spans.len() && word(j).starts_with('-') {
+                j += if GLOBAL_VALUE_FLAGS.contains(&word(j)) {
+                    2
+                } else {
+                    1
+                };
+            }
+            (false, j < spans.len() && word(j) == "login")
         }
         _ => (false, false),
     }
@@ -842,6 +859,8 @@ mod tests {
             ("sshpass -phunter2 ssh host", "sshpass -p… ssh host"),
             ("docker login -u me -p hunter2", "docker login -u me -p …"),
             ("docker run -p 80:80 img", "docker run -p 80:80 img"),
+            ("sudo -u root mysql -phunter2", "sudo -u root mysql -p…"),
+            ("docker -H h login -p x", "docker -H h login -p …"),
             ("git push -u origin main", "git push -u origin main"),
             // First line only: a heredoc body never reaches a regex.
             ("cat <<EOF\nTOKEN=abc\nmore\nEOF", "cat <<EOF"),
