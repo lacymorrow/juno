@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.319] - 2026-12-02
+
+### Fixed
+
+- **cli:** print a headless result once, logs to stderr, exit 1 on failure (LAC-9443) (#1132) (7b5f5813)
+- **chat:** give the model the imported chat (LAC-9187) (#1071) (c6c54ed5)
+- **restart:** always reach RunEvent::Exit, pin release strip, document panic text (LAC-9417) (#1140) (ceb8908e)
+
 ## [0.8.318] - 2026-12-02
 
 ### Fixed
@@ -2050,7 +2058,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.318...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.319...HEAD
+[0.8.319]: https://github.com/lacymorrow/juno/compare/cua-v0.8.318...v0.8.319
 [0.8.318]: https://github.com/lacymorrow/juno/compare/cua-v0.8.317...v0.8.318
 [0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
 [0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
