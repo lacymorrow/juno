@@ -139,21 +139,50 @@ see which commands it ran; that is the whole point of the ticket.
 **A command title is redacted before it is truncated**, in Rust, because the
 title lands in durable `agent-event` rows, in history, and in every `[Web:]`
 log line (`frontend_log` scrubs token shapes only, LAC-9338). The scrubber
-runs in this order and a unit test feeds it each case:
+runs these steps in this order, each one on the output of the one before, and
+a unit test feeds it every row of the table:
 
-| Input shape | Title shows |
+1. **First line only.** Everything from the first newline on is dropped, so a
+   heredoc body, a `read -s` prompt or a multi-line `export` never reaches a
+   regex.
+2. **Environment prefixes.** Every leading `KEY=value` word, including after
+   `sudo`, `env` and their flags, keeps the key and loses the value.
+3. **Header values.** `-H`, `--header`, `--header=` and any `Authorization:`
+   value, `Bearer` or `Basic`, quoted or not, loses the value.
+4. **URL userinfo.** `scheme://user:pass@host` becomes `scheme://…@host`.
+5. **Secret-bearing flags.** `--token`, `--password`, `--api-key`, `--secret`,
+   `-u user:pass`, in both `--flag value` and `--flag=value` form, with a
+   quoted value that may contain spaces. Short flags such as `-p` are **not**
+   on the list: `mkdir -p`, `cp -p` and `ssh -p 22` would blank useful titles.
+6. **Bare token shapes**, the same regexes `frontend_log` uses. A backstop,
+   not a guarantee.
+7. **Truncate** to 60 characters, in the middle.
+
+If any step fails to parse the line, the title is the first word only. The
+scrubber fails closed.
+
+| Input | Title shows |
 |---|---|
-| `FOO_TOKEN=abc123 cmd` (any `KEY=value` prefix) | `FOO_TOKEN=… cmd` |
-| `curl -H "Authorization: Bearer abc"` (`-H`, `--header`, `Authorization:` values) | `curl -H "Authorization: …"` |
-| `git clone https://user:pass@host/x` (URL userinfo) | `git clone https://…@host/x` |
-| `--token abc`, `--password abc`, `-p abc`, `--api-key abc` | `--token …` |
-| a bare token shape (the same regexes `frontend_log` uses) | `…` |
-| `export X=…`, `read -s` lines, heredoc bodies | the first line only |
+| `FOO_TOKEN=abc123 cmd` | `FOO_TOKEN=… cmd` |
+| `sudo env API_KEY=abc cmd` | `sudo env API_KEY=… cmd` |
+| `curl -H "Authorization: Bearer abc" https://x` | `curl -H "Authorization: …" https://x` |
+| `curl --header=Authorization:Basic abc https://x` | `curl --header=Authorization:… https://x` |
+| `git clone https://user:pass@host/x` | `git clone https://…@host/x` |
+| `tool --token abc`, `tool --token=abc`, `tool --token "a b"` | `tool --token …` |
+| `curl` with a `-u` user and password, then a url | `curl -u … https://x` |
+| `mkdir -p build && cp -p a b` | unchanged |
+| `cat <<EOF` + body | `cat <<EOF` |
+| a bare provider-key shape anywhere in the line | `…` |
 
 The full command stays behind the row disclosure as `tool_args`, which is
-already rendered today in debug builds and is never logged. The frontend never
-passes an event or a row to `console.*`; log ids, counts and `shapeOf()`
-(`src/lib/logShape.ts`) only, which the lint gate enforces.
+already rendered today in debug builds. **Known residual:** `tool_args` is
+persisted to the conversation store unredacted, as it is today. It is the
+person's own command on their own Mac, and the Claude CLI already keeps the
+same text in its own transcript under `~/.claude/projects`, so this pass does
+not change it; it is recorded here so nobody reads "redacted title" as
+"redacted history". The frontend never passes an event or a row to the console
+logger; log ids, counts and `shapeOf()` (`src/lib/logShape.ts`) only, which the
+lint gate enforces.
 
 ### The activity block (full-size chat and the bar's chat pane)
 
@@ -233,7 +262,11 @@ never started.
 **Resumed and reloaded conversations.** Stored rows draw the same block,
 folded. A row without a duration draws no clock and the header drops the time
 (`Worked · 7 steps ›`). A row without a `tool_use_id` (history from before this
-change) merges by today's heuristic, last request without a result.
+change) merges by today's heuristic, last request without a result. A request
+with no result in a conversation that is not running (the app quit or crashed
+mid-step, so Rust could not emit the terminal result) is materialized as
+`stopped` by Rust when the history is loaded, before the rows reach the page.
+The frontend still infers nothing; a stored row never spins.
 
 **Idle (no run).** Nothing new is drawn. The transcript is the person's
 messages and Juno's replies with folded "Worked for…" rows between them. A
@@ -308,7 +341,10 @@ Rust owns the facts; the page renders. No step logic in TypeScript.
    persistent session path. The frontend never derives `stopped`. A request
    that ends a turn with no result is a backend bug, and a test on the CLI
    parser pins it (a `tool_use` block followed by process exit yields a stopped
-   result).
+   result). The one case Rust cannot emit for, Juno itself quitting or
+   crashing mid-step, is closed on history load (the resumed-conversations
+   state above): the loader materializes `stopped` for any request without a
+   result in a conversation that is not running.
 6. **The request is emitted when the content block completes**, so a Write or
    Task whose arguments stream for a while shows nothing until then, and the bar
    reads "Thinking…" across that gap. Accepted for this pass; the title must be
@@ -324,7 +360,9 @@ Rust owns the facts; the page renders. No step logic in TypeScript.
 ### TypeScript (Frontend Engineer)
 
 1. Map `title`, `tool_use_id`, `execution_time_ms` (as `duration_ms`) and the
-   request's arrival time onto `ChatMessage`. Merge results by `tool_use_id`.
+   request's arrival time onto `ChatMessage`. Merge by `tool_use_id`, and a
+   second event with the same id **replaces** the row (a result folds into
+   its request; a re-sent request updates the title), never appends.
 2. `ActivityBlock`: groups consecutive thinking and tool rows after the last
    user message; header, fold, clock; folds on the first assistant text chunk
    unless a row failed; stops the clocks on `agent-active:false` or
@@ -383,11 +421,10 @@ toggle crept in; cut).
 Ship as: the two tickets below, the frontend one QA-gated on Lacy.
 Evidence needed: the recording in acceptance 1, stills for 3 to 6.
 
-Fleet rule 15 is the Jobs Standard, `~/.claude/skills/insanely-great/SKILL.md`:
-start from what the person experiences, remove what is not essential, demo
-it. Rule 32 is the fleet's approval rule, `knowledge/sdlc-process.md` in
-`paperclip-company`: Lacy approves taste, voice and money before it merges;
-verifications are QA's to sign.
+Fleet rule 15 is the Jobs Standard: start from what the person experiences,
+remove what is not essential, demo it. Rule 32 is the fleet's approval rule:
+the owner approves taste, voice and money before it merges; verifications are
+QA's to sign. Both live in the fleet's private handbook, not in this repo.
 
 ## The two tickets
 
