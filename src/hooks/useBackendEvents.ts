@@ -672,27 +672,36 @@ export function useBackendEvents({
 		}
 	);
 
-	// Listen for agent continuation responses
+	// Settle the Stop / Continue row however the question ended.
+	//
+	// Rust emits this for every outcome: an answer from this window or the
+	// other one, Escape while the question was waiting, the timeout, and a
+	// press on a question that had already ended. Before that it fired only
+	// for an answer, so a row the person never answered kept its two live
+	// buttons for the rest of the conversation and a press on them went
+	// nowhere. The row itself is the feedback (Stopped, Continued); the
+	// system lines this used to append said the same thing a second time.
 	useEventListener<{
 		request_id: string;
 		approved: boolean;
-		additional_steps?: number;
+		additional_steps?: number | null;
+		reason?: string;
 	}>(
 		EVENTS.CONTINUATION_AGENT_RESPONSE,
 		(payload) => {
 			console.log(
-				`Agent continuation response received: ${payload.request_id}, approved=${payload.approved}, additional_steps=${payload.additional_steps ?? "default"}`,
+				`Agent continuation resolved: ${payload.request_id}, approved=${payload.approved}, reason=${payload.reason ?? "answered"}`,
 			);
-			const { approved, additional_steps } = payload;
-
-			if (approved) {
-				const steps = additional_steps || 20;
-				addSystemMessage(
-					`✅ Agent continuation approved (+${steps} steps). Resuming execution...`
-				);
-			} else {
-				addSystemMessage("❌ Agent continuation denied. Execution stopped.");
-			}
+			const { request_id, approved } = payload;
+			if (!request_id) return;
+			setConversationWithPruning((prev) =>
+				prev.map((msg) =>
+					msg.continuation_request_id === request_id &&
+					(msg.continuation_state ?? "pending") === "pending"
+						? { ...msg, continuation_state: approved ? "continued" : "stopped" }
+						: msg,
+				),
+			);
 		}
 	);
 
