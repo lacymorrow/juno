@@ -94,8 +94,9 @@ pub fn setup_application_integration(app: &tauri::App) -> Result<(), Box<dyn std
 /// session through `voice_capture::FAILED`, which takes all of this down
 /// again (see `setup_capture_failure_listener`).
 ///
-/// The start cue is not here. It belongs to the gesture (see
-/// `commands::sound`): it plays on the tap or at the hold threshold.
+/// The start cue is not here. It plays when the gesture has decided (the tap,
+/// or the hold threshold) and the microphone is on, whichever is later (see
+/// `commands::sound::StartCueGate`), because it tells the person to talk.
 ///
 /// Only for a session still open and recording. A start whose session was
 /// already ended (a quick tap, the stop key) gets nothing.

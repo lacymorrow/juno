@@ -851,9 +851,10 @@ impl VoiceController {
     }
 
     /// The microphone is running. Sent once per recording, from the audio
-    /// thread, the moment the device opened and never before: everything the
-    /// person sees or hears for a start (the pill, the tray, the start cue)
-    /// follows this, so none of it can come ahead of the recording. A capture
+    /// thread, the moment the device opened and never before. The start cue
+    /// waits for this (`commands::sound::StartCueGate`, LAC-5281) so it never
+    /// invites a word the microphone cannot hear; the pill and the tray show on
+    /// the press and do not. A capture
     /// that fails to open sends `DICTATION_STOPPED` instead and never this.
     fn announce_live<R: Runtime>(app_handle: &AppHandle<R>) {
         for event in [
