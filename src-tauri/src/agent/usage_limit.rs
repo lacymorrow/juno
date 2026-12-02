@@ -48,6 +48,10 @@ pub struct UsageLimit {
     pub resets_at: Option<i64>,
 }
 
+/// A `retry-after` shorter than this is ordinary rate limiting, not a plan
+/// window, and shows no reset time.
+const RETRY_AFTER_FLOOR_SECS: u64 = 60;
+
 /// A fixed pattern. One that failed to compile (a typo the first test would
 /// catch) matches nothing, so production never panics on it.
 struct Pat(Option<Regex>);
@@ -78,15 +82,20 @@ fn regex(pattern: &str) -> Pat {
 /// "rate limit, slow down" (a 429 that clears in seconds) is not this.
 static LIMIT_WORDS: LazyLock<Pat> = LazyLock::new(|| {
     regex(
-        r"(?i)(hit your (?:\w+ )?limit|(?:usage|session|weekly|5-hour|five-hour|7-day|daily|monthly) limit (?:reached|exceeded|hit)|limit reached|reached your (?:\w+ )?(?:usage )?limits?|exceeded your (?:\w+ )?(?:usage )?(?:quota|limit)|usage limit|out of (?:extra )?usage|credit balance is too low|insufficient[_ ]quota|quota exceeded|billing_error|you(?:'ve| have) run out of)",
+        r"(?i)(hit your (?:\w+ )?limit|(?:usage|session|weekly|5-hour|five-hour|7-day|daily|monthly) limit (?:reached|exceeded|hit)|reached your (?:\w+ )?(?:usage )?limits?|reached your specified api usage limits?|exceeded your (?:\w+ )?(?:usage )?(?:quota|limit)|out of (?:extra )?usage|credit balance is too low|insufficient[_ ]quota|billing_error|you(?:'ve| have) run out of)",
     )
 });
 
 static WEEKLY: LazyLock<Pat> =
-    LazyLock::new(|| regex(r"(?i)(weekly|week|7[- ]day|seven_day|this week)"));
+    LazyLock::new(|| regex(r"(?i)(weekly|7[- ]day|seven_day|this week\b|week(?:ly)? limit)"));
+/// A per-minute or per-second quota clears on its own in moments: never a plan
+/// that ran out, even when the body says "quota exceeded" (Gemini's 429).
+static TRANSIENT: LazyLock<Pat> = LazyLock::new(|| {
+    regex(r"(?i)(per[ -]?(?:minute|second)|requests? per|tokens? per|rate[ _-]?limit)")
+});
 static CREDIT: LazyLock<Pat> = LazyLock::new(|| {
     regex(
-        r"(?i)(credit balance|insufficient[_ ]quota|billing|out of credits?|credits? (?:have )?run out|spend(?:ing)? limit|specified api usage limits)",
+        r"(?i)(credit balance|insufficient[_ ]quota|billing[_ ]error|billing hard limit|out of credits?|credits? (?:have )?run out|spend(?:ing)? limit|specified api usage limits)",
     )
 });
 static SESSION: LazyLock<Pat> =
@@ -110,14 +119,14 @@ static ISO_STAMP: LazyLock<Pat> = LazyLock::new(|| {
 });
 static CLOCK: LazyLock<Pat> = LazyLock::new(|| {
     regex(
-        r"(?i)(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*(?:(\d{4}),?\s*)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?",
+        r"(?i)(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*(?:(\d{4}),?\s*)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b\.?",
     )
 });
 
 /// Whether a reply is a limit message, and which kind. `None` for anything
 /// else, so an ordinary error never becomes one.
 fn classify(text: &str) -> Option<LimitKind> {
-    if !LIMIT_WORDS.is_match(text) {
+    if !LIMIT_WORDS.is_match(text) || TRANSIENT.is_match(text) {
         return None;
     }
     // Credit first: "specified API usage limits" is a spend cap, and a
@@ -210,6 +219,12 @@ fn reset_from_text(text: &str, now: DateTime<Utc>, local: FixedOffset) -> Option
         return (at > now.timestamp()).then_some(at);
     }
 
+    // The clock has to lead the tail. A time further along ("resets soon,
+    // support opens at 9am") belongs to some other sentence.
+    let lead = CLOCK.find(tail)?;
+    if !tail[..lead.start()].trim().is_empty() {
+        return None;
+    }
     let caps = CLOCK.captures(tail)?;
     let mut hour: u32 = caps.get(4)?.as_str().parse().ok()?;
     let minute: u32 = caps.get(5).map_or(Some(0), |m| m.as_str().parse().ok())?;
@@ -271,11 +286,15 @@ impl UsageLimit {
     /// A limit whose reset the provider gave as seconds from now (a 429's
     /// `retry-after`). Only waits long enough to be a plan window count: a
     /// retry-after of seconds is ordinary rate limiting, already retried.
-    pub fn with_retry_after(mut self, seconds: Option<u64>) -> Self {
+    pub fn with_retry_after(self, seconds: Option<u64>) -> Self {
+        self.with_retry_after_at(seconds, Utc::now())
+    }
+
+    pub fn with_retry_after_at(mut self, seconds: Option<u64>, now: DateTime<Utc>) -> Self {
         if self.resets_at.is_none() {
-            if let Some(secs) = seconds.filter(|s| *s > 0) {
+            if let Some(secs) = seconds.filter(|s| *s >= RETRY_AFTER_FLOOR_SECS) {
                 let secs = i64::try_from(secs).unwrap_or(i64::MAX / 2);
-                self.resets_at = Some(Utc::now().timestamp().saturating_add(secs));
+                self.resets_at = Some(now.timestamp().saturating_add(secs));
             }
         }
         self
@@ -288,7 +307,13 @@ impl UsageLimit {
         if !matches!(status, 400 | 402 | 403 | 429) {
             return None;
         }
-        Self::from_reply(body).map(|limit| limit.with_retry_after(retry_after))
+        let limit = Self::from_reply(body)?;
+        // 400 and 403 carry every kind of ordinary error. Only a spent
+        // balance or spend cap is a limit there.
+        if matches!(status, 400 | 403) && limit.kind != LimitKind::Credit {
+            return None;
+        }
+        Some(limit.with_retry_after(retry_after))
     }
 
     /// Read the limit out of one Claude CLI stream frame, if the frame is the
@@ -316,7 +341,36 @@ impl UsageLimit {
             }
             _ => return None,
         };
-        Self::from_reply(&text)
+        let limit = Self::from_reply(&text)?;
+        let info = frame.get("rate_limit_info").unwrap_or(frame);
+        Some(limit.with_structured(info))
+    }
+
+    /// Prefer what the CLI says in fields (`resetsAt`, `rateLimitType`) over
+    /// what we read from its prose. Absent fields change nothing.
+    fn with_structured(mut self, info: &Value) -> Self {
+        if let Some(at) = info.get("resetsAt").and_then(Value::as_i64) {
+            // Seconds, or milliseconds from a build that sends them.
+            let secs = if at > 1_000_000_000_000 {
+                at / 1000
+            } else {
+                at
+            };
+            if secs > 0 {
+                self.resets_at = Some(secs);
+            }
+        }
+        match info.get("rateLimitType").and_then(Value::as_str) {
+            Some("five_hour") => self.kind = LimitKind::Session,
+            Some(t) if t.starts_with("seven_day") => self.kind = LimitKind::Weekly,
+            _ => {}
+        }
+        self
+    }
+
+    /// The plain line, for callers with no UI to put a button on.
+    pub fn plain_line(&self, answerer: Answerer) -> String {
+        reply_line(self, answerer, Utc::now(), *Local::now().offset())
     }
 }
 
@@ -605,5 +659,165 @@ mod tests {
             est(),
         );
         assert!(credit.contains("Add more credit"), "{credit}");
+    }
+
+    #[test]
+    fn retry_after_under_a_minute_is_rate_limiting() {
+        let limit = UsageLimit {
+            kind: LimitKind::Unspecified,
+            resets_at: None,
+        };
+        assert_eq!(
+            limit.clone().with_retry_after_at(Some(5), now()).resets_at,
+            None
+        );
+        assert_eq!(
+            limit.clone().with_retry_after_at(Some(59), now()).resets_at,
+            None
+        );
+        assert_eq!(
+            limit.with_retry_after_at(Some(60), now()).resets_at,
+            Some(now().timestamp() + 60)
+        );
+    }
+
+    #[test]
+    fn ordinary_400s_and_per_minute_quotas_are_not_limits() {
+        let bodies = [
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","message":"messages.0.content: usage limit of 5 images exceeded for this request"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"max_tokens: 99999 > 8192, the maximum limit reached"}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"message":"Your usage limit setting for this key forbids model access"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"code":429,"message":"Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute'","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#,
+            ),
+        ];
+        for (status, body) in bodies {
+            assert_eq!(
+                UsageLimit::from_http(status, body, Some(30)),
+                None,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_http_gates_on_status_and_kind() {
+        let credit = r#"{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}"#;
+        assert_eq!(
+            UsageLimit::from_http(400, credit, None).map(|l| l.kind),
+            Some(LimitKind::Credit)
+        );
+        assert_eq!(UsageLimit::from_http(500, credit, None), None);
+        assert_eq!(UsageLimit::from_http(404, credit, None), None);
+        // A session limit in a 400 body is not trusted as one.
+        assert_eq!(
+            UsageLimit::from_http(400, "5-hour limit reached", None),
+            None
+        );
+        assert!(UsageLimit::from_http(429, "5-hour limit reached", None).is_some());
+    }
+
+    #[test]
+    fn a_plain_429_is_not_a_limit() {
+        assert_eq!(
+            UsageLimit::from_http(429, "Too Many Requests", Some(2)),
+            None
+        );
+        assert_eq!(UsageLimit::from_http(429, "", None), None);
+    }
+
+    #[test]
+    fn a_clock_later_in_the_tail_is_not_the_reset() {
+        let got =
+            read("You've hit your limit. Resets soon; support is open until 9am").expect("limit");
+        assert_eq!(got.resets_at, None);
+        let got = read("You've hit your limit. Try again later, or at 9am").expect("limit");
+        assert_eq!(got.resets_at, None);
+        // "3 a month" is not 3 am.
+        let got = read("You've hit your limit. Resets 3 a month").expect("limit");
+        assert_eq!(got.resets_at, None);
+    }
+
+    #[test]
+    fn the_zone_in_the_reply_is_not_converted() {
+        // Pinned assumption: the CLI prints the person's own zone, so a bare
+        // clock is read on the Mac's clock whatever zone name follows.
+        let a = read("You've hit your limit · resets 3pm (America/Los_Angeles)").expect("limit");
+        let b = read("You've hit your limit · resets 3pm").expect("limit");
+        assert_eq!(a.resets_at, b.resets_at);
+        assert_eq!(a.resets_at, Some(local_ts(2026, 12, 1, 15, 0)));
+    }
+
+    #[test]
+    fn structured_cli_fields_beat_the_prose() {
+        let at = now().timestamp() + 5 * 3600;
+        let frame = serde_json::json!({
+            "type": "result", "is_error": true,
+            "result": "You've hit your limit · resets 3pm",
+            "rate_limit_info": { "resetsAt": at, "rateLimitType": "seven_day" }
+        });
+        let got = UsageLimit::from_cli_frame(&frame).expect("limit");
+        assert_eq!(got.resets_at, Some(at));
+        assert_eq!(got.kind, LimitKind::Weekly);
+    }
+
+    #[test]
+    fn bare_week_and_billing_do_not_set_the_kind() {
+        let got = read("You've hit your limit. It was a long week.").expect("limit");
+        assert_eq!(got.kind, LimitKind::Unspecified);
+        let got = read("You've hit your limit. See the billing page.").expect("limit");
+        assert_eq!(got.kind, LimitKind::Unspecified);
+        assert_eq!(
+            read("billing_error: card declined").map(|l| l.kind),
+            Some(LimitKind::Credit)
+        );
+    }
+
+    #[test]
+    fn december_to_january_rolls_the_year() {
+        let late = Utc
+            .with_ymd_and_hms(2026, 12, 31, 20, 0, 0)
+            .single()
+            .expect("t");
+        let got = UsageLimit::from_reply_at(
+            "You've hit your weekly limit · resets Jan 2, 9am",
+            late,
+            est(),
+        )
+        .expect("limit");
+        assert_eq!(got.resets_at, Some(local_ts(2027, 1, 2, 9, 0)));
+    }
+
+    #[test]
+    fn midnight_and_noon_read_correctly() {
+        let am = read("You've hit your limit · resets 12am").expect("limit");
+        assert_eq!(am.resets_at, Some(local_ts(2026, 12, 2, 0, 0)));
+        let pm = read("You've hit your limit · resets 12:30pm").expect("limit");
+        // now is 12:00, so 12:30 is later today.
+        assert_eq!(pm.resets_at, Some(local_ts(2026, 12, 1, 12, 30)));
+    }
+
+    #[test]
+    fn the_headless_line_is_the_plain_one() {
+        let line = UsageLimit {
+            kind: LimitKind::Credit,
+            resets_at: None,
+        }
+        .plain_line(Answerer::Claude);
+        assert!(line.contains("Add more credit"), "{line}");
     }
 }

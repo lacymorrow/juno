@@ -1651,6 +1651,15 @@ async fn execute_agent_internal(
                         spoken,
                     )
                 }
+                AgentError::UsageLimit(limit) => {
+                    // Headless: no bubble or button, but the same plain line
+                    // the app shows, not "Usage limit reached".
+                    warn!("Agent run ended on a usage limit: {:?}", limit);
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        limit.plain_line(crate::connectivity::current().answerer()),
+                    )
+                }
                 AgentError::LlmError(_) if is_network_error => {
                     // A lost connection is not a failure. End the turn with a
                     // plain answer saying what happened, spoken in whatever
