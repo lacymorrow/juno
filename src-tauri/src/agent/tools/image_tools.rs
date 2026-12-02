@@ -91,13 +91,14 @@ pub trait ImageProvider: Send + Sync {
 // ============================================================================
 // Gemini (Nano Banana) — default when GEMINI_API_KEY is present.
 //
-// Model id reported by Google as `gemini-3.1-flash-image-preview` at the time
-// of filing; confirm on ai.google.dev before the final price gets wired into
-// LAC-4124. Reported ~$0.067 per image.
+// `gemini-nano-banana-2.1` replaced `gemini-3.1-flash-image-preview`, which
+// Google's deprecations page lists as shut down 2026-06-25 (LAC-9556). Price
+// is from the pricing page, read 2026-12-01: $30 per 1M image tokens, 1120
+// tokens for a 1K image = $0.0336.
 // ============================================================================
 
-const GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image-preview";
-const GEMINI_IMAGE_COST_CENTS: f64 = 6.7;
+const GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
+const GEMINI_IMAGE_COST_CENTS: f64 = 3.36;
 
 pub struct GeminiImageProvider {
     api_key: String,
@@ -541,6 +542,15 @@ pub async fn register_image_tools(provider: &mut LocalToolProvider) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemini_image_model_is_not_retired() {
+        assert!(
+            !crate::agent::providers::types::RETIRED_GEMINI_IDS
+                .contains(&super::GEMINI_IMAGE_MODEL),
+            "GEMINI_IMAGE_MODEL names a shut-down id"
+        );
+    }
+
     use super::*;
 
     /// The three `select_provider_*` tests set and clear the same process

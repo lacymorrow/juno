@@ -10,7 +10,6 @@ vi.mock("@tauri-apps/api/core", () => ({
 function renderModal(activeModal: "export" | "import") {
   const props = {
     onClose: vi.fn(),
-    onUpdateConversation: vi.fn(),
     onAddSystemMessage: vi.fn(),
   };
   render(
@@ -29,9 +28,12 @@ function renderModal(activeModal: "export" | "import") {
 }
 
 describe("ModalSystem: chat export and import", () => {
-  beforeEach(() => invoke.mockReset());
+  // Braces matter: a returned mock would be run again as the teardown.
+  beforeEach(() => {
+    invoke.mockReset();
+  });
 
-  // The backend answers Cancel with success false and no error.
+  // On Cancel the backend answers a save with success false and an import with nothing.
   it.each([
     ["export", "Export"],
     ["import", "Select File"],
@@ -43,25 +45,30 @@ describe("ModalSystem: chat export and import", () => {
 
     await waitFor(() => expect(props.onClose).toHaveBeenCalled());
     expect(props.onAddSystemMessage).not.toHaveBeenCalled();
-    expect(props.onUpdateConversation).not.toHaveBeenCalled();
   });
 
-  it("replaces the conversation with the chosen file, without window.confirm", async () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    invoke.mockResolvedValue({
-      success: true,
-      data: JSON.stringify({ conversation: [{ role: "user", content: "saved", timestamp: 1 }] }),
-    });
+  it("hands the whole import to the backend", async () => {
+    invoke.mockResolvedValue(undefined);
+    const props = renderModal("import");
+
+    fireEvent.click(screen.getByRole("button", { name: "Select File" }));
+
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(invoke.mock.calls).toEqual([["import_chat"]]);
+    expect(props.onAddSystemMessage).not.toHaveBeenCalled();
+  });
+
+  it("reports an import the backend refused", async () => {
+    invoke.mockRejectedValue("That file is not a Juno chat export");
     const props = renderModal("import");
 
     fireEvent.click(screen.getByRole("button", { name: "Select File" }));
 
     await waitFor(() =>
-      expect(props.onUpdateConversation).toHaveBeenCalledWith([
-        { role: "user", content: "saved", timestamp: 1 },
-      ]),
+      expect(props.onAddSystemMessage).toHaveBeenCalledWith(
+        expect.stringContaining("not a Juno chat export"),
+      ),
     );
-    expect(confirm).not.toHaveBeenCalled();
   });
 
   it("reports a write that failed", async () => {

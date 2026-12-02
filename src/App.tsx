@@ -597,7 +597,6 @@ function App() {
           isExporting={false}
           isImporting={false}
           keyboardShortcuts={appState.keyboardShortcuts}
-          onUpdateConversation={conversation.updateConversation}
           onAddSystemMessage={conversation.addSystemMessage}
         />
       </RecoverableBoundary>

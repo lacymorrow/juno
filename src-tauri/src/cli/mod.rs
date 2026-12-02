@@ -1,7 +1,11 @@
+// A closed pipe must not panic: write through `output::{outln, errln}`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 pub mod headless;
+pub(crate) mod output;
 pub mod runner;
 
 // Default constants
