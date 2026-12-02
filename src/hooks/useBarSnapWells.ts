@@ -44,7 +44,6 @@ import {
   wellForSlot,
   type MonitorRect,
   type Well,
-  type WellSlot,
 } from "@/lib/snapWells";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
 import {
