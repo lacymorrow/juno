@@ -422,6 +422,16 @@ pub mod drafts {
     pub const SAVE_DRAFT: &str = "save_draft";
 }
 
+/// Messages queued while Juno works
+pub mod message_queue {
+    pub const GET: &str = "get_message_queue";
+    pub const REMOVE: &str = "remove_queued_message";
+    pub const EDIT: &str = "edit_queued_message";
+    pub const MOVE_UP: &str = "move_queued_message_up";
+    pub const SEND_NOW: &str = "send_queued_message_now";
+    pub const TAKE_RETURNED: &str = "take_returned_draft";
+}
+
 /// Developer tools panel
 pub mod debug {
     pub const DEBUG_REGISTERED_TOOLS: &str = "debug_registered_tools";

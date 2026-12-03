@@ -21,6 +21,7 @@ import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
 import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -322,6 +323,7 @@ export function NotchBar() {
   // ── Composer ──
   const [input, setInput] = useState("");
   useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const lineInputRef = useRef<HTMLInputElement>(null);
   const followUpRef = useRef<HTMLInputElement>(null);

@@ -173,6 +173,11 @@ impl AtomicExecutionCoordinator {
         self.latest_ticket.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Has a newer query taken a ticket since this one?
+    pub fn is_replaced(&self, ticket: u64) -> bool {
+        self.latest_ticket.load(Ordering::SeqCst) != ticket
+    }
+
     /// Wait for the running turn to end, then start this one, unless a newer
     /// query took a ticket in the meantime.
     ///
@@ -465,6 +470,8 @@ mod tests {
 
         let older = coordinator.claim_latest();
         let newer = coordinator.claim_latest();
+        assert!(coordinator.is_replaced(older));
+        assert!(!coordinator.is_replaced(newer));
         drop(running);
 
         assert!(matches!(

@@ -366,6 +366,9 @@ pub mod messages {
     /// A message box should show a different draft: another conversation is
     /// on screen, or another window typed. Payload: `drafts::Draft`.
     pub const DRAFT_CHANGED: &str = "draft-changed";
+    /// The queue of messages sent while Juno works changed. Payload:
+    /// `message_queue::Snapshot` (`revision`, `items`, `returnedTo`).
+    pub const QUEUE_CHANGED: &str = "message-queue-changed";
 }
 
 /// Cloud and connection events

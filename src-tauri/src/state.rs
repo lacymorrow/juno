@@ -473,6 +473,9 @@ pub struct AppState {
     // continue to run in parallel.
     agent_sessions: Arc<AgentSessionRegistry>,
 
+    /// Messages the person sent while Juno was working.
+    pub message_queue: Arc<crate::message_queue::MessageQueue>,
+
     // Per-agent cursor positions for multi-agent overlay (Phase 4)
     pub agent_cursors: Arc<StdMutex<HashMap<String, AgentCursorState>>>,
     // Dynamic storage for other state components
@@ -571,6 +574,8 @@ impl AppState {
                     crate::agent::input_arbiter::DEFAULT_COOLDOWN,
                 )),
             )),
+
+            message_queue: Arc::default(),
 
             // Initialize per-agent cursor tracking
             agent_cursors: Arc::new(StdMutex::new(HashMap::new())),

@@ -46,6 +46,8 @@ async fn load_into_live(
     id: String,
 ) -> Result<(), String> {
     let messages = conversation_history::load_messages(app_handle, &id)?;
+    // Queued messages belong to the conversation being left.
+    crate::message_queue::return_to_composer(app_handle);
     {
         let memory_manager = state.get_memory_manager().await;
         let guard = memory_manager.lock().await;
@@ -119,6 +121,8 @@ pub async fn new_conversation(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // A message queued for the old conversation must not land in this one.
+    crate::message_queue::return_to_composer(&app_handle);
     let id = conversation_history::new_id();
     *state.current_conversation_id.lock().await = id.clone();
     {

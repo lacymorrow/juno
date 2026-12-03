@@ -18,6 +18,7 @@ import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
 import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { MixedContentRenderer } from "@/components/ui/mixed-content-renderer";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
@@ -258,6 +259,7 @@ export function ShaderOrbBar(_props: ShaderOrbBarProps) {
   // ── Composer ──
   const [input, setInput] = useState("");
   useDraft(input, setInput);
+  useReturnedText(setInput);
   const composerRef = useRef<HTMLInputElement>(null);
   const typing = isInputState(bar.barState);
   const changeInput = useCallback((value: string) => {

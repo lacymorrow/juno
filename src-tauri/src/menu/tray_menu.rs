@@ -1323,9 +1323,9 @@ pub fn handle_tray_menu_events(app_handle: AppHandle, event_id: &str) {
                 let app_handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<AppState>();
-                    let handle = app_handle.clone();
                     if let Err(e) =
-                        crate::commands::conversations::new_conversation(handle, state).await
+                        crate::commands::conversations::new_conversation(app_handle.clone(), state)
+                            .await
                     {
                         warn!("[TrayMenu] could not start a new conversation: {e}");
                     }
