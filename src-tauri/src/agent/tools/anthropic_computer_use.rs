@@ -1580,7 +1580,10 @@ async fn run_element_action(
                 computer_use_ai_sdk::ax_reach::pointer_target(&reach, reach_pid)
             })
             .await
-            .unwrap_or(computer_use_ai_sdk::ax_reach::PointerTarget::Gone);
+            .unwrap_or_else(|e| {
+                warn!("[AX] pointer_target task failed: {e}");
+                computer_use_ai_sdk::ax_reach::PointerTarget::Gone
+            });
             match reached {
                 computer_use_ai_sdk::ax_reach::PointerTarget::Point { x, y, scrolled } => {
                     (center_x, center_y) = (x, y);
@@ -1591,6 +1594,12 @@ async fn run_element_action(
                         "{element_id} is covered by {}. Nothing was clicked. Dismiss it first, \
                          then list the elements again",
                         cover.describe()
+                    )))
+                }
+                computer_use_ai_sdk::ax_reach::PointerTarget::OffScreen => {
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} is off-screen and the app would not scroll it into view. \
+                         Nothing was clicked. Scroll to it yourself, then list the elements again"
                     )))
                 }
                 computer_use_ai_sdk::ax_reach::PointerTarget::Gone => {
