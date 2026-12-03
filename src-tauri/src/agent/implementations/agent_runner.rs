@@ -1968,8 +1968,11 @@ where
 /// A tool call's request row, open until its result is logged. Dropping it
 /// while still open (a dropped future, an early `?`, a cancel) emits the
 /// terminal `stopped` result, the way `PendingTools` does on the CLI path.
+/// Called with (tool_use_id, tool_name, elapsed_ms) when a step is dropped open.
+type StopSink = Box<dyn Fn(&str, &str, u64) + Send>;
+
 struct OpenStep {
-    emit_stopped: Box<dyn Fn(&str, &str, u64) + Send>,
+    emit_stopped: StopSink,
     tool_use_id: String,
     tool_name: String,
     started: std::time::Instant,
@@ -1995,7 +1998,7 @@ impl OpenStep {
 
     /// The sink is injectable so a test can observe the stop without an app.
     fn with_sink(
-        emit_stopped: Box<dyn Fn(&str, &str, u64) + Send>,
+        emit_stopped: StopSink,
         tool_use_id: String,
         tool_name: String,
         started: std::time::Instant,

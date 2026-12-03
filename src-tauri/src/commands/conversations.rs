@@ -37,7 +37,7 @@ pub async fn load_conversation(
 
 /// Whether `id` is the conversation whose turn is running right now.
 fn owns_running_turn(executing: bool, owner: Option<&str>, id: &str) -> bool {
-    executing && owner.map_or(true, |owner| owner == id)
+    executing && owner.is_none_or(|owner| owner == id)
 }
 
 async fn load_into_live(
