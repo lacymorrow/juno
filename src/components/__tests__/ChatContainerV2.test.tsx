@@ -202,6 +202,18 @@ describe("the activity block", () => {
     expect(screen.getByRole("region", { name: "What Juno did" })).not.toHaveTextContent("Juno needs your OK");
   });
 
+  it("draws a stored result with no verdict neutral, counted but never failed", () => {
+    renderChat([
+      user("Run the tests", 1_700_000_000_000),
+      { role: "tool_call_result", content: "ok", tool_name: "bash", timestamp: 1_700_000_001_000 },
+      { role: "assistant", content: "Done.", timestamp: 1_700_000_002_000 },
+    ]);
+    const header = screen.getByRole("button", { name: /1 step/ });
+    expect(header).not.toHaveTextContent("failed");
+    fireEvent.click(header);
+    expect(screen.getByRole("button", { name: /bash, finished/ })).toBeInTheDocument();
+  });
+
   it("leaves a thought with no tool calls standing alone", () => {
     renderChat([
       user("Why?", 1_700_000_000_000),

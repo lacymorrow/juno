@@ -7,7 +7,11 @@ import type { ChatMessage } from "@/types/chat";
  */
 export const STEP_CLOCK_AFTER_MS = 2000;
 
-export type StepState = "running" | "done" | "failed" | "stopped";
+/**
+ * `unknown` is a stored result with no verdict (rows written before Rust kept
+ * `success` / `stopped`). Drawn neutral: never green, never a failure.
+ */
+export type StepState = "running" | "done" | "failed" | "stopped" | "unknown";
 
 const ACTION_VERB: Record<string, string> = {
   left_click: "Clicked",
@@ -57,7 +61,15 @@ export function isBlockRow(msg: ChatMessage): boolean {
 export function stepState(msg: ChatMessage): StepState {
   if (msg.stopped) return "stopped";
   if (msg.success === undefined) {
-    return msg.role === "tool_call_result" ? "done" : "running";
+    // A result is there but says nothing about how it went: neutral.
+    if (
+      msg.role === "tool_call_result" ||
+      msg.result_content !== undefined ||
+      msg.tool_output !== undefined
+    ) {
+      return "unknown";
+    }
+    return "running";
   }
   return msg.success ? "done" : "failed";
 }

@@ -69,3 +69,11 @@ describe("formatting", () => {
     expect(t.endsWith("name.rs")).toBe(true);
   });
 });
+
+describe("a stored result with no verdict", () => {
+  it("is neutral: not running, not done, not failed", () => {
+    expect(stepState({ role: "tool_call_result", content: "ok" })).toBe("unknown");
+    expect(stepState(req({ result_content: "ok" }))).toBe("unknown");
+    expect(turnActivity([req({ title: "Reading a.rs", result_content: "ok" })]).runningTool).toBeNull();
+  });
+});
