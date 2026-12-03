@@ -19,6 +19,7 @@ use crate::agent::tools::{
 };
 use crate::agent::traits::{AgentRunnable, MemoryManager, ToolProvider};
 use crate::constants::{agent, events};
+use crate::message_queue::{self, Admission, Message, Turn};
 use crate::persistent_memory::PersistentMemoryStore;
 use crate::state::AppState;
 use crate::utils::atomic_state::{AtomicExecutionCoordinator, StartOutcome};
@@ -129,6 +130,7 @@ impl AgentExecutionQueue {
             query.query.clone(),
             query.images.clone(),
             query.route.clone(),
+            query.ticket,
             state,
             query.app_handle.clone(),
         )
@@ -354,6 +356,16 @@ fn is_substantial_user_communication(content: &str) -> bool {
 
 // --- Submit Query Function (Refactored with Orchestrator-Based Architecture) ---
 
+/// What a submission does when Juno is already working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenBusy {
+    /// The person's own message: it waits its turn (`crate::message_queue`).
+    Wait,
+    /// Automations, timers, the cloud and the CLI: the newest query replaces
+    /// the running one.
+    Replace,
+}
+
 #[tauri::command]
 pub async fn submit_query(
     query: String,
@@ -362,7 +374,7 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    run_query(query, images, state, app_handle)
+    submit(query, images, state, app_handle, WhenBusy::Replace)
         .await
         .map(|_| ())
 }
@@ -375,9 +387,78 @@ pub(crate) async fn run_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<QueryOutcome, String> {
+    submit(query, images, state, app_handle, WhenBusy::Replace).await
+}
+
+/// A message the person typed or spoke. While Juno is working it is queued
+/// and sent when the turn ends; nothing is injected into the running turn.
+pub async fn submit_person_message(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    submit(query, images, state, app_handle, WhenBusy::Wait)
+        .await
+        .map(|_| ())
+}
+
+async fn submit(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    when_busy: WhenBusy,
+) -> Result<QueryOutcome, String> {
     info!("Received query for event-driven processing: {}", query);
 
+    // --- Validate the message ---
+    let trimmed_query = query.trim();
+    // A picture on its own is a message ("what is this?").
+    let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
+    if trimmed_query.is_empty() && !has_images {
+        warn!("Received empty or whitespace-only query, ignoring");
+        return Ok(QueryOutcome::Completed);
+    }
+
+    // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
+    // Every query source funnels through here, including the push-to-talk /
+    // hotkey and cloud-voice transcripts. While a connector send is waiting on
+    // its approval sheet, a short spoken (or typed) yes/no resolves it through
+    // the same approve/deny state the sheet buttons use, instead of starting a
+    // new agent turn. This runs before the query is announced to any surface,
+    // so nothing is left in a working state. A no-op when nothing is pending or
+    // the text is not a clear yes/no.
+    //
+    // A waiting text or email (the send gate) is answered only by "send it" or
+    // the Send button. A bare yes leaves it waiting and Juno says the phrase;
+    // anything else said here is a correction the waiting gate hands back to
+    // the agent, so nothing is sent and the message is redone.
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    match approval_answer(&state, trimmed_query, has_images).await {
+        PendingAnswer::NotAnAnswer => {}
+        PendingAnswer::Answered => {
+            info!("Query answered a pending tool approval: {}", trimmed_query);
+            return Ok(QueryOutcome::Completed);
+        }
+        PendingAnswer::SayThePhrase(line) => {
+            info!("A bare yes to a waiting send; asking for the phrase");
+            let app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let _ = crate::tts::invoke_tts(line, state, app.clone()).await;
+            });
+            return Ok(QueryOutcome::Completed);
+        }
+    }
+
+    // A bare stop never waits: it must reach the run it is ending.
+    let waits = when_busy == WhenBusy::Wait
+        && !crate::agent::local_intents::acts_on_the_running_turn(trimmed_query);
+
     // --- Rate limiting check for AI operations ---
+    // Here, as the message is sent: one that waits in the queue has already
+    // passed, so it cannot be refused (and lost) when its turn comes.
     if let Err(e) = state
         .rate_limiters
         .ai_operations
@@ -385,19 +466,130 @@ pub(crate) async fn run_query(
         .await
     {
         warn!("Rate limit exceeded for AI operations");
-        let message = e.to_user_message();
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, query.trim(), &message).await;
+        let reason = e.to_user_message();
+        // A message that would have waited in line goes back to its text box.
+        // Reporting a failure here would end the turn that is still running.
+        if waits && !crate::cli::headless::is_headless_mode() && state.message_queue.is_busy() {
+            state.take_pending_ptt_screenshot().await;
+            message_queue::return_message(
+                &app_handle,
+                Message::new(trimmed_query.to_string(), images),
+            );
+            crate::commands::ui_commands::handle_dictation_finished(&app_handle, None).await;
+            return Ok(QueryOutcome::Completed);
         }
-        return Err(message);
+        if !crate::cli::headless::is_headless_mode() {
+            report_submission_failure(&app_handle, trimmed_query, &reason).await;
+        }
+        return Err(reason);
     }
 
-    // --- Validate query text ---
-    let trimmed_query = query.trim();
-    if trimmed_query.is_empty() {
-        warn!("Received empty or whitespace-only query, ignoring");
-        return Ok(QueryOutcome::Completed);
+    // --- Wait in line, or start now ---
+    // After the approval answers above: they belong to the running turn.
+    let message = Message::new(trimmed_query.to_string(), images);
+    let (turn, message) = if waits {
+        match state.message_queue.admit(message) {
+            Admission::Run(turn, next) => (turn, next),
+            Admission::Queued => {
+                info!("Juno is working; the message waits its turn");
+                // A picture of the screen taken as the words were spoken
+                // would be stale by the time this runs.
+                state.take_pending_ptt_screenshot().await;
+                message_queue::publish(&app_handle);
+                if !crate::cli::headless::is_headless_mode() {
+                    // A spoken follow-up leaves the bar showing the capture;
+                    // put it back on the run that is going.
+                    crate::commands::ui_commands::handle_dictation_finished(&app_handle, None)
+                        .await;
+                }
+                return Ok(QueryOutcome::Completed);
+            }
+        }
+    } else {
+        (state.message_queue.claim(), message)
+    };
+    message_queue::publish(&app_handle);
+
+    let result = run_turn(message, state, app_handle.clone()).await;
+    hand_on(turn, app_handle);
+    result
+}
+
+/// Whether this message answers a waiting approval. Only words do: a message
+/// carrying a picture is a message of its own, and answering with it would
+/// throw the picture away.
+async fn approval_answer(
+    state: &AppState,
+    text: &str,
+    has_images: bool,
+) -> crate::agent::providers::cli_approval::PendingAnswer {
+    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
+    if has_images {
+        return PendingAnswer::NotAnAnswer;
     }
+    cli_approval::answer_pending_approval(state, text, AnswerSource::Deliberate).await
+}
+
+/// The longest a queued message waits for Juno to stop speaking. The wait
+/// normally ends with the speech; this only stops a wedged player from holding
+/// the queue forever.
+const SPEECH_WAIT_CEILING: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn wait_for_speech_to_end() {
+    if tokio::time::timeout(SPEECH_WAIT_CEILING, crate::tts::wait_until_quiet())
+        .await
+        .is_err()
+    {
+        warn!("Speech did not end; sending the queued message anyway");
+    }
+}
+
+/// End a turn and start the next queued message, if one waits. A queued
+/// message is sent once Juno has finished speaking, so it never cuts the
+/// reply off.
+fn hand_on(turn: Turn, app_handle: tauri::AppHandle) {
+    let Some(turn) = turn.finish_unless_next() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        wait_for_speech_to_end().await;
+        // A stop while she was speaking has emptied the queue by now.
+        if let Some((turn, message)) = turn.finish() {
+            spawn_queued_turns(app_handle, turn, message);
+        }
+    });
+}
+
+/// Run `message`, then whatever is queued behind it, off the caller's task.
+pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, message: Message) {
+    tauri::async_runtime::spawn(async move {
+        let mut next = Some((turn, message));
+        while let Some((turn, message)) = next {
+            message_queue::publish(&app_handle);
+            let state = app_handle.state::<AppState>();
+            // The failure has already been shown by `run_turn`.
+            if let Err(e) = run_turn(message, state, app_handle.clone()).await {
+                warn!("A queued message could not run: {}", e);
+            }
+            next = match turn.finish_unless_next() {
+                Some(turn) => {
+                    wait_for_speech_to_end().await;
+                    turn.finish()
+                }
+                None => None,
+            };
+        }
+    });
+}
+
+/// One submission, from the checks before a run to the end of the run.
+async fn run_turn(
+    message: Message,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
+    let trimmed_query = message.text.as_str();
+    let images = (!message.images.is_empty()).then_some(message.images);
 
     // One task, however many model requests its tool loop takes. Opened after
     // the empty-query return so a no-op submit does not start a run, and
@@ -416,39 +608,6 @@ pub(crate) async fn run_query(
     crate::agent::tools::ax_targeting::reset_for_new_turn(
         crate::utils::coordinates::DEFAULT_AGENT_KEY,
     );
-
-    // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
-    // Every query source funnels through here, including the push-to-talk /
-    // hotkey and cloud-voice transcripts. While a connector send is waiting on
-    // its approval sheet, a short spoken (or typed) yes/no resolves it through
-    // the same approve/deny state the sheet buttons use, instead of starting a
-    // new agent turn. This runs before the query is announced to any surface,
-    // so nothing is left in a working state. A no-op when nothing is pending or
-    // the text is not a clear yes/no.
-    //
-    // A waiting text or email (the send gate) is answered only by "send it" or
-    // the Send button. A bare yes leaves it waiting and Juno says the phrase;
-    // anything else said here is a correction the waiting gate hands back to
-    // the agent, so nothing is sent and the message is redone.
-    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
-    match cli_approval::answer_pending_approval(&state, trimmed_query, AnswerSource::Deliberate)
-        .await
-    {
-        PendingAnswer::NotAnAnswer => {}
-        PendingAnswer::Answered => {
-            info!("Query answered a pending tool approval: {}", trimmed_query);
-            return Ok(QueryOutcome::Completed);
-        }
-        PendingAnswer::SayThePhrase(line) => {
-            info!("A bare yes to a waiting send; asking for the phrase");
-            let app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let state = app.state::<AppState>();
-                let _ = crate::tts::invoke_tts(line, state, app.clone()).await;
-            });
-            return Ok(QueryOutcome::Completed);
-        }
-    }
 
     // Phase D analytics: fire `onboarding_first_query` exactly once per process
     // once the user has reached OnboardingPhase::Complete. The helper is a
@@ -708,6 +867,8 @@ async fn execute_agent_internal(
     query: String,
     images: Option<Vec<String>>,
     route: Option<crate::agent::router::RoutePlan>,
+    // This run's place in `AgentExecutionQueue`.
+    ticket: u64,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<QueryOutcome, String> {
@@ -1777,7 +1938,8 @@ async fn execute_agent_internal(
     }
 
     // --- Emit agent error event for main chat interface ---
-    if final_response.agent_state == "Failed" || final_response.agent_state == "Cancelled" {
+    let replaced = get_agent_execution_queue().coordinator.is_replaced(ticket);
+    if ends_with_a_notice(&final_response.agent_state, replaced) {
         let error_event_handle = app_handle.clone();
         let error_state = final_response.agent_state.clone();
         let error_text = final_response.text.clone();
@@ -1803,6 +1965,19 @@ async fn execute_agent_internal(
     info!("Final response text: \"{}\"", final_response.text);
 
     Ok(QueryOutcome::of_run(&agent_result, &final_response.text))
+}
+
+/// Whether a run that just ended adds a notice to the chat.
+///
+/// A run cancelled to make way for a newer query ("Stop and send now") adds
+/// none: that query's message is already in the chat, so the notice would land
+/// under it and read as its answer. The cancelled reply is marked on its own.
+fn ends_with_a_notice(agent_state: &str, replaced: bool) -> bool {
+    match agent_state {
+        "Failed" => true,
+        "Cancelled" => !replaced,
+        _ => false,
+    }
 }
 
 /// Register delegation tools that allow the orchestrator to communicate with specialized agents
@@ -2436,5 +2611,60 @@ mod tests {
         assert!(is_substantial_user_communication("This is a longer message that provides detailed information about the task that was completed and what the user should know about the results."));
         assert!(!is_substantial_user_communication("Task completed. Done."));
         assert!(is_substantial_user_communication("Task completed. Here are the detailed results of the operation including all the files that were processed."));
+    }
+}
+
+#[cfg(test)]
+mod end_notice_tests {
+    use super::ends_with_a_notice;
+
+    #[test]
+    fn only_a_run_nothing_replaced_says_it_was_cancelled() {
+        assert!(ends_with_a_notice("Cancelled", false));
+        assert!(!ends_with_a_notice("Cancelled", true));
+        assert!(ends_with_a_notice("Failed", false));
+        assert!(ends_with_a_notice("Failed", true));
+        assert!(!ends_with_a_notice("Finished", false));
+    }
+}
+
+#[cfg(test)]
+mod approval_answer_tests {
+    use super::approval_answer;
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    use crate::state::{AppState, ToolApprovalRequest};
+    use serde_json::json;
+
+    /// Empty words read as a correction to a waiting send, which denies it. A
+    /// picture sent while one waits must leave it alone (LAC-9339).
+    #[tokio::test]
+    async fn a_message_with_a_picture_never_answers_a_waiting_send() {
+        let state = AppState::new(None);
+        state
+            .add_pending_tool_approval(
+                ToolApprovalRequest::new(
+                    "send-picture".to_string(),
+                    "messages_send".to_string(),
+                    json!({ "to": "Doug", "body": "running late" }),
+                    "Text Doug Keesler: running late".to_string(),
+                )
+                .with_message(json!({ "to": "Doug Keesler", "body": "running late" })),
+            )
+            .await;
+
+        for text in ["", "send it", "make it twenty minutes"] {
+            assert_eq!(
+                approval_answer(&state, text, true).await,
+                PendingAnswer::NotAnAnswer,
+                "{text:?}"
+            );
+            assert_eq!(state.get_tool_approval_status("send-picture").await, None);
+        }
+
+        // The same words alone still answer it.
+        assert_eq!(
+            approval_answer(&state, "send it", false).await,
+            PendingAnswer::Answered
+        );
     }
 }

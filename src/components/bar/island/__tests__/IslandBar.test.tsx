@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EVENTS, UI } from "@/lib/constants.generated";
+import { COMMANDS, EVENTS, UI } from "@/lib/constants.generated";
 import type { ChatMessage } from "@/types/chat";
 import { LINGER_MS } from "../islandModel";
 import { LEAVE_VERIFY_MS } from "../useIslandHover";
@@ -1758,5 +1758,34 @@ describe("IslandBar: out of the way when the person goes elsewhere", () => {
     await pressOutside();
     expect(sentInteraction(UI.INTERACTION_TYPES_ESCAPE)).toBe(false);
     expect(hid()).toBe(false);
+  });
+});
+
+describe("IslandBar: queued text handed back", () => {
+  it("opens text taller than the box at its end, faded where more is above", async () => {
+    const returned = ["Alpha: name a color.", "Bravo: name a fruit.", "Charlie: name a river.", "Delta: name a tree.", "Echo: name a city.", "Foxtrot: name a bird."].join("\n");
+    // jsdom lays nothing out: six lines of text in a four line box.
+    const tall = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(108);
+    const box = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(72);
+    backend.answers[COMMANDS.MESSAGE_QUEUE_GET] = { revision: 1, items: [], returnedTo: "bar" };
+    backend.answers[COMMANDS.MESSAGE_QUEUE_TAKE_RETURNED] = { text: returned, images: [] };
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(composer().value).toBe(returned);
+    expect(composer().scrollTop).toBe(108);
+    expect(composer().style.maskImage).toContain("transparent, black 14px");
+    tall.mockRestore();
+    box.mockRestore();
+  });
+
+  it("never fades a box that is still growing with its text", async () => {
+    // A box read before layout can claim to overflow.
+    const tall = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(36);
+    const box = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(18);
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(composer().style.maskImage || "").toBe("");
+    tall.mockRestore();
+    box.mockRestore();
   });
 });

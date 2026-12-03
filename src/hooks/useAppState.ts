@@ -40,7 +40,9 @@ export function useAppState() {
     const [appVersion, setAppVersion] = useState<string | null>(null);
 
     // Derived state
-    const canSubmit = !isProcessing && serverStatus === "connected";
+    // A message sent while Juno works is queued by Rust, so a turn in
+    // progress does not block the box.
+    const canSubmit = serverStatus === "connected";
 
     // Action creators
     const toggleDevPanel = useCallback(() => {
