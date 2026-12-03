@@ -1,5 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
@@ -61,9 +60,8 @@ describe("LocalModelPanel", () => {
     );
     render(<LocalModelPanel onModelChange={vi.fn()} />);
     const field = await screen.findByLabelText("Endpoint");
-    await userEvent.clear(field);
-    await userEvent.type(field, "gpu:1234");
-    await userEvent.tab();
+    fireEvent.change(field, { target: { value: "gpu:1234" } });
+    fireEvent.blur(field);
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
         COMMANDS.PROVIDERS_UPDATE_PROVIDER_ENDPOINT,
