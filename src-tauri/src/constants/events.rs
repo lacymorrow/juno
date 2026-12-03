@@ -222,22 +222,14 @@ pub mod menu {
     pub const TOGGLE_FLOATING_BAR_REQUESTED: &str = "toggle-floating-bar-requested";
     pub const CENTER_FLOATING_BAR_REQUESTED: &str = "center-floating-bar-requested";
     pub const TOGGLE_DEV_PANEL_REQUESTED: &str = "toggle-dev-panel-requested";
-    pub const UPDATE_CHECK_REQUESTED: &str = "update-check-requested";
     pub const ABOUT_REQUESTED: &str = "about-requested";
 
     // View menu events
     pub const VIEW_CHAT: &str = "menu-view-chat";
     pub const VIEW_DEVTOOLS: &str = "menu-view-devtools";
-    pub const VIEW_PERMISSIONS: &str = "menu-view-permissions";
 
     // Chat menu events
     pub const CLEAR_CHAT: &str = "menu-clear-chat";
-
-    // Modal events
-    pub const SHOW_HELP: &str = "menu-show-help";
-    pub const SHOW_FEEDBACK: &str = "menu-show-feedback";
-    pub const EXPORT_CHAT: &str = "menu-export-chat";
-    pub const IMPORT_CHAT: &str = "menu-import-chat";
     pub const OPEN_SETTINGS: &str = "menu-open-settings";
 
     // Reload events

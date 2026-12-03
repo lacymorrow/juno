@@ -764,8 +764,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            commands::conversations::import_chat,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,

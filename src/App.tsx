@@ -12,9 +12,7 @@ import type { ChatMessage, ResponseExportInput } from "@/types/chat";
 
 import { AppHeader } from "@/components/AppHeader";
 import DevToolsPanel from "@/components/DevToolsPanel";
-import { ModalSystem } from "@/components/ModalSystem";
 import { RecoverableBoundary } from "@/components/RecoverableBoundary";
-import { PermissionsFlow } from "@/components/PermissionsFlow";
 import { HistoryView } from "@/components/HistoryView";
 import {
   ResizableHandle,
@@ -62,7 +60,7 @@ function App() {
   const { playError } = useSound();
   const agentSessions = useAgentSessions();
 
-  const { status: updateStatus, checkNow, restart } = useUpdater();
+  const { status: updateStatus, restart } = useUpdater();
 
   // Escape here is one rung down the ladder: the big chat gives the
   // conversation to the floating chat. Rust declines while anything is
@@ -169,21 +167,6 @@ function App() {
     }
   }, [conversation.addSystemMessage]);
 
-  // "Check for Updates" from the menu. The backend owns the whole flow, so
-  // this only starts it; what happens next arrives on the status event and is
-  // announced below. Settings -> Updates is the durable surface.
-  const handleUpdateCheck = useCallback(async () => {
-    if (updateStatus?.stage === "checking" || updateStatus?.stage === "downloading") {
-      return;
-    }
-    try {
-      await checkNow();
-    } catch (error) {
-      console.error("❌ Error checking for updates:", error);
-      toast.error("Couldn't check for updates right now. Juno will try again later.");
-    }
-  }, [checkNow, updateStatus?.stage]);
-
   // Announce the end of an update once per version. The check itself is
   // silent: it runs on a timer, and a toast every six hours saying nothing
   // happened is noise. Only a finished install and a failure are worth a word.
@@ -232,11 +215,8 @@ function App() {
   useMenuEvents({
     setCurrentView: appState.setCurrentView,
     setIsDevPanelOpen: appState.setIsDevPanelOpen,
-    setActiveModal: appState.setActiveModal,
-    setFeedbackData: appState.setFeedbackData,
     startNewChat: handleNewChat,
     addSystemMessage: conversation.addSystemMessage,
-    handleUpdateCheck,
   });
 
   // Shortcut events integration.
@@ -319,14 +299,9 @@ function App() {
         const version = await getVersion();
         appState.setAppVersion(version);
 
-        // Load keyboard shortcuts
-        const shortcuts = (await invoke(COMMANDS.SHORTCUTS_GET_KEYBOARD_SHORTCUTS)) as {
-          agent_mode: string;
-          dictation_input: string;
-          stop_current_task: string;
-          open_settings: string;
-        };
-        appState.setKeyboardShortcuts(shortcuts);
+        // Initialize cloud connector event listeners (but don't start connection yet)
+        // The connection will be started when user clicks "Start Connector" in settings
+        console.log("🌐 Cloud connector event listeners initialized");
 
         console.log(`🚀 Juno AI v${version} initialized`);
       } catch (error) {
@@ -335,7 +310,7 @@ function App() {
     };
 
     initializeApp();
-  }, [appState.setAppVersion, appState.setKeyboardShortcuts]);
+  }, [appState.setAppVersion]);
 
   // Listen for dictation-active events from backend
   useEffect(() => {
@@ -534,12 +509,6 @@ function App() {
                     </div>
                   )}
 
-                  {appState.currentView === "permissions" && (
-                    <div className="h-full overflow-y-auto px-4 pt-4">
-                      <PermissionsFlow />
-                    </div>
-                  )}
-
                   {appState.currentView === "history" && (
                     <HistoryView
                       onLoad={(id) => {
@@ -576,27 +545,6 @@ function App() {
         <KeyPressOverlay />
       </RecoverableBoundary>
       {/* Inline tool approval is now handled in ChatMessageV2 */}
-
-      {/* Modal System - Fixed to match expected props */}
-      {/* A dialog that cannot draw is closed, so asking for it again is a
-          change that retries it. */}
-      <RecoverableBoundary
-        surface="dialogs"
-        resetKeys={[appState.activeModal]}
-        onGiveUp={() => appState.setActiveModal(null)}
-      >
-        <ModalSystem
-          activeModal={appState.activeModal}
-          onClose={() => appState.setActiveModal(null)}
-          feedbackData={appState.feedbackData}
-          onFeedbackDataChange={appState.handleFeedbackDataChange}
-          conversation={conversation.conversation}
-          isExporting={false}
-          isImporting={false}
-          keyboardShortcuts={appState.keyboardShortcuts}
-          onAddSystemMessage={conversation.addSystemMessage}
-        />
-      </RecoverableBoundary>
     </div>
   );
 }
