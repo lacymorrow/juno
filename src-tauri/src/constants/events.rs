@@ -551,6 +551,12 @@ pub mod scheduler {
     pub const AUTOMATION_FIRED: &str = "scheduled-automation-fired";
 }
 
+/// What Juno remembers about the person (`persistent_memory.rs`)
+pub mod memory {
+    /// Emitted whenever a remembered line is added, changed or deleted
+    pub const CHANGED: &str = "persistent-memory-changed";
+}
+
 /// Plugin events (namespaced with plugin:)
 pub mod plugin {
     pub const VOICE_TRANSCRIPTION_DICTATION_STARTED: &str =

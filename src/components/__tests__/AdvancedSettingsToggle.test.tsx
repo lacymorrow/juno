@@ -63,6 +63,7 @@ vi.mock("../settings/index", () => {
     AIProviderSettings: stub("ai"),
     ToolsSettings: stub("tools"),
     AutomationsSettings: stub("automations"),
+    MemorySettings: stub("memory"),
     NetworkSettings: stub("network"),
     SecuritySettings: stub("security"),
     AdvancedSettings: stub("advanced"),
@@ -139,6 +140,8 @@ describe("visibleCategories", () => {
       // Models is where the dictation model lives (Fast / Balanced / Most
       // accurate); everyone gets to choose, so it is not advanced-gated.
       "models",
+      // What Juno remembers about you is yours to see in either mode.
+      "memory",
       "security",
     ]);
   });
