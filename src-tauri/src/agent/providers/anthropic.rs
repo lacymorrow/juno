@@ -523,6 +523,10 @@ pub struct AnthropicBrain {
     streaming_enabled: bool,       // New field for streaming support
     #[allow(dead_code)]
     default_tool_choice: Option<ToolChoice>, // Default tool choice behavior
+    /// Set when the saved model was retired and ported at construction; taken
+    /// by the first streamed turn, which tells the person (LAC-6399).
+    pending_port_notice:
+        std::sync::Arc<std::sync::Mutex<Option<super::retired_model::PortedModel>>>,
     /// Thinking blocks captured from tool-use turns, keyed by the first tool_use id of that
     /// turn. The API requires the thinking blocks of the previous assistant turn to be
     /// replayed unchanged whenever that turn contained tool calls; our `Message` history only
@@ -564,7 +568,15 @@ impl AnthropicBrain {
         use crate::agent::providers::types::Provider;
 
         // Use centralized defaults from provider configuration
-        let model = model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string());
+        // A saved model the catalog has dropped is ported to the latest of its
+        // line (LAC-6399) rather than sent to an API that now answers 404.
+        let ported = model
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Anthropic, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string()),
+        };
         let max_tokens =
             max_tokens.unwrap_or(crate::constants::agent::config::DEFAULT_MAX_TOKENS_ANTHROPIC);
 
@@ -590,6 +602,7 @@ impl AnthropicBrain {
             model,
             max_tokens,
             system_prompt,
+            pending_port_notice: std::sync::Arc::new(std::sync::Mutex::new(ported)),
             streaming_enabled: true, // Default to streaming for real-time user experience
             default_tool_choice: None, // Default tool choice behavior
             thinking_cache: std::sync::Arc::new(std::sync::Mutex::new(
@@ -633,11 +646,18 @@ impl AnthropicBrain {
     /// fails for want of a sign-in and the error, when there is one, says how
     /// to sign in.
     pub fn for_copilot(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
-        let model = config
+        let ported = config
             .model
-            .clone()
-            .filter(|m| Provider::Copilot.knows_model(m))
-            .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Copilot, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => config
+                .model
+                .clone()
+                .filter(|m| Provider::Copilot.knows_model(m))
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string()),
+        };
         let mut brain = Self::new(
             String::new(),
             Some(model),
@@ -648,6 +668,7 @@ impl AnthropicBrain {
             configured_token: crate::secrets::provider_key(&Provider::Copilot),
         };
         brain.catalog = Provider::Copilot;
+        brain.pending_port_notice = std::sync::Arc::new(std::sync::Mutex::new(ported));
         Ok(brain)
     }
 
@@ -2745,6 +2766,17 @@ impl AgentBrain for AnthropicBrain {
             // Handle streaming response
             let app_handle = app_handle.ok_or("AppHandle required for streaming")?;
             let message_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+            // Said once per brain, before the reply, so the person is told why
+            // the model changed under them (LAC-6399).
+            if let Some(ported) = self
+                .pending_port_notice
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.take())
+            {
+                super::retired_model::announce(&app_handle, &ported);
+            }
 
             // Note: stream_start is now emitted inside handle_streaming_response
             // when we have actual non-thinking text to display. This ensures thinking
