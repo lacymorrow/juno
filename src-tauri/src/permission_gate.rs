@@ -653,11 +653,20 @@ async fn require_inner(
     action: &str,
     user_asked: bool,
 ) -> Result<(), String> {
-    if is_granted(app_handle, capability).await {
-        return Ok(());
+    let granted = is_granted(app_handle, capability).await;
+    // Read fresh, after the grant check: behind the lock screen the OS says
+    // "not trusted" for a grant that is still there (LAC-9311).
+    match crate::platform::session_lock::decide(crate::platform::session_lock::is_locked(), granted)
+    {
+        crate::platform::session_lock::Verdict::Granted => Ok(()),
+        crate::platform::session_lock::Verdict::Locked => {
+            Err(crate::platform::session_lock::LOCKED_MESSAGE.to_string())
+        }
+        crate::platform::session_lock::Verdict::Missing => {
+            ask_inner(app_handle, capability, action, user_asked);
+            Err(capability.agent_message(action))
+        }
     }
-    ask_inner(app_handle, capability, action, user_asked);
-    Err(capability.agent_message(action))
 }
 
 /// Gate an AppleScript call on Juno being allowed to drive that app.

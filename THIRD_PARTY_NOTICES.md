@@ -15,6 +15,7 @@ one is listed here with its licence and what was taken.
 | `tauri-plugin-voice-transcription/src/english_words.rs` | `src/shared/speech/dictation/dictation-word-filter.ts` | The Bloom filter: double hashing over two FNV-1a variants, about a byte a word. Juno builds its filter at runtime from the system word list instead of shipping one. |
 | `tauri-plugin-voice-transcription/src/dictionary.rs` | `src/shared/speech/dictation/dictation-near-miss.ts` | The idea the near-miss tier rests on: repair a heard word toward a term only when the heard word is not an ordinary word of the language, and exempt terms too short to be sure of. |
 | `src-tauri/mcp-server-os-level/src/element_snapshots.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/StableElementIndexes.swift`, `src/main/computer/computer-snapshot-tree-diff.ts` | Stable element numbers across listings of a window, and listings that carry only what changed (changed lines, removed ranges, or no change), falling back to the full list when elements were added or moved or the change is over half the list. Rewritten in Rust over Juno's flat element list. |
+| `src-tauri/src/platform/session_lock.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/SessionLockProbe.swift` | Reading `CGSSessionScreenIsLocked` from the session dictionary to tell a locked screen from a missing permission. Re-implemented in Rust, with the decision as a tested pure function. |
 
 ```
 MIT License
