@@ -201,7 +201,7 @@ pub fn cover_of(target: &[ChainLink], hit: &[ChainLink]) -> Option<Cover> {
 /// The first of `points` the topmost-element reads call clear, or the cover
 /// found at the centre when every point is covered.
 pub fn first_uncovered(
-    points: &[(f64, f64)],
+    points: &[(f64, f64); 5],
     mut cover_at: impl FnMut((f64, f64)) -> Option<Cover>,
 ) -> Result<(f64, f64), Cover> {
     let mut first_cover = None;
@@ -213,12 +213,8 @@ pub fn first_uncovered(
             }
         }
     }
-    match (first_cover, points.first()) {
-        (Some(cover), _) => Err(cover),
-        // No points means nothing to test; do not block.
-        (None, Some(&point)) => Ok(point),
-        (None, None) => Ok((0.0, 0.0)),
-    }
+    // Every point was covered, so a cover was seen.
+    first_cover.map_or(Ok(points[0]), Err)
 }
 
 // ── What the pointer click is told ──────────────────────────────────────────
@@ -230,14 +226,17 @@ pub enum PointerTarget {
     Point { x: f64, y: f64, scrolled: bool },
     /// Something covers the element at every point tried: nothing is clicked.
     Covered(Cover),
-    /// The element is gone, or none of it shows.
+    /// The element exists but none of it shows, and the app did not scroll it
+    /// into view.
+    OffScreen,
+    /// The element is gone.
     Gone,
 }
 
 #[cfg(target_os = "macos")]
 pub use macos_impl::pointer_target;
 
-/// Without accessibility the element is clicked where the listing put it.
+/// Without accessibility there is nothing to read, so nothing is clicked.
 #[cfg(not(target_os = "macos"))]
 pub fn pointer_target(_element: &crate::ax_elements::ElementRef, _pid: i32) -> PointerTarget {
     PointerTarget::Gone
@@ -386,6 +385,8 @@ mod macos_impl {
     /// go. Blocking: it reads another app's accessibility tree.
     pub fn pointer_target(element: &ElementRef, pid: i32) -> PointerTarget {
         let element = &element.0;
+        // A hung app must not hold this thread through every read below.
+        let _ = element.set_messaging_timeout(1.0);
         let Some(mut frame) = frame_of(element) else {
             return PointerTarget::Gone;
         };
@@ -411,7 +412,7 @@ mod macos_impl {
             viewport
         };
         let Some(rect) = clickable_rect(frame, viewport) else {
-            return PointerTarget::Gone;
+            return PointerTarget::OffScreen;
         };
 
         let mut next_id = 0usize;
