@@ -93,6 +93,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::OpenAI.id().to_string(),
@@ -102,6 +103,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::Rig.id().to_string(),
@@ -111,6 +113,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::Gemini.id().to_string(),
@@ -120,6 +123,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::ClaudeCli.id().to_string(),
@@ -129,6 +133,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::CodexCli.id().to_string(),
@@ -138,6 +143,7 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
         },
         CentralizedProviderConfig {
             id: Provider::Copilot.id().to_string(),
@@ -147,6 +153,18 @@ pub fn default_provider_entries() -> Vec<CentralizedProviderConfig> {
             system_prompt: None,
             effort: None,
             load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: None,
+        },
+        CentralizedProviderConfig {
+            id: Provider::Local.id().to_string(),
+            // Empty until the endpoint has been asked which models it serves.
+            model: None,
+            max_tokens: Some(super::local::MAX_TOKENS),
+            temperature: Some(0.7),
+            system_prompt: None,
+            effort: None,
+            load_account_mcp: crate::constants::settings::defaults::CLAUDE_CLI_LOAD_ACCOUNT_MCP,
+            endpoint: Some(super::local::DEFAULT_ENDPOINT.to_string()),
         },
     ]
 }

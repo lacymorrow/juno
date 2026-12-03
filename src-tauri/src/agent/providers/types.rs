@@ -488,6 +488,11 @@ pub enum Provider {
     /// endpoint, authenticated with the person's GitHub sign-in. No API key.
     /// See [`super::copilot`].
     Copilot,
+    /// A model the person runs themselves, on this computer or a server they
+    /// own, behind an OpenAI-compatible endpoint (LM Studio, Ollama,
+    /// llama.cpp). No key required. The catalog is empty on purpose: the
+    /// model list is read live from the endpoint, see [`super::local`].
+    Local,
 }
 
 impl Provider {
@@ -502,6 +507,7 @@ impl Provider {
             "claude_cli" | "claude-cli" | "claudecli" => Some(Provider::ClaudeCli),
             "codex_cli" | "codex-cli" | "codexcli" => Some(Provider::CodexCli),
             "copilot" | "github_copilot" | "github-copilot" => Some(Provider::Copilot),
+            "local" => Some(Provider::Local),
             _ => None,
         }
     }
@@ -520,6 +526,7 @@ impl Provider {
             Provider::ClaudeCli => "claude_cli",
             Provider::CodexCli => "codex_cli",
             Provider::Copilot => "copilot",
+            Provider::Local => "local",
         }
     }
 
@@ -533,6 +540,7 @@ impl Provider {
             Provider::ClaudeCli => "Claude CLI",
             Provider::CodexCli => "Codex CLI",
             Provider::Copilot => "GitHub Copilot",
+            Provider::Local => "Local model",
         }
     }
 
@@ -552,6 +560,9 @@ impl Provider {
             Provider::Copilot => {
                 "Use Claude through your GitHub Copilot plan and GitHub sign-in, no API key required"
             }
+            Provider::Local => {
+                "Run a model on your own computer or server with LM Studio, Ollama or llama.cpp"
+            }
         }
     }
 
@@ -560,6 +571,12 @@ impl Provider {
     /// An unknown model is treated as chat-only: Juno would rather refuse with
     /// a clear message than send computer-use tools a model will reject.
     pub fn computer_use(&self, model: &str) -> ComputerUse {
+        // Whatever the person serves, Juno talks to it with OpenAI function
+        // tools and never with Anthropic's computer-use tools. Whether the
+        // model copes is for the person who chose it to find out.
+        if matches!(self, Provider::Local) {
+            return ComputerUse::FunctionTools;
+        }
         self.model_definitions()
             .iter()
             .find(|def| def.id == model)
@@ -1293,6 +1310,8 @@ impl Provider {
                 ];
                 MODELS
             }
+            // Read live from the person's endpoint; nothing is declared here.
+            Provider::Local => &[],
         }
     }
 
@@ -1312,6 +1331,10 @@ impl Provider {
     /// Whether `model` appears in this provider's catalog at all. A configured
     /// model is used verbatim, so settings can still name one Juno has dropped.
     pub fn knows_model(&self, model: &str) -> bool {
+        // The endpoint owns the list, so every id it serves is known.
+        if matches!(self, Provider::Local) {
+            return !model.trim().is_empty();
+        }
         self.model_definitions().iter().any(|def| def.id == model)
     }
 
@@ -1420,6 +1443,9 @@ impl Provider {
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
                     Provider::Copilot => "claude-opus-5.5",
+                    // No fixed catalog: the first model the endpoint lists
+                    // is chosen at run time, see `super::local`.
+                    Provider::Local => "",
                 }
             })
     }
@@ -1434,6 +1460,7 @@ impl Provider {
             Provider::ClaudeCli => "claude_cli",
             Provider::CodexCli => "codex_cli",
             Provider::Copilot => "copilot",
+            Provider::Local => "local",
         }
     }
 
@@ -1466,6 +1493,9 @@ impl Provider {
 
     /// Whether this provider offers at least one computer-use capable model.
     pub fn supports_computer_use(&self) -> bool {
+        if matches!(self, Provider::Local) {
+            return true;
+        }
         self.model_definitions()
             .iter()
             .any(|def| def.supports_computer_use())
@@ -2692,6 +2722,21 @@ mod tests {
         assert!(!supports_high_res(model_ids::CLAUDE_OPUS_4_6));
         assert!(!supports_high_res(model_ids::CLAUDE_OPUS_4_5));
         assert!(!supports_high_res(model_ids::CLAUDE_SONNET_4_6));
+    }
+
+    #[test]
+    fn local_provider_has_no_catalog_and_always_uses_function_tools() {
+        assert_eq!(Provider::from_str("local"), Some(Provider::Local));
+        assert_eq!(Provider::Local.as_str(), "local");
+        assert_eq!(Provider::Local.display_name(), "Local model");
+        assert!(Provider::Local.model_definitions().is_empty());
+        assert_eq!(
+            Provider::Local.computer_use("qwen3.8-27b"),
+            ComputerUse::FunctionTools
+        );
+        assert!(Provider::Local.uses_computer_toolset("qwen3.8-27b") == false);
+        assert!(Provider::Local.computer_use_beta_flag("anything").is_none());
+        assert!(Provider::Local.computer_use_refusal("anything").is_none());
     }
 
     /// Exactly one model per provider is recommended, because `default_model`

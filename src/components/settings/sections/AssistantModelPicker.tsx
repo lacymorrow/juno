@@ -227,7 +227,9 @@ export default function AssistantModelPicker({
         </Select>
       </SettingsRow>
 
-      {/* Model selector — same component as chat input */}
+      {/* Model selector — same component as chat input. Local's models are
+          whatever the person's server lists, picked beside its endpoint. */}
+      {settings.activeProvider !== "local" && (
       <SettingsRow
         id="ai-model"
         label="Model"
@@ -318,6 +320,7 @@ export default function AssistantModelPicker({
           </div>
         }
       />
+      )}
     </SettingsGroup>
   );
 }

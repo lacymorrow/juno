@@ -230,6 +230,12 @@ pub struct ProviderConfig {
     /// only Juno's own tool server (LAC-4056).
     #[serde(default = "defaults::claude_cli_load_account_mcp")]
     pub load_account_mcp: bool,
+    /// Where the Local model provider is served: the base URL of an
+    /// OpenAI-compatible server (LM Studio, Ollama, llama.cpp). Kept in the
+    /// normal form `http://host:port/v1`. Unused by every other provider, and
+    /// absent from stores that predate it.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 /// Cloud connectivity settings
