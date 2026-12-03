@@ -397,6 +397,7 @@ pub mod bar {
     pub const DRAG_RELEASED: &str = "bar_drag_released";
     pub const ORDER_ABOVE_SNAP_WELLS: &str = "bar_order_above_snap_wells";
     pub const ENSURE_SNAP_WELLS_OVERLAYS: &str = "ensure_snap_wells_overlays";
+    pub const PLACE_SNAP_WELLS_OVERLAY: &str = "place_snap_wells_overlay";
     pub const SHOW_BAR_WHEN_READY: &str = "show_bar_when_ready";
     pub const SET_BAR_PANE_OPEN: &str = "set_bar_pane_open";
     pub const UI_GET_BAR_CONFIG: &str = "ui_get_bar_config";
@@ -413,8 +414,6 @@ pub mod conversations {
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
     pub const GET_CURRENT_CONVERSATION_ID: &str = "get_current_conversation_id";
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
-    pub const SAVE_CHAT_EXPORT: &str = "save_chat_export";
-    pub const LOAD_CHAT_IMPORT: &str = "load_chat_import";
 }
 
 /// Developer tools panel
@@ -487,6 +486,13 @@ pub mod intro {
     pub const READY: &str = "intro_ready";
     /// Run the reveal again on the bar that is on screen (developer control).
     pub const REPLAY: &str = "replay_intro";
+}
+
+/// What Juno remembers about the person
+pub mod persistent_memory {
+    pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
+    pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
 }
 
 /// Scheduled automations

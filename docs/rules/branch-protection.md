@@ -45,6 +45,24 @@ is a `cargo check` that proves the Intel target still compiles; it has not been
 the thing that broke. Each is one line in `.github/rulesets/main.json` plus one
 apply, whenever one of them does become a defect.
 
+`Rust (x86_64 check)` no longer runs from `ci.yml` on pushes to `main`. Since
+LAC-9450 it runs there from `rust-x86_64-main.yml`, whose name is not `CI` and
+which `release-every-merge.yml` therefore cannot see, so it no longer sits
+between a merge and its version. `ci.yml` still runs it on pull requests, and
+both callers share the steps in `rust-x86_64.yml`. So the merged tree is still
+checked, but if you are looking for the check on a `main` commit it is in its
+own run and not in that commit's `CI` run.
+
+Making it required would need care, and the guard below would not catch the
+mistake. Because `ci.yml` now reaches it through a reusable workflow, the
+context it reports on a pull request is no longer the job name but the pair,
+`Rust (x86_64 check) / cargo check (x86_64-apple-darwin)`. `assert_contexts` in
+the apply script greps `ci.yml` for `name: <context>`, so a ruleset requiring
+the bare `Rust (x86_64 check)` passes that assertion on the job name and then
+waits forever for a context nobody reports, which blocks every merge. Either
+require the pair exactly, or move the steps back inline into `ci.yml` first so
+the job name and the reported context are the same string again.
+
 Keeping the required set small is not only deference. Every required check gates
 pushes as well as merges (see below), so each one widens what the release
 credential has to bypass, and the `Rust` job already takes some twenty minutes.

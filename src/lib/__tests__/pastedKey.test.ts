@@ -41,4 +41,19 @@ describe("findPastedKey", () => {
     expect(findPastedKey("task-force-alpha-bravo-charlie")).toBeNull();
     expect(findPastedKey("xAIza" + "e5F6".repeat(9))).toBeNull();
   });
+
+  // LAC-9512: "sk-ant-" plus 16 to 19 characters is too short for the Anthropic
+  // pattern and long enough for the OpenAI one, so a half-typed or truncated
+  // Anthropic key was sent to OpenAI to be checked.
+  it("never reads any part of an Anthropic key as an OpenAI key", () => {
+    for (let length = 1; length <= ANT.length; length++) {
+      const partial = ANT.slice(0, length);
+      expect(findPastedKey(partial)?.provider.id, partial).not.toBe("openai");
+      expect(findPastedKey(`key: ${partial}`)?.provider.id, partial).not.toBe("openai");
+    }
+  });
+
+  it("still finds an OpenAI key that follows a truncated Anthropic one", () => {
+    expect(findPastedKey(`${ANT.slice(0, 24)} then ${OAI}`)?.key).toBe(OAI);
+  });
 });

@@ -629,22 +629,22 @@ mod tests {
             .as_ref()
             .expect("Sol must declare its long-context tier");
         assert_eq!(long.threshold_tokens, 272_000, "threshold");
-        assert!((long.input - 8.0).abs() < 1e-9, "long input");
-        assert!((long.output - 30.0).abs() < 1e-9, "long output");
-        assert!((long.cache_read - 0.8).abs() < 1e-9, "long cache read");
-        assert!((long.cache_write - 10.0).abs() < 1e-9, "long cache write");
-        assert!((rates.cache_write - 5.0).abs() < 1e-9, "short cache write");
+        assert!((long.input - 10.0).abs() < 1e-9, "long input");
+        assert!((long.output - 45.0).abs() < 1e-9, "long output");
+        assert!((long.cache_read - 1.0).abs() < 1e-9, "long cache read");
+        assert!((long.cache_write - 12.5).abs() < 1e-9, "long cache write");
+        assert!((rates.cache_write - 6.25).abs() < 1e-9, "short cache write");
 
         // Behaviour, not just declaration: 1M output tokens isolates the output
         // rate on each side of the line.
         let short = cost_usd(price, &usage(272_000, 1_000_000, 0, 0)).expect("metered");
         assert!(
-            (short - (272_000.0 * 4.0 / 1e6 + 20.0)).abs() < 1e-9,
+            (short - (272_000.0 * 5.0 / 1e6 + 30.0)).abs() < 1e-9,
             "short {short}"
         );
         let over = cost_usd(price, &usage(272_001, 1_000_000, 0, 0)).expect("metered");
         assert!(
-            (over - (272_001.0 * 8.0 / 1e6 + 30.0)).abs() < 1e-9,
+            (over - (272_001.0 * 10.0 / 1e6 + 45.0)).abs() < 1e-9,
             "long {over}"
         );
     }
@@ -675,11 +675,11 @@ mod tests {
             "threshold"
         );
         for (k, v) in [
-            ("long_input", 8.0),
-            ("long_output", 30.0),
-            ("long_cache_read", 0.8),
-            ("long_cache_write", 10.0),
-            ("cache_write", 5.0),
+            ("long_input", 10.0),
+            ("long_output", 45.0),
+            ("long_cache_read", 1.0),
+            ("long_cache_write", 12.5),
+            ("cache_write", 6.25),
         ] {
             assert_eq!(e[k].as_f64(), Some(v), "{k}");
         }

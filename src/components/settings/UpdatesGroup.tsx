@@ -37,6 +37,8 @@ function describe(status: UpdateStatus): string {
       );
     case "upToDate":
       return "This is the newest version.";
+    case "held":
+      return status.detail ?? "A newer version can't be installed on this Mac.";
     case "failed":
       return status.error ?? "The last check did not finish.";
     case "idle":
