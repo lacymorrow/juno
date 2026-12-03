@@ -1167,7 +1167,10 @@ fn user_content_blocks(query: &str, images: &[String]) -> Vec<Value> {
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    blocks.push(json!({ "type": "text", "text": query }));
+    // A picture on its own carries no text block: the API rejects an empty one.
+    if !query.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": query }));
+    }
     blocks
 }
 
@@ -2246,6 +2249,14 @@ mod tests {
         assert_eq!(blocks[0]["source"]["data"], "YQ==");
         assert_eq!(blocks[1]["type"], "text");
         assert_eq!(blocks[1]["text"], "what is this?");
+    }
+
+    #[test]
+    fn a_picture_with_no_words_sends_no_empty_text_block() {
+        let images = vec!["data:image/jpeg;base64,YQ==".to_string()];
+        let blocks = user_content_blocks("", &images);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
     }
 
     #[test]

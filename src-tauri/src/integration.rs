@@ -54,6 +54,34 @@ fn is_duplicate_submission(query: &str) -> bool {
     false
 }
 
+/// The pictures in a query event's payload, as data URLs. `None` when there
+/// are none.
+fn images_in(payload: &serde_json::Value) -> Option<Vec<String>> {
+    payload
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+}
+
+/// What makes two submissions the same one: the words, and the pictures sent
+/// with them. Two different pictures with no words are two messages.
+fn submission_key(text: &str, images: Option<&[String]>) -> String {
+    use std::hash::{Hash, Hasher};
+    match images {
+        Some(images) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            images.hash(&mut hasher);
+            format!("{text}\u{1f}{:x}", hasher.finish())
+        }
+        None => text.to_string(),
+    }
+}
+
 /// Setup comprehensive application integration including plugins, event coordination, and component initialization
 pub fn setup_application_integration(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     info!("🔧 Setting up application integration...");
@@ -199,15 +227,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                 Ok(payload_json) => {
                     // Images ride in the same payload, so a pasted picture
                     // reaches the model with the sentence it belongs to.
-                    let images: Option<Vec<String>> = payload_json
-                        .get("images")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .filter(|v: &Vec<String>| !v.is_empty());
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
@@ -230,7 +250,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
                                     app_state,
@@ -272,12 +292,15 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
             let payload_str = event.payload();
             match serde_json::from_str::<serde_json::Value>(payload_str) {
                 Ok(payload_json) => {
+                    // A pasted picture arrives here too, typed or queued.
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
-                            if !trimmed_query.is_empty() {
+                            // A picture on its own is a message.
+                            if !trimmed_query.is_empty() || images.is_some() {
                                 // Check for duplicate submission
-                                if is_duplicate_submission(trimmed_query) {
+                                if is_duplicate_submission(&submission_key(trimmed_query, images.as_deref())) {
                                     return;
                                 }
 
@@ -294,9 +317,9 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
-                                    None,
+                                    images,
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -830,7 +853,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                         "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
                                         trimmed_text
                                     );
-                                } else if let Err(e) = crate::anthropic::submit_query(
+                                } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
                                     app_state,
@@ -2058,5 +2081,39 @@ mod partial_bar_text_tests {
     #[test]
     fn plain_speech_passes_through() {
         assert_eq!(partial_bar_text("hello"), Some("hello".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod query_payload_tests {
+    use super::{images_in, submission_key};
+    use serde_json::json;
+
+    /// The typed path dropped every pasted picture here (LAC-9339).
+    #[test]
+    fn a_query_payload_keeps_its_pictures() {
+        let payload = json!({ "query": "", "images": ["data:image/png;base64,AA=="] });
+        assert_eq!(
+            images_in(&payload),
+            Some(vec!["data:image/png;base64,AA==".to_string()])
+        );
+        assert_eq!(images_in(&json!({ "query": "hi" })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": null })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": [] })), None);
+    }
+
+    #[test]
+    fn different_pictures_with_no_words_are_different_messages() {
+        let one = ["data:image/png;base64,AA==".to_string()];
+        let two = ["data:image/png;base64,BB==".to_string()];
+        assert_ne!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&two))
+        );
+        assert_eq!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&one))
+        );
+        assert_eq!(submission_key("hi", None), "hi");
     }
 }

@@ -46,6 +46,8 @@ async fn load_into_live(
     id: String,
 ) -> Result<(), String> {
     let messages = conversation_history::load_messages(app_handle, &id)?;
+    // Queued messages belong to the conversation being left.
+    crate::message_queue::return_to_composer(app_handle);
     {
         let memory_manager = state.get_memory_manager().await;
         let guard = memory_manager.lock().await;
@@ -114,7 +116,12 @@ pub async fn open_claude_turn_conversation_for(
 /// not emit `conversation-loaded`; the caller (the frontend "New Chat" button)
 /// clears its own view, which avoids a redundant clear racing an added message.
 #[tauri::command]
-pub async fn new_conversation(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn new_conversation(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // A message queued for the old conversation must not land in this one.
+    crate::message_queue::return_to_composer(&app_handle);
     *state.current_conversation_id.lock().await = conversation_history::new_id();
     let memory_manager = state.get_memory_manager().await;
     let guard = memory_manager.lock().await;
@@ -134,7 +141,7 @@ pub async fn delete_conversation(
     conversation_history::delete(&app_handle, &id)?;
     let is_current = { *state.current_conversation_id.lock().await == id };
     if is_current {
-        new_conversation(state).await?;
+        new_conversation(app_handle.clone(), state).await?;
         conversation_history::emit_loaded(&app_handle, &[], false)?;
     }
     Ok(())

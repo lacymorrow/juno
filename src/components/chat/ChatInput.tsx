@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, User, Users } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { providerUnavailableReason } from "@/lib/provider-status";
@@ -10,8 +10,13 @@ import {
   PromptInputTools,
   PromptInputButton,
   PromptInputSubmit,
+  usePromptInputAttachments,
   type PromptInputMessage,
 } from "@/components/ai-elements/prompt-input";
+import { QueuedMessages } from "@/components/chat/QueuedMessages";
+import { useMessageQueue } from "@/hooks/useMessageQueue";
+import { joinDrafts, type ReturnedDraft } from "@/lib/queuedMessages";
+import { dataUrlToFile } from "@/lib/dataUrlToFile";
 import {
   ModelSelector,
   ModelSelectorTrigger,
@@ -42,6 +47,22 @@ interface ChatInputProps {
   placeholder?: string;
 }
 
+/**
+ * Puts returned pictures back into the composer's attachments, which are only
+ * reachable from inside `PromptInput`.
+ */
+function RestoreAttachments({ images, onDone }: { images: string[]; onDone: () => void }) {
+  const { add } = usePromptInputAttachments();
+  useEffect(() => {
+    if (images.length === 0) return;
+    add(images.map(dataUrlToFile).filter((file): file is File => file !== null));
+    onDone();
+  }, [images, add, onDone]);
+  return null;
+}
+
+const NO_IMAGES: string[] = [];
+
 export const ChatInput = React.memo(function ChatInput({
   query,
   isProcessing,
@@ -54,7 +75,16 @@ export const ChatInput = React.memo(function ChatInput({
   const settings = useSettingsContext();
   const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
 
-  const chatStatus: ChatStatus = isProcessing ? "streaming" : "ready";
+  const stopStatus: ChatStatus = "streaming";
+
+  // Messages sent while Juno works wait in Rust; this draws them, and takes
+  // back the text a stop or an Edit returns.
+  const [returnedImages, setReturnedImages] = useState<string[]>(NO_IMAGES);
+  const queued = useMessageQueue("main", (draft: ReturnedDraft) => {
+    onQueryChange(joinDrafts(draft.text, query));
+    if (draft.images.length > 0) setReturnedImages(draft.images);
+  });
+  const clearReturnedImages = useCallback(() => setReturnedImages(NO_IMAGES), []);
 
   const currentModelId =
     settings.formData.model || settings.providerSettings?.model || "";
@@ -156,12 +186,15 @@ export const ChatInput = React.memo(function ChatInput({
   const skillAutocomplete = useSkillAutocomplete({
     value: query,
     onAccept: onQueryChange,
-    enabled: !isProcessing && canSubmit,
+    enabled: canSubmit,
   });
 
   const hasModels = sortedProviders.length > 0;
 
   return (
+    <>
+    {/* Under the reply, above the box they were typed in. */}
+    <QueuedMessages items={queued} />
     <div className="relative">
       {skillAutocomplete.open && (
         <div className="absolute bottom-full left-0 right-0 z-50 mb-2">
@@ -175,14 +208,15 @@ export const ChatInput = React.memo(function ChatInput({
         </div>
       )}
     <PromptInput onSubmit={handleSubmit}>
+      <RestoreAttachments images={returnedImages} onDone={clearReturnedImages} />
       <PromptInputTextarea
         value={query}
         onChange={(e) => onQueryChange(e.target.value)}
         onKeyDown={skillAutocomplete.handleKeyDown}
         placeholder={
-          placeholder ?? (isProcessing ? "Processing..." : "Ask anything...")
+          placeholder ?? (isProcessing ? "Type your next message..." : "Ask anything...")
         }
-        disabled={isProcessing || !canSubmit}
+        disabled={!canSubmit}
       />
       {/* Inline ghost completion aligned to the textarea's first line —
           rendered inside InputGroup, so only the textarea's own px-3 py-3
@@ -281,14 +315,26 @@ export const ChatInput = React.memo(function ChatInput({
         )}
         </PromptInputTools>
 
-        <PromptInputSubmit
-          disabled={!isProcessing && (!canSubmit || !query.trim())}
-          status={chatStatus}
-          onStop={onStop}
-          className="rounded-full"
-        />
+        <div className="flex items-center gap-1">
+          {isProcessing && (
+            <PromptInputSubmit
+              status={stopStatus}
+              onStop={onStop}
+              variant="ghost"
+              className="rounded-full"
+            />
+          )}
+          <PromptInputSubmit
+            disabled={!canSubmit || !query.trim()}
+            status="ready"
+            aria-label={isProcessing ? "Send when Juno is done" : "Submit"}
+            title={isProcessing ? "Send when Juno is done" : undefined}
+            className="rounded-full"
+          />
+        </div>
       </PromptInputFooter>
     </PromptInput>
     </div>
+    </>
   );
 });
