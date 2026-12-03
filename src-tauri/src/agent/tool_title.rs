@@ -273,7 +273,8 @@ fn is_secret_flag(name: &str) -> bool {
 fn password_p_commands(segment: &str, spans: &[(usize, usize)]) -> (bool, bool) {
     let word = |i: usize| -> &str { &segment[spans[i].0..spans[i].1] };
     const PREFIXES: [&str; 6] = ["sudo", "env", "command", "nohup", "time", "exec"];
-    const PREFIX_VALUE_FLAGS: [&str; 8] = ["-u", "-g", "-C", "-D", "-R", "-T", "-U", "-S"];
+    // `-S` is absent on purpose: `sudo -S` reads the password from stdin and takes no value.
+    const PREFIX_VALUE_FLAGS: [&str; 7] = ["-u", "-g", "-C", "-D", "-R", "-T", "-U"];
     let mut index = 0;
     while index < spans.len() {
         let w = word(index);
@@ -860,6 +861,10 @@ mod tests {
             ("docker login -u me -p hunter2", "docker login -u me -p …"),
             ("docker run -p 80:80 img", "docker run -p 80:80 img"),
             ("sudo -u root mysql -phunter2", "sudo -u root mysql -p…"),
+            (
+                "echo pw | sudo -S mysql -phunter2",
+                "echo pw | sudo -S mysql -p…",
+            ),
             ("docker -H h login -p x", "docker -H h login -p …"),
             ("git push -u origin main", "git push -u origin main"),
             // First line only: a heredoc body never reaches a regex.
