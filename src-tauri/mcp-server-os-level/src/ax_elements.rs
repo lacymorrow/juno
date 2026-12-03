@@ -435,7 +435,7 @@ mod macos_impl {
     /// to a remote element; the Accessibility API may be called on it from any
     /// thread. Same reasoning as the crate's `ThreadSafeAXUIElement`.
     #[derive(Clone, PartialEq)]
-    pub struct ElementRef(AXUIElement);
+    pub struct ElementRef(pub(crate) AXUIElement);
     unsafe impl Send for ElementRef {}
     unsafe impl Sync for ElementRef {}
 
