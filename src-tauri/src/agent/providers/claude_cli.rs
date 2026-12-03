@@ -3590,6 +3590,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
             Message {
                 role: Role::Assistant,
@@ -3598,6 +3600,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
             Message {
                 role: Role::User,
@@ -3606,6 +3610,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
         ];
         assert_eq!(ClaudeCliBrain::extract_query(&messages), "second question");
@@ -3620,6 +3626,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }];
         assert_eq!(ClaudeCliBrain::extract_query(&messages), "Hello");
     }

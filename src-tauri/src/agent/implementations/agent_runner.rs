@@ -522,6 +522,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(true),
                 })
                 .await?;
                 cancelled_count += 1;
@@ -562,6 +564,8 @@ where
                 tool_call_id: Some(tool_call.id.clone()),
                 name: Some(tool_call.name.clone()),
                 images: None,
+                success: Some(false),
+                stopped: Some(matches!(error, AgentError::Terminated)),
             })
             .await?;
         }
@@ -875,6 +879,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(false),
                 })
                 .await?;
                 skipped_count += 1;
@@ -1116,6 +1122,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(false),
                 })
                 .await?;
             }
@@ -1220,6 +1228,8 @@ where
                 tool_call_id: Some(tool_call.id.clone()),
                 name: Some(tool_call.name.clone()),
                 images: None,
+                success: Some(false),
+                stopped: Some(false),
             })
             .await?;
         }
@@ -1474,6 +1484,8 @@ where
         tool_call: &crate::agent::core::ToolCall,
         tool_result: Result<crate::agent::core::ToolResult, AgentError>,
     ) -> Result<(), AgentError> {
+        let success = !tool_result_is_failure(&tool_result);
+        let stopped = matches!(&tool_result, Err(AgentError::Terminated));
         let mut mem = self.memory.lock().await;
         mem.add_message(crate::agent::core::Message {
             role: crate::agent::core::Role::Tool,
@@ -1498,6 +1510,8 @@ where
             tool_call_id: Some(tool_call.id.clone()),
             name: Some(tool_call.name.clone()),
             images: None,
+            success: Some(success && !stopped),
+            stopped: Some(stopped),
         })
         .await?;
 
@@ -1788,6 +1802,8 @@ where
                             tool_call_id: None,
                             name: None,
                             images: None,
+                            success: None,
+                            stopped: None,
                         })
                         .await?;
                     }
@@ -1897,6 +1913,8 @@ where
                     tool_call_id: None,
                     name: None,
                     images: None,
+                    success: None,
+                    stopped: None,
                 };
 
                 {
@@ -2083,6 +2101,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         messages.push(Message {
@@ -2092,6 +2112,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Add an assistant message with tool calls
@@ -2115,6 +2137,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Add tool results for the first tool only (partial execution)
@@ -2125,6 +2149,8 @@ mod tests {
             tool_call_id: Some("tool1".to_string()),
             name: Some("test_tool".to_string()),
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Now manually implement the counting logic from our fix
@@ -2687,6 +2713,8 @@ mod batch_halt_tests {
             tool_call_id: Some(id.to_string()),
             name: Some("bash".to_string()),
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 

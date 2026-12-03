@@ -1982,6 +1982,8 @@ async fn execute_specialized_agent_task(
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         };
 
         if let Err(e) = fresh_memory.add_message(user_message).await {
