@@ -35,6 +35,11 @@ pub async fn load_conversation(
     load_into_live(&app_handle, &state, id).await
 }
 
+/// Whether `id` is the conversation whose turn is running right now.
+fn owns_running_turn(executing: bool, owner: Option<&str>, id: &str) -> bool {
+    executing && owner.is_none_or(|owner| owner == id)
+}
+
 async fn load_into_live(
     app_handle: &AppHandle,
     state: &AppState,
@@ -47,8 +52,17 @@ async fn load_into_live(
         guard.replace_messages(messages.clone()).await;
     }
     claude_cli_own_turn::conversation_opened(app_handle, &id);
+    // Only the conversation that owns the running turn keeps its open steps
+    // open. Opening another one while a turn runs elsewhere must still close
+    // its own crashed steps, so compare ids, not the global flag (LAC-9658).
+    // A run with no recorded owner keeps the old answer: assume it is this one.
+    let running_here = owns_running_turn(
+        state.is_agent_executing(),
+        state.executing_conversation_id().as_deref(),
+        &id,
+    );
     *state.current_conversation_id.lock().await = id;
-    conversation_history::emit_loaded(app_handle, &messages, state.is_agent_executing())
+    conversation_history::emit_loaded(app_handle, &messages, running_here)
 }
 
 /// Ask for a chat export file and make it the live conversation, under a new
@@ -124,4 +138,18 @@ pub async fn delete_conversation(
         conversation_history::emit_loaded(&app_handle, &[], false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owns_running_turn_tests {
+    use super::owns_running_turn;
+
+    #[test]
+    fn table() {
+        assert!(owns_running_turn(true, Some("a"), "a"));
+        assert!(!owns_running_turn(true, Some("a"), "b"));
+        assert!(owns_running_turn(true, None, "b"));
+        assert!(!owns_running_turn(false, Some("a"), "a"));
+        assert!(!owns_running_turn(false, None, "a"));
+    }
 }
