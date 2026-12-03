@@ -2840,7 +2840,10 @@ mod tests {
             .map(|n| start + n)
             .expect("Coalesced follows heal_pass");
         let body = &src[start..end];
-        assert!(body.contains("SelfHeal::Offer"), "scan window lost the Offer arm");
+        assert!(
+            body.contains("SelfHeal::Offer"),
+            "scan window lost the Offer arm"
+        );
         assert!(
             !body.contains("start_download("),
             "heal_pass must not start a download"
