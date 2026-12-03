@@ -271,9 +271,17 @@ failed row's error line says the batch halted. Nothing is drawn for work that
 never started.
 
 **Resumed and reloaded conversations.** Stored rows draw the same block,
-folded. A row without a duration draws no clock and the header drops the time
-(`Worked · 7 steps ›`). A row without a `tool_use_id` (history from before this
-change) merges by today's heuristic, last request without a result. A request
+folded. **A stored step's state comes from its stored result**: the history
+store persists `success` and `stopped` on the result row, and the reload draws
+a check, a red x or a hollow glyph from those fields exactly as the live turn
+did. A stored result that carries neither (history written before this
+change) draws a **neutral** glyph with no colour and no error line, and the
+folded header counts it as a step but never as a failure. A reload never
+paints a step green by default; that was the gap found on PR #1151 (LAC-9658
+review, item 3). A row without a duration draws no clock and the header drops
+the time (`Worked · 7 steps ›`). A row without a `tool_use_id` (history from
+before this change) merges by today's heuristic, last request without a
+result. A request
 with no result in a conversation that is not running (the app quit or crashed
 mid-step, so Rust could not emit the terminal result) is materialized as
 `stopped` by Rust when the history is loaded, before the rows reach the page.
