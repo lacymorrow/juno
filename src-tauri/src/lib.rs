@@ -299,6 +299,11 @@ pub fn install_crypto_provider() {
 /// not a reason to refuse to quit.
 const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
@@ -762,8 +767,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            platform::file_panels::load_chat_import,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,
@@ -846,6 +849,7 @@ pub fn run() {
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,

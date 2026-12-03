@@ -344,6 +344,10 @@ impl Default for AudioSettings {
 pub struct AgentExecutionState {
     pub execution_active: bool,
     pub execution_id: Option<String>,
+    /// The conversation that owns the running turn, read when the turn
+    /// started. Opening a different conversation mid-run must not treat
+    /// that run's open steps as its own (LAC-9658).
+    pub conversation_id: Option<String>,
     pub current_step: Option<u32>,
     pub max_steps: Option<u32>,
 }
@@ -1205,6 +1209,7 @@ impl AppState {
             })?;
             let execution_id = execution_state.execution_id.take();
             execution_state.execution_active = false;
+            execution_state.conversation_id = None;
             execution_state.current_step = None;
             execution_state.max_steps = None;
             info!(
@@ -1228,6 +1233,22 @@ impl AppState {
                 error!("Failed to check agent execution status: {}", e);
                 false // Safe fallback
             })
+    }
+
+    /// Record which conversation owns the running turn.
+    pub fn set_executing_conversation_id(&self, conversation_id: String) {
+        match self.agent_execution.lock() {
+            Ok(mut guard) => guard.conversation_id = Some(conversation_id),
+            Err(e) => error!("Failed to record executing conversation: {}", e),
+        }
+    }
+
+    /// The conversation that owns the running turn, if one is running.
+    pub fn executing_conversation_id(&self) -> Option<String> {
+        self.agent_execution
+            .lock()
+            .ok()
+            .and_then(|guard| guard.conversation_id.clone())
     }
 
     // Method to get the current agent execution ID
