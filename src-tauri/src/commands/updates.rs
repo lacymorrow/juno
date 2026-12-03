@@ -39,8 +39,12 @@ pub async fn check_for_updates_now(app_handle: AppHandle) -> Result<(), String> 
 /// Install the downloaded update, then relaunch into it.
 ///
 /// Only meaningful once the status reads `readyToRestart`. The install happens
-/// here, with the person's explicit press, because `restart` does not run the
-/// exit path. `restart` does not return, so nothing after it runs.
+/// here, with the person's explicit press, so a failure is reported to them.
+/// The relaunch goes through `request_restart`, which always delivers
+/// `RunEvent::Exit` (exit cleanup and `crash_marker::clean_exit`). Plain
+/// `restart()` skips the exit events when called on the main thread, and a
+/// restart that skips them is reported as a crash on the next launch. The
+/// command resolves just before the app exits.
 #[tauri::command]
 pub async fn restart_to_update(app_handle: AppHandle) -> Result<(), String> {
     info!("[Updater] installing, then restarting into the new version");
@@ -50,7 +54,8 @@ pub async fn restart_to_update(app_handle: AppHandle) -> Result<(), String> {
     if !installed {
         return Err("There is no downloaded update to install.".to_string());
     }
-    app_handle.restart()
+    app_handle.request_restart();
+    Ok(())
 }
 
 #[tauri::command]

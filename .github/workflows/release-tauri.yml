@@ -621,6 +621,17 @@ jobs:
           prerelease: ${{ inputs.prerelease == true }}
           args: --target universal-apple-darwin
 
+      # The updater downloads nothing it cannot show this Mac can open, and it
+      # learns the floor only from here (src-tauri/src/updater.rs). Before the
+      # canary feed, so a manifest is never copied there without it; a failure
+      # stops the release rather than publishing a feed with no floor.
+      - name: Declare the macOS floor in latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: scripts/stamp-macos-floor.sh target/universal-apple-darwin/release/bundle/macos/*.app/Contents/Info.plist
+
       # The prerelease channel's feed. Every build lands here, promoted or not,
       # so an install with "Get prereleases" on sees a merge within the hour
       # instead of waiting for someone to run `juno-build promote`.

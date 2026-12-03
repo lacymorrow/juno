@@ -448,8 +448,8 @@ def self_test():
             prices,
         )
 
-    assert abs(sol(272_000, 1_000_000) - (272_000 * 4.0 / 1e6 + 20.0)) < 1e-9
-    assert abs(sol(272_001, 1_000_000) - (272_001 * 8.0 / 1e6 + 30.0)) < 1e-9
+    assert abs(sol(272_000, 1_000_000) - (272_000 * 5.0 / 1e6 + 30.0)) < 1e-9
+    assert abs(sol(272_001, 1_000_000) - (272_001 * 10.0 / 1e6 + 45.0)) < 1e-9
 
     # gpt-5.5 past 272K has no published long rates: refuse, don't guess.
     try:

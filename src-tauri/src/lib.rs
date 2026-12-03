@@ -61,6 +61,7 @@ pub mod input_control; // Background operation and consent for taking the physic
 pub mod integration; // Application integration patterns, component coordination, and event listeners
 pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
+pub mod message_queue; // Messages sent while Juno works, waiting their turn
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
@@ -298,6 +299,11 @@ pub fn install_crypto_provider() {
 /// not a reason to refuse to quit.
 const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
@@ -358,6 +364,12 @@ pub fn run() {
             get_starters,
             check_server_status,
             submit_query,
+            commands::message_queue::get_message_queue,
+            commands::message_queue::remove_queued_message,
+            commands::message_queue::edit_queued_message,
+            commands::message_queue::move_queued_message_up,
+            commands::message_queue::send_queued_message_now,
+            commands::message_queue::take_returned_draft,
             anthropic::clear_conversation_history, // Add conversation history clearing
             commands::test_system_context,         // Test system context gathering
             // The fourteen orchestrator commands that used to sit here are gone.
@@ -759,8 +771,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            platform::file_panels::load_chat_import,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,
@@ -843,6 +853,7 @@ pub fn run() {
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,

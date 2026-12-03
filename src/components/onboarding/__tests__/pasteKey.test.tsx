@@ -24,7 +24,7 @@ const KEY = "sk-ant-api03-" + "a1B2".repeat(10);
 const slow = { timeout: 5000 };
 
 /** What the provider says about the key in this test. */
-let verdict: string;
+let verdict: string | Promise<string>;
 
 beforeEach(() => {
   verdict = "ok";
@@ -103,7 +103,7 @@ describe("pasting a key in setup", () => {
     const box = await openStep();
     paste(box, KEY);
 
-    await screen.findByText(/no credit left/, {}, slow);
+    await screen.findByText(/no credit left or has hit its spending limit/, {}, slow);
   });
 
   it("does not hold an unanswered check against the key", async () => {
@@ -141,5 +141,32 @@ describe("a key typed by hand", () => {
     );
     expect(checks).toHaveLength(1);
     expect(checks[0][1]).toEqual({ providerId: "anthropic", apiKey: KEY });
+  });
+
+  // LAC-9512
+  it("shows no error while the person is still typing", async () => {
+    const box = await openStep();
+    paste(box, "s");
+
+    expect(screen.queryByText(/Juno can't find a key in that/)).toBeNull();
+    await screen.findByText(/Juno can't find a key in that/, {}, slow);
+  });
+
+  it("says it is checking only once the typing has paused, and holds Continue until then", async () => {
+    let answer: (v: string) => void = () => {};
+    const pending = new Promise<string>((resolve) => (answer = resolve));
+    const box = await openStep();
+    verdict = pending;
+    paste(box, KEY);
+
+    expect(screen.queryByText("Checking your key…")).toBeNull();
+    expect(continueButton().disabled).toBe(true);
+
+    await screen.findByText("Checking your key…", {}, slow);
+    expect(continueButton().disabled).toBe(true);
+
+    answer("ok");
+    await screen.findByText("Your Anthropic key works.", {}, slow);
+    expect(continueButton().disabled).toBe(false);
   });
 });

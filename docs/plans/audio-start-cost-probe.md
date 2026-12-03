@@ -53,6 +53,111 @@ could not on 2026-11-10 (see that attempt below), and it can again as of
 2026-11-12. That capability has now flipped twice without anyone changing
 Juno, which is why LAC-7587 tracks it separately.
 
+## Result, 2026-12-01 midday: standalone input start is 29.9 ms
+
+Same Mac, same coreaudiod process as the hang described in the next section
+(never restarted, up 16 h), built-in mic at 48 kHz, load average 14-22, Juno
+running. 25 cycles per row, gap 300 ms, 11:53-12:02 ET.
+
+| factor | N | first | min | median | p90 | max | frames |
+|---|---|---|---|---|---|---|---|
+| `baseline` | 25 | 29.5 | 28.5 | **29.9** | 33.1 | 48.2 | 146944 |
+| `output-client` | 25 | 29.3 | 29.2 | **30.5** | 37.2 | 44.6 | 144384 |
+| `spawned-thread` | 25 | 29.1 | 28.6 | **29.2** | 39.4 | 50.7 | 147456 |
+| `second-input` | 25 | 0.3 | 0.3 | **0.4** | 0.6 | 0.6 | 152064 |
+| `hal-crowd` | 25 | 0.7 | 0.6 | **1.0** | 9.2 | 32.4 | 150016 |
+
+`second-input` and `hal-crowd` are fast because a second input stream already has
+the device running, as in the 2026-11-12 run below.
+
+`output-baseline` ten minutes earlier: 5.6 ms median (n=20). A first
+`baseline` run then gave 28.8 ms (n=20, p90 29.4).
+
+At a 30 s idle gap (n=8 per row):
+
+| factor | median 2026-11-12 | median 2026-12-01 | p90 today | max today |
+|---|---|---|---|---|
+| `baseline` | 72.6 | **32.9** | 33.3 | 37.3 |
+| `spawned-thread` | 75.6 | **35.2** | 45.1 | 55.8 |
+
+**The 30 s idle effect measured on 2026-11-12 did not reproduce at n=8.** Treat idle
+time as an unconfirmed explanation for Juno's 161 ms. The 120 s gap was not
+re-run. `rate-mismatch` and `all-factors` were left out because they change the
+device's sample rate under a running Juno.
+
+No standalone row is near 161 ms, so that cost is not a floor every CoreAudio
+client pays on this Mac. The probe still cannot model a signed,
+hardened-runtime bundle under its own TCC identity, so this does not show where
+inside Juno's process the time goes.
+
+## 2026-12-01 morning: input setup hung although access was allowed (LAC-9434)
+
+No input row could be timed in this run. It cleared later the same day.
+
+zero, macOS 26.6.2, built-in mic at 48 kHz, up 12 h 36 m (coreaudiod the same),
+load average 13-19, Juno running and idle. Probe launched by a Paperclip agent
+run.
+
+| factor | N | min | median | p90 | max |
+|---|---|---|---|---|---|
+| `output-baseline` (control, output unit) | 20 | 4.6 | **5.2** | 5.8 | 6.5 |
+| every input row | 0 | - | **unmeasurable** | - | - |
+
+### What was ruled out
+
+- **Missing permission.** `AVCaptureDevice` reports `allowed`, and tccd answers
+  coreaudiod's microphone check with `authValue=2` within a few milliseconds.
+- **Another client running the device.** `kAudioDevicePropertyDeviceIsRunningSomewhere`
+  was 0 on the built-in mic, and on every other device, with Juno running.
+  `corespeechd` appeared once in the process list as running input and was gone
+  on the next three reads, with the mic still 0. The one dictation in Juno's log
+  that day (06:22:34Z) also ended normally: `stop_dictation` at 06:22:40Z, tray
+  back to Idle. This does not rule out a client holding a stopped stream, which
+  the property does not show.
+- **The built-in mic itself.** `AudioDeviceCreateIOProcID`, with a no-op
+  callback and nothing started, one fresh process per device:
+
+| device | result |
+|---|---|
+| MacBook Air Speakers (output) | returned in 61-67 ms |
+| external monitor (output) | returned in 55 ms |
+| BlackHole 2ch (virtual, has inputs) | no answer in 45 s |
+| MacBook Air Microphone | no answer in 45 s |
+
+So the stall is at stream setup for devices with inputs, before any start.
+
+### Where it stops
+
+Unified log for one hung registration on the built-in mic
+(`log show --info --debug`, client pid 99527):
+
+| time | event |
+|---|---|
+| 08:20:59.238 | coreaudiod asks tccd: Microphone. Allowed at .241 |
+| 08:20:59.241 | coreaudiod asks tccd: ScreenCapture. Allowed at .243 |
+| 08:20:59.281 | coreaudiod's IO-context thread logs a third `TCCAccessRequest() IPC` |
+| 08:21:29.281 | client: `got an error from the server, 0x10004003` (receive timed out) |
+
+For the third call the captured log has no `SEND` line, no tccd receipt and no
+reply, and that thread logs nothing more in the window. A second hung run
+(08:20:07) showed a third call at the same point. An output device makes the
+first two calls and no third, and returns.
+
+**What this does not establish:** which service the third call asks about, or
+why it does not complete. Sampling coreaudiod needs root and was not done. It is
+a correlation in two runs, not a diagnosed cause. Also untested: whether a
+client under a different TCC identity hangs the same way, and whether Juno
+could still open the mic at the time (no dictation after 01:22 ET).
+
+### It cleared without restarting coreaudiod
+
+Input rows ran at 11:52 ET with the same coreaudiod process. Juno's log shows it
+was started three times between 11:29 and 11:30 ET (branch builds, then release
+0.8.316), so the process that had been running during the hang was gone. That is
+the one change observed, **not a shown cause**: nothing was measured between
+08:24 and 11:52. If the hang returns, quit Juno (with the owner's agreement) and
+re-run `--only baseline` before touching coreaudiod.
+
 ## The probe
 
 `crates/audio-start-probe` — a workspace member, binary only, nothing depends
@@ -219,9 +324,9 @@ the reason is macOS TCC, not CoreAudio:
   cpal's `default_input_config` → `audio_unit_from_device` →
   `AudioUnitSetProperty`.
 
-The probe now detects this in one preflight call and prints the diagnosis plus
-the `log show` command that confirms it, instead of hanging silently for
-minutes. `--only output-baseline` still runs, because an output unit needs no
+The probe detects the hang in one preflight call instead of hanging silently
+for minutes. Since LAC-9434 it also reads the permission status and the
+device's running state, and names which case it is. `--only output-baseline` still runs, because an output unit needs no
 grant.
 
 ### What the control does establish

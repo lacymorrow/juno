@@ -66,7 +66,7 @@ permissions:
 jobs:
   live:
     name: One real turn per provider
-    # macOS for the same reason as the `rust` job in ci.yml: src-tauri links
+    # macOS for the same reason as the `rust-macos` job in ci.yml: src-tauri links
     # Apple frameworks, so a Linux runner fails at link time.
     runs-on: macos-latest
     timeout-minutes: 45

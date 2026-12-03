@@ -66,6 +66,8 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "macos")]
 mod hal;
+#[cfg(target_os = "macos")]
+mod mic_access;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
@@ -101,8 +103,8 @@ audio-start-probe — time AudioOutputUnitStart through Juno's vendored cpal
     --gap-ms <n>     idle time between cycles (default 300). Not timed.
     --preflight-ms <n>
                      how long to wait for the microphone to answer once, before
-                     giving up on every input row (default 8000). See the note
-                     printed on a timeout: it is usually TCC, not CoreAudio.
+                     giving up on every input row (default 8000). The note
+                     printed on a timeout says whether permission is the cause.
     --only <keys>    comma-separated factor keys, in place of all of them
     --list           print the factor keys and exit
     --help           this
@@ -393,6 +395,22 @@ fn print_environment(opts: &Opts) -> Result<(), String> {
                 .join(", ")
         }
     );
+    // Read before the probe opens anything, so a `yes` is some other client.
+    println!(
+        "- input running on any client: {}",
+        match hal::running_somewhere(id) {
+            Ok(true) => "yes".to_string(),
+            Ok(false) => "no".to_string(),
+            Err(e) => e,
+        }
+    );
+    println!(
+        "- microphone access: {}",
+        match mic_access::status() {
+            Ok(access) => access.label(),
+            Err(e) => e,
+        }
+    );
     println!(
         "- cycles per factor: {}, hold {} ms, gap {} ms",
         opts.cycles,
@@ -404,6 +422,7 @@ fn print_environment(opts: &Opts) -> Result<(), String> {
     // run is the thing that spawned the session, not this binary and not the
     // terminal. Measured on 2026-11-10: a Paperclip agent run attributed to
     // Homebrew's `node`. The preflight note says how to read it off the log.
+    // The access line above is the verdict for that same identity.
     println!(
         "- context: unbundled binary, microphone grant resolved against its TCC \
          responsible process (NOT Juno's bundle id)"
@@ -412,38 +431,17 @@ fn print_environment(opts: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-/// What a preflight timeout almost always means, and how to confirm it.
-#[cfg(target_os = "macos")]
-const TCC_HINT: &str = r#"
-This is almost always macOS TCC rather than CoreAudio. A process whose
-*responsible* process has no recorded microphone decision gets a pending
-prompt, not a denial, and coreaudiod stops answering it: every HAL call then
-returns after exactly 30 s with MACH_RCV_TIMED_OUT (0x10004003). Confirm it:
-
-    log show --last 5m --predicate 'process == "tccd"' --style compact \
-      | grep -E 'AUTHREQ_PROMPTING|AUTHREQ_ATTRIBUTION'
-
-Read the `responsible=` path on the attribution line. That is the identity
-that needs Microphone ticked in System Settings > Privacy & Security >
-Microphone, and it is often NOT this binary: launched from an agent or a
-daemon it is the parent that spawned the session, so granting it is a real
-security decision for whoever owns the machine.
-
-The control row needs no microphone grant and still works:
-
-    audio-start-probe --only output-baseline
-"#;
-
 /// Can this process reach the microphone at all?
 ///
-/// A process whose TCC *responsible* process has no recorded microphone
-/// decision does not get a denial — it gets a pending prompt, and coreaudiod
-/// then stops answering it. Every HAL call returns after exactly 30 s with
-/// `MACH_RCV_TIMED_OUT` (0x10004003), and cpal's `default_input_config` is the
-/// first call to hit it, so without this the probe sits for minutes printing
-/// nothing at all. The timing thread is abandoned rather than joined: it is
-/// blocked in a synchronous Mach call that cannot be cancelled, and the
-/// process is about to exit.
+/// Two things leave this hanging rather than failing. A responsible process
+/// with no recorded microphone decision gets a pending prompt, not a denial. And
+/// on 2026-12-01 an *allowed* one hung too, for a reason not yet established
+/// (see `docs/plans/audio-start-cost-probe.md`). In both cases the HAL call returns
+/// after 30 s with `MACH_RCV_TIMED_OUT` (0x10004003), and cpal's
+/// `default_input_config` is the first call to hit it, so without this the probe
+/// sits for minutes printing nothing at all. The timing thread is abandoned
+/// rather than joined: it is blocked in a synchronous Mach call that cannot be
+/// cancelled, and the process is about to exit.
 #[cfg(target_os = "macos")]
 fn preflight(timeout: Duration) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -465,10 +463,17 @@ fn preflight(timeout: Duration) -> Result<(), String> {
 
     match rx.recv_timeout(timeout) {
         Ok(outcome) => outcome,
-        Err(_) => Err(format!(
-            "the microphone did not answer within {} ms, so no input row can be timed.\n{TCC_HINT}",
-            timeout.as_millis()
-        )),
+        Err(_) => {
+            // Property reads still answer while stream setup is stuck.
+            let running = cpal::default_host()
+                .default_input_device()
+                .and_then(|device| hal::running_somewhere(hal::device_id(&device)).ok());
+            Err(format!(
+                "the microphone did not answer within {} ms, so no input row can be timed.\n\n{}",
+                timeout.as_millis(),
+                mic_access::unreachable_note(mic_access::status().ok(), running)
+            ))
+        }
     }
 }
 
@@ -863,7 +868,7 @@ fn report(rows: &[Measurement], blocked: Option<&str>) {
         println!(
             "**Every microphone row was skipped: this process cannot reach the microphone.** \
              Whatever rows are above timed an output unit, which needs no grant, so they say the \
-             HAL path works here — they say nothing about Juno's 161 ms."
+             output path works here — they say nothing about Juno's 161 ms."
         );
         println!();
         println!("{blocked}");
