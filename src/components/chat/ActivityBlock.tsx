@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, ChevronRight, Circle, Minus, X, Brain } from "lucide-react";
+import { Check, ChevronRight, Circle, X, Brain } from "lucide-react";
 import { ToolInput, ToolOutput } from "@/components/ai-elements/tool";
 import { ScreenshotDisclosure } from "@/components/ChatMessageV2";
 import type { ChatMessage } from "@/types/chat";
@@ -46,7 +46,13 @@ function Glyph({ state, thought }: { state: StepState; thought: boolean }) {
     );
   if (state === "failed") return <X aria-hidden className={cn(base, "text-red-500")} />;
   if (state === "unknown")
-    return <Minus aria-hidden className={cn(base, "text-muted-foreground/60")} />;
+    // A plain, still, uncoloured dot: not the pulse (running), not the hollow
+    // circle (stopped). A legacy row must not read as either.
+    return (
+      <span aria-hidden className="flex size-3.5 shrink-0 items-center justify-center">
+        <span className="size-1.5 rounded-full bg-muted-foreground/50" />
+      </span>
+    );
   if (state === "stopped")
     return <Circle aria-hidden className={cn(base, "text-muted-foreground")} />;
   return thought ? (
