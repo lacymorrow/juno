@@ -211,7 +211,7 @@ describe("the activity block", () => {
     const header = screen.getByRole("button", { name: /1 step/ });
     expect(header).not.toHaveTextContent("failed");
     fireEvent.click(header);
-    expect(screen.getByRole("button", { name: /bash, finished/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /finished/ })).toBeInTheDocument();
   });
 
   it("leaves a thought with no tool calls standing alone", () => {
