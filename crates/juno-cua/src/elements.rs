@@ -50,7 +50,7 @@ impl Elements {
             }),
             json!({
                 "name": "pressElement",
-                "description": "Press a control by its id from the latest listElements, without moving the pointer. The result's 'window_changes' holds what changed. An id from another window, or of a control that has gone, is refused with the reason.",
+                "description": "Press a control by its id from the latest listElements, without moving the pointer. The result's 'window_changes' holds what changed in the window you pressed in; a window the press opened is not covered, so list it by name. If the result has no 'window_changes', list again. An id from another window, or of a control that has gone, is refused with the reason.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

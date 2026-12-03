@@ -4092,7 +4092,7 @@ pub fn create_versioned_tools(version_config: ToolVersionConfig) -> Vec<ToolDefi
 Work through accessibility first and pixels last:
 1. List the window's controls: {\"action\": \"elements\", \"window\": \"Calculator\"}. You get every button, field and piece of text with an id, its name and its current value. It works on windows behind other windows and costs far fewer tokens than a screenshot.
 2. Act on a control by id: {\"action\": \"left_click\", \"element\": \"e7\"}, or {\"action\": \"type\", \"element\": \"e3\", \"text\": \"hello\"}. The result names the control that was pressed.
-3. Read the outcome in the result: 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved. Controls it does not mention are unchanged and keep their ids. A repeat listing works the same way; add \"full\": true if you no longer have the earlier list.
+3. Read the outcome in the result: 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved. Controls it does not mention are unchanged and keep their ids. It reads only the window you last listed: a window the action opened is not covered, so list that one by name. If a result has no 'window_changes', list again. A repeat listing works the same way; add \"full\": true if you no longer have the earlier list.
 Use screenshots and coordinates only when a window has no controls to list (games, canvases, remote screens) or you need to see its layout. Then prefer {\"action\": \"screenshot\", \"window\": \"Calculator\"}: a picture of just that window, even when it is covered. Coordinates you send afterwards are pixels in that picture. A screenshot without 'window' is the whole screen, in screen coordinates.
 
 Always say which window you mean with 'window' (its title, its app's name, or its id). The window you name becomes your working window: later actions without 'window' go to it, never to whatever is on top, and a click that would land on another app is refused instead of sent.
@@ -4278,7 +4278,7 @@ Example usage:
 
 Always name the window (its title, its app's name, or its id). It becomes your working window: computer-tool actions without a window go to it, and a click that would land on another app is refused.
 
-A control keeps its id while it exists. After an action, 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved; there is no need to list again to read the result. A repeat list is told the same way; add full: true if you no longer have the earlier one.".to_string(),
+A control keeps its id while it exists. After an action, 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved; there is no need to list again to read the result, unless the result has no 'window_changes' (then list again). It reads only the window you last listed; a window the action opened is not covered, so list that one. A repeat list is told the same way; add full: true if you no longer have the earlier one.".to_string(),
         api_type: None,
         beta_flag: None,
         input_schema: json!({

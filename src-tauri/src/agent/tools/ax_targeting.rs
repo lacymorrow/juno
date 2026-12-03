@@ -204,6 +204,30 @@ pub fn read_elements(pin: PinnedWindow) -> Result<ElementListing, String> {
     })
 }
 
+type FrameKey = (u64, u64, u64, u64);
+
+fn frame_key(f: (f64, f64, f64, f64)) -> FrameKey {
+    (f.0.to_bits(), f.1.to_bits(), f.2.to_bits(), f.3.to_bits())
+}
+
+/// Each distinct frame's centre in the agent's coordinates, `None` when the
+/// frame it is reading does not fit this window. Takes no lock.
+fn placed_centres(
+    frames: impl Iterator<Item = (f64, f64, f64, f64)>,
+    frame_fits: bool,
+) -> std::collections::HashMap<FrameKey, Option<(f64, f64)>> {
+    let mut placed = std::collections::HashMap::new();
+    for frame in frames {
+        placed.entry(frame_key(frame)).or_insert_with(|| {
+            frame_fits.then(|| {
+                let (x, y) = center(frame);
+                coordinates::screen_to_frame(x, y)
+            })
+        });
+    }
+    placed
+}
+
 /// Number a listing's elements, make its window the working window, and
 /// describe it for the agent: every control, or what changed since it last
 /// heard about this window unless it asked for `full`. Runs on the agent's
@@ -227,18 +251,17 @@ pub fn present_elements(listing: ElementListing, full: bool) -> Value {
         pid: pin.pid,
         window_id: pin.window_id,
     };
+    // Placing a centre can list every window on screen (`screen_to_frame`
+    // re-reads the window's live origin), so do it for each distinct frame
+    // BEFORE taking the targets lock; the lock is held only to record (Rule 5).
+    let placed = placed_centres(elements.iter().map(|(info, _)| info.frame), frame_fits);
     let described = with_targets(|t| {
         ax_elements::describe_listing(
             &mut t.elements,
             key,
             elements,
             |(info, _)| info,
-            |frame| {
-                frame_fits.then(|| {
-                    let (x, y) = center(frame);
-                    coordinates::screen_to_frame(x, y)
-                })
-            },
+            |frame| placed.get(&frame_key(frame)).copied().flatten(),
             full,
         )
     });
@@ -483,6 +506,17 @@ pub fn adopt_picture(picture: WindowPicture) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tab_note_belongs_to_full_listings_only() {
+        // A changes-only reply has no `elements`, so there is no strip to
+        // explain and the note must not appear (LAC-9308 note, LAC-9306 diff).
+        let changes_only =
+            json!({ "changes": { "changed": [{ "id": "e1", "inactive_tabs_omitted": 29 }] } });
+        assert_eq!(omitted_tabs_note(&changes_only["elements"]), None);
+        let full = json!({ "elements": [{ "id": "e1", "inactive_tabs_omitted": 3 }] });
+        assert!(omitted_tabs_note(&full["elements"]).is_some());
+    }
+
     #[test]
     fn a_collapsed_tab_strip_is_explained_once() {
         let listing = json!([

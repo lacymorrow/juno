@@ -560,6 +560,67 @@ mod tests {
     }
 
     #[test]
+    fn a_baseline_is_still_good_at_exactly_two_minutes_and_gone_a_moment_after() {
+        let mut ledger = Ledger::default();
+        let start = Instant::now();
+        list(&mut ledger, A, &keypad(), start);
+        assert!(ledger.has_baseline(A, start + MAX_BASELINE_AGE));
+        assert!(!ledger.has_baseline(A, start + MAX_BASELINE_AGE + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn changes_of_exactly_half_the_listing_are_still_sent_as_changes() {
+        let line = |n: u32, text: &str| (n, text.to_string());
+        let before = [line(1, "aaaaaaaaaa"), line(2, "bbbbbbbbbb")];
+        // 10 of 20 bytes changed: half is allowed.
+        let half = [line(1, "xxxxxxxxxx"), line(2, "bbbbbbbbbb")];
+        assert_eq!(
+            diff(&before, &half),
+            Report::Changes {
+                changed: vec![0],
+                removed: None
+            }
+        );
+        // 11 of 21: more than half, so the whole listing.
+        let over = [line(1, "xxxxxxxxxxx"), line(2, "bbbbbbbbbb")];
+        assert_eq!(diff(&before, &over), Report::Full);
+    }
+
+    #[test]
+    fn a_small_listing_with_only_a_changed_control_reports_just_it() {
+        let mut ledger = Ledger::default();
+        let now = Instant::now();
+        let mut els = keypad();
+        els.extend((0..10).map(|i| El(300 + i, "button spare")));
+        list(&mut ledger, A, &els, now);
+        els[0].1 = "text 7";
+        assert_eq!(
+            list(&mut ledger, A, &els, now).1,
+            Report::Changes {
+                changed: vec![0],
+                removed: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_small_listing_with_only_a_removed_control_reports_just_its_id() {
+        let mut ledger = Ledger::default();
+        let now = Instant::now();
+        let mut els = keypad();
+        els.extend((0..10).map(|i| El(300 + i, "button spare")));
+        list(&mut ledger, A, &els, now);
+        els.pop();
+        assert_eq!(
+            list(&mut ledger, A, &els, now).1,
+            Report::Changes {
+                changed: vec![],
+                removed: Some("e15".to_string())
+            }
+        );
+    }
+
+    #[test]
     fn ids_round_trip() {
         assert_eq!(element_id(1), "e1");
         assert_eq!(parse_element_id("E12"), Some(12));
