@@ -63,6 +63,7 @@ vi.mock("../index", async () => {
     ModelsSettings: stub("models"),
     ToolsSettings: stub("tools"),
     AutomationsSettings: stub("automations"),
+    MemorySettings: stub("memory"),
     NetworkSettings: stub("network"),
     SecuritySettings: SecurityStub,
     AdvancedSettings: stub("advanced"),

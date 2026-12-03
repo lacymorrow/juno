@@ -10,26 +10,34 @@
 //!   there is no in-memory cache to drift out of sync.
 //! - A background loop (started from `lib.rs` setup) checks for due automations
 //!   every `TICK_INTERVAL_SECS` and fires them sequentially through the same
-//!   orchestrator entry point the cloud connector uses (`anthropic::submit_query`).
+//!   orchestrator entry point the cloud connector uses (`anthropic::run_query`,
+//!   the body of `submit_query`).
 //! - A run that comes due late (the computer was asleep, or Juno was closed) still
 //!   fires once if a scheduled slot falls inside the automation's grace window,
 //!   otherwise it is skipped (`late_run_decision`).
 //! - A schedule that has run out (a year-limited cron) disables the automation
 //!   and leaves `last_result` alone: finishing is not failing.
+//! - `last_result` records how the run ended, not that it was submitted: a
+//!   failed run is `error: ...`, a stopped or replaced one `cancelled`
+//!   ([`report_firing`]).
 //! - Cron parsing uses the `cron` crate (6/7-field expressions with seconds).
 //!   Standard 5-field expressions are accepted and normalized by prepending `0 `.
 //! - Every "next run" is an instant strictly later than the moment it was
 //!   computed from, and every preview is strictly increasing. Both come from
 //!   [`first_slot_after`] rather than from the `cron` iterator, which during
-//!   the DST fall-back hour yields the two readings of each repeated wall
-//!   clock on alternating calls and so is not sorted. That cost a real false
-//!   "runs too often" in the preview; for a single reschedule the guard is
-//!   latent today. [`first_slot_after`] has the measurements (LAC-9440).
+//!   the DST fall-back hour yields only one reading of each repeated wall
+//!   clock (the later one, under `chrono::Local`) and so is neither sorted nor
+//!   complete (LAC-9440, LAC-9449).
+//! - On fall-back day both passes of the repeated hour run: `*/15` fires 8
+//!   times in it. A fixed time inside it (a daily 01:30) is reachable twice,
+//!   at 01:30 EDT and again at 01:30 EST. One extra run is accepted over a
+//!   dropped one (LAC-9442). Spring forward is unchanged: the missing hour
+//!   stays missing.
 //!
 //! Used by: `commands/scheduled_tasks.rs` (user CRUD), `agent/tools/schedule_tools.rs`
 //! (agent self-scheduling from natural language).
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Local, Offset, TimeZone};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,6 +50,7 @@ use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
+use crate::anthropic::QueryOutcome;
 use crate::constants::events;
 
 /// Store file holding all scheduled automations.
@@ -58,6 +67,10 @@ pub const MIN_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_MISSED_RUN_GRACE_SECS: u64 = 12 * 60 * 60;
 /// `last_result` of an automation whose missed run was skipped.
 const SKIPPED_RESULT: &str = "skipped: too late to run after a missed schedule";
+/// Starts every failed `last_result`; Settings reads it for its failure badge.
+pub const ERROR_PREFIX: &str = "error: ";
+/// `last_result` of a run that was stopped or replaced by a newer query.
+const CANCELLED_RESULT: &str = "cancelled";
 
 /// Serializes every load→mutate→save cycle on the automations store so
 /// concurrent writers (CRUD commands, agent tools, the tick loop) cannot
@@ -191,66 +204,145 @@ fn zone_time<Z: TimeZone>(zone: &Z, secs: u64) -> Option<DateTime<Z>> {
     DateTime::from_timestamp(i64::try_from(secs).ok()?, 0).map(|utc| utc.with_timezone(zone))
 }
 
-/// The first slot of `schedule` that is a real instant strictly after `from`.
+/// How far either offset of a repeated wall clock can sit from `from`'s own
+/// offset. Real DST shifts are an hour, with a couple of two-hour outliers, so
+/// four hours is generous; it only sizes the look-behind and the stop test in
+/// [`first_slot_after`].
+const FOLD_SKEW_SECS: i64 = 4 * 60 * 60;
+
+/// Hard stop on candidate wall clocks examined by one [`first_slot_after`]
+/// call. The real worst case is a per-second cron: the walk covers the
+/// [`FOLD_SKEW_SECS`] look-behind plus the skew-sized stop window, about 14k
+/// wall clocks, well under the cap. The cap exists so a zone that misreports
+/// its own wall clocks ends the search instead of hanging it.
+const MAX_CANDIDATES: usize = 100_000;
+
+/// How many times [`first_slot_after`] restarts a replaying `cron` iterator.
+/// One restart per fold boundary is all a real schedule needs.
+const MAX_RESTARTS: usize = 8;
+
+/// The first slot of `schedule` that is a real instant strictly after `from`,
+/// counting **both** readings of a repeated wall clock (LAC-9449).
 ///
-/// `.find`, not `.next()`. The `cron` iterator walks wall-clock fields and
-/// resolves each candidate through the zone. In the fall-back fold one wall
-/// clock names two instants, and the iterator yields the **first arm** of
-/// chrono's `Ambiguous`, stashing the second for the following call
-/// (`cron-0.17.0`, `schedule.rs:466` and `:555`). So it answers "which wall
-/// clock comes next", not "which instant", and for one hour a year those
-/// differ. Which arm that is depends entirely on how the zone orders the pair,
-/// and that is where this needs stating precisely, because the two readings
-/// pull in opposite directions:
+/// The `cron` iterator walks wall-clock fields and resolves each candidate
+/// through the zone, yielding only the **first arm** of chrono's
+/// `MappedLocalTime::Ambiguous` and stashing the second for a later call
+/// (`cron-0.17.0`, `schedule.rs:466` and `:555`). chrono 0.4.45's `Local`
+/// orders that pair by smaller UTC offset first, which is the *later* instant
+/// (`offset/local/tz_info/timezone.rs:252-256`; `rule.rs:268`, `:280`, `:305`,
+/// `:333`), contradicting the `(earliest, latest)` its own docs promise. Taken
+/// as the answer, that arm skips the whole first pass of the fall-back hour:
+/// `*/15` asked at 00:45 EDT answered 01:00 EST, seventy-five minutes later.
 ///
-/// - **What chrono 0.4.45 actually does.** `MappedLocalTime::Ambiguous`'s own
-///   docs promise `(earliest, latest)`, and `Local` delivers the reverse. Both
-///   implementations order the pair by *smaller* UTC offset first, which is
-///   the *later* instant: the transition-table path at
-///   `offset/local/tz_info/timezone.rs:252-256` and the POSIX-rule path at
-///   `rule.rs:268`, `:280`, `:305`, `:333`. It holds in both hemispheres and
-///   for negative DST too. So the arm the iterator yields first is already the
-///   only reading still ahead of `from`, and a single call cannot answer into
-///   the past. Measured against real `chrono::Local` under
-///   `TZ=America/New_York`: across both 2026 transitions, every 30s for three
-///   hours either side, four cron expressions, `.next()` returned an instant
-///   at or before the question **zero** times, and `.next()` and `.find`
-///   disagreed **zero** times. For a single reschedule this guard is therefore
-///   latent, and the commit that added it claimed otherwise.
-/// - **What the crate's docs promise.** Under the documented order the first
-///   arm is the *earlier* instant: asked at 01:00:30 EST for the next `*/15`,
-///   `.next()` answers 01:15 EDT, forty-five minutes behind the question.
-///   Stored as `next_run_at` that is instantly due, and the tick loop would
-///   fire an unattended agent turn every cycle until the local clock passed
-///   the repeated hour, with `MIN_INTERVAL_SECS` powerless because the
-///   schedule itself was never too frequent. That is a live hazard the moment
-///   chrono makes its implementation match its documentation, which is the
-///   likelier direction of any fix. `Eastern2026` in the tests models this
-///   order deliberately, and it is the only zone where this function changes
-///   an answer.
+/// So this uses the iterator only for *which wall clocks match* and resolves
+/// each one itself:
 ///
-/// What is **not** latent is the preview. `preview_next_runs` walks the same
-/// schedule repeatedly, so it used to see the buffered second arm as its next
-/// entry and stepped an hour backwards on every other entry; see
-/// [`runs_after`] for what that cost. Chaining through this function instead
-/// keeps the sequence sorted under either arm order.
+/// 1. Start the walk [`FOLD_SKEW_SECS`] before `from`. The iterator never
+///    walks backwards in wall-clock time, and from 01:45 EDT the next
+///    reading, 01:00 EST, is an earlier wall clock than `from` shows.
+/// 2. For each distinct wall clock, take every arm of the zone's answer and
+///    keep the earliest instant strictly after `from`.
+/// 3. Stop once no later wall clock can beat the best answer.
 ///
-/// Costs one extra iteration, for one hour a year, and nothing on any other
-/// call: outside the fold the first slot the iterator yields already satisfies
-/// the predicate. The rejected arm is not recomputed either, because the
-/// iterator had already buffered it.
+/// **Each ambiguous arm is round-tripped.** `chrono::Local`'s fold window is
+/// inclusive at both ends, so the wall clock 02:00 on fall-back day is
+/// `Ambiguous` with a second arm that is really 01:00 EST. Taking the earlier
+/// arm there would schedule an hour early, so an arm counts only if it renders
+/// as the wall clock asked about. A `Single` answer is taken as given, which
+/// keeps spring-forward unchanged: a wall clock in the missing hour is `None`
+/// and skipped, and the exclusive gap boundaries resolve as before.
 ///
-/// Both DST directions stay intact. A wall clock inside the spring-forward gap
-/// resolves to `MappedLocalTime::None`, which the crate skips internally
-/// (`LocalResult::None => continue`), so a `None` reaching us still means the
-/// schedule ran out rather than that one candidate was unrepresentable.
+/// Candidates must strictly increase in wall-clock time; a repeat is skipped,
+/// which both drops the stashed second arm (already covered) and keeps the
+/// walk moving if a zone ever yields a `DateTime` whose wall clock is not the
+/// one requested. [`MAX_CANDIDATES`] caps it regardless.
+///
+/// **A fixed daily time in the repeated hour can now run twice**: a 01:30 job
+/// fires at 01:30 EDT and, rescheduled from there, again at 01:30 EST. The
+/// wall clock happens twice and so do the runs; LAC-9442 accepted one extra
+/// run as better than dropping one. Every reschedule is still strictly later
+/// than the last, so it cannot loop.
+///
+/// Works under either arm order: the answer is a function of the set of
+/// readings, not of which one the zone lists first.
 fn first_slot_after<Z: TimeZone>(schedule: &Schedule, from: &DateTime<Z>) -> Option<u64> {
-    schedule
-        .after(from)
-        // `DateTime` compares instants, not wall clocks, which is the whole
-        // point: inside the fold the two candidates render identically.
-        .find(|slot| slot > from)
-        .map(|dt| dt.timestamp().max(0) as u64)
+    let from_ts = from.timestamp();
+    let from_offset = i64::from(from.offset().fix().local_minus_utc());
+    let start = from
+        .clone()
+        .checked_sub_signed(chrono::Duration::seconds(FOLD_SKEW_SECS))?;
+
+    let mut best: Option<i64> = None;
+    let mut last_wall: Option<chrono::NaiveDateTime> = None;
+    // A real reading of `last_wall`, to restart the iterator from.
+    let mut anchor: Option<DateTime<Z>> = None;
+    let mut rewound = false;
+    let mut restarts = 0;
+    let mut iter = schedule.after(&start);
+    for _ in 0..MAX_CANDIDATES {
+        let Some(slot) = iter.next() else {
+            break;
+        };
+        let wall = slot.naive_local();
+        match last_wall {
+            // The stashed second arm of a wall clock already handled.
+            Some(last) if wall == last => continue,
+            Some(last) if wall < last => {
+                // The iterator resumed from the 02:00 fold boundary's bogus
+                // arm (really 01:00 EST) and is walking the fold again. One
+                // such yield is noise; two in a row mean it is replaying and
+                // would never leave the fold, so restart it from a real
+                // reading of `last`.
+                if rewound {
+                    restarts += 1;
+                    let Some(from_anchor) = anchor.as_ref().filter(|_| restarts <= MAX_RESTARTS)
+                    else {
+                        break;
+                    };
+                    iter = schedule.after(from_anchor);
+                    rewound = false;
+                } else {
+                    rewound = true;
+                }
+                continue;
+            }
+            _ => rewound = false,
+        }
+        last_wall = Some(wall);
+
+        // Earliest instant any reading of this or a later wall clock can have.
+        let earliest_possible = wall.and_utc().timestamp() - from_offset - FOLD_SKEW_SECS;
+        if best.is_some_and(|b| b <= earliest_possible) {
+            break;
+        }
+
+        // (instant, whether it must render as `wall`). Only an ambiguous arm
+        // needs the round trip: an arm that does not render as `wall` is
+        // another wall clock's instant (the 02:00 fold boundary). A `Single`
+        // is taken as given, which keeps the spring-forward boundaries as they
+        // were: 02:00 resolves to the instant that renders as 03:00.
+        let zone = slot.timezone();
+        let readings = match zone.from_local_datetime(&wall) {
+            chrono::MappedLocalTime::Single(dt) => [Some((dt, false)), None],
+            chrono::MappedLocalTime::Ambiguous(a, b) => [Some((a, true)), Some((b, true))],
+            chrono::MappedLocalTime::None => [None, None],
+        };
+        for (dt, round_trip) in readings.into_iter().flatten() {
+            // `dt.naive_local()` would be a tautology: chrono builds each arm
+            // from (utc, offset), so it always shows the requested wall clock.
+            // Re-render the instant through the zone to see what it really is.
+            if round_trip && zone.from_utc_datetime(&dt.naive_utc()).naive_local() != wall {
+                continue;
+            }
+            // Past the round trip, so a real reading of `wall`.
+            anchor = Some(dt.clone());
+            let ts = dt.timestamp();
+            if ts > from_ts {
+                best = Some(best.map_or(ts, |b| b.min(ts)));
+            }
+        }
+    }
+    best.map(|ts| ts.max(0) as u64)
 }
 
 /// The next run time (Unix seconds) for `expr` strictly after `after`, reading
@@ -569,8 +661,9 @@ impl MissingNextRun {
 fn heal_missing_next_run<Z: TimeZone>(cron: &str, now: u64, zone: &Z) -> MissingNextRun {
     match next_run_after(cron, now, zone) {
         Ok(next) => MissingNextRun::Reschedule(next),
-        // The `error: ` prefix is what Settings reads for its failure badge.
-        Err(NoNextRun::Unparseable(e)) => MissingNextRun::Disable(Some(format!("error: {}", e))),
+        Err(NoNextRun::Unparseable(e)) => {
+            MissingNextRun::Disable(Some(format!("{ERROR_PREFIX}{e}")))
+        }
         Err(NoNextRun::Finished) => MissingNextRun::Disable(None),
     }
 }
@@ -750,8 +843,52 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Fires a single automation: submits its query to the orchestrator, records the
-/// outcome, emits a frontend event, and (optionally) shows a system notification.
+/// What one firing leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FireReport {
+    last_result: String,
+    /// `None` for a stopped or replaced run: there is nothing to announce.
+    announcement: Option<Announcement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Announcement {
+    /// Why the run failed, if it did.
+    error: Option<String>,
+    /// Body of the system notification for a `notify` automation.
+    notification: String,
+}
+
+/// Turns how a firing ended into what is stored and what is said. `Err` is a
+/// query that was never accepted; `Failed` is one that ran and did not work.
+fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireReport {
+    let failed = |reason: &str, lead: &str| FireReport {
+        last_result: format!("{ERROR_PREFIX}{reason}"),
+        announcement: Some(Announcement {
+            error: Some(reason.to_string()),
+            notification: format!("{lead}: {reason}"),
+        }),
+    };
+    match result {
+        Ok(QueryOutcome::Completed) => FireReport {
+            last_result: "submitted".to_string(),
+            announcement: Some(Announcement {
+                error: None,
+                notification: format!("Running: {query}"),
+            }),
+        },
+        Ok(QueryOutcome::Cancelled) => FireReport {
+            last_result: CANCELLED_RESULT.to_string(),
+            announcement: None,
+        },
+        Ok(QueryOutcome::Failed(reason)) => failed(reason, "Failed"),
+        Err(e) => failed(e, "Failed to start"),
+    }
+}
+
+/// Fires a single automation: runs its query through the orchestrator, records
+/// how it ended, emits a frontend event, and (optionally) shows a system
+/// notification.
 pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) {
     info!(
         "Firing scheduled automation '{}' ({})",
@@ -760,34 +897,36 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
 
     let state = app.state::<crate::state::AppState>();
     let result =
-        crate::anthropic::submit_query(automation.query.clone(), None, state, app.clone()).await;
+        crate::anthropic::run_query(automation.query.clone(), None, state, app.clone()).await;
+    let report = report_firing(&result, &automation.query);
 
     automation.last_run_at = Some(now_secs());
-    automation.last_result = Some(match &result {
-        Ok(()) => "submitted".to_string(),
-        Err(e) => format!("error: {}", e),
-    });
+    automation.last_result = Some(report.last_result);
+
+    let Some(Announcement {
+        error,
+        notification,
+    }) = report.announcement
+    else {
+        return;
+    };
 
     let payload = json!({
         "id": automation.id,
         "name": automation.name,
         "query": automation.query,
-        "success": result.is_ok(),
-        "error": result.as_ref().err(),
+        "success": error.is_none(),
+        "error": error,
     });
     if let Err(e) = app.emit(events::scheduler::AUTOMATION_FIRED, payload) {
         warn!("Failed to emit automation-fired event: {}", e);
     }
 
     if automation.notify {
-        let body = match &result {
-            Ok(()) => format!("Running: {}", automation.query),
-            Err(e) => format!("Failed to start: {}", e),
-        };
         crate::commands::notifications::notify(
             app,
             &format!("Juno automation: {}", automation.name),
-            &body.chars().take(200).collect::<String>(),
+            &notification.chars().take(200).collect::<String>(),
         );
     }
 }
@@ -795,6 +934,46 @@ pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LAC-9465: Settings shows "Last run failed" only for `error: `, so a
+    /// failed run recorded as "submitted" looked healthy forever.
+    #[test]
+    fn a_failed_run_is_stored_and_announced_as_a_failure() {
+        let report = report_firing(&Ok(QueryOutcome::Failed("No luck.".into())), "check mail");
+        assert_eq!(report.last_result, "error: No luck.");
+        assert_eq!(
+            report.announcement,
+            Some(Announcement {
+                error: Some("No luck.".into()),
+                notification: "Failed: No luck.".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_rejected_run_failed_to_start() {
+        let report = report_firing(&Err("Too many requests".into()), "check mail");
+        assert_eq!(report.last_result, "error: Too many requests");
+        assert_eq!(
+            report.announcement.map(|a| a.notification).as_deref(),
+            Some("Failed to start: Too many requests")
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_is_not_a_failure_and_says_nothing() {
+        let report = report_firing(&Ok(QueryOutcome::Cancelled), "check mail");
+        assert_eq!(report.last_result, "cancelled");
+        assert!(!report.last_result.starts_with("error"));
+        assert_eq!(report.announcement, None);
+    }
+
+    #[test]
+    fn a_completed_run_is_stored_as_submitted() {
+        let report = report_firing(&Ok(QueryOutcome::Completed), "check mail");
+        assert_eq!(report.last_result, "submitted");
+        assert_eq!(report.announcement.and_then(|a| a.error), None);
+    }
 
     #[test]
     fn normalizes_five_field_cron() {
@@ -1486,10 +1665,9 @@ mod tests {
     // 2. **Latent, guarded.** A single reschedule answering into the past.
     //    Needs the arm order chrono documents but does not implement, so it
     //    cannot happen today. Cases on [`Eastern2026`], each saying so.
-    // 3. **Live, not fixed here.** The whole first pass of the repeated hour
-    //    is skipped. Pre-existing, out of this PR's scope, and filed as
-    //    LAC-9449 with the 02:00 trap written up. Pinned below so a future
-    //    change to the arm handling cannot alter it unnoticed.
+    // 3. **Live, fixed in LAC-9449.** The whole first pass of the repeated
+    //    hour was skipped. Both passes are walked now, with the 02:00 trap
+    //    (an ambiguous arm that is really 01:00) round-tripped away.
 
     /// Walks `0 */15 * * * *` from `from` until the answers pass `end`,
     /// asserting every step advances, and returns the slots.
@@ -1569,11 +1747,11 @@ mod tests {
         assert_eq!(
             chained,
             vec![
-                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST
-                utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
-                utc_secs(2026, 11, 1, 6, 30), // 01:30 EST
-                utc_secs(2026, 11, 1, 6, 45), // 01:45 EST
-                utc_secs(2026, 11, 1, 7, 0),  // 02:00 EST
+                utc_secs(2026, 11, 1, 5, 0),  // 01:00 EDT
+                utc_secs(2026, 11, 1, 5, 15), // 01:15 EDT
+                utc_secs(2026, 11, 1, 5, 30), // 01:30 EDT
+                utc_secs(2026, 11, 1, 5, 45), // 01:45 EDT
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST, the hour again
             ]
         );
         assert!(chained.windows(2).all(|w| w[0] < w[1]));
@@ -1661,29 +1839,33 @@ mod tests {
         );
     }
 
-    /// A daily job in the fold runs **once**, at the second reading of its
-    /// wall clock, whichever side of the fold the reschedule happens on.
+    /// A daily 01:30 job is reachable **twice** on fall-back day: 01:30 EDT
+    /// first, then 01:30 EST. At most twice (LAC-9449, accepted in LAC-9442).
     ///
-    /// The first round of this work pinned "may run twice, and at most twice".
-    /// That is reachable only under the documented arm order, and is pinned
-    /// there instead; under `chrono::Local` the earlier reading is never
-    /// offered, so there is nothing to double-fire.
+    /// The wall clock really happens twice, so a run per occurrence is what a
+    /// user who set "01:30" can defend, and the alternative was an hour-late
+    /// first run. The ceiling holds: from 01:30 EST the answer is tomorrow.
     #[test]
-    fn a_daily_job_runs_once_in_the_fold() {
+    fn a_daily_job_can_run_twice_in_the_fold_but_no_more() {
+        let edt = utc_secs(2026, 11, 1, 5, 30); // 01:30 EDT
         let est = utc_secs(2026, 11, 1, 6, 30); // 01:30 EST
         let tomorrow = utc_secs(2026, 11, 2, 6, 30); // 01:30 EST on the 2nd
 
-        // From before the fold, the answer is the EST reading. The EDT one
-        // (01:30 EDT, an hour earlier) is simply never offered.
+        // From before the fold, the first reading comes first.
         assert_eq!(
             next_run_after(
                 "0 30 1 * * *",
-                utc_secs(2026, 11, 1, 4, 0),
+                utc_secs(2026, 11, 1, 4, 0), // 00:00 EDT
                 &EasternAsLocal2026
             ),
+            Ok(edt)
+        );
+        // Having fired at 01:30 EDT, the reschedule takes the second reading.
+        assert_eq!(
+            next_run_after("0 30 1 * * *", edt, &EasternAsLocal2026),
             Ok(est)
         );
-        // From inside the repeated hour, the same answer.
+        // From inside the repeated hour's second pass, the same.
         assert_eq!(
             next_run_after(
                 "0 30 1 * * *",
@@ -1692,9 +1874,9 @@ mod tests {
             ),
             Ok(est)
         );
-        // And from just after it, tomorrow. One run, not two.
+        // And from just after it, tomorrow. Twice is the ceiling.
         assert_eq!(
-            next_run_after("0 30 1 * * *", est + 5, &EasternAsLocal2026),
+            next_run_after("0 30 1 * * *", est, &EasternAsLocal2026),
             Ok(tomorrow)
         );
     }
@@ -1732,48 +1914,93 @@ mod tests {
         );
     }
 
-    /// The defect this PR does **not** fix, pinned as it stands: the first
-    /// pass of the repeated hour is skipped outright.
+    /// LAC-9449, fixed: the first pass of the repeated hour is walked.
     ///
-    /// `*/15` walked from 00:45 EDT jumps straight to 01:00 EST, a gap of
-    /// seventy-five minutes, and fires four times in the repeated hour instead
-    /// of eight. A daily 01:30 lands on the EST reading. Pre-existing, and the
-    /// fix is not a one-line arm swap, so it is LAC-9449 rather than a hunk
-    /// here: `chrono::Local` reports the wall clock 02:00 as ambiguous with a
-    /// second arm that is really 01:00 EST, so arms have to be round-tripped
-    /// through the zone before one can be chosen.
-    ///
-    /// Asserted so that a change to the arm handling cannot start replaying
-    /// that hour without a red test to discuss it at. A red here is LAC-9449
-    /// being fixed, not a regression.
+    /// `*/15` from 00:45 EDT used to jump to 01:00 EST, seventy-five minutes
+    /// on, firing four times in the hour instead of eight.
     #[test]
-    fn the_first_pass_of_the_repeated_hour_is_skipped_lac_9449() {
+    fn the_first_pass_of_the_repeated_hour_is_walked_lac_9449() {
         let before = utc_secs(2026, 11, 1, 4, 45); // 00:45 EDT, first pass
-        let runs = runs_after("0 */15 * * * *", before, 4, &EasternAsLocal2026).expect("slots");
+        let runs = runs_after("0 */15 * * * *", before, 10, &EasternAsLocal2026).expect("slots");
         assert_eq!(
             runs,
             vec![
-                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST, not 01:00 EDT
+                utc_secs(2026, 11, 1, 5, 0),  // 01:00 EDT
+                utc_secs(2026, 11, 1, 5, 15), // 01:15 EDT
+                utc_secs(2026, 11, 1, 5, 30), // 01:30 EDT
+                utc_secs(2026, 11, 1, 5, 45), // 01:45 EDT
+                utc_secs(2026, 11, 1, 6, 0),  // 01:00 EST
                 utc_secs(2026, 11, 1, 6, 15), // 01:15 EST
                 utc_secs(2026, 11, 1, 6, 30), // 01:30 EST
                 utc_secs(2026, 11, 1, 6, 45), // 01:45 EST
+                utc_secs(2026, 11, 1, 7, 0),  // 02:00 EST
+                utc_secs(2026, 11, 1, 7, 15), // 02:15 EST
             ]
         );
         assert_eq!(
             runs[0] - before,
-            75 * 60,
-            "seventy-five minutes for a quarter-hourly schedule"
+            15 * 60,
+            "fifteen minutes, not seventy-five"
         );
+        assert!(runs.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
+        assert!(runs_are_far_enough_apart(&runs));
 
-        // From inside the first pass, the same skip: the next answer is in the
-        // second pass, not fifteen minutes later.
+        // From inside the first pass, the next answer is fifteen minutes on.
         assert_eq!(
             next_run_after(
                 "0 */15 * * * *",
                 utc_secs(2026, 11, 1, 5, 0), // 01:00 EDT
                 &EasternAsLocal2026
             ),
-            Ok(utc_secs(2026, 11, 1, 6, 15)), // 01:15 EST
+            Ok(utc_secs(2026, 11, 1, 5, 15)), // 01:15 EDT
+        );
+        // And from the end of the first pass, the second pass begins.
+        assert_eq!(
+            next_run_after(
+                "0 */15 * * * *",
+                utc_secs(2026, 11, 1, 5, 45), // 01:45 EDT
+                &EasternAsLocal2026
+            ),
+            Ok(utc_secs(2026, 11, 1, 6, 0)), // 01:00 EST
+        );
+    }
+
+    /// The 02:00 trap from LAC-9449: `chrono::Local` calls 02:00 on fall-back
+    /// day ambiguous, and its second arm is really 01:00 EST. A naive earliest
+    /// arm would schedule a `0 0 2` job an hour early.
+    #[test]
+    fn the_two_oclock_fold_boundary_is_not_scheduled_an_hour_early() {
+        assert_eq!(
+            next_run_after(
+                "0 0 2 * * *",
+                utc_secs(2026, 11, 1, 4, 0), // 00:00 EDT
+                &EasternAsLocal2026
+            ),
+            Ok(utc_secs(2026, 11, 1, 7, 0)), // 02:00 EST, not 01:00 EST
+        );
+    }
+
+    /// Spring forward is unchanged by LAC-9449: the missing hour stays
+    /// missing on the production-shaped zone too.
+    #[test]
+    fn spring_forward_is_unchanged_on_the_production_shaped_zone() {
+        let seventh = utc_secs(2026, 3, 7, 7, 30); // 02:30 EST
+        assert_eq!(
+            next_run_after("0 30 2 * * *", seventh - 1, &EasternAsLocal2026),
+            Ok(seventh)
+        );
+        assert_eq!(
+            next_run_after("0 30 2 * * *", seventh, &EasternAsLocal2026),
+            Ok(utc_secs(2026, 3, 9, 6, 30)), // 02:30 EDT, the 9th
+        );
+        // The boundary wall clock keeps resolving to its one instant.
+        assert_eq!(
+            next_run_after(
+                "0 0 2 * * *",
+                utc_secs(2026, 3, 8, 5, 0), // 00:00 EST
+                &EasternAsLocal2026
+            ),
+            Ok(utc_secs(2026, 3, 8, 7, 0)),
         );
     }
 
@@ -1837,7 +2064,7 @@ mod tests {
 
     /// Under the documented order the repeated hour **is** replayed when the
     /// walk starts in the first pass, which is the opposite of what Juno does
-    /// today (see `the_first_pass_of_the_repeated_hour_is_skipped_lac_9449`).
+    /// today (see `the_first_pass_of_the_repeated_hour_is_walked_lac_9449`).
     ///
     /// The first round of this work asserted the skip on this zone and called
     /// it production behaviour. It is neither: on this zone the hour replays,
@@ -1867,9 +2094,8 @@ mod tests {
     /// Under the documented order a daily 01:30 job becomes reachable twice on
     /// fall-back day, and at most twice.
     ///
-    /// Not today's behaviour: `a_daily_job_runs_once_in_the_fold` is. Kept
-    /// because it is the decision LAC-9440 asked for and LAC-9442 accepted,
-    /// and whoever fixes LAC-9449 will have to make it again. 01:30 genuinely
+    /// The same ceiling `a_daily_job_can_run_twice_in_the_fold_but_no_more`
+    /// pins on the production-shaped zone (LAC-9449). 01:30 genuinely
     /// happens twice, so a second run needs the reschedule to land inside the
     /// repeated hour before 01:30 EST: a wake, a launch, a long run ending
     /// there, or a save in Settings. Accepted, because the alternative is
@@ -1881,10 +2107,10 @@ mod tests {
         let est = utc_secs(2026, 11, 1, 6, 30); // 01:30 EST, an hour later
         let tomorrow = utc_secs(2026, 11, 2, 6, 30);
 
-        // Firing at 01:30 EDT and rescheduling at once goes to tomorrow.
+        // Firing at 01:30 EDT and rescheduling takes the second reading.
         assert_eq!(
             next_run_after("0 30 1 * * *", edt + 5, &Eastern2026),
-            Ok(tomorrow)
+            Ok(est)
         );
         // Rescheduling from earlier in the repeated hour takes the second one.
         assert_eq!(

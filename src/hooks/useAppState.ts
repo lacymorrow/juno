@@ -1,6 +1,5 @@
 import { useState, useCallback } from "react";
 import type { AppView } from "@/components/AppHeader";
-import type { ModalType, FeedbackData } from "@/components/ModalSystem";
 
 export interface AppState {
     // View management
@@ -10,10 +9,6 @@ export interface AppState {
     // Processing state
     isProcessing: boolean;
     serverStatus: "connected" | "error" | "connecting";
-
-    // Modal state
-    activeModal: ModalType;
-    feedbackData: FeedbackData;
 
     // Which assistant message just got copied (its button shows a check)
     copiedMessageId: string | null;
@@ -25,30 +20,13 @@ export interface AppState {
 
     // App metadata
     appVersion: string | null;
-    keyboardShortcuts: {
-        agent_mode: string;
-        dictation_input: string;
-        stop_current_task: string;
-        open_settings: string;
-    } | null;
 }
-
-const initialFeedbackData: FeedbackData = {
-    type: "general",
-    title: "",
-    description: "",
-    priority: "medium",
-};
 
 export function useAppState() {
     const [currentView, setCurrentView] = useState<AppView>("chat");
     const [isDevPanelOpen, setIsDevPanelOpen] = useState(false);
     const [isProcessing, setIsProcessing] = useState(false);
     const [serverStatus, setServerStatus] = useState<"connected" | "error" | "connecting">("connecting");
-
-    // Modal state
-    const [activeModal, setActiveModal] = useState<ModalType>(null);
-    const [feedbackData, setFeedbackData] = useState<FeedbackData>(initialFeedbackData);
 
     // Copy feedback state (the reset timer lives in useConversation)
     const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
@@ -60,12 +38,6 @@ export function useAppState() {
 
     // App metadata
     const [appVersion, setAppVersion] = useState<string | null>(null);
-    const [keyboardShortcuts, setKeyboardShortcuts] = useState<{
-        agent_mode: string;
-        dictation_input: string;
-        stop_current_task: string;
-        open_settings: string;
-    } | null>(null);
 
     // Derived state
     const canSubmit = !isProcessing && serverStatus === "connected";
@@ -75,24 +47,17 @@ export function useAppState() {
         setIsDevPanelOpen(prev => !prev);
     }, []);
 
-    const handleFeedbackDataChange = useCallback((data: Partial<FeedbackData>) => {
-        setFeedbackData(prev => ({ ...prev, ...data }));
-    }, []);
-
     return {
         // State
         currentView,
         isDevPanelOpen,
         isProcessing,
         serverStatus,
-        activeModal,
-        feedbackData,
         copiedMessageId,
         isAgentModeActive,
         isDictationActive,
         dictationState,
         appVersion,
-        keyboardShortcuts,
         canSubmit,
 
         // Actions
@@ -101,14 +66,10 @@ export function useAppState() {
         toggleDevPanel,
         setIsProcessing,
         setServerStatus,
-        setActiveModal,
-        setFeedbackData,
-        handleFeedbackDataChange,
         setCopiedMessageId,
         setIsAgentModeActive,
         setIsDictationActive,
         setDictationState,
         setAppVersion,
-        setKeyboardShortcuts,
     };
 }

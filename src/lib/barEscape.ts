@@ -190,16 +190,36 @@ export function escapeHandled(outcome: EscapeOutcome): boolean {
  * - `spare`: nothing yet. Someone typing a draft who clicks away (to copy
  *   something, to look) keeps the chat open for that first click.
  * - `collapse`: the idle bar, draft kept out of sight.
- * - `nothing`: the bar is already idle, a popup owns the moment, or Juno is
- *   busy at the idle bar.
+ * - `nothing`: the bar is already idle, a popup owns the moment, Juno is
+ *   busy at the idle bar, or a microphone is open (`CAPTURE_STATES`).
  */
 export type OutsidePressStep = "spare" | "collapse" | "nothing";
+
+/**
+ * Bar states in which a microphone is open and the person is talking. A click
+ * in another app is then where the words are meant to go: it must never be
+ * read as a dismissal. It used to be: the looks draw the open mic as their
+ * text box, so the click collapsed that "composer" and reported it to Rust as
+ * an Escape, and Rust cancelled the dictation and threw the audio away.
+ */
+export const CAPTURE_STATES: readonly string[] = [
+  UI.BAR_STATES_LISTENING,
+  UI.BAR_STATES_DICTATING,
+  UI.BAR_STATES_TRANSCRIBING,
+  UI.BAR_STATES_FINISHING,
+];
+
+/** Whether a voice capture is open, or its words are still on their way. */
+export function isCaptureState(state: string): boolean {
+  return CAPTURE_STATES.includes(state);
+}
 
 export function outsidePressStep(
   state: BarEscapeState,
   { draftPresent, spared }: { draftPresent: boolean; spared: boolean },
 ): OutsidePressStep {
   if (state.popupOpen) return "nothing";
+  if (isCaptureState(state.barState)) return "nothing";
   if (state.overlayOpen || state.composerOpen) {
     return draftPresent && !spared ? "spare" : "collapse";
   }

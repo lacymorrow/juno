@@ -34,6 +34,11 @@ grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
 grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
 # Panics (with backtrace), and runs that ended without quitting (crash_marker.rs)
 grep -A40 '\[Crash\]' ~/Library/Logs/Juno/juno-$(date +%F).log
+# Panic text is logged as written: the first 500 characters of the message,
+# unredacted. So no payloads in `panic!`/`assert!` messages, and a slicing error
+# quotes the string. `running.json` holds the text until the next launch, which
+# logs it again. `.github/ISSUE_TEMPLATE/bug_report.yml` asks people to paste
+# logs into a public issue.
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev
@@ -238,7 +243,7 @@ Do not run `cargo check`, `cargo clippy`, `cargo test` or `tauri build` locally.
 Local cargo is the exception: only when the task is a build-system change that CI cannot show you, and say so in the PR.
 
 ### Rust: No `.unwrap()` or `.expect()` in Production Code
-**Enforced by clippy (LAC-8436):** `src-tauri/src/lib.rs` denies `clippy::unwrap_used` and `clippy::expect_used` outside `cfg(test)`, and CI's clippy step fails on a hit. Do not add `#[allow]` to land a branch. Not yet covered: `tauri-plugin-voice-transcription`, `crates/juno-cua` and `mcp-server-os-level` (CI does not run clippy on them).
+**Enforced by clippy (LAC-8436):** `src-tauri/src/lib.rs` denies `clippy::unwrap_used` and `clippy::expect_used` outside `cfg(test)`, and CI's clippy step fails on a hit. Do not add `#[allow]` to land a branch. The same deny sits in the roots of `tauri-plugin-voice-transcription`, `crates/juno-cua` and `mcp-server-os-level`, linted by a separate CI step without `-D warnings` because those crates carry unrelated clippy debt (LAC-8449).
 
 ```rust
 // BANNED
@@ -330,6 +335,8 @@ Always test **built apps** (not dev builds) for permission issues — they have 
 Juno keeps itself current. The policy lives in one file, `src-tauri/src/updater.rs`, and the UI decides nothing: it renders an `UpdateStatus` and calls three commands.
 
 **The schedule.** `updater::spawn_schedule` runs one check 20s after launch, then every 6 hours. It re-reads the channel and the on/off flag from the store on every tick, so a change in Settings lands at the next check rather than the next launch. Anything found is **downloaded only**; the verified bytes (and the `Update`) are held in process state. They are installed when Juno quits (`updater::install_pending`, called from `RunEvent::Exit` in `lib.rs`) or when the person presses "Restart to update" (`restart_to_update` installs, then relaunches). Never install mid-session: swapping `/Applications/Juno.app` under a running process makes macOS TCC judge the process against a bundle it no longer matches, and every permission (Music automation, screen capture, microphone) fails until relaunch. **Nothing ever relaunches on its own**; Juno is a dictation tool and a self-chosen relaunch would land mid-sentence. The status says "installs when Juno quits" via `UpdateStatus.detail`, which the UI renders verbatim.
+
+**A build this Mac cannot open is never downloaded** (LAC-9436). Neither the plugin nor macOS checks the floor until the swapped bundle refuses to launch, so `scripts/stamp-macos-floor.sh` writes `macosMinimumSystemVersion` into each release's `latest.json` from the built Info.plist, before the canary copy, and `updater.rs` compares it with this Mac (`macos_hold_line`). A feed without the field holds nothing; a declared floor that cannot be proven met (either version unreadable) holds. The status is `held`, with the macOS needed in `detail`; an older compatible build already downloaded stays `readyToRestart`. Only installs already running this check are protected, so a floor raise is safe only after such a release has been picked up.
 
 **Branch builds are never auto-replaced.** `build-branch.yml` sets `JUNO_BUILD_KIND=branch`, read with `option_env!` in `updater.rs` (`is_branch_build`). The schedule logs one line and skips, so a tester's `juno-build <branch>` install survives. Release builds leave the variable unset.
 

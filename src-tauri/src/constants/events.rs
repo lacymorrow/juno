@@ -222,22 +222,14 @@ pub mod menu {
     pub const TOGGLE_FLOATING_BAR_REQUESTED: &str = "toggle-floating-bar-requested";
     pub const CENTER_FLOATING_BAR_REQUESTED: &str = "center-floating-bar-requested";
     pub const TOGGLE_DEV_PANEL_REQUESTED: &str = "toggle-dev-panel-requested";
-    pub const UPDATE_CHECK_REQUESTED: &str = "update-check-requested";
     pub const ABOUT_REQUESTED: &str = "about-requested";
 
     // View menu events
     pub const VIEW_CHAT: &str = "menu-view-chat";
     pub const VIEW_DEVTOOLS: &str = "menu-view-devtools";
-    pub const VIEW_PERMISSIONS: &str = "menu-view-permissions";
 
     // Chat menu events
     pub const CLEAR_CHAT: &str = "menu-clear-chat";
-
-    // Modal events
-    pub const SHOW_HELP: &str = "menu-show-help";
-    pub const SHOW_FEEDBACK: &str = "menu-show-feedback";
-    pub const EXPORT_CHAT: &str = "menu-export-chat";
-    pub const IMPORT_CHAT: &str = "menu-import-chat";
     pub const OPEN_SETTINGS: &str = "menu-open-settings";
 
     // Reload events
@@ -466,6 +458,12 @@ pub mod bar {
     /// The cursor moved to a different display; payload carries the cursor's
     /// `x`/`y` in global points so the bar re-homes to the same drag-well slot there.
     pub const CURSOR_DISPLAY_CHANGED: &str = "bar-cursor-display-changed";
+    /// The set of displays changed (one plugged in, unplugged, rearranged, or
+    /// its resolution changed) and has held still since. Payload: the cursor's
+    /// `x`/`y` in global points and `follow`, whether the bar follows the
+    /// cursor between displays. The bar puts itself back in its well on a
+    /// display that exists.
+    pub const DISPLAYS_CHANGED: &str = "bar-displays-changed";
     /// The full-size chat window is now on screen. The bar shows the same
     /// conversation, so it collapses to the idle pill and stays out of the way.
     pub const MAIN_WINDOW_OPENED: &str = "bar-main-window-opened";
@@ -559,6 +557,12 @@ pub mod scheduler {
     pub const AUTOMATIONS_CHANGED: &str = "scheduled-automations-changed";
     /// Emitted when a scheduled automation fires, with id/name/query/success payload
     pub const AUTOMATION_FIRED: &str = "scheduled-automation-fired";
+}
+
+/// What Juno remembers about the person (`persistent_memory.rs`)
+pub mod memory {
+    /// Emitted whenever a remembered line is added, changed or deleted
+    pub const CHANGED: &str = "persistent-memory-changed";
 }
 
 /// Plugin events (namespaced with plugin:)
