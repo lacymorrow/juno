@@ -99,9 +99,11 @@ pub fn element_id(number: u32) -> String {
     format!("e{number}")
 }
 
-/// The number an id names. Accepts `e12`, `E12` and a bare `12`.
+/// The number an id names. Accepts `e12`, `E12` and a bare `12`: at most one
+/// prefix letter, so `eee5` names nothing.
 pub fn parse_element_id(id: &str) -> Option<u32> {
-    let digits = id.trim().trim_start_matches(['e', 'E']);
+    let id = id.trim();
+    let digits = id.strip_prefix(['e', 'E']).unwrap_or(id);
     digits.parse::<u32>().ok().filter(|n| *n > 0)
 }
 
@@ -627,5 +629,8 @@ mod tests {
         assert_eq!(parse_element_id(" 3 "), Some(3));
         assert_eq!(parse_element_id("e0"), None);
         assert_eq!(parse_element_id("button"), None);
+        assert_eq!(parse_element_id("eee5"), None);
+        assert_eq!(parse_element_id("ee5"), None);
+        assert_eq!(parse_element_id("e"), None);
     }
 }

@@ -1197,6 +1197,10 @@ fn ignored_response(
 /// Reads of the window after a click, and the gaps before them. The app answers
 /// a click a beat later, so one immediate read would call a slow reaction
 /// "ignored"; the loop ends the moment the window has changed.
+/// Sent with every read-back of what an action changed.
+const CHANGES_MISSING_CONTROL_HINT: &str =
+    "If a control you expect is missing, list again with full:true.";
+
 const CLICK_READBACK_GAPS_MS: [u64; 4] = [50, 100, 120, 150];
 
 /// Longest wait, in 30 ms reads, for an app to become frontmost after activation.
@@ -1443,10 +1447,12 @@ async fn attach_window_changes(response: &mut Value) {
                 continue;
             }
         }
-        // The tool description already says how to read these.
+        // The tool description already says how to read these. What it cannot
+        // say is that the model may have lost the earlier list (the baseline is
+        // marked heard on description, not delivery), so keep one short hint.
         if let Some(changes) = changes.as_object_mut() {
-            changes.remove("note");
             changes.remove("how");
+            changes.insert("note".to_string(), json!(CHANGES_MISSING_CONTROL_HINT));
         }
         if let Some(response) = response.as_object_mut() {
             response.insert("window_changes".to_string(), changes);

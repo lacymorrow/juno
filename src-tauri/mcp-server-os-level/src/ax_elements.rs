@@ -128,7 +128,7 @@ pub fn write_report(response: &mut Value, mut entries: Vec<Value>, report: Repor
             }
             response["changes"] = changes;
             response["note"] = json!(
-                "Since your last listing of this window. Controls not shown are unchanged and keep their ids."
+                "Since your last listing of this window. Controls not shown are unchanged and keep their ids. If a control you expect is missing, list again with full:true."
             );
         }
     }
