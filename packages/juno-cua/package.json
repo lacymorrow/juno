@@ -1,6 +1,6 @@
 {
   "name": "juno-cua",
-  "version": "0.8.324",
+  "version": "0.8.325",
   "description": "Setup juno-cua desktop automation for AI coding agents (Claude Code, Cursor, Codex, Gemini CLI, etc.)",
   "keywords": [
     "juno",
