@@ -21,7 +21,7 @@ pub mod model_ids {
 
     // Anthropic Claude Models — the older rows of "All models" on that same
     // page: Fable 5.1, Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
-    // Sonnet 5, Sonnet 4.6, Sonnet 4.5, Haiku 4.5. Still callable, so they stay
+    // Sonnet 5, Sonnet 4.6, Haiku 4.5. Still callable, so they stay
     // selectable, but only under advanced settings.
     //
     // (Sonnet 5 moved here from the current lineup when Sonnet 5.5 launched;
@@ -30,26 +30,20 @@ pub mod model_ids {
     // LAC-8375.)
     //
     // NOTE: Only models the Anthropic API still serves belong here. Opus 4.1
-    // (retired 2026-08-05), Opus 4, and Sonnet 4 (both retired 2026-06-15) were
-    // removed — requests to retired models return 404. Verify against the live
+    // (retired 2026-08-05), Opus 4, Sonnet 4 (both retired 2026-06-15), and
+    // Sonnet 4.5 (page read `Retired` 2026-12-01, LAC-8397) were removed —
+    // requests to retired models return 404. Verify against the live
     // deprecations page before adding an ID back:
     // https://platform.claude.com/docs/en/about-claude/model-deprecations
     //
-    // TWO rows in this catalog are deprecated rather than Active. Both stay
+    // ONE row in this catalog is deprecated rather than Active. It stays
     // until the deprecations page reads `Retired`, because a saved choice
-    // still answers requests until then, so removing one early breaks
+    // still answers requests until then, so removing it early breaks
     // working function rather than tidying up after it.
-    //
-    // `CLAUDE_SONNET_4_5` (`claude-sonnet-4-5-20250929`): `Deprecated`
-    // 2026-09-30, retirement 2026-11-30, replacement `claude-sonnet-5-5`.
-    // That date has passed and the page still read `Deprecated` on it
-    // (verified live 2026-11-30, LAC-9260), so the row stays. LAC-8948
-    // carries the removal; its trigger is the page reading `Retired`, not
-    // the calendar.
     //
     // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
     // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
-    // (verified live 2026-11-30, LAC-9260).
+    // (verified live 2026-12-01, LAC-9474).
     //
     // Every other row here reads `Active`, Haiku 4.5 included.
     //
@@ -67,7 +61,6 @@ pub mod model_ids {
     pub const CLAUDE_OPUS_4_5: &str = "claude-opus-4-5-20251101";
     pub const CLAUDE_SONNET_5: &str = "claude-sonnet-5";
     pub const CLAUDE_SONNET_4_6: &str = "claude-sonnet-4-6";
-    pub const CLAUDE_SONNET_4_5: &str = "claude-sonnet-4-5-20250929";
     pub const CLAUDE_HAIKU_4_5: &str = "claude-haiku-4-5-20251001";
 
     // Claude Mythos 5 / 5.1 / 5.2 are deliberately absent: the models-overview
@@ -100,7 +93,6 @@ pub mod model_ids {
     pub const GEMINI_3_5_FLASH: &str = "gemini-3.5-flash";
     pub const GEMINI_3_5_FLASH_LITE: &str = "gemini-3.5-flash-lite";
     pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
-    pub const GEMINI_2_5_COMPUTER_USE_PREVIEW: &str = "gemini-2.5-computer-use-preview-10-2025";
 }
 
 /// USD per million tokens, by token category.
@@ -276,16 +268,12 @@ impl ComputerUse {
 /// "Latest models" table is `Current` (Fable 5.2, Opus 5.5, Sonnet 5.5,
 /// Haiku 5.5) and every older row of "All models" is `Legacy` (Fable 5.1,
 /// Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 5,
-/// Sonnet 4.6, Sonnet 4.5, Haiku 4.5). Note "All models" lists the current
-/// four as well, so it is not itself the legacy list.
+/// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
+/// so it is not itself the legacy list.
 ///
-/// `Legacy` models stay callable and stay **visible**: nothing filters on this
-/// field. The Settings picker had a filter that read the same advanced toggle
-/// that gated the group it lived in, so its first clause was always true and it
-/// hid nothing; it is deleted (LAC-8407). The chat picker (`ChatInput`) never
-/// had one, so every model the backend reports is offered to everyone. Whether
-/// it should filter is an open product question (LAC-8418). Treat this field as
-/// the provider's label and a badge input, not as a visibility rule.
+/// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
+/// except the selected one (LAC-9116). The Settings picker, mounted only while
+/// advanced settings are on, lists every model the backend reports (LAC-8407).
 ///
 /// Toolset GA is a *separate* axis: see `ModelDefinition::toolset_ga`. #580
 /// conflated the two, which is how a model Anthropic had already moved to
@@ -421,8 +409,8 @@ pub struct ModelInfo {
     pub category: ModelCategory,
     pub supports_computer_use: bool,
     pub is_recommended: bool,
-    /// True when the provider lists the model as legacy. Nothing hides these:
-    /// both pickers list every model the backend reports. See `Availability`.
+    /// True when the provider lists the model as legacy. The chat picker hides
+    /// these unless selected; the Settings picker lists them. See `Availability`.
     pub is_legacy: bool,
 }
 
@@ -879,26 +867,11 @@ impl Provider {
                         is_recommended: false,
                         router_role: None,
                     },
-                    // Sonnet 4.5 drives the computer on the older
-                    // computer_20250124 tool version. It is not chat only;
-                    // it is just further behind.
-                    ModelDefinition {
-                        id: model_ids::CLAUDE_SONNET_4_5,
-                        name: "Claude Sonnet 4.5",
-                        price: Price::per_mtok(3.0, 15.0, 0.30, 3.75),
-                        computer_use: CU_20250124,
-                        availability: Availability::Legacy,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
-                        server_side_fallback: false,
-                        is_recommended: false,
-                        router_role: None,
-                    },
                     // Haiku 4.5 keeps every capability it had; only its
                     // lifecycle label moved when Haiku 5.5 launched. It is the
-                    // one model in this catalog on the oldest tool version that
-                    // is not also deprecated.
+                    // one model in this catalog on the older computer_20250124
+                    // tool version. It is not chat only; it is just further
+                    // behind.
                     ModelDefinition {
                         id: model_ids::CLAUDE_HAIKU_4_5,
                         name: "Claude Haiku 4.5",
@@ -924,14 +897,15 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_SOL_5_6,
                         name: "GPT-5.6 Sol",
-                        // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                        // above 272K input tokens the whole request bills at 2x input
-                        // and 1.5x output; cache writes are 1.25x the input rate.
-                        // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                        // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                        // and /api/docs/pricing, standard tier, after the promo ended
+                        // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                        // request bills at 2x input and 1.5x output; cache writes are
+                        // 1.25x the input rate for the default 30-minute lifetime.
                         price: Price::per_mtok_tiered(
-                            4.0, 20.0, 0.40, 5.0,     // short context
+                            5.0, 30.0, 0.50, 6.25,    // short context
                             272_000, // threshold, prompt tokens
-                            8.0, 30.0, 0.80, 10.0, // long context
+                            10.0, 45.0, 1.00, 12.50, // long context
                         ),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
@@ -945,7 +919,9 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_CODEX_5_3,
                         name: "GPT-5.3 Codex",
-                        price: Price::per_mtok(1.75, 14.0, 0.175, 0.0),
+                        // No separate cache-write charge, so a written token costs
+                        // the input rate. 0.0 here would price it as free.
+                        price: Price::per_mtok(1.75, 14.0, 0.175, 1.75),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
                         toolset_ga: false,
@@ -962,14 +938,15 @@ impl Provider {
                 const MODELS: &[ModelDefinition] = &[ModelDefinition {
                     id: model_ids::OPENAI_SOL_5_6,
                     name: "GPT-5.6 Sol via Rig",
-                    // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                    // above 272K input tokens the whole request bills at 2x input
-                    // and 1.5x output; cache writes are 1.25x the input rate.
-                    // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                    // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                    // and /api/docs/pricing, standard tier, after the promo ended
+                    // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                    // request bills at 2x input and 1.5x output; cache writes are
+                    // 1.25x the input rate for the default 30-minute lifetime.
                     price: Price::per_mtok_tiered(
-                        4.0, 20.0, 0.40, 5.0,     // short context
+                        5.0, 30.0, 0.50, 6.25,    // short context
                         272_000, // threshold, prompt tokens
-                        8.0, 30.0, 0.80, 10.0, // long context
+                        10.0, 45.0, 1.00, 12.50, // long context
                     ),
                     computer_use: ComputerUse::FunctionTools,
                     availability: Availability::Current,
@@ -1042,20 +1019,6 @@ impl Provider {
                         price: Price::per_mtok(0.50, 3.0, 0.05, 0.0),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
-                        server_side_fallback: false,
-                        is_recommended: false,
-                        router_role: None,
-                    },
-                    // Google labels this one "Legacy Preview".
-                    ModelDefinition {
-                        id: model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
-                        name: "Gemini 2.5 Computer Use (Legacy Preview)",
-                        price: Price::Unpublished,
-                        computer_use: ComputerUse::FunctionTools,
-                        availability: Availability::Legacy,
                         toolset_ga: false,
                         image_tier: ImageTier::Standard,
                         adaptive_thinking: false,
@@ -1363,7 +1326,7 @@ impl Provider {
                     Provider::Anthropic => model_ids::CLAUDE_OPUS_5_5,
                     Provider::OpenAI => model_ids::OPENAI_SOL_5_6,
                     Provider::Rig => model_ids::OPENAI_SOL_5_6,
-                    Provider::Gemini => model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
+                    Provider::Gemini => model_ids::GEMINI_3_8_FLASH,
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
                     Provider::Copilot => "claude-opus-5.5",
@@ -1426,6 +1389,17 @@ impl Provider {
             .find(|def| def.router_role == Some(role))
     }
 }
+
+/// Gemini ids Google has shut down (aistudio deprecations page, read
+/// 2026-12-01, LAC-9556). Nothing Juno ships may name one: not a catalog row,
+/// not a default, not the image tool. Add an id here the day Google lists a
+/// shutdown date for it.
+pub const RETIRED_GEMINI_IDS: &[&str] = &[
+    "gemini-3.1-flash-image-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image-preview",
+    "gemini-2.5-computer-use-preview-10-2025",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1504,30 +1478,6 @@ mod tests {
             "claude-3-5-sonnet-20241022",
         );
         assert_eq!(legacy, "bash_20250124");
-    }
-
-    #[test]
-    fn test_resolve_tool_type_sonnet_4_5_remaps_editor_only() {
-        // Sonnet 4.5 needs new editor but keeps old computer type
-        let computer = Provider::Anthropic.resolve_tool_type(
-            "computer",
-            "computer_20250124",
-            model_ids::CLAUDE_SONNET_4_5,
-        );
-        assert_eq!(
-            computer, "computer_20250124",
-            "Sonnet 4.5 should keep old computer type"
-        );
-
-        let editor = Provider::Anthropic.resolve_tool_type(
-            "str_replace_based_edit_tool",
-            "text_editor_20250429",
-            model_ids::CLAUDE_SONNET_4_5,
-        );
-        assert_eq!(
-            editor, "text_editor_20250728",
-            "Sonnet 4.5 should use new editor type"
-        );
     }
 
     #[test]
@@ -1958,9 +1908,9 @@ mod tests {
             model_ids::CLAUDE_HAIKU_5_5,
         ];
 
-        // The docs list exactly these two under `computer_20250124`; every
-        // other model Juno offers is listed under `computer_20251124`.
-        let earlier_tool = [model_ids::CLAUDE_SONNET_4_5, model_ids::CLAUDE_HAIKU_4_5];
+        // Haiku 4.5 is the one model Juno offers that the docs list under
+        // `computer_20250124`; every other one is on a later tool version.
+        let earlier_tool = [model_ids::CLAUDE_HAIKU_4_5];
 
         // The models Juno actually SENDS the toolset to: the ones that accept
         // no earlier tool type, so the toolset's ~2x input-token overhead buys
@@ -2218,11 +2168,6 @@ mod tests {
                 model_ids::CLAUDE_OPUS_4_5,
                 "computer_20251124",
                 Some("computer-use-2025-11-24"),
-            ),
-            (
-                model_ids::CLAUDE_SONNET_4_5,
-                "computer_20250124",
-                Some("computer-use-2025-01-24"),
             ),
             (
                 model_ids::CLAUDE_HAIKU_4_5,
@@ -2789,7 +2734,6 @@ mod tests {
         // a screenshot for 5.5 is captured at 2576 px and for 4.5 at 1568 px.
         assert!(supports_high_res(model_ids::CLAUDE_HAIKU_5_5));
         assert!(!supports_high_res(model_ids::CLAUDE_HAIKU_4_5));
-        assert!(!supports_high_res(model_ids::CLAUDE_SONNET_4_5));
         // Claude CLI aliases track the current generation.
         assert!(supports_high_res("opus"));
         assert!(supports_high_res("sonnet"));
@@ -2825,32 +2769,45 @@ mod tests {
                 provider.id()
             );
         }
-
-        // Google labels the 2.5 preview legacy, so it is advanced-only.
-        let gemini_25 = Provider::Gemini
-            .model_definitions()
-            .iter()
-            .find(|def| def.id == model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW)
-            .expect("legacy Gemini preview still selectable");
-        assert_eq!(gemini_25.availability, Availability::Legacy);
     }
 
-    /// Sonnet 4.5 and Haiku 4.5 drive the computer through the oldest tool
-    /// version Juno sends. Marking them chat-only would remove working
-    /// function. An old tool version is still not the same thing as a legacy
-    /// model — Fable 5.1 is legacy on `computer_20251124` while Opus 4.8 is
-    /// legacy and toolset-GA — it is only that these two happen to be both.
+    /// LAC-9556: a catalog row or default that names a shut-down Gemini id
+    /// fails every call the user makes with it.
     #[test]
-    fn older_tool_version_models_are_not_chat_only() {
-        for id in [model_ids::CLAUDE_SONNET_4_5, model_ids::CLAUDE_HAIKU_4_5] {
+    fn gemini_catalog_and_default_name_no_retired_id() {
+        for def in Provider::Gemini.model_definitions() {
             assert!(
-                Provider::Anthropic.model_supports_computer_use(id),
-                "{id} supports computer use via computer_20250124"
-            );
-            assert_eq!(
-                Provider::Anthropic.computer_use_beta_flag(id),
-                Some("computer-use-2025-01-24")
+                !RETIRED_GEMINI_IDS.contains(&def.id),
+                "{} is shut down by Google; remove it from the Gemini catalog",
+                def.id
             );
         }
+        let default = Provider::Gemini.default_model();
+        assert!(
+            !RETIRED_GEMINI_IDS.contains(&default),
+            "{default} is retired"
+        );
+        assert!(Provider::Gemini
+            .model_definitions()
+            .iter()
+            .any(|d| d.id == default));
+    }
+
+    /// Haiku 4.5 drives the computer through the oldest tool version Juno
+    /// sends. Marking it chat-only would remove working function. An old tool
+    /// version is still not the same thing as a legacy model — Fable 5.1 is
+    /// legacy on `computer_20251124` while Opus 4.8 is legacy and toolset-GA —
+    /// it is only that this one happens to be both.
+    #[test]
+    fn older_tool_version_models_are_not_chat_only() {
+        let id = model_ids::CLAUDE_HAIKU_4_5;
+        assert!(
+            Provider::Anthropic.model_supports_computer_use(id),
+            "{id} supports computer use via computer_20250124"
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(id),
+            Some("computer-use-2025-01-24")
+        );
     }
 }

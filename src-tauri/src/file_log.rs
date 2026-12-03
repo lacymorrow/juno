@@ -5,6 +5,9 @@
 //! `~/Library/Logs/Juno/juno-YYYY-MM-DD.log`: one file per local day, the last
 //! [`KEEP_DAYS`] kept. Console.app lists that folder under Log Reports.
 //!
+//! Panics reach this log too, and a run that never quit is reported on the next
+//! launch: see `crash_marker.rs`.
+//!
 //! If the folder cannot be created, Juno logs to stdout only, exactly as before.
 
 use chrono::{Local, NaiveDate};

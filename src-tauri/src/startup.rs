@@ -9,7 +9,9 @@ use std::env;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
+use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use crate::{agent, cli, commands, state};
@@ -28,26 +30,61 @@ fn should_quiet_onnx_runtime(rust_log: &str) -> bool {
     !rust_log.contains("ort")
 }
 
-/// Initialize enhanced tracing with optimized formatting
-pub fn init_tracing() {
-    let mut filter = EnvFilter::from_default_env().add_directive(
-        "info"
-            .parse()
-            .unwrap_or_else(|_| tracing::level_filters::LevelFilter::INFO.into()),
-    );
+/// The log filter for a given `RUST_LOG` value.
+///
+/// `info` is only the fallback for when `RUST_LOG` sets no global level.
+/// Adding it unconditionally replaces a bare `debug`, `trace` or `warn`,
+/// because two directives without a target count as the same directive.
+fn log_filter(rust_log: &str) -> EnvFilter {
+    let mut filter = EnvFilter::builder().parse_lossy(rust_log);
 
-    // More specific than the blanket `info` above, so this wins for `ort`
-    // and leaves every other target alone.
-    if should_quiet_onnx_runtime(&std::env::var("RUST_LOG").unwrap_or_default()) {
+    // `with_default_directive` would not do here: it applies only when there
+    // are no directives at all, so `juno=debug` would silence everything else.
+    let has_global_level = rust_log
+        .split(',')
+        .any(|part| !part.is_empty() && part.parse::<LevelFilter>().is_ok());
+    if !has_global_level {
+        filter = filter.add_directive(LevelFilter::INFO.into());
+    }
+
+    // More specific than any global level, so this wins for `ort` and leaves
+    // every other target alone.
+    if should_quiet_onnx_runtime(rust_log) {
         if let Ok(quiet_ort) = "ort=warn".parse() {
             filter = filter.add_directive(quiet_ort);
         }
     }
 
+    filter
+}
+
+/// Whether this process was started as a headless CLI command. Quiet on a bad
+/// command line: `handle_cli_processing` parses it again and reports that.
+fn headless_invocation() -> bool {
+    cli::Cli::try_parse().is_ok_and(|cli| cli.is_headless())
+}
+
+/// Initialize enhanced tracing with optimized formatting
+pub fn init_tracing() {
+    let filter = log_filter(&std::env::var("RUST_LOG").unwrap_or_default());
+
+    // A headless command's stdout is its result, and `juno ... -o json | jq`
+    // has to parse it, so the log lines go to stderr there. The app and the
+    // legacy flags keep them on stdout.
+    let log_writer = if headless_invocation() {
+        BoxMakeWriter::new(std::io::stderr)
+    } else {
+        BoxMakeWriter::new(std::io::stdout)
+    };
+
     let stdout_layer = fmt::layer()
+        .with_writer(log_writer)
         .with_target(false) // Hide target module names for cleaner output
         .with_thread_ids(false) // Hide thread IDs for cleaner output
         .with_ansi(true) // Enable colors for better readability
+        // Otherwise a closed stdout is reported with `eprintln!`, which panics
+        // when stderr went down the same pipe. The file layer still reports.
+        .log_internal_errors(false)
         .compact(); // Use compact format instead of full
 
     // The same lines, uncolored, in ~/Library/Logs/Juno. A Dock launch has no stdout.
@@ -65,6 +102,9 @@ pub fn init_tracing() {
         .with(stdout_layer)
         .with(file_layer)
         .init();
+
+    // As soon as there is a log for a panic to go to.
+    crate::crash_marker::install_panic_hook();
 }
 
 /// Enhanced environment variable loading for both development and production builds
@@ -290,7 +330,7 @@ async fn handle_headless_cli_async(
     cli: &cli::Cli,
     _desktop_arc: &Option<Arc<Desktop>>,
 ) -> Result<bool, crate::error_handling::JunoError> {
-    use crate::cli::headless::HeadlessRuntime;
+    use crate::cli::headless::{HeadlessResult, HeadlessRuntime};
 
     // Create minimal Tauri app for CLI operations if needed
     let app_handle = create_minimal_tauri_app().await?;
@@ -298,17 +338,25 @@ async fn handle_headless_cli_async(
     // Create runtime with app handle and CLI options
     let runtime = HeadlessRuntime::new(app_handle.clone(), cli);
 
-    // Execute the CLI command using the headless runtime
-    match runtime.execute_command(cli).await {
-        Ok(result) => {
-            runtime.output_result(&result);
-            Ok(false) // Exit after processing
-        }
-        Err(e) => {
-            eprintln!("Error executing headless command: {}", e);
-            Ok(false) // Exit after error
-        }
+    // The one place a headless result is printed. A failure goes through the
+    // same formatter, so `--output json` still yields exactly one document.
+    let started = Instant::now();
+    let result = match runtime.execute_command(cli).await {
+        Ok(result) => result,
+        Err(e) => HeadlessResult {
+            success: false,
+            output: String::new(),
+            error: Some(e.to_string()),
+            execution_time: started.elapsed(),
+            agent_state: None,
+            screenshot: None,
+        },
+    };
+    runtime.output_result(&result);
+    if !result.success {
+        cli::output::mark_failed();
     }
+    Ok(false) // Exit after processing
 }
 
 /// Synchronous wrapper for headless CLI handling
@@ -439,6 +487,7 @@ impl StartupSequence {
                 }
             }
             Err(e) => {
+                cli::output::mark_failed();
                 return Err(format!("CLI command failed: {}", e));
             }
         }
@@ -555,7 +604,56 @@ mod tests {
 
 #[cfg(test)]
 mod tracing_filter_tests {
-    use super::should_quiet_onnx_runtime;
+    use super::{log_filter, should_quiet_onnx_runtime};
+
+    /// The filter's directives, in a stable order.
+    fn directives(rust_log: &str) -> Vec<String> {
+        let mut all: Vec<String> = log_filter(rust_log)
+            .to_string()
+            .split(',')
+            .map(str::to_ascii_lowercase)
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn info_is_the_default() {
+        assert_eq!(directives(""), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_bare_level_survives() {
+        for level in ["trace", "debug", "warn", "error", "off"] {
+            let mut expected = [level, "ort=warn"];
+            expected.sort_unstable();
+            assert_eq!(directives(level), expected);
+        }
+        assert_eq!(directives("DEBUG"), ["debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_target_only_filter_keeps_info_for_everything_else() {
+        assert_eq!(directives("juno=debug"), ["info", "juno=debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_global_level_beside_a_target_survives() {
+        assert_eq!(
+            directives("juno=trace,warn"),
+            ["juno=trace", "ort=warn", "warn"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_directive_falls_back_to_info() {
+        assert_eq!(directives("juno=loud"), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn naming_ort_keeps_the_requested_level() {
+        assert_eq!(directives("debug,ort=trace"), ["debug", "ort=trace"]);
+    }
 
     #[test]
     fn onnx_runtime_is_quiet_by_default() {

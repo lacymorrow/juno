@@ -122,9 +122,11 @@ The log says
 - Read speech from audiobooks, mostly clean. It says little about noisy rooms,
   accents outside this set, or technical vocabulary.
 - English only.
-- The wait at release is not measured. All the audio, ending in 300 ms of
-  quiet, has arrived before the stop, so a clipped last word (LAC-9298) cannot
-  show up here.
+- The wait at release is not measured, and the stop tail is not exercised.
+  All the audio, ending in 300 ms of quiet, has arrived before the stop, so
+  the 250 ms capture continues past the release with nothing left to hear: a
+  clipped last word (LAC-9298) cannot show up here, and the fix for it cannot
+  move a row either way. Each run still pays the 250 ms.
 - Pauses in the mid-sentence clips are inserted, so they are cleaner than a
   real hesitation.
 - The optional grammar pass (Apple Intelligence) is not run; CI cannot run it.

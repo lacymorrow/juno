@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
+use crate::platform::file_panels;
 use crate::state::AppState;
 
 /// Every saved conversation, newest first (metadata only, no message bodies).
@@ -34,6 +35,11 @@ pub async fn load_conversation(
     load_into_live(&app_handle, &state, id).await
 }
 
+/// Whether `id` is the conversation whose turn is running right now.
+fn owns_running_turn(executing: bool, owner: Option<&str>, id: &str) -> bool {
+    executing && owner.is_none_or(|owner| owner == id)
+}
+
 async fn load_into_live(
     app_handle: &AppHandle,
     state: &AppState,
@@ -48,8 +54,35 @@ async fn load_into_live(
         guard.replace_messages(messages.clone()).await;
     }
     claude_cli_own_turn::conversation_opened(app_handle, &id);
+    // Only the conversation that owns the running turn keeps its open steps
+    // open. Opening another one while a turn runs elsewhere must still close
+    // its own crashed steps, so compare ids, not the global flag (LAC-9658).
+    // A run with no recorded owner keeps the old answer: assume it is this one.
+    let running_here = owns_running_turn(
+        state.is_agent_executing(),
+        state.executing_conversation_id().as_deref(),
+        &id,
+    );
     *state.current_conversation_id.lock().await = id;
-    conversation_history::emit_loaded(app_handle, &messages)
+    conversation_history::emit_loaded(app_handle, &messages, running_here)
+}
+
+/// Ask for a chat export file and make it the live conversation, under a new
+/// id, so the next message is answered with it in context. The conversation
+/// that was on screen stays in history. Cancelling the panel changes nothing.
+/// `false` means nothing was imported. Reached from File > Import Chat.
+pub(crate) async fn import_chat(app_handle: &AppHandle, state: &AppState) -> Result<bool, String> {
+    let Some(data) = file_panels::choose_chat_file(app_handle.clone()).await? else {
+        return Ok(false);
+    };
+    let messages = conversation_history::parse_chat_export(&data)?;
+    // A reply still in flight would be recorded in the imported chat.
+    if state.is_agent_executing() {
+        return Err("Stop the current reply, then import again".to_string());
+    }
+    let id = conversation_history::create(app_handle, &messages)?;
+    load_into_live(app_handle, state, id).await?;
+    Ok(true)
 }
 
 /// Open the conversation Claude last ran a turn of its own in while another
@@ -109,7 +142,21 @@ pub async fn delete_conversation(
     let is_current = { *state.current_conversation_id.lock().await == id };
     if is_current {
         new_conversation(app_handle.clone(), state).await?;
-        conversation_history::emit_loaded(&app_handle, &[])?;
+        conversation_history::emit_loaded(&app_handle, &[], false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owns_running_turn_tests {
+    use super::owns_running_turn;
+
+    #[test]
+    fn table() {
+        assert!(owns_running_turn(true, Some("a"), "a"));
+        assert!(!owns_running_turn(true, Some("a"), "b"));
+        assert!(owns_running_turn(true, None, "b"));
+        assert!(!owns_running_turn(false, Some("a"), "a"));
+        assert!(!owns_running_turn(false, None, "a"));
+    }
 }

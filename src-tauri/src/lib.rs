@@ -44,6 +44,7 @@ pub mod connectivity; // Can Juno answer right now: network and provider health,
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
 pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
+pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
 pub mod cursor_scale_migration; // Undo a pointer an older build left enlarged
 pub mod deep_link; // juno:// links: navigation only, never a change
@@ -298,6 +299,11 @@ pub fn install_crypto_provider() {
 /// not a reason to refuse to quit.
 const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
@@ -315,6 +321,9 @@ pub fn run() {
             return;
         }
     };
+
+    // After the CLI's early return, so only the app marks itself as running.
+    crash_marker::start(env!("CARGO_PKG_VERSION"));
 
     // --- Tauri Application Builder ---
     let builder = tauri::Builder::default()
@@ -762,8 +771,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            platform::file_panels::load_chat_import,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,
@@ -846,6 +853,7 @@ pub fn run() {
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,
@@ -1242,6 +1250,7 @@ pub fn run() {
             // NOTE: All specialized event listeners (dictation, always listening, agent mode)
             // are now handled by the integration module to prevent code duplication
 
+            crash_marker::breadcrumb("ready");
             Ok(())
         });
 
@@ -1255,6 +1264,10 @@ pub fn run() {
     // Juno was relaunched.
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
+        crash_marker::breadcrumb(&format!(
+            "the web process of window '{}' ended",
+            webview.label()
+        ));
         window_management::recover_terminated_webview(webview);
     });
 
@@ -1358,6 +1371,7 @@ pub fn run() {
                     // being torn down around the children (their conversations
                     // survive via their session ids on disk).
                     tauri::RunEvent::Exit => {
+                        crash_marker::breadcrumb("quitting");
                         // Bounded, like the cleanup below it and for the same
                         // reason: this runs on the main thread inside AppKit's
                         // terminate, so an await here that is never woken (the
@@ -1378,6 +1392,8 @@ pub fn run() {
                         // against a bundle that changed under it. Last, so
                         // everything Juno started is already stopped.
                         updater::install_pending();
+                        // After everything that could still go wrong.
+                        crash_marker::clean_exit();
                     }
                     _ => {}
                 }
@@ -1386,6 +1402,8 @@ pub fn run() {
         }
         Err(e) => {
             // Use centralized error handling for application startup errors
+            // No clean exit from here: the next launch reports this run.
+            crash_marker::breadcrumb("the app failed to start");
             let startup_error = error_handling::handle_application_startup_error(e);
             error!("Application startup failed: {}", startup_error);
 

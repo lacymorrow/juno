@@ -95,7 +95,7 @@ fn issue_form_url(
 /// `sw_vers` subprocess. A trailing `.0` patch is left off because that is how
 /// Apple writes it.
 #[cfg(target_os = "macos")]
-fn macos_version() -> Option<String> {
+pub(crate) fn macos_version() -> Option<String> {
     let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
     if version.majorVersion <= 0 {
         return None;
@@ -111,7 +111,7 @@ fn macos_version() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_version() -> Option<String> {
+pub(crate) fn macos_version() -> Option<String> {
     None
 }
 

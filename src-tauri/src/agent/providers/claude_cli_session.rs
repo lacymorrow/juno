@@ -1356,7 +1356,7 @@ struct TurnRenderer {
     // Partial-message bookkeeping, exactly as the one-shot `process_stream`
     // keeps it. Fresh per turn: block indices and message ids restart.
     blocks: HashMap<u64, super::claude_cli::StreamBlock>,
-    pending_tools: HashMap<String, String>,
+    pending_tools: super::claude_cli::PendingTools,
     streamed_messages: std::collections::HashSet<String>,
     partial_message_id: Option<String>,
     saw_text_delta: bool,
@@ -1378,11 +1378,12 @@ struct TurnRenderer {
 
 impl TurnRenderer {
     fn new(app: Option<tauri::AppHandle>, msg_id: String) -> Self {
+        let pending_tools = super::claude_cli::PendingTools::new(app.clone());
         Self {
             app,
             msg_id,
             blocks: HashMap::new(),
-            pending_tools: HashMap::new(),
+            pending_tools,
             streamed_messages: std::collections::HashSet::new(),
             partial_message_id: None,
             saw_text_delta: false,
@@ -1448,6 +1449,11 @@ impl TurnRenderer {
                 if already_streamed {
                     return None;
                 }
+                super::claude_cli::begin_whole_message_tool_steps(
+                    message,
+                    &self.app,
+                    &mut self.pending_tools,
+                );
                 if self.fallback_message_id != message_id {
                     self.fallback_message_id = message_id;
                     self.previous_chars = 0;
@@ -2741,6 +2747,53 @@ mod tests {
         let display = turn.complete(end.text);
         assert_eq!(turn.spoken, vec!["Only the result carried this."]);
         assert_eq!(display, "Shown.");
+    }
+
+    /// Escape sends an `interrupt`; the CLI closes the turn itself with an
+    /// aborted `result`. A tool that was mid-flight has no `tool_result` and
+    /// never will: the wind-down gives it its one terminal result, `stopped`.
+    #[test]
+    fn an_interrupt_on_the_persistent_session_stops_the_step_in_flight() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "s-done", "name": "Read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a/b.rs\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block":
+                {"type": "tool_use", "id": "s-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-done", "content": "ok" }] } }));
+
+        // Escape: the renderer is muted, the CLI ends the turn aborted.
+        turn.muted = true;
+        let end = turn
+            .feed(
+                &json!({ "type": "result", "subtype": "error_during_execution",
+                "terminal_reason": "aborted_streaming" }),
+            )
+            .expect("ended");
+        assert!(end.aborted);
+        turn.wind_down();
+
+        assert_eq!(
+            turn.pending_tools.terminals,
+            vec![("s-done".to_string(), false), ("s-live".to_string(), true)],
+            "one terminal result each; the unanswered one is stopped"
+        );
+        // A frame the dying process still flushes adds nothing.
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
+        assert_eq!(turn.pending_tools.terminals.len(), 2);
     }
 
     #[test]

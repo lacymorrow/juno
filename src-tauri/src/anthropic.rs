@@ -94,11 +94,14 @@ impl AgentExecutionQueue {
 
     /// Run the query once the run before it has ended, unless a newer query
     /// replaced it while it waited.
+    ///
+    /// `Err` means the run never got its turn. A run that started and failed is
+    /// `Ok(QueryOutcome::Failed)`: it has already told the person.
     async fn execute_query(
         &self,
         query: QueuedQuery,
         state: tauri::State<'_, AppState>,
-    ) -> Result<(), String> {
+    ) -> Result<QueryOutcome, String> {
         let guard = match self
             .coordinator
             .start_latest(query.ticket, query.id.clone(), TURN_HANDOVER_WAIT)
@@ -110,7 +113,7 @@ impl AgentExecutionQueue {
                     "Query {} was replaced by a newer one before it started",
                     query.id
                 );
-                return Ok(());
+                return Ok(QueryOutcome::Cancelled);
             }
             StartOutcome::TimedOut => {
                 warn!(
@@ -142,18 +145,16 @@ impl AgentExecutionQueue {
 
         // Handle execution result
         match result {
-            Ok(()) => {
-                info!(
-                    "Agent execution completed successfully for query ID: {}",
-                    query.id
-                );
+            Ok(outcome) => {
+                info!("Agent execution ended for query ID: {}", query.id);
+                Ok(outcome)
             }
+            // Setup failed before the agent loop could start.
             Err(e) => {
                 error!("Agent execution failed for query {}: {}", query.id, e);
+                Ok(QueryOutcome::Failed(FAILED_REPLY.to_string()))
             }
         }
-
-        Ok(())
     }
 }
 
@@ -176,6 +177,31 @@ pub struct SubmitQueryResult {
     // never travel back out with the text.
     pub agent_state: String, // Send final state to frontend
     pub screenshot_data: Option<serde_json::Value>, // Optional screenshot data from the session
+}
+
+/// How an accepted query ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryOutcome {
+    /// Answered by the agent or locally, or there was nothing to run.
+    Completed,
+    /// Stopped, or replaced by a newer query. Not a failure.
+    Cancelled,
+    /// The request was not carried out. Holds the reply the person was given,
+    /// never the raw error (headless runs excepted, where the error is the reply).
+    Failed(String),
+}
+
+impl QueryOutcome {
+    /// Classifies a finished agent run. Read from the agent's result and not
+    /// from the reply's `agent_state`: a lost connection or a signed-out
+    /// account ends the chat turn as "Finished", yet nothing was done.
+    fn of_run(result: &Result<String, AgentError>, reply: &str) -> Self {
+        match result {
+            Ok(_) => Self::Completed,
+            Err(AgentError::Terminated) => Self::Cancelled,
+            Err(_) => Self::Failed(reply.to_string()),
+        }
+    }
 }
 
 // --- Helper Functions ---
@@ -348,6 +374,19 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    submit(query, images, state, app_handle, WhenBusy::Replace)
+        .await
+        .map(|_| ())
+}
+
+/// [`submit_query`], also reporting how the run ended, for callers that have
+/// nobody watching the chat (scheduled automations).
+pub(crate) async fn run_query(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
     submit(query, images, state, app_handle, WhenBusy::Replace).await
 }
 
@@ -359,7 +398,9 @@ pub async fn submit_person_message(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    submit(query, images, state, app_handle, WhenBusy::Wait).await
+    submit(query, images, state, app_handle, WhenBusy::Wait)
+        .await
+        .map(|_| ())
 }
 
 async fn submit(
@@ -368,7 +409,7 @@ async fn submit(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
     when_busy: WhenBusy,
-) -> Result<(), String> {
+) -> Result<QueryOutcome, String> {
     info!("Received query for event-driven processing: {}", query);
 
     // --- Validate the message ---
@@ -377,7 +418,7 @@ async fn submit(
     let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
     if trimmed_query.is_empty() && !has_images {
         warn!("Received empty or whitespace-only query, ignoring");
-        return Ok(());
+        return Ok(QueryOutcome::Completed);
     }
 
     // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
@@ -398,7 +439,7 @@ async fn submit(
         PendingAnswer::NotAnAnswer => {}
         PendingAnswer::Answered => {
             info!("Query answered a pending tool approval: {}", trimmed_query);
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
         PendingAnswer::SayThePhrase(line) => {
             info!("A bare yes to a waiting send; asking for the phrase");
@@ -407,7 +448,7 @@ async fn submit(
                 let state = app.state::<AppState>();
                 let _ = crate::tts::invoke_tts(line, state, app.clone()).await;
             });
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
 
@@ -435,7 +476,7 @@ async fn submit(
                 Message::new(trimmed_query.to_string(), images),
             );
             crate::commands::ui_commands::handle_dictation_finished(&app_handle, None).await;
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
         if !crate::cli::headless::is_headless_mode() {
             report_submission_failure(&app_handle, trimmed_query, &reason).await;
@@ -461,7 +502,7 @@ async fn submit(
                     crate::commands::ui_commands::handle_dictation_finished(&app_handle, None)
                         .await;
                 }
-                return Ok(());
+                return Ok(QueryOutcome::Completed);
             }
         }
     } else {
@@ -546,7 +587,7 @@ async fn run_turn(
     message: Message,
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<QueryOutcome, String> {
     let trimmed_query = message.text.as_str();
     let images = (!message.images.is_empty()).then_some(message.images);
 
@@ -625,7 +666,7 @@ async fn run_turn(
                     e
                 );
             }
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
 
@@ -641,8 +682,9 @@ async fn run_turn(
         if crate::cli::headless::is_headless_mode() {
             return Err(reply.spoken);
         }
+        let spoken = reply.spoken.clone();
         crate::agent::local_intents::emit_reply(&app_handle, reply).await;
-        return Ok(());
+        return Ok(QueryOutcome::Failed(spoken));
     }
 
     // --- Smart routing (beta, off by default) ---
@@ -669,14 +711,15 @@ async fn run_turn(
 
     // Runs once the previous run (if any) has stopped, or not at all when a
     // newer query replaced this one while it waited.
-    if let Err(e) = queue.execute_query(queued, state.clone()).await {
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, trimmed_query, &e).await;
+    match queue.execute_query(queued, state.clone()).await {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            if !crate::cli::headless::is_headless_mode() {
+                report_submission_failure(&app_handle, trimmed_query, &e).await;
+            }
+            Err(e)
         }
-        return Err(e);
     }
-
-    Ok(())
 }
 
 /// Broadcast that a query has been accepted for execution.
@@ -828,7 +871,7 @@ async fn execute_agent_internal(
     ticket: u64,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<QueryOutcome, String> {
     // Generate a unique execution ID for this agent run
     let execution_id = uuid::Uuid::new_v4().to_string();
     // Whether "Send again" can resend the whole request, should a lost
@@ -1710,7 +1753,7 @@ async fn execute_agent_internal(
     }
 
     // --- Process Agent Result ---
-    let final_response = match agent_result {
+    let final_response = match &agent_result {
         Ok(message) => {
             crate::connectivity::record_provider_answer();
             // Note: Success sound will be played after TTS completes (or immediately if TTS is disabled)
@@ -1921,7 +1964,7 @@ async fn execute_agent_internal(
     // The frontend reconstructs the complete response from the streaming events
     info!("Final response text: \"{}\"", final_response.text);
 
-    Ok(())
+    Ok(QueryOutcome::of_run(&agent_result, &final_response.text))
 }
 
 /// Whether a run that just ended adds a notice to the chat.
@@ -2461,7 +2504,35 @@ pub async fn clear_conversation_history(state: State<'_, AppState>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::is_jsx_content;
+    use super::{is_jsx_content, AgentError, QueryOutcome, FAILED_REPLY};
+
+    /// LAC-9465: a run that failed inside the agent loop reached its caller as
+    /// a plain success.
+    #[test]
+    fn a_failed_run_is_reported_as_failed_with_the_reply_not_the_error() {
+        for error in [
+            AgentError::LlmError("401 Unauthorized".into()),
+            AgentError::ToolError("boom".into()),
+            AgentError::MaxStepsReached,
+        ] {
+            assert_eq!(
+                QueryOutcome::of_run(&Err(error), FAILED_REPLY),
+                QueryOutcome::Failed(FAILED_REPLY.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_is_cancelled_and_an_answer_is_completed() {
+        assert_eq!(
+            QueryOutcome::of_run(&Err(AgentError::Terminated), "cancelled"),
+            QueryOutcome::Cancelled
+        );
+        assert_eq!(
+            QueryOutcome::of_run(&Ok("done".into()), "done"),
+            QueryOutcome::Completed
+        );
+    }
 
     /// `next_turn_system_prompt` builds the prompt the warm spare is started
     /// with before any turn has listed its tools. That only matches the turn's

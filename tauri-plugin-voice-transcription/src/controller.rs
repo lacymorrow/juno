@@ -159,6 +159,24 @@ pub(crate) fn sinc_resample(
 /// down, and too short to hold a word; decoding it only invents one.
 const MIN_TRANSCRIBE_MS: u64 = 500;
 
+/// How long capture continues after the key comes up.
+///
+/// A release lands on the last syllable, not after it: the person lets go as
+/// they finish the word, and the device still owes a buffer or two of it. Every
+/// sample the recording does not hold is speech the decoder never sees, so the
+/// end of the last word simply went missing (LAC-9298).
+///
+/// One deadline, set at the release and waited on once in
+/// [`VoiceController::ingest_tail`]. Not a poll, not a timer, nothing to
+/// cancel. The same shape Orca uses (`use-audio-capture-stop-tail.ts`, 250 ms)
+/// and Handy offers as an "extra recording buffer"; no code is taken from
+/// either.
+///
+/// It is not a setting, deliberately. 250 ms is below the ~400 ms a person
+/// notices as lag on a release that is already waiting for a decode, and a
+/// knob here is a knob nobody can tune by ear.
+pub(crate) const STOP_TAIL: Duration = Duration::from_millis(250);
+
 /// How often the live-partial window is re-decoded, at most.
 const LIVE_PARTIAL_CADENCE: Duration = Duration::from_millis(600);
 /// How much audio the live-partial window keeps; caps the per-decode cost.
@@ -1000,6 +1018,10 @@ impl VoiceController {
             // Check for control messages
             match control_rx.try_recv() {
                 Ok(AudioThreadMessage::Stop) => {
+                    // The one deadline, read once, before anything else on
+                    // this path can spend time. Everything below it is bounded
+                    // by it; see [`STOP_TAIL`].
+                    let tail_deadline = Instant::now() + STOP_TAIL;
                     info!("[AudioThread] Stop message received.");
                     // Everything the microphone delivered before the release
                     // belongs to this utterance, including chunks still queued
@@ -1012,7 +1034,12 @@ impl VoiceController {
                         None,
                     );
                     // A release before the loop took any chunk: the first
-                    // sample is in this backlog.
+                    // sample is in this backlog. Marked here rather than after
+                    // the tail, because this line reports when audio actually
+                    // began and the tail is about to spend 250 ms. A press
+                    // whose every sample arrives inside the tail marks nothing
+                    // and closes no line, exactly as it did before the tail
+                    // existed: it is a tap too short to decode either way.
                     if backlog > 0 && !first_sample_seen {
                         capture_timing::mark_for(capture_id, capture_timing::Stage::FirstSample);
                     }
@@ -1022,6 +1049,31 @@ impl VoiceController {
                             backlog
                         );
                     }
+                    // How much of this recording the key was actually down
+                    // for, settled before the tail adds to it. What is too
+                    // short to decode is judged on this and not on the whole
+                    // buffer: a stray tap plus 250 ms of a quiet room would
+                    // otherwise clear `MIN_TRANSCRIBE_MS` and be decoded, and
+                    // Whisper answers silence with a stock phrase.
+                    let held_samples = raw_full_session_audio.len();
+                    // The word still being finished as the key came up.
+                    let tail_chunks = Self::ingest_tail(
+                        &audio_data_rx,
+                        &mut raw_full_session_audio,
+                        &mut planner,
+                        &committer,
+                        tail_deadline,
+                    );
+                    info!(
+                        "[AudioThread] Stop tail {} ms: {} chunk(s), {} sample(s) kept after the release",
+                        STOP_TAIL.as_millis(),
+                        tail_chunks,
+                        raw_full_session_audio.len().saturating_sub(held_samples)
+                    );
+                    // As of the release, not including the tail: the tail is
+                    // deliberately not pushed into this window. It only feeds
+                    // partial decodes, which are display-only and cannot be
+                    // emitted once the release has been read.
                     info!(
                         "[AudioThread] Live window: {} samples",
                         live_window.samples().len()
@@ -1037,6 +1089,7 @@ impl VoiceController {
                     Self::process_final_audio(
                         session.as_mut(),
                         &raw_full_session_audio,
+                        held_samples,
                         actual_rate,
                         &app_handle,
                         &last_buffer_arc,
@@ -1177,6 +1230,43 @@ impl VoiceController {
         taken
     }
 
+    /// Keeps taking microphone audio until `deadline`, so the word the person
+    /// was still finishing when the key came up is part of the recording.
+    /// Returns how many chunks arrived in that window.
+    ///
+    /// The deadline is set once, at the release, and this is the only thing
+    /// that waits on it. `recv_timeout` is given the time left, so the only
+    /// way it reports an error is the deadline arriving or the device closing,
+    /// and both end the tail: there is no poll and no clock read per chunk.
+    ///
+    /// No control message can arrive while this runs, so there is nothing to
+    /// interrupt it and no second end to race. The end path holds the
+    /// controller and has already taken the sender out of it, so a cancel
+    /// cannot reach this thread; Escape either got here first, in which case
+    /// the `Discard` arm above threw the audio away without a tail, or it
+    /// cannot get here at all.
+    fn ingest_tail(
+        audio_data_rx: &std::sync::mpsc::Receiver<Vec<f32>>,
+        raw_full_session_audio: &mut Vec<f32>,
+        planner: &mut CommitPlanner,
+        committer: &SegmentCommitter,
+        deadline: Instant,
+    ) -> usize {
+        let mut taken = 0;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match audio_data_rx.recv_timeout(left) {
+                Ok(chunk) => {
+                    Self::ingest_chunk(&chunk, raw_full_session_audio, planner, committer);
+                    taken += 1;
+                }
+                // The deadline, or a device that stopped delivering. Nothing
+                // more belongs to this recording either way.
+                Err(_) => break,
+            }
+        }
+        taken
+    }
+
     fn process_partial_transcription<R: Runtime>(
         session: &mut dyn TranscriptionSession,
         audio_buffer: &[f32],
@@ -1214,6 +1304,7 @@ impl VoiceController {
     fn process_final_audio<R: Runtime>(
         session: &mut dyn TranscriptionSession,
         raw_full_session_audio: &[f32],
+        held_samples: usize,
         actual_rate: u32,
         app_handle: &AppHandle<R>,
         last_buffer_arc: &Arc<Mutex<Option<Vec<f32>>>>,
@@ -1228,8 +1319,8 @@ impl VoiceController {
             *buffer_guard = Some(raw_full_session_audio.to_vec());
         }
 
-        let too_short = (raw_full_session_audio.len() as u64) * 1000
-            < MIN_TRANSCRIBE_MS * u64::from(actual_rate.max(1));
+        let too_short =
+            (held_samples as u64) * 1000 < MIN_TRANSCRIBE_MS * u64::from(actual_rate.max(1));
         if too_short {
             drop(committer);
             // An empty transcript is still this session's transcript, and it
@@ -1249,10 +1340,12 @@ impl VoiceController {
             // exactly one result, even when there was nothing to decode.
             //
             // A recording under `MIN_TRANSCRIBE_MS` takes this branch too: too
-            // short to hold a word, and decoding it only invents one.
+            // short to hold a word, and decoding it only invents one. Judged
+            // on `held_samples`, the audio from while the key was down, so the
+            // stop tail cannot lift a tap over the line.
             info!(
-                "[AudioThread] {} samples is too short to transcribe; emitting an empty result so the session is closed out",
-                raw_full_session_audio.len()
+                "[AudioThread] {} samples held is too short to transcribe; emitting an empty result so the session is closed out",
+                held_samples
             );
             Self::emit_empty_result(app_handle);
             return;
@@ -2030,6 +2123,342 @@ mod tests {
                 "the final pass decoded every sample spoken (partials={partials})"
             );
         }
+    }
+
+    // ── The last word is never clipped ──
+    //
+    // A release lands on the last syllable, so capture runs on for
+    // `STOP_TAIL` past it. These fix the three things that can go wrong: the
+    // tail audio is not kept, the tail never ends, and the tail makes a tap
+    // long enough to decode.
+
+    /// One value while the key is down, another from the moment it comes up,
+    /// so a sample says which side of the release it was spoken on. Both are
+    /// loud and steady: a pause between them would be cut as a segment
+    /// boundary and a near-silent run would not be decoded at all.
+    const BEFORE_RELEASE: f32 = 0.2;
+    const LAST_WORD: f32 = -0.4;
+
+    /// A microphone that is still delivering when the key comes up, the way a
+    /// device is. Paced against a deadline rather than by sleeping a fixed
+    /// time, so a stalled thread catches up and the audio delivered in a
+    /// window is that window's worth however jittery the machine is - the
+    /// property the tail assertions below rest on.
+    fn still_talking_microphone(released: Arc<AtomicBool>, rate: u32) -> CaptureOpen {
+        Box::new(move |tx: Sender<Vec<f32>>| -> OpenResult {
+            let chunk = (rate as usize / 100).max(1); // 10 ms, as a callback does
+            let speaker = thread::Builder::new()
+                .name("juno-test-still-talking".into())
+                .spawn(move || {
+                    let mut due = Instant::now();
+                    loop {
+                        let value = if released.load(Ordering::Relaxed) {
+                            LAST_WORD
+                        } else {
+                            BEFORE_RELEASE
+                        };
+                        // The audio thread has gone: the recording is over.
+                        if tx.send(vec![value; chunk]).is_err() {
+                            break;
+                        }
+                        due += Duration::from_millis(10);
+                        thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                })
+                .expect("the speaker thread starts");
+            Ok(Box::new(speaker) as Box<dyn std::any::Any>)
+        })
+    }
+
+    /// Transcribes a recording as the number of samples in it that were
+    /// spoken after the release, so "was the last word kept" is a number.
+    struct CountsTheLastWord;
+    struct CountsTheLastWordSession;
+
+    impl TranscriptionSession for CountsTheLastWordSession {
+        fn transcribe_partial(
+            &mut self,
+            _audio: &[f32],
+        ) -> std::result::Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn transcribe_final(&mut self, audio: &[f32]) -> std::result::Result<String, String> {
+            Ok(audio
+                .iter()
+                .filter(|s| **s < LAST_WORD / 2.0)
+                .count()
+                .to_string())
+        }
+    }
+
+    impl TranscriptionEngine for CountsTheLastWord {
+        fn name(&self) -> &'static str {
+            "counts-the-last-word"
+        }
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+        fn is_initialized(&self) -> bool {
+            true
+        }
+        fn create_session(&self) -> std::result::Result<Box<dyn TranscriptionSession>, String> {
+            Ok(Box::new(CountsTheLastWordSession))
+        }
+    }
+
+    /// Listens for one final result and reports the text.
+    fn final_result_of<R: Runtime>(app: &AppHandle<R>) -> std::sync::mpsc::Receiver<String> {
+        use tauri::Listener;
+        let (tx, rx) = channel::<String>();
+        let tx = Mutex::new(tx);
+        app.listen_any(constants::voice_transcription::FINAL_RESULT, move |event| {
+            let text = serde_json::from_str::<serde_json::Value>(event.payload())
+                .ok()
+                .and_then(|v| v["text"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(text);
+            }
+        });
+        rx
+    }
+
+    /// Waits for the microphone to be open, the way [`start_fake`] does.
+    fn wait_for_microphone(c: &VoiceController) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.active_capture_handles() != 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.active_capture_handles(), 1, "the microphone opened");
+    }
+
+    #[test]
+    fn a_word_still_being_spoken_at_the_release_reaches_the_decoder() {
+        // What the person does: lets go as they finish the word, so the end of
+        // it is spoken after the key is already up. The microphone here keeps
+        // delivering past the release, as a device does, and everything it
+        // delivers after it is marked `LAST_WORD`.
+        let app = tauri::test::mock_app();
+        let final_rx = final_result_of(app.handle());
+        let released = Arc::new(AtomicBool::new(false));
+
+        let mut c = VoiceController::new_with_engine("test", Arc::new(CountsTheLastWord))
+            .expect("controller");
+        c.spawn_audio_worker(
+            app.handle(),
+            still_talking_microphone(Arc::clone(&released), WHISPER_SAMPLE_RATE),
+            WHISPER_SAMPLE_RATE,
+            1,
+            Instant::now(),
+            None,
+        )
+        .expect("start");
+        wait_for_microphone(&c);
+
+        // A sentence's worth first: under `MIN_TRANSCRIBE_MS` nothing is
+        // decoded at all and the count would be a measurement of nothing.
+        thread::sleep(Duration::from_millis(600));
+
+        // The key comes up mid-word.
+        released.store(true, Ordering::Relaxed);
+        assert!(c.stop_dictation().expect("stop"));
+
+        let text = final_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a final result");
+        let kept: usize = text.parse().expect("the engine counts what it decoded");
+
+        // 250 ms at 16 kHz is 4,000 samples, and this microphone is paced, so
+        // that is roughly what a working tail keeps. Without one, only the
+        // chunk or two already in flight when the release was seen could be
+        // here: 160 to 320 samples. The bar is 100 ms, well clear of that
+        // leak and with room for a loaded machine to miss a few wakeups; the
+        // literal "the word ends after the release" case is pinned
+        // without a scheduler in `the_tail_ends_on_its_deadline_...`.
+        //
+        // If this ever flakes, widen the upper bound; do not lower the lower
+        // one. Below about 50 ms it stops telling a working tail apart from
+        // the chunks that were already in flight, which is the whole test.
+        let ms = |n: usize| n * WHISPER_SAMPLE_RATE as usize / 1000;
+        assert!(
+            kept >= ms(100),
+            "the last word was clipped: only {kept} sample(s) spoken after the release were decoded"
+        );
+        // And it ends: the tail is a deadline, not "until the decode starts".
+        assert!(
+            kept <= ms(600),
+            "capture ran on past the tail: {kept} sample(s) after the release"
+        );
+    }
+
+    #[test]
+    fn the_tail_ends_on_its_deadline_whether_or_not_audio_arrives() {
+        // The deadline is the only thing that ends the wait, so both a silent
+        // device and a talkative one have to come back on time.
+        let engine: Arc<dyn TranscriptionEngine> = Arc::new(SilentEngine);
+        for talking in [false, true] {
+            let (tx, rx) = channel::<Vec<f32>>();
+            let mut raw: Vec<f32> = Vec::new();
+            let mut planner = CommitPlanner::new(WHISPER_SAMPLE_RATE);
+            let committer = SegmentCommitter::spawn(
+                Arc::clone(&engine),
+                WHISPER_SAMPLE_RATE,
+                resample_for_final,
+            );
+
+            // The last word lands 50 ms after the release, inside the tail.
+            // That leaves 200 ms of slack before the deadline, so a loaded
+            // runner that wakes this thread late still delivers it in time
+            // (150 ms left only 100 ms and flaked, LAC-9579).
+            let late = thread::Builder::new()
+                .name("juno-test-late-word".into())
+                .spawn(move || {
+                    if talking {
+                        thread::sleep(Duration::from_millis(50));
+                        let _ = tx.send(vec![LAST_WORD; 160]);
+                    }
+                    // Held until the tail is over, so a `Disconnected` cannot
+                    // be what ends it.
+                    thread::sleep(Duration::from_millis(500));
+                    drop(tx);
+                })
+                .expect("the late word thread starts");
+
+            let started = Instant::now();
+            let taken = VoiceController::ingest_tail(
+                &rx,
+                &mut raw,
+                &mut planner,
+                &committer,
+                started + STOP_TAIL,
+            );
+            let waited = started.elapsed();
+            let _ = late.join();
+
+            assert!(
+                waited >= STOP_TAIL,
+                "the tail returned early ({waited:?}, talking={talking})"
+            );
+            assert!(
+                waited < STOP_TAIL * 3,
+                "the tail outlived its deadline ({waited:?}, talking={talking})"
+            );
+            assert_eq!(taken, usize::from(talking), "talking={talking}");
+            assert_eq!(
+                raw.len(),
+                if talking { 160 } else { 0 },
+                "the late word is part of the recording (talking={talking})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_that_closes_mid_tail_ends_the_tail_rather_than_waiting_it_out() {
+        // The other half of `Err(_) => break`. A microphone that is gone is
+        // not going to deliver the rest of the word, and the release should
+        // not sit on a deadline waiting for audio that cannot come.
+        let engine: Arc<dyn TranscriptionEngine> = Arc::new(SilentEngine);
+        let (tx, rx) = channel::<Vec<f32>>();
+        let mut raw: Vec<f32> = Vec::new();
+        let mut planner = CommitPlanner::new(WHISPER_SAMPLE_RATE);
+        let committer = SegmentCommitter::spawn(engine, WHISPER_SAMPLE_RATE, resample_for_final);
+
+        // One last chunk, then the device is gone.
+        let _ = tx.send(vec![LAST_WORD; 160]);
+        drop(tx);
+
+        let started = Instant::now();
+        let taken = VoiceController::ingest_tail(
+            &rx,
+            &mut raw,
+            &mut planner,
+            &committer,
+            started + STOP_TAIL,
+        );
+        let waited = started.elapsed();
+
+        assert_eq!(
+            taken, 1,
+            "the chunk already sent is still the person's word"
+        );
+        assert_eq!(raw.len(), 160);
+        assert!(
+            waited < STOP_TAIL,
+            "the tail waited out a device that had already closed ({waited:?})"
+        );
+    }
+
+    #[test]
+    fn the_tail_cannot_make_a_tap_long_enough_to_transcribe() {
+        // The regression the tail could have introduced. A recording under
+        // `MIN_TRANSCRIBE_MS` is not decoded, because Whisper answers a
+        // fragment with a stock phrase it invented ("Thank you."). Add 250 ms
+        // of a quiet room to a 350 ms tap and the pair clears 500 ms, so the
+        // test has to be on the audio from while the key was down.
+        let app = tauri::test::mock_app();
+        let final_rx = final_result_of(app.handle());
+
+        // 350 ms of speech, then a room that keeps being delivered. The
+        // speech goes out as one chunk rather than the 10 ms a real callback
+        // delivers, so how much of it is in the recording at the release is
+        // not a matter of timing: all of it is, and `held_samples` is 350 ms
+        // plus however little room noise got in behind it. Under 500 ms with
+        // 150 ms to spare, and over it the moment the tail is counted too.
+        let tap: CaptureOpen = Box::new(|tx: Sender<Vec<f32>>| -> OpenResult {
+            let held = (WHISPER_SAMPLE_RATE as usize / 1000) * 350;
+            let _ = tx.send(vec![BEFORE_RELEASE; held]);
+            let speaker = thread::Builder::new()
+                .name("juno-test-quiet-room".into())
+                .spawn(move || {
+                    let noise = clip_source::room_noise(10, WHISPER_SAMPLE_RATE);
+                    let mut due = Instant::now();
+                    loop {
+                        if tx.send(noise.clone()).is_err() {
+                            break;
+                        }
+                        due += Duration::from_millis(10);
+                        thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                })
+                .expect("the quiet room thread starts");
+            Ok(Box::new(speaker) as Box<dyn std::any::Any>)
+        });
+
+        let mut c = VoiceController::new_with_engine("test", Arc::new(CountsTheLastWord))
+            .expect("controller");
+        // The start paths record this; `spawn_audio_worker` does not, and
+        // reading the recording back needs it.
+        c.set_recording_rate(WHISPER_SAMPLE_RATE);
+        c.spawn_audio_worker(
+            app.handle(),
+            tap,
+            WHISPER_SAMPLE_RATE,
+            1,
+            Instant::now(),
+            None,
+        )
+        .expect("start");
+        wait_for_microphone(&c);
+        assert!(c.stop_dictation().expect("stop"));
+
+        let text = final_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a final result is still owed, even for a tap");
+        assert_eq!(
+            text, "",
+            "a 350 ms tap was decoded because the tail padded it out"
+        );
+
+        // The tail did run: the recording is longer than the tap was, so the
+        // assertion above is about which length the guard reads and not about
+        // a tail that never happened.
+        let (heard, _) = c.get_last_processed_audio_buffer().expect("a recording");
+        let held = (WHISPER_SAMPLE_RATE as usize / 1000) * 350;
+        assert!(
+            heard.len() > held,
+            "no tail audio was captured, so this proves nothing: {} samples",
+            heard.len()
+        );
     }
 
     #[test]
