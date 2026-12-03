@@ -199,6 +199,7 @@ pub fn billing_model_id(provider: &Provider, model: &str) -> String {
         Provider::ClaudeCli => format!("claude-cli:{model}"),
         Provider::CodexCli => format!("codex-cli:{model}"),
         Provider::Copilot => format!("copilot:{model}"),
+        Provider::Local => format!("local:{model}"),
         _ => model.to_string(),
     }
 }
@@ -395,7 +396,8 @@ fn build_record_in(
 /// Say once per model why a turn was priced at zero — unless it is a
 /// subscription seat, where zero is the correct and expected answer.
 fn warn_unpriced(provider: &Provider, model: &str, price: Option<&Price>) {
-    if matches!(price, Some(Price::Subscription)) {
+    // A model on the person's own hardware has no rate to be missing.
+    if matches!(provider, Provider::Local) || matches!(price, Some(Price::Subscription)) {
         return;
     }
     let key = format!("{}/{}", provider.as_str(), model);

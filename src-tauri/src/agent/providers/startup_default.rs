@@ -36,7 +36,8 @@ fn env_key_for(provider: &Provider) -> Option<&'static str> {
         // The CLIs have no key by design; their credential is their login.
         // Copilot's is a GitHub sign-in, which is checked as a candidate below
         // rather than counted as a key here.
-        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot => None,
+        // Local has no key and is never chosen for anyone.
+        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot | Provider::Local => None,
     }
 }
 

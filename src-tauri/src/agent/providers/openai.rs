@@ -175,7 +175,14 @@ const OPENAI_API_URL: &str = crate::constants::api::endpoints::OPENAI_API_URL;
 #[derive(Clone)]
 pub struct OpenAIBrain {
     client: Client,
-    api_key: String,
+    /// The chat-completions URL: OpenAI's, or the person's own endpoint.
+    chat_url: String,
+    /// `None` sends no `Authorization` header at all, which is what a local
+    /// server wants.
+    api_key: Option<String>,
+    /// Who this brain talks to. Names the provider in the cost log and in
+    /// error text.
+    provider: crate::agent::providers::types::Provider,
     model: String,
     max_tokens: u32,
     temperature: f32,
@@ -207,12 +214,131 @@ impl OpenAIBrain {
                 .map_err(|e| {
                     AgentError::ConfigurationError(format!("Failed to create HTTP client: {}", e))
                 })?,
-            api_key,
+            chat_url: OPENAI_API_URL.to_string(),
+            api_key: Some(api_key),
+            provider: Provider::OpenAI,
             model,
             max_tokens,
             temperature,
             system_prompt,
         })
+    }
+
+    /// A brain for an OpenAI-compatible server the person runs (LM Studio,
+    /// Ollama, llama.cpp). `base` is the normalized base URL ending in `/v1`.
+    ///
+    /// No key unless one is given. The reply budget defaults to
+    /// [`local::MAX_TOKENS`], because a reasoning model spends hundreds of
+    /// tokens thinking before it writes the answer, and the timeout is long
+    /// enough for a cold model load.
+    pub fn for_endpoint(
+        base: &str,
+        api_key: Option<String>,
+        model: String,
+        max_tokens: Option<u32>,
+        system_prompt: Option<String>,
+    ) -> Result<Self, AgentError> {
+        use crate::agent::providers::local;
+        use crate::agent::providers::types::Provider;
+
+        Ok(OpenAIBrain {
+            client: Client::builder()
+                .timeout(local::REQUEST_TIMEOUT)
+                .connect_timeout(local::CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| {
+                    AgentError::ConfigurationError(format!("Failed to create HTTP client: {}", e))
+                })?,
+            chat_url: local::chat_url(base),
+            api_key: api_key.filter(|k| !k.is_empty()),
+            provider: Provider::Local,
+            model,
+            max_tokens: max_tokens.unwrap_or(local::MAX_TOKENS),
+            temperature: crate::constants::agent::config::DEFAULT_TEMPERATURE,
+            system_prompt,
+        })
+    }
+
+    /// The Local provider's brain from saved settings. The model is the saved
+    /// one, else the first the endpoint listed last time Settings asked.
+    pub fn from_local_config(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
+        use crate::agent::providers::local;
+
+        let base = local::normalize_endpoint(config.endpoint.as_deref().unwrap_or_default());
+        let model = config
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(local::last_known_first_model)
+            .ok_or_else(|| {
+                AgentError::ConfigurationError(
+                    "No local model is chosen yet. Open Settings, pick a model, and ask again."
+                        .into(),
+                )
+            })?;
+        let mut brain = Self::for_endpoint(
+            &base,
+            local::api_key_from_env(),
+            model,
+            config.max_tokens,
+            config.system_prompt.clone(),
+        )?;
+        if let Some(temperature) = config.temperature {
+            brain.temperature = temperature;
+        }
+        Ok(brain)
+    }
+
+    /// The request body for one turn.
+    fn build_request(
+        &self,
+        messages: &[Message],
+        available_tools: &[ToolDefinition],
+    ) -> OpenAIRequest {
+        // Messages in OpenAI format, system prompt first.
+        let openai_messages =
+            Self::convert_messages_to_openai(messages, self.system_prompt.as_deref());
+
+        // Tools always go as OpenAI function tools, never as Anthropic's
+        // computer-use tool types.
+        let tools = if !available_tools.is_empty() {
+            Some(
+                available_tools
+                    .iter()
+                    .map(|tool| OpenAITool {
+                        tool_type: "function".to_string(),
+                        function: OpenAIToolFunction {
+                            name: tool.name.clone(),
+                            description: tool.description.clone(),
+                            parameters: tool.input_schema.clone(),
+                        },
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        OpenAIRequest {
+            model: self.model.clone(),
+            messages: openai_messages,
+            tools,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+        }
+    }
+
+    /// The POST for `request`, with a bearer token only when there is a key.
+    fn post(&self, request: &OpenAIRequest) -> reqwest::RequestBuilder {
+        let mut builder = self
+            .client
+            .post(&self.chat_url)
+            .header("Content-Type", "application/json")
+            .json(request);
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            builder = builder.header("Authorization", format!("Bearer {}", key));
+        }
+        builder
     }
 
     /// Creates a new OpenAIBrain from a CentralizedProviderConfig struct.
@@ -504,36 +630,7 @@ impl AgentBrain for OpenAIBrain {
         messages: &[Message],
         available_tools: &[ToolDefinition],
     ) -> Result<AgentAction, AgentError> {
-        // Convert messages to OpenAI format, system prompt first.
-        let openai_messages =
-            Self::convert_messages_to_openai(messages, self.system_prompt.as_deref());
-
-        // Convert tools to OpenAI format
-        let tools = if !available_tools.is_empty() {
-            let mut openai_tools = Vec::new();
-            for tool in available_tools {
-                openai_tools.push(OpenAITool {
-                    tool_type: "function".to_string(),
-                    function: OpenAIToolFunction {
-                        name: tool.name.clone(),
-                        description: tool.description.clone(),
-                        parameters: tool.input_schema.clone(),
-                    },
-                });
-            }
-            Some(openai_tools)
-        } else {
-            None
-        };
-
-        // Create request payload
-        let request = OpenAIRequest {
-            model: self.model.clone(),
-            messages: openai_messages,
-            tools,
-            temperature: self.temperature,
-            max_tokens: self.max_tokens,
-        };
+        let request = self.build_request(messages, available_tools);
 
         // Log request for debugging
         match serde_json::to_string_pretty(&Self::sanitize_request_for_logging(&request)) {
@@ -544,15 +641,16 @@ impl AgentBrain for OpenAIBrain {
         // Make the API call to OpenAI
         // Times the request for the cost log's `duration_ms`.
         let request_started = std::time::Instant::now();
-        let response = self
-            .client
-            .post(OPENAI_API_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| AgentError::LlmError(format!("HTTP request failed: {}", e)))?;
+        let response = self.post(&request).send().await.map_err(|e| {
+            if matches!(self.provider, crate::agent::providers::types::Provider::Local) {
+                AgentError::LlmError(format!(
+                    "Can't reach your local model at {}. Check that the server is running and the address in Settings is right.",
+                    self.chat_url
+                ))
+            } else {
+                AgentError::LlmError(format!("HTTP request failed: {}", e))
+            }
+        })?;
 
         // Check for HTTP errors
         if !response.status().is_success() {
@@ -563,8 +661,10 @@ impl AgentBrain for OpenAIBrain {
                 .unwrap_or_else(|_| "Failed to read error body".to_string());
             log::error!("OpenAI API Error: Status {}, Body: {}", status, error_body);
             return Err(AgentError::LlmError(format!(
-                "OpenAI API returned error {}: {}",
-                status, error_body
+                "{} returned error {}: {}",
+                self.provider.display_name(),
+                status,
+                error_body
             )));
         }
 
@@ -580,7 +680,7 @@ impl AgentBrain for OpenAIBrain {
         );
 
         crate::cost_log::record_turn(
-            &crate::agent::providers::types::Provider::OpenAI,
+            &self.provider,
             &self.model,
             (&response_body.usage).into(),
             request_started.elapsed().as_millis() as u64,
@@ -641,6 +741,14 @@ impl AgentBrain for OpenAIBrain {
         // If no tool calls, return the message content as a text response
         match message.content.as_ref().map(OpenAIContent::text) {
             Some(content) if !content.is_empty() => Ok(AgentAction::Finish(content)),
+            // The budget ran out before the answer began: a reasoning model
+            // spent it all thinking. Say so rather than hand back a blank.
+            _ if choice.finish_reason.as_deref() == Some("length") => {
+                Err(AgentError::LlmError(
+                    "The model used up its reply limit while thinking and never wrote an answer. Ask again, or raise Max Tokens in Settings."
+                        .to_string(),
+                ))
+            }
             _ => {
                 log::warn!("OpenAI response had no content");
                 Err(AgentError::LlmError(
@@ -654,6 +762,104 @@ impl AgentBrain for OpenAIBrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::providers::types::Provider;
+
+    fn local_brain(key: Option<&str>) -> OpenAIBrain {
+        OpenAIBrain::for_endpoint(
+            "http://100.111.32.113:1234/v1",
+            key.map(str::to_string),
+            "qwen3.8-27b".to_string(),
+            None,
+            None,
+        )
+        .expect("brain builds")
+    }
+
+    fn a_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "get_weather".to_string(),
+            description: "Weather for a city".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    #[test]
+    fn local_requests_carry_no_authorization_header_without_a_key() {
+        let brain = local_brain(None);
+        let request = brain.build_request(&[Message::from_user("hi", None)], &[]);
+        let built = brain.post(&request).build().expect("request builds");
+        assert!(built.headers().get("authorization").is_none());
+        assert_eq!(
+            built.url().as_str(),
+            "http://100.111.32.113:1234/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn a_blank_key_is_no_key_and_a_real_key_is_sent() {
+        let blank = local_brain(Some(""));
+        let request = blank.build_request(&[], &[]);
+        assert!(blank
+            .post(&request)
+            .build()
+            .expect("builds")
+            .headers()
+            .get("authorization")
+            .is_none());
+
+        let keyed = local_brain(Some("sk-lm"));
+        let built = keyed.post(&request).build().expect("builds");
+        assert_eq!(
+            built
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-lm")
+        );
+    }
+
+    #[test]
+    fn local_requests_send_function_tools_and_the_large_reply_budget() {
+        let brain = local_brain(None);
+        let request = brain.build_request(&[Message::from_user("hi", None)], &[a_tool()]);
+        let body = serde_json::to_value(&request).expect("serializes");
+        assert_eq!(body["max_tokens"], 16_384);
+        assert_eq!(body["model"], "qwen3.8-27b");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+        assert!(body["tools"][0].get("name").is_none());
+    }
+
+    #[test]
+    fn a_configured_reply_budget_is_respected_and_openai_still_sends_its_key() {
+        let brain = OpenAIBrain::for_endpoint("http://h/v1", None, "m".into(), Some(2048), None)
+            .expect("builds");
+        assert_eq!(brain.max_tokens, 2048);
+
+        let openai = OpenAIBrain::new("sk-x".into(), None, None, None, None).expect("builds");
+        assert_eq!(openai.provider, Provider::OpenAI);
+        let request = openai.build_request(&[], &[]);
+        let built = openai.post(&request).build().expect("builds");
+        assert_eq!(built.url().as_str(), OPENAI_API_URL);
+        assert_eq!(
+            built
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-x")
+        );
+    }
+
+    #[test]
+    fn reasoning_content_is_ignored_when_reading_a_reply() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"Paris.","reasoning_content":"thinking..."},"finish_reason":"stop"}]}"#;
+        let parsed: OpenAIResponse = serde_json::from_str(body).expect("parses");
+        let message = &parsed.choices[0].message;
+        assert_eq!(
+            message.content.as_ref().map(OpenAIContent::text).as_deref(),
+            Some("Paris.")
+        );
+    }
 
     #[test]
     fn user_attachment_becomes_an_image_url_part() {
