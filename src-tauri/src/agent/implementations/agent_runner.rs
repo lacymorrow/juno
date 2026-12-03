@@ -1633,6 +1633,11 @@ where
             ));
         }
 
+        // This run's model may not have seen earlier element listings (a
+        // delegated specialist starts with empty memory), so it is told
+        // nothing as "changes since" them.
+        crate::agent::tools::ax_targeting::forget_listing_baselines();
+
         // Clone the receiver for the step function
         let step_cancel_rx = cancel_rx.clone();
 
