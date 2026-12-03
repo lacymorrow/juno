@@ -112,7 +112,12 @@ async fn run_scoped_computer_action(
     cursor_id: &str,
     cursor_color: &str,
 ) -> Result<Value, String> {
-    let result = execute_computer_tool(app_handle, input.clone(), session_id).await;
+    let mut result = execute_computer_tool(app_handle, input.clone(), session_id).await;
+    if let (Ok(response), Some(action)) = (&mut result, input["action"].as_str()) {
+        if reports_window_changes(action) && !is_anthropic_error_response(response) {
+            attach_window_changes(response).await;
+        }
+    }
 
     // Put Juno's cursor where the action landed. A screenshot or a keystroke
     // has no point, so the cursor is left where it is rather than moved to
@@ -260,6 +265,12 @@ pub(crate) fn is_ui_modifying_action(action: &str) -> bool {
             | "type"
             | "scroll"
     )
+}
+
+/// Whether an action's result says what it changed in the working window.
+/// Moving the pointer or pressing a button down is half a step.
+fn reports_window_changes(action: &str) -> bool {
+    is_ui_modifying_action(action) && !matches!(action, "mouse_move" | "left_mouse_down")
 }
 
 // --- computer_toolset_20260801 member dispatch ---
@@ -1405,6 +1416,49 @@ fn resolve_named_window(input: &Value) -> Result<Option<NamedWindow>, String> {
     }
 }
 
+/// Add `window_changes` to an action's result: what now differs in the working
+/// window from what the agent was last told about it. Nothing is added for a
+/// window whose controls it has not listed recently, or one that can no longer
+/// be read (the action closed it).
+///
+/// An app answers an action a beat later, so "No change" is only believed after
+/// the same short, bounded read-back that judges a click.
+async fn attach_window_changes(response: &mut Value) {
+    use super::ax_targeting;
+
+    let Some(pin) = ax_targeting::window_to_report_on() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut gaps = CLICK_READBACK_GAPS_MS.into_iter();
+    loop {
+        let read = tauri::async_runtime::spawn_blocking(move || ax_targeting::read_elements(pin));
+        let Ok(Ok(listing)) = read.await else {
+            return;
+        };
+        let mut changes = ax_targeting::present_elements(listing, false);
+        if changes["changes"] == "No change" {
+            if let Some(gap) = gaps.next() {
+                tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+                continue;
+            }
+        }
+        // The tool description already says how to read these.
+        if let Some(changes) = changes.as_object_mut() {
+            changes.remove("note");
+            changes.remove("how");
+        }
+        if let Some(response) = response.as_object_mut() {
+            response.insert("window_changes".to_string(), changes);
+        }
+        tracing::info!(
+            "[AX] Reading what changed added {}ms",
+            started.elapsed().as_millis()
+        );
+        return;
+    }
+}
+
 /// Read-only actions that still take a `window`: a picture of that window, or
 /// the list of its controls.
 fn takes_window_for_reading(action: &str) -> bool {
@@ -1429,6 +1483,7 @@ async fn run_element_action(
     app_handle: &tauri::AppHandle,
     action: &str,
     element_id: &str,
+    named_window: Option<u32>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
     use super::ax_targeting;
@@ -1438,7 +1493,7 @@ async fn run_element_action(
             "'element' works with left_click, right_click, double_click and type, not {action}"
         )));
     }
-    let resolved = match ax_targeting::resolve_element(element_id) {
+    let resolved = match ax_targeting::resolve_element(element_id, named_window) {
         Ok(resolved) => resolved,
         Err(message) => return Ok(create_anthropic_error_response(message)),
     };
@@ -2485,12 +2540,27 @@ pub async fn execute_computer_tool(
     // normal verified typing path, pinned to the field's window.
     if let Some(element_id) = element_param(&input) {
         if action != "type" {
-            return run_element_action(app_handle, action, &element_id, session_id).await;
+            return run_element_action(
+                app_handle,
+                action,
+                &element_id,
+                named_window.as_ref().map(|w| w.id),
+                session_id,
+            )
+            .await;
         }
-        let resolved = match super::ax_targeting::resolve_element(&element_id) {
+        let named = named_window.as_ref().map(|w| w.id);
+        let resolved = match super::ax_targeting::resolve_element(&element_id, named) {
             Ok(resolved) => resolved,
             Err(message) => return Ok(create_anthropic_error_response(message)),
         };
+        // A field that has gone cannot take focus, and the text would land in
+        // whatever has it now.
+        if resolved.live_center().is_none() {
+            return Ok(create_anthropic_error_response(format!(
+                "{element_id} is no longer on screen. List the elements again"
+            )));
+        }
         if let Err(reason) = computer_use_ai_sdk::ax_elements::focus(&resolved.element) {
             tracing::info!(
                 "[AX] Focus before typing failed ({}); typing into the window",
@@ -2554,7 +2624,8 @@ pub async fn execute_computer_tool(
             .await
             .map_err(|e| format!("Element listing task failed: {}", e))
             .and_then(|r| r));
-            Ok::<Value, String>(super::ax_targeting::present_elements(listing))
+            let full = input["full"].as_bool().unwrap_or(false);
+            Ok::<Value, String>(super::ax_targeting::present_elements(listing, full))
         }
         "screenshot" => {
             // A full screenshot puts coordinates back in screen space.
@@ -4000,7 +4071,7 @@ pub fn app_controls_to_computer_input(input: &Value) -> Result<Value, String> {
         );
     }
     let mut computer = json!({ "action": computer_action });
-    for key in ["window", "element", "text"] {
+    for key in ["window", "element", "text", "full"] {
         if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
             computer[key] = value.clone();
         }
@@ -4021,7 +4092,7 @@ pub fn create_versioned_tools(version_config: ToolVersionConfig) -> Vec<ToolDefi
 Work through accessibility first and pixels last:
 1. List the window's controls: {\"action\": \"elements\", \"window\": \"Calculator\"}. You get every button, field and piece of text with an id, its name and its current value. It works on windows behind other windows and costs far fewer tokens than a screenshot.
 2. Act on a control by id: {\"action\": \"left_click\", \"element\": \"e7\"}, or {\"action\": \"type\", \"element\": \"e3\", \"text\": \"hello\"}. The result names the control that was pressed.
-3. Read the outcome from the values in a fresh elements listing.
+3. Read the outcome in the result: 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved. Controls it does not mention are unchanged and keep their ids. It reads only the window you last listed: a window the action opened is not covered, so list that one by name. If a result has no 'window_changes', list again. A repeat listing works the same way; add \"full\": true if you no longer have the earlier list.
 Use screenshots and coordinates only when a window has no controls to list (games, canvases, remote screens) or you need to see its layout. Then prefer {\"action\": \"screenshot\", \"window\": \"Calculator\"}: a picture of just that window, even when it is covered. Coordinates you send afterwards are pixels in that picture. A screenshot without 'window' is the whole screen, in screen coordinates.
 
 Always say which window you mean with 'window' (its title, its app's name, or its id). The window you name becomes your working window: later actions without 'window' go to it, never to whatever is on top, and a click that would land on another app is refused instead of sent.
@@ -4052,6 +4123,10 @@ Coordinates are [x, y] pixels in your last screenshot.".to_string(),
                     "type": "string",
                     "description": "The action to perform",
                     "enum": ["elements", "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "key", "hold_key", "type", "scroll", "cursor_position", "wait", "zoom"]
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "For elements: send every control, not only what changed since the last listing."
                 },
                 "element": {
                     "type": ["string", "integer"],
@@ -4201,7 +4276,9 @@ Example usage:
 - type: type 'text' into a field by its id (or into the working window's focused field without one).
 - screenshot: a picture of just that window, even when it is covered. Afterwards the computer tool's coordinates are pixels in that picture, and its clicks go to that window.
 
-Always name the window (its title, its app's name, or its id). It becomes your working window: computer-tool actions without a window go to it, and a click that would land on another app is refused. Read results from the values in a fresh list.".to_string(),
+Always name the window (its title, its app's name, or its id). It becomes your working window: computer-tool actions without a window go to it, and a click that would land on another app is refused.
+
+A control keeps its id while it exists. After an action, 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved; there is no need to list again to read the result, unless the result has no 'window_changes' (then list again). It reads only the window you last listed; a window the action opened is not covered, so list that one. A repeat list is told the same way; add full: true if you no longer have the earlier one.".to_string(),
         api_type: None,
         beta_flag: None,
         input_schema: json!({
@@ -4214,6 +4291,10 @@ Always name the window (its title, its app's name, or its id). It becomes your w
                 "window": {
                     "type": ["integer", "string"],
                     "description": "The window: its title, its app's name (when the app has one window), or its id. Optional after the first call: your working window is used."
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "For list: send every control, not only what changed since the last listing."
                 },
                 "element": {
                     "type": ["string", "integer"],

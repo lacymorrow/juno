@@ -2358,12 +2358,7 @@ impl AgentBrain for AnthropicBrain {
                                     ApiToolResultContent::Blocks(blocks)
                                 } else {
                                     // Computer tool result without screenshot (e.g., click, type)
-                                    let text = json_value
-                                        .get("output")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Action completed")
-                                        .to_string();
-                                    ApiToolResultContent::Text(text)
+                                    ApiToolResultContent::Text(computer_result_text(&json_value))
                                 }
                             }
                             // Extract stdout for command results
@@ -2982,6 +2977,24 @@ impl StreamingAgentBrain for AnthropicBrain {
     }
 }
 
+/// What the model reads for a computer-tool result that carries no picture.
+///
+/// A result that is only a sentence (`output`) is that sentence. Anything else
+/// goes as it is: an element listing, what an action changed, the control it
+/// pressed, why it was refused. Replacing those with a fixed "Action
+/// completed" left the model unable to read a listing or learn of a failure.
+fn computer_result_text(result: &serde_json::Value) -> String {
+    let only_a_sentence = result.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "output" | "success"))
+    });
+    match result.get("output").and_then(|v| v.as_str()) {
+        Some(output) if only_a_sentence => output.to_string(),
+        _ => result.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod computer_toolset_request_tests {
     use super::*;
@@ -3210,6 +3223,27 @@ mod computer_toolset_request_tests {
     }
 
     // --- tool_result echo ---
+
+    #[test]
+    fn a_computer_result_without_a_picture_reaches_the_model() {
+        use serde_json::json;
+        for result in [
+            json!({ "window": { "id": 1 }, "elements": [{ "id": "e1", "role": "button" }] }),
+            json!({ "success": true, "window_changes": { "changes": "No change" } }),
+            json!({ "is_error": true, "error": "e3 is no longer listed" }),
+            json!({ "success": true, "output": "Typed", "pressed": { "role": "button" } }),
+        ] {
+            let text = super::computer_result_text(&result);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).ok(),
+                Some(result)
+            );
+        }
+        assert_eq!(
+            super::computer_result_text(&json!({ "success": true, "output": "X: 4, Y: 2" })),
+            "X: 4, Y: 2"
+        );
+    }
 
     #[test]
     fn tool_result_omits_toolset_name_on_the_legacy_path() {

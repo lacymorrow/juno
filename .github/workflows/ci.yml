@@ -297,6 +297,19 @@ jobs:
       - name: Clippy the member crates (no-unwrap deny)
         run: cargo clippy -p tauri-plugin-voice-transcription -p juno-cua -p computer-use-ai-sdk --all-targets
 
+      # Two more member crates `--manifest-path src-tauri` does not reach.
+      # Element numbering and listing diffs live in the accessibility library
+      # and `juno-cua` serves them too. The library's other tests are not run
+      # here: some expect a desktop session.
+      - name: Test element numbering and listing diffs
+        run: |
+          cargo test -p computer-use-ai-sdk --lib element_snapshots
+          cargo test -p computer-use-ai-sdk --lib ax_elements
+          cargo test -p computer-use-ai-sdk --lib ten_step_task -- --nocapture
+      # juno-cua is clippy-checked by the step above (no `-D warnings`: debt).
+      - name: Test juno-cua
+        run: cargo test -p juno-cua
+
   # The required check. Ruleset 25966443 requires the context
   # "Rust (fmt + clippy + test)", and a job that is skipped never posts a
   # context, which leaves the PR BLOCKED forever. So the name lives on this
