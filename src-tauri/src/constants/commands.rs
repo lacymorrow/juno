@@ -414,8 +414,6 @@ pub mod conversations {
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
     pub const GET_CURRENT_CONVERSATION_ID: &str = "get_current_conversation_id";
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
-    pub const SAVE_CHAT_EXPORT: &str = "save_chat_export";
-    pub const IMPORT_CHAT: &str = "import_chat";
 }
 
 /// What is typed in a message box and not sent yet
@@ -494,6 +492,13 @@ pub mod intro {
     pub const READY: &str = "intro_ready";
     /// Run the reveal again on the bar that is on screen (developer control).
     pub const REPLAY: &str = "replay_intro";
+}
+
+/// What Juno remembers about the person
+pub mod persistent_memory {
+    pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
+    pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
 }
 
 /// Scheduled automations

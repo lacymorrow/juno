@@ -46,8 +46,6 @@ interface RecoverableBoundaryProps {
   resetOnEvents?: readonly string[];
   /** Try again when the person comes back to the window. */
   resetOnFocus?: boolean;
-  /** The quiet retry is spent and the fallback is staying up. */
-  onGiveUp?: () => void;
 }
 
 interface RecoverableBoundaryState {
@@ -82,8 +80,6 @@ export class RecoverableBoundary extends Component<
     if (now - this.lastRetry >= RETRY_WINDOW_MS) {
       this.lastRetry = now;
       this.reset();
-    } else {
-      this.props.onGiveUp?.();
     }
   }
 

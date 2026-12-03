@@ -571,6 +571,8 @@ pub async fn handle_agent_execution_state_transition(
             Some(steps) => app_state.mark_agent_execution_started_with_steps(id, steps)?,
             None => app_state.mark_agent_execution_started(id)?,
         }
+        let conversation_id = app_state.current_conversation_id.lock().await.clone();
+        app_state.set_executing_conversation_id(conversation_id);
     } else {
         app_state.mark_agent_execution_finished();
     }
