@@ -66,6 +66,19 @@ function compareVersions(a: string, b: string): number {
 	return 0;
 }
 
+/**
+ * The verified row for a Safari version, matched numerically rather than by
+ * string key. `build.target` spells the version however Vite spells it, so a
+ * `safari17` target yields `"17"` and would miss a row keyed `"17.0"` on an
+ * exact-key lookup. That miss is not silent (the `toBeDefined()` below fails)
+ * but it fails for the wrong reason, asking for a row that is already there.
+ */
+function firstMacOSWithSafari(safari: string): string | undefined {
+	return Object.entries(FIRST_MACOS_WITH_SAFARI).find(
+		([bundledSafari]) => compareVersions(bundledSafari, safari) === 0,
+	)?.[1];
+}
+
 /** `minimumSystemVersion` as declared to macOS. */
 function declaredMinimumSystemVersion(): string {
 	const conf = JSON.parse(read("src-tauri/tauri.conf.json"));
@@ -101,7 +114,7 @@ describe("macOS floor guard", () => {
 		).toBeGreaterThan(0);
 
 		const requiredSafari = safariTargets[0];
-		const requiredMacOS = FIRST_MACOS_WITH_SAFARI[requiredSafari];
+		const requiredMacOS = firstMacOSWithSafari(requiredSafari);
 
 		// The unknown case must fail, never pass. Vite bumps its baseline on
 		// every major release, so this branch is scheduled to fire; when it
