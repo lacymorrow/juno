@@ -12,6 +12,7 @@ import { useDocumentTheme } from "@/hooks/useSystemTheme";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
+  Brain,
   Cpu,
   CalendarClock,
   Mic,
@@ -24,12 +25,13 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { revealRow } from "./revealRow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import {
   GeneralSettings,
   VoiceSettings,
@@ -38,6 +40,7 @@ import {
   SecuritySettings,
   AdvancedSettings,
   AutomationsSettings,
+  MemorySettings,
   NetworkSettings,
   ToolsSettings,
   TriggersSettings,
@@ -110,6 +113,9 @@ export const settingsCategories: MacCategory[] = [
     icon: <Cpu className="h-3.5 w-3.5" />,
     tile: "bg-[#64D2FF]",
     description: "Which services Juno uses",
+    // Every group in this pane is advanced-only, so with the toggle off the
+    // pane would open empty. Providers sit behind Advanced (LAC-7682).
+    advanced: true,
     keywords:
       "model anthropic openai gemini api key provider claude llm tts text to speech voice engine elevenlabs kokoro supertonic chatterbox",
   },
@@ -120,6 +126,14 @@ export const settingsCategories: MacCategory[] = [
     tile: "bg-[#5856D6]",
     description: "Dictation models",
     keywords: "dictation whisper parakeet stt speech model fast balanced accurate download on device",
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    icon: <Brain className="h-3.5 w-3.5" />,
+    tile: "bg-[#AF52DE]",
+    description: "What Juno remembers about you",
+    keywords: "memory memories remember remembers remembered forget delete clear about you privacy",
   },
   {
     id: "tools",
@@ -235,6 +249,8 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // terms, so searching "approval" still lands on the control that works.
   { sectionId: "security", rowId: "permission-mode", label: "When Juno needs permission", keywords: "permission permissions approval approve approvals confirm ask autonomy allow always risky safe tools bash terminal don't ask" },
   { sectionId: "security", rowId: "cli-ask-before-send", label: "Ask before Juno sends", keywords: "approvals approval ask confirm send email message calendar sends", advanced: true },
+  // Memory
+  { sectionId: "memory", rowId: "memory-list", label: "What Juno remembers", keywords: "memory memories remember forget delete clear all about you" },
   // Tools
   { sectionId: "tools", rowId: "smooth-mouse-movement", label: "Enable Smooth Mouse Movement", keywords: "smooth mouse movement animation cursor" },
   // Network
@@ -267,6 +283,14 @@ export function searchRows(query: string, showAdvanced = true): SettingsRowEntry
     const haystack = `${r.label} ${r.keywords}`.toLowerCase();
     return terms.every((t) => haystack.includes(t));
   });
+}
+
+/**
+ * Calls the section's render inside the boundary, so a throw while building
+ * its element is contained like a throw inside it.
+ */
+function SettingsPane({ render }: { render: () => ReactNode }) {
+  return <>{render()}</>;
 }
 
 export default function ModularSettingsWindow() {
@@ -421,6 +445,8 @@ function SettingsWindowContent() {
         return <AIProviderSettings settings={settings} />;
       case "models":
         return <ModelsSettings />;
+      case "memory":
+        return <MemorySettings />;
       case "tools":
         return <ToolsSettings settings={settings} />;
       case "automations":
@@ -565,7 +591,15 @@ function SettingsWindowContent() {
               <h1 className="pb-4 pt-1 text-[22px] font-bold tracking-tight">
                 {current?.name}
               </h1>
-              <Fragment key={paneVersion}>{renderCategoryContent()}</Fragment>
+              {/* Keyed by section, so leaving a broken one and coming back
+                  starts it fresh; new values from Rust try it again too. */}
+              <RecoverableBoundary
+                key={selectedCategory}
+                surface={`settings ${selectedCategory}`}
+                resetKeys={[paneVersion, settings]}
+              >
+                <SettingsPane key={paneVersion} render={renderCategoryContent} />
+              </RecoverableBoundary>
             </div>
           </div>
         </main>

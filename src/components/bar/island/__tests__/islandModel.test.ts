@@ -263,9 +263,8 @@ describe("escape rungs", () => {
 
 describe("pasted images", () => {
   it("a picture on its own can be sent, and counts as a draft for the small bar", () => {
-    expect(canSend({ draft: "", images: 1, working: false })).toBe(true);
-    expect(canSend({ draft: "  ", images: 0, working: false })).toBe(false);
-    expect(canSend({ draft: "", images: 1, working: true })).toBe(false);
+    expect(canSend({ draft: "", images: 1 })).toBe(true);
+    expect(canSend({ draft: "  ", images: 0 })).toBe(false);
     // The island passes a pasted picture as composerActive.
     expect(composeIsCompact({ face: "compose", state: UI.BAR_STATES_DEFAULT, composerActive: true, livePartials: false })).toBe(false);
     expect(at(UI.BAR_STATES_DEFAULT, { composerActive: true })).toBe("compose");

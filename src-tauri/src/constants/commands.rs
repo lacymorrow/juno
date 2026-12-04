@@ -128,6 +128,14 @@ pub mod stt_models {
     pub const SET_LIVE_PARTIAL_TRANSCRIPTION: &str = "set_live_partial_transcription";
 }
 
+/// Whether model weights can be fetched from Hugging Face on this network.
+pub mod model_host {
+    /// Ask again. The Retry button in Models.
+    pub const RECHECK: &str = "recheck_model_host";
+    /// What is known, without asking.
+    pub const GET_STATUS: &str = "get_model_host_status";
+}
+
 /// Microphone and speaker choices, and Juno's voice.
 pub mod audio {
     pub const LIST_AUDIO_DEVICES: &str = "list_audio_devices";
@@ -397,6 +405,7 @@ pub mod bar {
     pub const DRAG_RELEASED: &str = "bar_drag_released";
     pub const ORDER_ABOVE_SNAP_WELLS: &str = "bar_order_above_snap_wells";
     pub const ENSURE_SNAP_WELLS_OVERLAYS: &str = "ensure_snap_wells_overlays";
+    pub const PLACE_SNAP_WELLS_OVERLAY: &str = "place_snap_wells_overlay";
     pub const SHOW_BAR_WHEN_READY: &str = "show_bar_when_ready";
     pub const SET_BAR_PANE_OPEN: &str = "set_bar_pane_open";
     pub const UI_GET_BAR_CONFIG: &str = "ui_get_bar_config";
@@ -412,9 +421,25 @@ pub mod conversations {
     pub const NEW_CONVERSATION: &str = "new_conversation";
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
     pub const GET_CURRENT_CONVERSATION_ID: &str = "get_current_conversation_id";
+    pub const CONVERSATION_SEEN_COMMIT: &str = "conversation_seen_commit";
+    pub const CONVERSATION_UNSEEN_SINCE: &str = "conversation_unseen_since";
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
-    pub const SAVE_CHAT_EXPORT: &str = "save_chat_export";
-    pub const LOAD_CHAT_IMPORT: &str = "load_chat_import";
+}
+
+/// What is typed in a message box and not sent yet
+pub mod drafts {
+    pub const GET_DRAFT: &str = "get_draft";
+    pub const SAVE_DRAFT: &str = "save_draft";
+}
+
+/// Messages queued while Juno works
+pub mod message_queue {
+    pub const GET: &str = "get_message_queue";
+    pub const REMOVE: &str = "remove_queued_message";
+    pub const EDIT: &str = "edit_queued_message";
+    pub const MOVE_UP: &str = "move_queued_message_up";
+    pub const SEND_NOW: &str = "send_queued_message_now";
+    pub const TAKE_RETURNED: &str = "take_returned_draft";
 }
 
 /// Developer tools panel
@@ -487,6 +512,13 @@ pub mod intro {
     pub const READY: &str = "intro_ready";
     /// Run the reveal again on the bar that is on screen (developer control).
     pub const REPLAY: &str = "replay_intro";
+}
+
+/// What Juno remembers about the person
+pub mod persistent_memory {
+    pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
+    pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
 }
 
 /// Scheduled automations

@@ -801,6 +801,19 @@ impl AnthropicBrain {
         std::time::Duration::from_millis(2500),
     ];
 
+    /// True when the error body is Anthropic's `invalid_request_error` about
+    /// data retention.
+    fn is_data_retention_refusal(error_body: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(error_body) else {
+            return false;
+        };
+        value.pointer("/error/type").and_then(|v| v.as_str()) == Some("invalid_request_error")
+            && value
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.to_lowercase().contains("data retention"))
+    }
+
     fn format_anthropic_http_error_for_user(
         status: reqwest::StatusCode,
         error_body: &str,
@@ -822,6 +835,22 @@ impl AnthropicBrain {
         }
 
         let trimmed = error_body.trim();
+
+        // A Covered Model (Fable 5.x) refuses an org or workspace without
+        // 30-day data retention with a 400 `invalid_request_error`. Key off the
+        // provider's own message, not a model ID, so a future Covered Model
+        // needs no change here. The message is Anthropic's documented text.
+        // Not for Copilot: its account settings are not Anthropic's.
+        if service != "GitHub Copilot"
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && Self::is_data_retention_refusal(trimmed)
+        {
+            return "This model needs 30-day data retention, and your Anthropic organization or \
+                    workspace doesn't have it (zero data retention accounts can't use it). \
+                    Pick another model, or turn on standard retention for a workspace: \
+                    https://platform.claude.com/docs/en/manage-claude/api-and-data-retention#model-specific-data-retention-requirements"
+                .to_string();
+        }
 
         // Prefer extracting a clean, user-facing message from Anthropic's structured error JSON.
         // Example shape:
@@ -2388,12 +2417,7 @@ impl AnthropicBrain {
                                     ApiToolResultContent::Blocks(blocks)
                                 } else {
                                     // Computer tool result without screenshot (e.g., click, type)
-                                    let text = json_value
-                                        .get("output")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Action completed")
-                                        .to_string();
-                                    ApiToolResultContent::Text(text)
+                                    ApiToolResultContent::Text(computer_result_text(&json_value))
                                 }
                             }
                             // Extract stdout for command results
@@ -3018,6 +3042,24 @@ impl StreamingAgentBrain for AnthropicBrain {
     }
 }
 
+/// What the model reads for a computer-tool result that carries no picture.
+///
+/// A result that is only a sentence (`output`) is that sentence. Anything else
+/// goes as it is: an element listing, what an action changed, the control it
+/// pressed, why it was refused. Replacing those with a fixed "Action
+/// completed" left the model unable to read a listing or learn of a failure.
+fn computer_result_text(result: &serde_json::Value) -> String {
+    let only_a_sentence = result.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "output" | "success"))
+    });
+    match result.get("output").and_then(|v| v.as_str()) {
+        Some(output) if only_a_sentence => output.to_string(),
+        _ => result.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod computer_toolset_request_tests {
     use super::*;
@@ -3184,7 +3226,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer_20251124"),
             (model_ids::CLAUDE_SONNET_4_6, "computer_20251124"),
             (model_ids::CLAUDE_OPUS_4_5, "computer_20251124"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer_20250124"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer_20250124"),
         ] {
             let b = brain(model);
@@ -3234,7 +3275,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_SONNET_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_OPUS_4_5, "computer-use-2025-11-24"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer-use-2025-01-24"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer-use-2025-01-24"),
         ] {
             let b = brain(model);
@@ -3248,6 +3288,27 @@ mod computer_toolset_request_tests {
     }
 
     // --- tool_result echo ---
+
+    #[test]
+    fn a_computer_result_without_a_picture_reaches_the_model() {
+        use serde_json::json;
+        for result in [
+            json!({ "window": { "id": 1 }, "elements": [{ "id": "e1", "role": "button" }] }),
+            json!({ "success": true, "window_changes": { "changes": "No change" } }),
+            json!({ "is_error": true, "error": "e3 is no longer listed" }),
+            json!({ "success": true, "output": "Typed", "pressed": { "role": "button" } }),
+        ] {
+            let text = super::computer_result_text(&result);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).ok(),
+                Some(result)
+            );
+        }
+        assert_eq!(
+            super::computer_result_text(&json!({ "success": true, "output": "X: 4, Y: 2" })),
+            "X: 4, Y: 2"
+        );
+    }
 
     #[test]
     fn tool_result_omits_toolset_name_on_the_legacy_path() {
@@ -3396,17 +3457,16 @@ mod thinking_block_binding_tests {
     /// pick up the beta flag either.
     #[test]
     fn models_without_adaptive_thinking_send_neither_half() {
-        for model in [model_ids::CLAUDE_HAIKU_4_5, model_ids::CLAUDE_SONNET_4_5] {
-            let b = brain(model);
-            assert!(
-                b.thinking_param().is_none(),
-                "{model} must send no thinking parameter"
-            );
-            assert!(
-                !b.beta_header_value().contains(THINKING_BINDING_CONTROLS),
-                "{model} sent the binding-controls flag with no thinking object"
-            );
-        }
+        let model = model_ids::CLAUDE_HAIKU_4_5;
+        let b = brain(model);
+        assert!(
+            b.thinking_param().is_none(),
+            "{model} must send no thinking parameter"
+        );
+        assert!(
+            !b.beta_header_value().contains(THINKING_BINDING_CONTROLS),
+            "{model} sent the binding-controls flag with no thinking object"
+        );
     }
 
     /// The wire shape, not just the helper's return value: the field has to survive
@@ -3520,6 +3580,44 @@ mod thinking_block_binding_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn data_retention_400_names_the_account_setting() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"In order to access this model, your organization or workspace must have data retention enabled."}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "Anthropic",
+        );
+        assert!(msg.contains("30-day data retention"));
+        assert!(msg.contains("#model-specific-data-retention-requirements"));
+    }
+
+    #[test]
+    fn copilot_data_retention_400_gets_no_anthropic_advice() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"data retention required"}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "GitHub Copilot",
+        );
+        assert!(!msg.contains("platform.claude.com"));
+    }
+
+    #[test]
+    fn unrelated_400_keeps_the_provider_message() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens too large"}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "Anthropic",
+        );
+        assert!(msg.contains("max_tokens too large"));
+        assert!(!msg.contains("retention"));
+    }
+
     use super::*;
 
     // --- Fixtures --------------------------------------------------------------------------

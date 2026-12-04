@@ -2,9 +2,12 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::env;
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing;
 
+use super::attachments;
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolCall, ToolDefinition};
 use crate::agent::traits::AgentBrain;
 
@@ -18,45 +21,74 @@ struct GeminiRequest {
     generation_config: GeminiGenerationConfig,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 struct GeminiContent {
     role: String,
     parts: Vec<GeminiPart>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+/// A part of a request. Replies are read as [`GeminiReplyPart`] instead.
+#[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 enum GeminiPart {
     Text(GeminiTextPart),
+    InlineData(GeminiInlineData),
     FunctionCall(GeminiFunctionCall),
     FunctionResponse(GeminiFunctionResponse),
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 struct GeminiTextPart {
     text: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct GeminiFunctionCall {
-    function_call: GeminiFunctionCallData,
+#[derive(Serialize, Debug, Clone)]
+struct GeminiInlineData {
+    inline_data: GeminiBlob,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
+struct GeminiBlob {
+    mime_type: String,
+    /// Base64, without the `data:` prefix.
+    data: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct GeminiFunctionCall {
+    function_call: GeminiFunctionCallData,
+    #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone)]
 struct GeminiFunctionCallData {
+    id: String,
     name: String,
     args: Value,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 struct GeminiFunctionResponse {
     function_response: GeminiFunctionResponseData,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 struct GeminiFunctionResponseData {
+    /// The id of the call this answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
+    /// Always an object: Gemini rejects a bare string or array.
     response: Value,
+}
+
+impl GeminiContent {
+    fn is_tool_results(&self) -> bool {
+        self.parts
+            .iter()
+            .all(|part| matches!(part, GeminiPart::FunctionResponse(_)))
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -68,6 +100,9 @@ struct GeminiTool {
 struct GeminiFunctionDeclaration {
     name: String,
     description: String,
+    /// Juno's tool schemas are full JSON Schema (`additionalProperties`, type
+    /// unions), which Gemini's `parameters` field rejects with a 400.
+    #[serde(rename = "parametersJsonSchema")]
     parameters: Value,
 }
 
@@ -77,11 +112,12 @@ struct GeminiGenerationConfig {
     top_p: f32,
     top_k: i32,
     max_output_tokens: i32,
-    response_mime_type: String,
 }
 
 #[derive(Deserialize, Debug)]
 struct GeminiResponse {
+    /// Absent when the prompt itself was blocked.
+    #[serde(default)]
     candidates: Vec<GeminiCandidate>,
     /// Token counts. Previously dropped as "unused"; the cost log reads it
     /// (LAC-4127). Defaulted, so a response without it still parses.
@@ -91,12 +127,45 @@ struct GeminiResponse {
 
 #[derive(Deserialize, Debug)]
 struct GeminiCandidate {
-    content: GeminiContent,
+    #[serde(default)]
+    content: GeminiReplyContent,
     /// Why generation stopped (`STOP`, `MAX_TOKENS`, `SAFETY`). Recorded as
     /// the turn's outcome in the cost log; nothing else reads it.
     #[serde(rename = "finishReason", default)]
     finish_reason: Option<String>,
     // safety_ratings field removed - unused for performance
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct GeminiReplyContent {
+    /// Absent when generation stopped before producing anything.
+    #[serde(default)]
+    parts: Vec<GeminiReplyPart>,
+}
+
+/// A part of a reply, in the REST API's camelCase. Every field is optional, so
+/// a kind of part Juno does not read is skipped instead of failing the reply.
+#[derive(Deserialize, Debug)]
+struct GeminiReplyPart {
+    #[serde(default)]
+    text: Option<String>,
+    /// True on a thought summary, which is not part of the answer.
+    #[serde(default)]
+    thought: bool,
+    #[serde(rename = "functionCall", default)]
+    function_call: Option<GeminiReplyCall>,
+    #[serde(rename = "thoughtSignature", default)]
+    thought_signature: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct GeminiReplyCall {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    /// Absent for a tool that takes nothing.
+    #[serde(default)]
+    args: Option<Value>,
 }
 
 /// Gemini's token counts.
@@ -168,6 +237,36 @@ impl From<&GeminiUsageMetadata> for crate::cost_log::TokenUsage {
 
 const GEMINI_API_BASE: &str = crate::constants::api::endpoints::GEMINI_API_BASE;
 
+/// Picture types sent inline. The image guide lists PNG, JPEG, WebP, HEIC and
+/// HEIF (<https://ai.google.dev/gemini-api/docs/image-understanding>); GIF is
+/// among the `Blob` reference's examples and `gemini-3.8-flash` accepted one
+/// (checked 2026-12-01).
+const GEMINI_IMAGE_TYPES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+];
+
+/// Most base64 picture data put in one request. The image guide caps a whole
+/// inline request at 20 MB and the file-input page says 100 MB, so this stays
+/// under the smaller one with room for the text and tools.
+const GEMINI_IMAGE_BUDGET: usize = 18 * 1024 * 1024;
+
+/// Stands in for an earlier picture that is not being sent, so the model knows
+/// there was one and the turn it was in is never empty.
+const PICTURE_LEFT_OUT: &str = "[A picture attached here was not sent.]";
+
+/// Google's documented stand-in for a function call it did not sign, such as
+/// one another provider made earlier in the conversation
+/// (<https://ai.google.dev/gemini-api/docs/thought-signatures>).
+const UNSIGNED_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Thought signatures by tool call id.
+type Signatures = HashMap<String, String>;
+
 #[derive(Clone)]
 pub struct GeminiBrain {
     client: Client,
@@ -176,6 +275,11 @@ pub struct GeminiBrain {
     max_tokens: i32,
     system_prompt: Option<String>,
     temperature: f32,
+    api_base: String,
+    /// Gemini 3 rejects a replayed function call that lacks the signature it
+    /// arrived with. The brain lives for the whole run, which covers the turn
+    /// the API checks, so the signatures stay here and out of [`ToolCall`].
+    signatures: Arc<Mutex<Signatures>>,
 }
 
 impl GeminiBrain {
@@ -206,6 +310,8 @@ impl GeminiBrain {
             max_tokens,
             system_prompt,
             temperature,
+            api_base: GEMINI_API_BASE.to_string(),
+            signatures: Arc::default(),
         })
     }
 
@@ -230,7 +336,63 @@ impl GeminiBrain {
         )
     }
 
-    fn convert_message_to_gemini(message: &Message) -> Result<GeminiContent, AgentError> {
+    /// Why this turn's pictures cannot go to Gemini, in words for the person.
+    fn picture_problem(messages: &[Message]) -> Option<String> {
+        let mut size = 0usize;
+        for url in attachments::latest_user_images(messages) {
+            let Some((_, data)) = attachments::readable(url, &GEMINI_IMAGE_TYPES) else {
+                return Some(attachments::unreadable_reply(
+                    "Gemini",
+                    "PNG, JPEG, WebP, GIF, HEIC and HEIF",
+                ));
+            };
+            size = size.saturating_add(data.len());
+        }
+        (size > GEMINI_IMAGE_BUDGET).then(|| {
+            "That's more picture than Gemini takes in one message, so I haven't seen it. \
+             Send fewer or smaller pictures and ask again."
+                .to_string()
+        })
+    }
+
+    /// The history as Gemini reads it. Every request carries all of it, so the
+    /// newest pictures claim the size budget first. A message with nothing to
+    /// say is left out: Gemini rejects a turn with no parts.
+    /// Results of calls made together go back together, in one turn.
+    fn build_contents(
+        messages: &[Message],
+        signatures: &Signatures,
+    ) -> Result<Vec<GeminiContent>, AgentError> {
+        let mut image_budget = GEMINI_IMAGE_BUDGET;
+        let mut contents = Vec::new();
+        for message in messages.iter().rev() {
+            if message.role == Role::System {
+                continue;
+            }
+            let content = Self::convert_message_to_gemini(message, &mut image_budget, signatures)?;
+            if !content.parts.is_empty() {
+                contents.push(content);
+            }
+        }
+        contents.reverse();
+
+        let mut grouped: Vec<GeminiContent> = Vec::with_capacity(contents.len());
+        for content in contents {
+            match grouped.last_mut() {
+                Some(last) if last.is_tool_results() && content.is_tool_results() => {
+                    last.parts.extend(content.parts)
+                }
+                _ => grouped.push(content),
+            }
+        }
+        Ok(grouped)
+    }
+
+    fn convert_message_to_gemini(
+        message: &Message,
+        image_budget: &mut usize,
+        signatures: &Signatures,
+    ) -> Result<GeminiContent, AgentError> {
         let role = match message.role {
             Role::User => "user",
             Role::Assistant => "model",
@@ -239,10 +401,29 @@ impl GeminiBrain {
                     "System messages should be passed via system_instruction parameter".to_string(),
                 ))
             }
-            Role::Tool => "model", // Tool responses are handled as model responses with function_response
+            Role::Tool => "user", // A function_response is the user side's turn
         };
 
         let mut parts = Vec::new();
+
+        // Attached pictures go ahead of the words about them.
+        if message.role == Role::User {
+            for url in message.images.iter().flatten() {
+                let picture = attachments::readable(url, &GEMINI_IMAGE_TYPES)
+                    .filter(|(_, data)| data.len() <= *image_budget);
+                parts.push(match picture {
+                    Some((mime_type, data)) => {
+                        *image_budget -= data.len();
+                        GeminiPart::InlineData(GeminiInlineData {
+                            inline_data: GeminiBlob { mime_type, data },
+                        })
+                    }
+                    None => GeminiPart::Text(GeminiTextPart {
+                        text: PICTURE_LEFT_OUT.to_string(),
+                    }),
+                });
+            }
+        }
 
         // Handle regular text content
         if !message.content.is_empty() && message.role != Role::Tool {
@@ -253,12 +434,19 @@ impl GeminiBrain {
 
         // Handle tool calls (for assistant messages)
         if let Some(tool_calls) = &message.tool_calls {
-            for tool_call in tool_calls {
+            for (index, tool_call) in tool_calls.iter().enumerate() {
+                // Of calls made together, Gemini signs only the first.
+                let thought_signature = signatures
+                    .get(&tool_call.id)
+                    .cloned()
+                    .or_else(|| (index == 0).then(|| UNSIGNED_CALL_SIGNATURE.to_string()));
                 parts.push(GeminiPart::FunctionCall(GeminiFunctionCall {
                     function_call: GeminiFunctionCallData {
+                        id: tool_call.id.clone(),
                         name: tool_call.name.clone(),
                         args: tool_call.input.clone(),
                     },
+                    thought_signature,
                 }));
             }
         }
@@ -269,19 +457,16 @@ impl GeminiBrain {
                 AgentError::LlmError("Tool result message missing tool name".to_string())
             })?;
 
-            let response_content =
-                if message.content.starts_with('{') || message.content.starts_with('[') {
-                    // Try to parse as JSON
-                    serde_json::from_str::<Value>(&message.content)
-                        .unwrap_or_else(|_| Value::String(message.content.clone()))
-                } else {
-                    Value::String(message.content.clone())
-                };
+            let response = match serde_json::from_str::<Value>(&message.content) {
+                Ok(object @ Value::Object(_)) => object,
+                _ => serde_json::json!({ "output": message.content }),
+            };
 
             parts.push(GeminiPart::FunctionResponse(GeminiFunctionResponse {
                 function_response: GeminiFunctionResponseData {
+                    id: message.tool_call_id.clone(),
                     name: tool_name.clone(),
-                    response: response_content,
+                    response,
                 },
             }));
         }
@@ -290,6 +475,48 @@ impl GeminiBrain {
             role: role.to_string(),
             parts,
         })
+    }
+
+    /// What a reply asks for: its tool calls, else its words as the answer.
+    fn action_from_reply(&self, parts: Vec<GeminiReplyPart>) -> Result<AgentAction, AgentError> {
+        let mut tool_calls = Vec::new();
+        let mut text_content = String::new();
+        let mut signatures = self
+            .signatures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        for part in parts {
+            if let Some(call) = part.function_call {
+                let id = call
+                    .id
+                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()));
+                if let Some(signature) = part.thought_signature {
+                    signatures.insert(id.clone(), signature);
+                }
+                tool_calls.push(ToolCall {
+                    id,
+                    name: call.name,
+                    input: call
+                        .args
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+                });
+            } else if let Some(text) = part.text.filter(|_| !part.thought) {
+                text_content.push_str(&text);
+            }
+        }
+
+        if !tool_calls.is_empty() {
+            Ok(AgentAction::ExecuteTool(tool_calls))
+        } else if !text_content.trim().is_empty() {
+            // Words with no tool call end the turn; the runner would loop on
+            // anything else.
+            Ok(AgentAction::Finish(text_content))
+        } else {
+            Err(AgentError::LlmError(
+                "Empty response from model".to_string(),
+            ))
+        }
     }
 
     fn convert_tool_definitions(tools: &[ToolDefinition]) -> Vec<GeminiFunctionDeclaration> {
@@ -355,14 +582,16 @@ impl AgentBrain for GeminiBrain {
         messages: &[Message],
         available_tools: &[ToolDefinition],
     ) -> Result<AgentAction, AgentError> {
-        let mut contents = Vec::new();
-
-        // Convert messages, filtering out system messages
-        for message in messages {
-            if message.role != Role::System {
-                contents.push(Self::convert_message_to_gemini(message)?);
-            }
+        if let Some(reply) = Self::picture_problem(messages) {
+            return Ok(AgentAction::Finish(reply));
         }
+        let contents = {
+            let signatures = self
+                .signatures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::build_contents(messages, &signatures)?
+        };
 
         // Prepare tools if available
         let tools = if !available_tools.is_empty() {
@@ -390,11 +619,10 @@ impl AgentBrain for GeminiBrain {
                 top_p: 0.95,
                 top_k: 64,
                 max_output_tokens: self.max_tokens,
-                response_mime_type: "application/json".to_string(),
             },
         };
 
-        let url = format!("{}/{}:generateContent", GEMINI_API_BASE, self.model);
+        let url = format!("{}/{}:generateContent", self.api_base, self.model);
 
         // The API key goes in the x-goog-api-key header, never in the URL:
         // query strings end up in HTTP client logs, proxy logs, and error
@@ -441,46 +669,7 @@ impl AgentBrain for GeminiBrain {
             .next()
             .ok_or_else(|| AgentError::LlmError("No candidates in response".to_string()))?;
 
-        // Process the response parts
-        let mut tool_calls = Vec::new();
-        let mut text_content = String::new();
-
-        for part in candidate.content.parts {
-            match part {
-                GeminiPart::Text(text_part) => {
-                    text_content.push_str(&text_part.text);
-                }
-                GeminiPart::FunctionCall(function_call) => {
-                    tool_calls.push(ToolCall {
-                        id: format!("call_{}", uuid::Uuid::new_v4()),
-                        name: function_call.function_call.name,
-                        input: function_call.function_call.args,
-                    });
-                }
-                GeminiPart::FunctionResponse(_) => {
-                    // This shouldn't appear in a response from the model
-                    continue;
-                }
-            }
-        }
-
-        // Determine action based on response
-        if !tool_calls.is_empty() {
-            Ok(AgentAction::ExecuteTool(tool_calls))
-        } else if !text_content.trim().is_empty() {
-            // Check if this should finish or continue thinking
-            if text_content.to_lowercase().contains("final answer")
-                || text_content.to_lowercase().contains("complete")
-            {
-                Ok(AgentAction::Finish(text_content))
-            } else {
-                Ok(AgentAction::RespondToUser(text_content))
-            }
-        } else {
-            Err(AgentError::LlmError(
-                "Empty response from model".to_string(),
-            ))
-        }
+        self.action_from_reply(candidate.content.parts)
     }
 }
 
@@ -511,6 +700,8 @@ impl Default for GeminiBrain {
             max_tokens: 8192,
             system_prompt: None,
             temperature: 0.1,
+            api_base: GEMINI_API_BASE.to_string(),
+            signatures: Arc::default(),
         }
     }
 }
@@ -617,5 +808,321 @@ mod usage_metadata_tests {
         }));
 
         assert_eq!(usage.input, 0);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    const PNG: &str = "data:image/png;base64,aGk=";
+
+    fn sent(messages: &[Message]) -> Value {
+        let contents = GeminiBrain::build_contents(messages, &Signatures::new()).expect("converts");
+        serde_json::to_value(contents).expect("serializes")
+    }
+
+    #[test]
+    fn an_attached_picture_is_sent_ahead_of_the_words() {
+        let message = Message::from_user("what is this?", Some(vec![PNG.to_string()]));
+
+        assert_eq!(
+            sent(&[message])[0]["parts"],
+            serde_json::json!([
+                { "inline_data": { "mime_type": "image/png", "data": "aGk=" } },
+                { "text": "what is this?" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_picture_with_no_words_is_still_a_turn_with_something_in_it() {
+        let message = Message::from_user("", Some(vec![PNG.to_string()]));
+
+        let contents = sent(&[message]);
+
+        assert_eq!(contents[0]["parts"].as_array().map(Vec::len), Some(1));
+        assert!(contents[0]["parts"][0]["inline_data"].is_object());
+    }
+
+    #[test]
+    fn a_message_with_nothing_in_it_is_left_out() {
+        let messages = [
+            Message::from_user("hello", None),
+            Message::new(Role::Assistant, ""),
+        ];
+
+        assert_eq!(sent(&messages).as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_picture_gemini_cannot_read_is_said_plainly_without_a_request() {
+        let message = Message::from_user("", Some(vec!["data:image/tiff;base64,aGk=".to_string()]));
+
+        // The default brain has no key, so reaching the API would be an error.
+        let action = GeminiBrain::default()
+            .decide_next_action(&[message], &[])
+            .await
+            .expect("a reply, not an error");
+
+        assert!(
+            matches!(action, AgentAction::Finish(ref text) if text.contains("haven't seen it")),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_unreadable_picture_does_not_block_later_turns() {
+        let messages = [
+            Message::from_user("", Some(vec!["data:image/tiff;base64,aGk=".to_string()])),
+            Message::new(Role::Assistant, "I couldn't send that."),
+            Message::from_user("never mind", None),
+        ];
+
+        assert!(GeminiBrain::picture_problem(&messages).is_none());
+        assert_eq!(sent(&messages)[0]["parts"][0]["text"], PICTURE_LEFT_OUT);
+    }
+
+    #[test]
+    fn the_newest_pictures_claim_the_size_budget() {
+        let big = format!(
+            "data:image/png;base64,{}",
+            "a".repeat(GEMINI_IMAGE_BUDGET / 2 + 1)
+        );
+        let messages = [
+            Message::from_user("first", Some(vec![big.clone()])),
+            Message::from_user("second", Some(vec![big])),
+        ];
+
+        assert!(GeminiBrain::picture_problem(&messages).is_none());
+        let contents =
+            GeminiBrain::build_contents(&messages, &Signatures::new()).expect("converts");
+        assert!(matches!(contents[0].parts[0], GeminiPart::Text(_)));
+        assert!(matches!(contents[1].parts[0], GeminiPart::InlineData(_)));
+    }
+
+    #[test]
+    fn a_turn_over_the_size_budget_is_said_plainly() {
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "a".repeat(GEMINI_IMAGE_BUDGET + 1)
+        );
+        let message = Message::from_user("look", Some(vec![huge]));
+
+        assert!(GeminiBrain::picture_problem(&[message]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tool_turn_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serves the replies in order, one per connection, and returns the request
+    /// bodies it was sent.
+    async fn fake_gemini(
+        replies: Vec<Value>,
+    ) -> (String, tauri::async_runtime::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let base = format!("http://{}", listener.local_addr().expect("has an address"));
+        let served = tauri::async_runtime::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.expect("accepts");
+                let mut received = Vec::new();
+                let request = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.expect("reads");
+                    assert!(read > 0, "the request ended early");
+                    received.extend_from_slice(&chunk[..read]);
+                    let body = received
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .and_then(|end| serde_json::from_slice(&received[end + 4..]).ok());
+                    if let Some(body) = body {
+                        break body;
+                    }
+                };
+                requests.push(request);
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("replies");
+            }
+            requests
+        });
+        (base, served)
+    }
+
+    /// The shape `gemini-3.8-flash` replied with on 2026-12-01.
+    fn reply(parts: Value) -> Value {
+        json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": parts },
+                "finishReason": "STOP",
+                "index": 0,
+            }]
+        })
+    }
+
+    fn tool_result(call: &ToolCall, content: &str) -> Message {
+        let mut message = Message::new(Role::Tool, content);
+        message.tool_call_id = Some(call.id.clone());
+        message.name = Some(call.name.clone());
+        message
+    }
+
+    fn calls(calls: Vec<ToolCall>) -> Message {
+        let mut message = Message::new(Role::Assistant, "");
+        message.tool_calls = Some(calls);
+        message
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_then_a_plain_answer_finishes_the_turn() {
+        let (base, served) = fake_gemini(vec![
+            reply(json!([{
+                "functionCall": { "id": "call_1", "name": "get_time", "args": { "city": "Paris" } },
+                "thoughtSignature": "c2lnbmVk",
+            }])),
+            reply(json!([{ "text": "It is 14:00 in Paris.", "thoughtSignature": "bW9yZQ==" }])),
+        ])
+        .await;
+        let brain = GeminiBrain {
+            api_base: base,
+            ..GeminiBrain::default()
+        };
+        let schema = json!({
+            "type": "object",
+            "properties": { "city": { "type": ["string", "null"] } },
+            "additionalProperties": false,
+        });
+        let tools = [ToolDefinition {
+            name: "get_time".to_string(),
+            description: "The time in a city".to_string(),
+            input_schema: schema.clone(),
+            api_type: None,
+            beta_flag: None,
+        }];
+        let mut messages = vec![Message::from_user("What time is it in Paris?", None)];
+
+        let action = brain
+            .decide_next_action(&messages, &tools)
+            .await
+            .expect("the tool call parses");
+        let AgentAction::ExecuteTool(wanted) = action else {
+            panic!("expected a tool call, got {action:?}");
+        };
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].name, "get_time");
+        assert_eq!(wanted[0].input, json!({ "city": "Paris" }));
+
+        messages.push(calls(wanted.clone()));
+        messages.push(tool_result(&wanted[0], "14:00"));
+        let action = brain
+            .decide_next_action(&messages, &tools)
+            .await
+            .expect("the answer parses");
+        assert!(
+            matches!(action, AgentAction::Finish(ref text) if text == "It is 14:00 in Paris."),
+            "{action:?}"
+        );
+
+        let requests = served.await.expect("served both requests");
+        assert!(requests[0]["generation_config"]
+            .get("response_mime_type")
+            .is_none());
+        assert_eq!(
+            requests[0]["tools"][0]["function_declarations"][0]["parametersJsonSchema"],
+            schema
+        );
+        assert_eq!(
+            requests[1]["contents"],
+            json!([
+                { "role": "user", "parts": [{ "text": "What time is it in Paris?" }] },
+                { "role": "model", "parts": [{
+                    "function_call": { "id": "call_1", "name": "get_time", "args": { "city": "Paris" } },
+                    "thoughtSignature": "c2lnbmVk",
+                }] },
+                { "role": "user", "parts": [{
+                    "function_response": {
+                        "id": "call_1", "name": "get_time", "response": { "output": "14:00" },
+                    },
+                }] },
+            ])
+        );
+    }
+
+    #[test]
+    fn results_of_calls_made_together_share_one_turn() {
+        let call = |id: &str| ToolCall {
+            id: id.to_string(),
+            name: "get_time".to_string(),
+            input: json!({}),
+        };
+        let messages = [
+            calls(vec![call("a"), call("b")]),
+            tool_result(&call("a"), r#"{"time":"14:00"}"#),
+            tool_result(&call("b"), "[1,2]"),
+        ];
+
+        let sent = serde_json::to_value(
+            GeminiBrain::build_contents(&messages, &Signatures::new()).expect("converts"),
+        )
+        .expect("serializes");
+
+        assert_eq!(sent.as_array().map(Vec::len), Some(2));
+        // A call Gemini never signed gets the stand-in, on the first only.
+        assert_eq!(
+            sent[0]["parts"][0]["thoughtSignature"],
+            UNSIGNED_CALL_SIGNATURE
+        );
+        assert!(sent[0]["parts"][1].get("thoughtSignature").is_none());
+        assert_eq!(
+            sent[1]["parts"][0]["function_response"]["response"],
+            json!({ "time": "14:00" })
+        );
+        assert_eq!(
+            sent[1]["parts"][1]["function_response"]["response"],
+            json!({ "output": "[1,2]" })
+        );
+    }
+
+    #[test]
+    fn an_answer_is_final_whatever_words_it_uses() {
+        let parts = serde_json::from_value(json!([
+            { "text": "weighing it up", "thought": true },
+            { "text": "Hello! " },
+            { "text": "How can I help?", "thoughtSignature": "c2ln" },
+        ]))
+        .expect("parses");
+
+        let action = GeminiBrain::default()
+            .action_from_reply(parts)
+            .expect("an action");
+
+        assert!(
+            matches!(action, AgentAction::Finish(ref text) if text == "Hello! How can I help?"),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_off_before_any_part_still_parses() {
+        let response: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{ "content": { "role": "model" }, "finishReason": "MAX_TOKENS" }]
+        }))
+        .expect("parses");
+
+        assert!(response.candidates[0].content.parts.is_empty());
     }
 }

@@ -637,11 +637,34 @@ where
             {
                 crate::agent::tool_logger::log_tool_call_request(
                     &self.app_handle,
+                    Some(tool_call.id.as_str()),
                     &tool_call.name,
                     tool_call.input.clone(),
                     Some(format!("Executing batched tool: {}", tool_call.name)),
                 );
             }
+
+            // The step's clock starts when its row opens, so the duration on
+            // the result row is what the person watched tick.
+            let step_started = std::time::Instant::now();
+
+            // The request row is open from here. Every request gets exactly one
+            // terminal result (LAC-9644), including when this future is dropped
+            // during the pre-check await or a `?` fires before the result is
+            // logged (LAC-9658). Not for `computer`, which self-logs and has no
+            // row of ours.
+            let mut open_step = if tool_call.name != "computer"
+                && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
+            {
+                Some(OpenStep::new(
+                    self.app_handle.clone(),
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    step_started,
+                ))
+            } else {
+                None
+            };
 
             // Look before claiming, and notice when the world changed under
             // this run. Either can decide the call must not run at all.
@@ -669,6 +692,8 @@ where
                             "Tool '{}' interrupted by cancellation signal during execution (tool {}/{} in batch)",
                             tool_call.name, i + 1, batch.len()
                         );
+                        // `open_step` still holds the row open, so returning
+                        // drops it and it closes as stopped (LAC-9644).
                         return Ok(false);
                     }
                 }
@@ -703,6 +728,10 @@ where
             if tool_call.name != "computer"
                 && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
             {
+                // The result row is logged below, so the guard has nothing to say.
+                if let Some(step) = open_step.as_mut() {
+                    step.close();
+                }
                 match &tool_result {
                     Ok(result) => {
                         let success = !tool_failed;
@@ -734,21 +763,25 @@ where
 
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             result.output.clone(),
                             success,
                             Some(status_message),
                             screenshot_base64,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                     Err(error) => {
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             serde_json::json!({"error": error.to_string()}),
                             false,
                             Some(format!("Batched tool {} failed: {}", tool_call.name, error)),
                             None,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                 }
@@ -1600,6 +1633,11 @@ where
             ));
         }
 
+        // This run's model may not have seen earlier element listings (a
+        // delegated specialist starts with empty memory), so it is told
+        // nothing as "changes since" them.
+        crate::agent::tools::ax_targeting::forget_listing_baselines();
+
         // Clone the receiver for the step function
         let step_cancel_rx = cancel_rx.clone();
 
@@ -1928,6 +1966,71 @@ where
                 self.transition_state(AgentState::Thinking).await;
                 Ok(AgentAction::Think)
             }
+        }
+    }
+}
+
+/// Called with (tool_use_id, tool_name, elapsed_ms) when a step is dropped open.
+type StopSink = Box<dyn Fn(&str, &str, u64) + Send>;
+
+/// A tool call's request row, open until its result is logged. Dropping it
+/// while still open (a dropped future, an early `?`, a cancel) emits the
+/// terminal `stopped` result, the way `PendingTools` does on the CLI path.
+struct OpenStep {
+    emit_stopped: StopSink,
+    tool_use_id: String,
+    tool_name: String,
+    started: std::time::Instant,
+    open: bool,
+}
+
+impl OpenStep {
+    fn new(
+        app: Arc<AppHandle>,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self::with_sink(
+            Box::new(move |id, name, ms| {
+                crate::agent::tool_logger::emit_step_stopped(&app, id, name, ms)
+            }),
+            tool_use_id,
+            tool_name,
+            started,
+        )
+    }
+
+    /// The sink is injectable so a test can observe the stop without an app.
+    fn with_sink(
+        emit_stopped: StopSink,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            emit_stopped,
+            tool_use_id,
+            tool_name,
+            started,
+            open: true,
+        }
+    }
+
+    /// The step got its own terminal result; the guard stands down.
+    fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for OpenStep {
+    fn drop(&mut self) {
+        if self.open {
+            (self.emit_stopped)(
+                &self.tool_use_id,
+                &self.tool_name,
+                self.started.elapsed().as_millis() as u64,
+            );
         }
     }
 }
@@ -2698,5 +2801,45 @@ mod batch_halt_tests {
             !production.contains("clear_memory()"),
             "the runner must keep memory append-only"
         );
+    }
+
+    #[test]
+    fn open_step_dropped_open_emits_stopped_once() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = log.clone();
+        let step = OpenStep::with_sink(
+            Box::new(move |id, _, _| {
+                if let Ok(mut l) = sink.lock() {
+                    l.push(id.to_string());
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        drop(step);
+        assert_eq!(
+            log.lock().map(|l| l.clone()).unwrap_or_default(),
+            vec!["t1"]
+        );
+    }
+
+    #[test]
+    fn open_step_closed_emits_nothing() {
+        let log = Arc::new(std::sync::Mutex::new(0u32));
+        let sink = log.clone();
+        let mut step = OpenStep::with_sink(
+            Box::new(move |_, _, _| {
+                if let Ok(mut n) = sink.lock() {
+                    *n += 1;
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        step.close();
+        drop(step);
+        assert_eq!(log.lock().map(|n| *n).unwrap_or(99), 0);
     }
 }

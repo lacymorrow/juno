@@ -54,6 +54,7 @@ pub async fn create_scheduled_task(
         last_run_at: None,
         next_run_at: Some(next_run_at),
         last_result: None,
+        missed_run_grace_secs: scheduler::DEFAULT_MISSED_RUN_GRACE_SECS,
     };
 
     with_automations(&app, |automations| {
@@ -177,9 +178,13 @@ pub async fn run_scheduled_task_now(app: AppHandle, id: String) -> Result<(), St
     })
     .await?;
 
-    match result.as_deref() {
-        Some(r) if r.starts_with("error") => Err(r.to_string()),
-        _ => Ok(()),
+    // The prefix marks the stored record; the toast gets the reason alone.
+    match result
+        .as_deref()
+        .and_then(|r| r.strip_prefix(scheduler::ERROR_PREFIX))
+    {
+        Some(reason) => Err(reason.to_string()),
+        None => Ok(()),
     }
 }
 
