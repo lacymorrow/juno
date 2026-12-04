@@ -3,7 +3,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn(() => Promise.resolve()) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
-import { checkLink, isJunoLink, junoUrlTransform } from "../junoLinks";
+import {
+  checkLink,
+  isJunoLink,
+  junoRehypePlugins,
+  junoUrlTransform,
+} from "../junoLinks";
 
 describe("juno:// links in replies", () => {
   beforeEach(() => invoke.mockClear());
@@ -31,5 +36,18 @@ describe("juno:// links in replies", () => {
   it("leaves other links to the library's own confirmation", () => {
     expect(checkLink("https://junebug.ai")).toBe(false);
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  // A tripwire, not a restatement of the implementation: if a streamdown
+  // upgrade moves or renames the sanitize entry, the patch silently applies to
+  // nothing and every juno link goes back to "[blocked]" (LAC-9802).
+  it("adds juno to exactly one sanitize schema in streamdown's pipeline", () => {
+    const patched = junoRehypePlugins.filter((entry) => {
+      if (!Array.isArray(entry)) return false;
+      const href = (entry[1] as { protocols?: { href?: unknown } } | undefined)
+        ?.protocols?.href;
+      return Array.isArray(href) && href.includes("juno");
+    });
+    expect(patched).toHaveLength(1);
   });
 });

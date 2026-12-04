@@ -31,7 +31,11 @@ import {
 } from "react";
 import { Streamdown } from "streamdown";
 
-import { junoLinkSafety, junoUrlTransform } from "@/lib/junoLinks";
+import {
+  junoLinkSafety,
+  junoRehypePlugins,
+  junoUrlTransform,
+} from "@/lib/junoLinks";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"];
@@ -336,6 +340,7 @@ export const MessageResponse = memo(
         className
       )}
       plugins={streamdownPlugins}
+      rehypePlugins={junoRehypePlugins}
       urlTransform={junoUrlTransform}
       linkSafety={junoLinkSafety}
       {...props}
