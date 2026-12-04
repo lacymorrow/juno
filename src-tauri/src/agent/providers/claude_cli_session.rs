@@ -1746,6 +1746,7 @@ async fn run_own_turn(
                     info!("[CliSession] Cancelled Claude's own turn; interrupting it");
                     send_interrupt(session);
                     turn.renderer.muted = true;
+                    turn.renderer.wind_down();
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
                 }
@@ -1918,8 +1919,14 @@ async fn stream_turn(
                     info!("[CliSession] Cancelled; interrupting the turn (process stays alive)");
                     send_interrupt(session);
                     renderer.muted = true;
+                    // Close every open step as `stopped` now. The CLI answers
+                    // an interrupted tool with its own error result, and the
+                    // first terminal result wins, so waiting for the end of
+                    // the turn let that error draw a red "failed" row (LAC-9720).
+                    renderer.wind_down();
                     if let Some(turn) = own.as_mut() {
                         turn.renderer.muted = true;
+                        turn.renderer.wind_down();
                     }
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
@@ -2794,6 +2801,37 @@ mod tests {
         turn.feed(&json!({ "type": "user", "message": { "content": [
             { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
         assert_eq!(turn.pending_tools.terminals.len(), 2);
+    }
+
+    /// Escape mid-step (LAC-9720): the CLI answers the killed tool with its own
+    /// `is_error` result *before* it closes the turn. Winding down at the
+    /// moment of cancel gives the step its one terminal result, `stopped`, so
+    /// that error is dropped instead of drawing a red "failed" row.
+    #[test]
+    fn the_error_the_cli_sends_for_an_interrupted_tool_does_not_beat_stopped() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "s-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 30\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        // What the cancel branch does, before any further frame is read.
+        turn.muted = true;
+        turn.wind_down();
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-live", "is_error": true,
+              "content": "[Request interrupted by user for tool use]" }] } }));
+        assert_eq!(
+            turn.pending_tools.terminals,
+            vec![("s-live".to_string(), true)],
+            "stopped, not a failed result"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ import {
   STEP_CLOCK_AFTER_MS,
   formatSeconds,
   middleTruncate,
+  stepErrorLine,
   stepLine,
   stepState,
   stepTitle,
@@ -75,5 +76,31 @@ describe("a stored result with no verdict", () => {
     expect(stepState({ role: "tool_call_result", content: "ok" })).toBe("unknown");
     expect(stepState(req({ result_content: "ok" }))).toBe("unknown");
     expect(turnActivity([req({ title: "Reading a.rs", result_content: "ok" })]).runningTool).toBeNull();
+  });
+});
+
+describe("stepErrorLine", () => {
+  const failed = (extra: Partial<ChatMessage>): ChatMessage =>
+    ({
+      role: "tool_call_request",
+      tool_name: "Bash",
+      success: false,
+      result_content: "Tool Bash failed.",
+      ...extra,
+    }) as ChatMessage;
+
+  it("shows the first line of the real error, not the generic fallback", () => {
+    const msg = failed({
+      tool_output: "cat: /Users/x/nonexistent.txt: No such file or directory\nexit 1",
+    });
+    expect(stepErrorLine(msg)).toBe("cat: /Users/x/nonexistent.txt: No such file or directory");
+  });
+
+  it("reads an error field from an object output", () => {
+    expect(stepErrorLine(failed({ tool_output: { error: "\n boom\nmore" } }))).toBe("boom");
+  });
+
+  it("falls back to the result text when there is no output", () => {
+    expect(stepErrorLine(failed({}))).toBe("Tool Bash failed.");
   });
 });

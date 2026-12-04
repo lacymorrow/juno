@@ -7,6 +7,7 @@ import {
   STEP_CLOCK_AFTER_MS,
   formatSeconds,
   middleTruncate,
+  stepErrorLine,
   stepState,
   stepTitle,
   type StepState,
@@ -106,9 +107,7 @@ function StepRow({
         : "Thought"
     : stepTitle(msg);
   const errorLine =
-    state === "failed"
-      ? (msg.result_content ?? msg.content ?? "").split("\n")[0]
-      : "";
+    state === "failed" ? stepErrorLine(msg) : "";
   const hasDetail = thought
     ? !!msg.content
     : !!msg.tool_args || msg.tool_output !== undefined || !!msg.screenshot_base64;

@@ -92,6 +92,30 @@ export function stepTitle(msg: ChatMessage): string {
 }
 
 /** 0.3s under a second, then 9s, 12s, 1m 05s. */
+/**
+ * The first real line of what a failed step returned: the error itself
+ * (`cat: x: No such file or directory`), not a generic "Tool Bash failed."
+ * Reads the stored output first, then the fallback text.
+ */
+export function stepErrorLine(msg: ChatMessage): string {
+  const out = msg.tool_output as unknown;
+  let text = "";
+  if (typeof out === "string") {
+    text = out;
+  } else if (out && typeof out === "object") {
+    const o = out as Record<string, unknown>;
+    for (const key of ["error", "stderr", "message", "output"]) {
+      if (typeof o[key] === "string" && (o[key] as string).trim()) {
+        text = o[key] as string;
+        break;
+      }
+    }
+  }
+  const first = text.split("\n").find((l) => l.trim());
+  if (first) return first.trim();
+  return (msg.result_content ?? msg.content ?? "").split("\n")[0] ?? "";
+}
+
 export function formatSeconds(ms: number): string {
   const secs = Math.max(0, ms) / 1000;
   if (secs < 1) return `${Math.max(0.1, Math.floor(secs * 10) / 10)}s`;
