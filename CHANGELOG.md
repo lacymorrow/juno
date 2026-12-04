@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.329] - 2026-12-04
+
+### Added
+
+- **computer:** keep element ids stable and send only what changed (LAC-9306) (#1114) (43d645b5)
+- **chat:** type your next message while Juno is working (LAC-9319) (#1080) (6ae25bed)
+
 ## [0.8.328] - 2026-12-03
 
 ### Fixed
@@ -2106,7 +2113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.328...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.329...HEAD
+[0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
 [0.8.328]: https://github.com/lacymorrow/juno/compare/cua-v0.8.327...v0.8.328
 [0.8.326]: https://github.com/lacymorrow/juno/compare/cua-v0.8.325...v0.8.326
 [0.8.324]: https://github.com/lacymorrow/juno/compare/cua-v0.8.323...v0.8.324
