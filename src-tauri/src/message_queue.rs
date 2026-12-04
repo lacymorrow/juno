@@ -409,6 +409,24 @@ mod tests {
     }
 
     #[test]
+    fn a_person_message_queued_behind_a_turn_comes_out_person() {
+        use crate::agent::local_intents::QueryOrigin;
+        let queue = queue();
+        let first = run(&queue, "one");
+        assert!(first.is_some());
+
+        let queued = message("remember that I use bun").from_origin(QueryOrigin::Person);
+        assert!(matches!(queue.admit(queued), Admission::Queued));
+
+        let (turn, _) = first.expect("first turn runs");
+        let (_, next) = turn.finish().expect("the queued message runs next");
+        assert_eq!(next.origin, QueryOrigin::Person);
+
+        // Message::new alone is Other: origin is never inferred.
+        assert_eq!(message("x").origin, QueryOrigin::Other);
+    }
+
+    #[test]
     fn messages_sent_mid_turn_wait_and_go_in_order() {
         let queue = queue();
         let first = run(&queue, "one");

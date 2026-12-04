@@ -284,6 +284,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
 
     // Listen for unified agent query submission events (from agent mode voice transcription or UI)
     let app_handle_for_agent_query_listener = app_handle.clone();
+    // Trust boundary: the payload's `origin` is asserted by whoever emitted the
+    // event (the webview via `dispatch_query`, or the backend). Any code that
+    // can emit here, or call that command, can claim `person`. That is
+    // accepted: the webview is Juno's own bundled UI, and a line saved this
+    // way is still length-capped, whitespace-collapsed and shown in Settings
+    // > Memory, where the person can delete it.
     app_handle.listen(crate::constants::events::agent::QUERY_READY, move |event| {
         info!("[Event] Received agent-query-ready event - triggering agent from voice transcription");
 
@@ -798,9 +804,11 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
             if let Some(text_value) = payload_json.get("text") {
                 if let Some(text) = text_value.as_str() {
                     let trimmed_text = text.trim();
+                    // Chars only: this can be a "remember ..." line, and a spoken
+                    // line must never reach the log.
                     info!(
-                        "[AlwaysListening] Activating agent with query: '{}'",
-                        trimmed_text
+                        "[AlwaysListening] Activating agent with query ({} chars)",
+                        trimmed_text.chars().count()
                     );
 
                     // A per-send approval sheet (LAC-4058) speaks its ask on
@@ -831,8 +839,8 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // Voice dictation: type what was said after the
                                 // wake phrase, mirroring the dictation delivery path.
                                 info!(
-                                    "[AlwaysListening] Voice dictation -> typing: '{}'",
-                                    trimmed_text
+                                    "[AlwaysListening] Voice dictation -> typing ({} chars)",
+                                    trimmed_text.chars().count()
                                 );
                                 if let Err(e) = crate::commands::dictation::insert_dictation_text(
                                     app_handle,
@@ -877,7 +885,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                             }
                         }
                     } else {
-                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring: '{}'", trimmed_text);
+                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring ({} chars)", trimmed_text.chars().count());
                     }
                 } else {
                     warn!("[AlwaysListening] Text field in transcription payload is not a string");

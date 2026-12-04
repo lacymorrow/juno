@@ -135,6 +135,13 @@ fn split_word(text: &str) -> (&str, &str) {
     }
 }
 
+/// Newlines and runs of whitespace become single spaces. A Shift+Enter line
+/// break would otherwise split the memory block injected into the prompt, so a
+/// saved line is always one line. Runs before the length check and the save.
+pub fn collapse_whitespace(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The reply for a save that finished (or did not). Pure.
 pub fn reply_for(line: &str, outcome: Result<RememberOutcome, String>) -> Reply {
     match outcome {
@@ -152,7 +159,7 @@ pub fn reply_for(line: &str, outcome: Result<RememberOutcome, String>) -> Reply 
 pub fn handle(app_handle: &AppHandle, request: RememberRequest) -> Reply {
     let line = match request {
         RememberRequest::Usage => return Reply::text(USAGE),
-        RememberRequest::Line(line) => line,
+        RememberRequest::Line(line) => collapse_whitespace(&line),
     };
     if line.chars().count() > MAX_LINE_CHARS {
         return Reply::text(TOO_LONG);
@@ -233,6 +240,21 @@ mod tests {
             "remember bun",
         ] {
             assert_eq!(parse(q), None, "{q:?} should reach the agent");
+        }
+    }
+
+    #[test]
+    fn a_saved_line_is_always_one_line() {
+        assert_eq!(
+            collapse_whitespace("I use bun,\nnot npm\r\n\n  ever\t again"),
+            "I use bun, not npm ever again"
+        );
+        // A line break typed mid-sentence still parses, then collapses.
+        match parse("remember that I use bun,\nnot npm") {
+            Some(RememberRequest::Line(l)) => {
+                assert_eq!(collapse_whitespace(&l), "I use bun, not npm")
+            }
+            other => panic!("expected a line, got {other:?}"),
         }
     }
 

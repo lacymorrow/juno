@@ -1904,15 +1904,6 @@ fn query_payload(query: &str, origin: QueryOrigin) -> serde_json::Value {
     }
 }
 
-pub async fn handle_query_submitted(_app_handle: &AppHandle, query: String) {
-    if let Some(manager) = get_ui_manager().await {
-        let mut manager = manager.lock().await;
-        if let Err(e) = manager.handle_bar_submit(query, QueryOrigin::Person).await {
-            error!("Failed to handle query submitted: {}", e);
-        }
-    }
-}
-
 pub async fn handle_tts_started(_app_handle: &AppHandle, text: String) {
     if let Some(manager) = get_ui_manager().await {
         let mut manager = manager.lock().await;
@@ -1949,6 +1940,12 @@ pub async fn handle_query_accepted(_app_handle: &AppHandle, query: String) {
 /// window and executes the agent. Resolves as soon as the query is accepted,
 /// not when the run finishes. Without a UI manager the event is emitted
 /// directly so the query is never dropped.
+///
+/// Trust boundary: `origin` is asserted by the caller. The webview is Juno's
+/// own bundled UI, so a `"person"` claim is trusted the way every other
+/// `invoke()` from it is; there is no stronger signal available to a command.
+/// What bounds the damage is that the only thing `person` unlocks is a
+/// length-capped line in Memory that the person can see and delete.
 #[tauri::command]
 pub async fn dispatch_query(
     query: String,
