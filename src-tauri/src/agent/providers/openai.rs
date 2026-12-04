@@ -780,6 +780,8 @@ mod tests {
             name: "get_weather".to_string(),
             description: "Weather for a city".to_string(),
             input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            api_type: None,
+            beta_flag: None,
         }
     }
 

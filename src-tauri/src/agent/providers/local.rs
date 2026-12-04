@@ -447,6 +447,8 @@ mod tests {
                 "properties": {"city": {"type": "string"}},
                 "required": ["city"]
             }),
+            api_type: None,
+            beta_flag: None,
         };
         let action = brain
             .decide_next_action(
