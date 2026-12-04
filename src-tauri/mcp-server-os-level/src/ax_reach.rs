@@ -30,6 +30,10 @@ pub const SETTLE_MAX_READS: usize = 40;
 /// Pause between those reads.
 pub const SETTLE_PAUSE_MS: u64 = 16;
 
+/// Scrolled a few points past the edge, so a row brought to rest exactly on
+/// the boundary is not left a rounding error short of showing.
+const SCROLL_MARGIN: f64 = 4.0;
+
 // ── On screen? ──────────────────────────────────────────────────────────────
 
 /// The part of `frame` inside `viewport`, if any of it is.
@@ -66,6 +70,50 @@ pub fn needs_scroll(frame: Frame, viewport: Frame) -> bool {
         return false;
     }
     !(larger_than(frame, viewport) && visible_part(frame, viewport).is_some())
+}
+
+/// How far the content must move for `frame` to sit inside `viewport`:
+/// positive to scroll down, negative up, zero when it already fits vertically.
+///
+/// An element taller than the viewport is brought to the nearer edge, which
+/// fills the viewport with it; no scroll position shows all of it.
+fn scroll_delta(frame: Frame, viewport: Frame) -> f64 {
+    let below = (frame.1 + frame.3) - (viewport.1 + viewport.3);
+    let above = viewport.1 - frame.1;
+    if below > TOLERANCE {
+        below + SCROLL_MARGIN
+    } else if above > TOLERANCE {
+        -(above + SCROLL_MARGIN)
+    } else {
+        0.0
+    }
+}
+
+/// The value to write on a scroll area's vertical scroll bar to bring `frame`
+/// into `viewport`, given the bar's `current` value (0 to 1) and the scrollable
+/// `range` in points (the content's height less the viewport's).
+///
+/// `None` when the element already fits vertically, when there is nothing to
+/// scroll, or when the write would not move the bar — each a case where writing
+/// it would be a change for its own sake.
+///
+/// This exists because `AXScrollToVisible` is not the universal answer the name
+/// suggests. AppKit's table and outline rows do not implement it: Finder's file
+/// list answers `kAXErrorActionUnsupported` on the row and the cell, and offers
+/// the action on nothing in the chain, while the same tree reports its vertical
+/// scroll bar's value as settable and honours a write to it (measured against
+/// Finder, LAC-9304). Without this, every row below the fold in an AppKit list
+/// is refused instead of clicked.
+pub fn scroll_bar_value(frame: Frame, viewport: Frame, current: f64, range: f64) -> Option<f64> {
+    if !current.is_finite() || !range.is_finite() || range <= TOLERANCE {
+        return None;
+    }
+    let delta = scroll_delta(frame, viewport);
+    if delta == 0.0 {
+        return None;
+    }
+    let next = (current + delta / range).clamp(0.0, 1.0);
+    (next != current).then_some(next)
 }
 
 /// Where on screen the element can be clicked: all of it, or the part of it in
@@ -251,11 +299,12 @@ mod macos_impl {
     use crate::ax_elements::ElementRef;
     use accessibility::{AXAttribute, AXUIElement};
     use accessibility_sys::{
-        kAXValueTypeCGPoint, kAXValueTypeCGSize, AXUIElementCopyElementAtPosition, AXValueGetValue,
-        AXValueRef,
+        kAXValueTypeCGPoint, kAXValueTypeCGSize, AXUIElementCopyElementAtPosition,
+        AXUIElementSetAttributeValue, AXValueGetValue, AXValueRef,
     };
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::boolean::CFBoolean;
+    use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
     use core_foundation_sys::base::CFEqual;
     use core_graphics::geometry::{CGPoint, CGSize};
@@ -306,22 +355,81 @@ mod macos_impl {
         Some(parent)
     }
 
-    /// The frame of the nearest scroll area around the element, if any.
+    /// The nearest scroll area around the element, if any.
     ///
     /// Known limits, both accepted: only the nearest area counts, so an element
     /// clipped by an outer area (a web view inside a pane) reads as visible; and
     /// the area's frame includes its scroll bars and any sticky header, so an
-    /// element under one reads as visible. The app's own `AXScrollToVisible`
-    /// copes with nesting when it is asked.
-    fn viewport_of(element: &AXUIElement) -> Option<Frame> {
+    /// element under one reads as visible.
+    fn scroll_area_of(element: &AXUIElement) -> Option<AXUIElement> {
         let mut current = parent_of(element)?;
         for _ in 0..MAX_CHAIN {
             if string_attr(&current, "AXRole").as_deref() == Some("AXScrollArea") {
-                return frame_of(&current);
+                return Some(current);
             }
             current = parent_of(&current)?;
         }
         None
+    }
+
+    fn number_attr(element: &AXUIElement, name: &str) -> Option<f64> {
+        let attr = AXAttribute::<CFType>::new(&CFString::new(name));
+        let value = element.attribute(&attr).ok()?;
+        value.downcast::<CFNumber>()?.to_f64()
+    }
+
+    /// The area's vertical scroll bar, if it has one.
+    fn vertical_scroll_bar(area: &AXUIElement) -> Option<AXUIElement> {
+        let attr = AXAttribute::<CFType>::new(&CFString::new("AXVerticalScrollBar"));
+        let bar = area.attribute(&attr).ok()?.downcast::<AXUIElement>()?;
+        // A timeout belongs to one element object, so the bar needs its own.
+        let _ = bar.set_messaging_timeout(1.0);
+        Some(bar)
+    }
+
+    /// The height of what the area scrolls: its tallest child that is not a
+    /// scroll bar. The bars are skipped because a vertical one is as tall as the
+    /// area, which would read as "nothing to scroll".
+    fn content_height(area: &AXUIElement) -> Option<f64> {
+        let children: Vec<AXUIElement> = area
+            .attribute(&AXAttribute::children())
+            .map(|children| children.iter().map(|child| (*child).clone()).collect())
+            .unwrap_or_default();
+        children
+            .iter()
+            .filter(|child| string_attr(child, "AXRole").as_deref() != Some("AXScrollBar"))
+            .filter_map(|child| frame_of(child))
+            .map(|frame| frame.3)
+            .reduce(f64::max)
+    }
+
+    /// Write the area's vertical scroll bar so the element comes into view.
+    ///
+    /// One computed write, not a loop, so a bad target still cannot walk the
+    /// person's view around. False when the area has no readable bar, no
+    /// measurable content, or is already where it needs to be.
+    fn scroll_by_bar(area: &AXUIElement, frame: Frame, viewport: Frame) -> bool {
+        let Some(bar) = vertical_scroll_bar(area) else {
+            return false;
+        };
+        let Some(current) = number_attr(&bar, "AXValue") else {
+            return false;
+        };
+        let Some(content) = content_height(area) else {
+            return false;
+        };
+        let Some(next) = scroll_bar_value(frame, viewport, current, content - viewport.3) else {
+            return false;
+        };
+        let value = CFNumber::from(next);
+        let err = unsafe {
+            AXUIElementSetAttributeValue(
+                bar.as_concrete_TypeRef(),
+                CFString::new("AXValue").as_concrete_TypeRef(),
+                value.as_CFTypeRef(),
+            )
+        };
+        err == 0
     }
 
     fn same(a: &AXUIElement, b: &AXUIElement) -> bool {
@@ -390,12 +498,26 @@ mod macos_impl {
         Some(hit)
     }
 
-    /// Ask the app to scroll the element into view, once. An app that does not
-    /// offer the action is left as it was.
-    fn scroll_to_visible(element: &AXUIElement) -> bool {
-        element
+    /// Ask the app to put the element in view, once.
+    ///
+    /// `AXScrollToVisible` first: an app that implements it knows better than we
+    /// do where to stop. AppKit's table and outline rows do not implement it, so
+    /// the fallback writes the area's vertical scroll bar. Without the fallback a
+    /// row below the fold in any Finder-shaped list is refused rather than
+    /// clicked, which is the whole case this module exists for (LAC-9304).
+    fn scroll_into_view(
+        element: &AXUIElement,
+        area: &AXUIElement,
+        frame: Frame,
+        viewport: Frame,
+    ) -> bool {
+        if element
             .perform_action(&CFString::new("AXScrollToVisible"))
             .is_ok()
+        {
+            return true;
+        }
+        scroll_by_bar(area, frame, viewport)
     }
 
     /// Work out where a pointer click on `element` (an element of app `pid`) may
@@ -407,29 +529,30 @@ mod macos_impl {
         let Some(mut frame) = frame_of(element) else {
             return PointerTarget::Gone;
         };
-        let viewport = viewport_of(element);
-        // True only when the element actually moved: `AXScrollToVisible` can
-        // return success and leave everything where it was.
+        let area = scroll_area_of(element);
+        let viewport = area.as_ref().and_then(frame_of);
+        // True only when the element actually moved: the scroll can be refused,
+        // or reported done and leave everything where it was.
         let mut scrolled = false;
-        if viewport.is_some_and(|viewport| needs_scroll(frame, viewport))
-            && scroll_to_visible(element)
-        {
-            let before = frame;
-            match wait_until_settled(
-                || frame_of(element),
-                SETTLE_MAX_READS,
-                || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
-            ) {
-                Some(settled) => {
-                    scrolled = !frames_settled(before, settled);
-                    frame = settled;
+        if let (Some(area), Some(viewport)) = (area.as_ref(), viewport) {
+            if needs_scroll(frame, viewport) && scroll_into_view(element, area, frame, viewport) {
+                let before = frame;
+                match wait_until_settled(
+                    || frame_of(element),
+                    SETTLE_MAX_READS,
+                    || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
+                ) {
+                    Some(settled) => {
+                        scrolled = !frames_settled(before, settled);
+                        frame = settled;
+                    }
+                    None => return PointerTarget::Gone,
                 }
-                None => return PointerTarget::Gone,
             }
         }
         // The scroll area itself may have moved with the layout; read it fresh.
         let viewport = if scrolled {
-            viewport_of(element)
+            scroll_area_of(element).as_ref().and_then(frame_of)
         } else {
             viewport
         };
@@ -719,5 +842,95 @@ mod tests {
     fn a_failed_hit_test_does_not_block() {
         let points = probe_points((0.0, 0.0, 100.0, 40.0));
         assert_eq!(first_uncovered(&points, |_| None), Ok((50.0, 20.0)));
+    }
+
+    // ── Scrolling a list that will not scroll itself ─────────────────────────
+    //
+    // Measured against Finder's file list, LAC-9304: `AXScrollToVisible` is
+    // unsupported on the row (`kAXErrorActionUnsupported`) and on the cell, and
+    // is offered by nothing in the chain, while the area's vertical scroll bar
+    // reports its value as settable and honours a write. These pin the
+    // arithmetic of that write.
+
+    /// The scrollable range of a 400pt viewport over 2000pt of content.
+    const RANGE: f64 = 2000.0 - 400.0;
+
+    /// Where `frame` ends up once the bar moves from `current` to `next`.
+    fn shifted(frame: Frame, current: f64, next: f64) -> Frame {
+        (
+            frame.0,
+            frame.1 - (next - current) * RANGE,
+            frame.2,
+            frame.3,
+        )
+    }
+
+    #[test]
+    fn a_row_below_the_fold_gets_a_bar_write_that_brings_it_into_view() {
+        let row = (0.0, 900.0, 300.0, 24.0);
+        assert!(needs_scroll(row, LIST));
+        let next = scroll_bar_value(row, LIST, 0.0, RANGE).expect("a bar value");
+        assert!(next > 0.0, "{next} should scroll down");
+        assert!(
+            fully_inside(shifted(row, 0.0, next), LIST),
+            "{:?} is still not in view",
+            shifted(row, 0.0, next)
+        );
+    }
+
+    #[test]
+    fn a_row_above_the_fold_is_brought_back_down() {
+        let row = (0.0, 20.0, 300.0, 24.0);
+        assert!(needs_scroll(row, LIST));
+        let next = scroll_bar_value(row, LIST, 0.5, RANGE).expect("a bar value");
+        assert!(next < 0.5, "{next} should scroll up");
+        assert!(fully_inside(shifted(row, 0.5, next), LIST));
+    }
+
+    #[test]
+    fn a_row_in_view_is_not_written_to_the_bar() {
+        let row = (0.0, 200.0, 300.0, 24.0);
+        assert_eq!(scroll_bar_value(row, LIST, 0.3, RANGE), None);
+    }
+
+    #[test]
+    fn a_list_with_nothing_to_scroll_is_left_alone() {
+        let row = (0.0, 900.0, 300.0, 24.0);
+        // Content no taller than the viewport: there is no scroll position to
+        // move to, so writing the bar would only jolt the view.
+        assert_eq!(scroll_bar_value(row, LIST, 0.0, 0.0), None);
+        assert_eq!(scroll_bar_value(row, LIST, 0.0, -50.0), None);
+    }
+
+    #[test]
+    fn the_bar_is_never_written_past_its_end() {
+        let row = (0.0, 9000.0, 300.0, 24.0);
+        let next = scroll_bar_value(row, LIST, 0.9, RANGE).expect("a bar value");
+        assert_eq!(next, 1.0);
+    }
+
+    #[test]
+    fn a_bar_already_at_its_end_is_not_written_again() {
+        let row = (0.0, 9000.0, 300.0, 24.0);
+        // Clamping would land on the value it already holds, and a write that
+        // changes nothing is still a write the app may animate.
+        assert_eq!(scroll_bar_value(row, LIST, 1.0, RANGE), None);
+    }
+
+    #[test]
+    fn an_unreadable_bar_value_is_never_written() {
+        let row = (0.0, 900.0, 300.0, 24.0);
+        assert_eq!(scroll_bar_value(row, LIST, f64::NAN, RANGE), None);
+        assert_eq!(scroll_bar_value(row, LIST, 0.0, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn an_oversized_row_below_the_fold_is_brought_to_the_edge_it_can_reach() {
+        // Taller than the viewport, so no scroll position shows all of it: the
+        // write has to fill the viewport with it rather than fit it.
+        let row = (0.0, 900.0, 300.0, 900.0);
+        let next = scroll_bar_value(row, LIST, 0.0, RANGE).expect("a bar value");
+        let part = visible_part(shifted(row, 0.0, next), LIST).expect("some of it shows");
+        assert!(part.3 > LIST.3 * 0.9, "only {}pt of it shows", part.3);
     }
 }
