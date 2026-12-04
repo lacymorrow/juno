@@ -43,6 +43,7 @@ pub mod commands;
 pub mod connectivity; // Can Juno answer right now: network and provider health, for the dot and submit_query
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
+pub mod conversation_seen; // Which messages arrived while you were away: the "New" line
 pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
 pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
@@ -51,6 +52,7 @@ pub mod deep_link; // juno:// links: navigation only, never a change
 pub mod demo; // Golden demo builds that carry their own Anthropic key
 pub mod dictation_cleanup; // On-device grammar pass for dictation (Apple FoundationModels)
 pub mod dictation_monitor; // Module for intelligent dictation input handling
+pub mod drafts; // Half-typed messages, kept per conversation
 pub mod error_handling; // Error handling, recovery mechanisms, and graceful degradation
 pub mod events; // Event handling system for shortcuts and voice transcription
 pub mod export; // A response as a document: copy, share sheet, Save as Markdown/HTML
@@ -62,6 +64,7 @@ pub mod integration; // Application integration patterns, component coordination
 pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
 pub mod message_queue; // Messages sent while Juno works, waiting their turn
+pub mod model_host; // Can Juno fetch a model from Hugging Face on this network: one answer for every download
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
@@ -522,6 +525,8 @@ pub fn run() {
             crate::demo::get_demo_info,
             crate::build_info::get_build_info,
             crate::connectivity::get_connectivity,
+            crate::model_host::recheck_model_host,
+            crate::model_host::get_model_host_status,
             crate::readiness::get_startup_readiness,
             update_provider_model,
             update_provider_max_tokens,
@@ -667,10 +672,14 @@ pub fn run() {
             validate_keyboard_shortcut,
             commands::conversations::list_conversations,
             commands::conversations::get_current_conversation_id,
+            commands::conversations::conversation_seen_commit,
+            commands::conversations::conversation_unseen_since,
             commands::conversations::load_conversation,
             commands::conversations::open_claude_turn_conversation,
             commands::conversations::new_conversation,
             commands::conversations::delete_conversation,
+            drafts::get_draft,
+            drafts::save_draft,
             commands::escape_key_coordinator::set_bar_pane_open,
             commands::escape_key_coordinator::get_escape_key_coordinator_status,
             commands::escape_key_coordinator::force_unregister_escape_key,

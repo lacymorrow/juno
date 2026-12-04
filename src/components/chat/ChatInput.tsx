@@ -36,6 +36,7 @@ import {
   SkillGhostText,
   SkillSuggestionList,
 } from "@/components/SkillAutocomplete";
+import { ComposerDraft } from "@/components/chat/ComposerDraft";
 
 interface ChatInputProps {
   query: string;
@@ -208,6 +209,7 @@ export const ChatInput = React.memo(function ChatInput({
         </div>
       )}
     <PromptInput onSubmit={handleSubmit}>
+      <ComposerDraft query={query} onQueryChange={onQueryChange} />
       <RestoreAttachments images={returnedImages} onDone={clearReturnedImages} />
       <PromptInputTextarea
         value={query}

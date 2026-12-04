@@ -137,6 +137,9 @@ function App() {
         });
       } catch (error) {
         console.error("❌ Failed to submit query:", error);
+        // The words go back in the box (and so stay saved), unless the person
+        // has started on something else.
+        conversation.setQuery((current) => current || text);
         // The reason goes to the console; the person gets one plain line.
         conversation.addSystemMessage("That didn't go through. Try again.");
         playError();
