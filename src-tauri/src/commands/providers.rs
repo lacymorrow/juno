@@ -481,9 +481,7 @@ pub(crate) async fn get_local_model_status(
         // probed (same endpoint, same saved model).
         let mut fresh = ProviderConfig::load_from_centralized_settings(&settings_manager)
             .await
-            .map_err(|e| {
-                format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e)
-            })?;
+            .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
         if let Some(entry) = fresh.providers.iter_mut().find(|p| p.id == local_id) {
             let current_endpoint =
                 local::normalize_endpoint(entry.endpoint.as_deref().unwrap_or_default());
