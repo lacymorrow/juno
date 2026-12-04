@@ -52,6 +52,8 @@ const emptyForm: AutomationForm = {
 const formatTime = (unixSeconds?: number | null) =>
   unixSeconds ? new Date(unixSeconds * 1000).toLocaleString() : "not yet";
 
+const SKIPPED_PREFIX = "skipped:";
+
 /**
  * Why a missed scheduled run was skipped, as a sentence, or null when the last
  * run was not skipped.
@@ -70,8 +72,6 @@ const formatTime = (unixSeconds?: number | null) =>
  * The line leads with "Skipped:" because it sits under "last run <older time>"
  * and would otherwise read as being about that run.
  */
-const SKIPPED_PREFIX = "skipped:";
-
 const skipReason = (lastResult?: string | null): string | null => {
   if (!lastResult?.startsWith(SKIPPED_PREFIX)) return null;
   const reason = lastResult.slice(SKIPPED_PREFIX.length).trim();
