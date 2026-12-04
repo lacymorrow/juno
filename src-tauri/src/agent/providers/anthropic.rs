@@ -1011,6 +1011,33 @@ impl AnthropicBrain {
     /// Models that do not run the prefix check accept the object and report only
     /// model-binding drops, so one request body is correct across the catalog and this
     /// needs no per-model capability flag.
+    /// Take the port notice, if this brain still owes one. A poisoned lock is
+    /// recovered the way `retired_model::first_announcement` recovers its set:
+    /// the value is a plain `Option`, so a panic elsewhere cannot have left it
+    /// half-written, and swallowing the notice would hide the switch.
+    fn take_port_notice(&self) -> Option<super::retired_model::PortedModel> {
+        match self.pending_port_notice.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    /// Say a ported model is in use, and save it, before the request leaves
+    /// (LAC-6399). Done ahead of the send so a first request that fails still
+    /// tells the person why the model changed under them. Streaming turns get
+    /// the inline notice; the rest save quietly. No `AppHandle` (headless)
+    /// means no chat and no store, so there is nothing to do.
+    fn settle_port_notice(&self, app_handle: Option<&tauri::AppHandle>, streaming: bool) {
+        let (Some(ported), Some(handle)) = (self.take_port_notice(), app_handle) else {
+            return;
+        };
+        if streaming {
+            super::retired_model::announce(handle, &ported);
+        } else {
+            super::retired_model::save_quietly(handle, &ported);
+        }
+    }
+
     fn thinking_param(&self) -> Option<Value> {
         if self.sends_thinking() {
             Some(serde_json::json!({
@@ -2717,6 +2744,10 @@ impl AgentBrain for AnthropicBrain {
             Self::sanitize_request_for_logging(&request_payload)
         );
 
+        // Before the send, not after the reply: a first request that fails
+        // (bad key, offline) must not swallow the notice (LAC-6399).
+        self.settle_port_notice(app_handle.as_ref(), use_streaming);
+
         crate::turn_timing::note_llm(self.catalog.id(), &self.model);
         crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
         // A blip (connect failure, 429, 5xx, 529) before anything streamed is
@@ -2782,17 +2813,6 @@ impl AgentBrain for AnthropicBrain {
             // Handle streaming response
             let app_handle = app_handle.ok_or("AppHandle required for streaming")?;
             let message_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-            // Said once per brain, before the reply, so the person is told why
-            // the model changed under them (LAC-6399).
-            if let Some(ported) = self
-                .pending_port_notice
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.take())
-            {
-                super::retired_model::announce(&app_handle, &ported);
-            }
 
             // Note: stream_start is now emitted inside handle_streaming_response
             // when we have actual non-thinking text to display. This ensures thinking
@@ -2912,20 +2932,6 @@ impl AgentBrain for AnthropicBrain {
                 ))),
             }
         } else {
-            // A ported model is saved here too, without a notice, so Settings
-            // stops reading "Select model" (LAC-6399). With no AppHandle
-            // (headless) there is no store to write to.
-            if let Some(ported) = self
-                .pending_port_notice
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.take())
-            {
-                if let Some(handle) = app_handle.as_ref() {
-                    super::retired_model::save_quietly(handle, &ported);
-                }
-            }
-
             // Handle non-streaming response (original logic)
             let response_body: AnthropicMessageResponse = response.json().await.map_err(|e| {
                 AgentError::LlmError(format!("Failed to parse API response: {}", e))
@@ -4245,6 +4251,28 @@ mod copilot_endpoint_tests {
             .lock()
             .map(|pending| pending.is_some())
             .unwrap_or(false));
+    }
+
+    /// A panic elsewhere must not swallow the switch notice (LAC-9719): the
+    /// poisoned lock is recovered, like `retired_model::first_announcement`.
+    #[test]
+    fn a_poisoned_notice_lock_still_yields_the_notice() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        let lock = brain.pending_port_notice.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock();
+            panic!("poison the notice lock");
+        })
+        .join();
+        assert!(brain.pending_port_notice.is_poisoned());
+        assert!(brain.take_port_notice().is_some());
+        assert!(brain.take_port_notice().is_none(), "taken once");
     }
 
     /// A stand-in for the Copilot API: answers each request in turn with the

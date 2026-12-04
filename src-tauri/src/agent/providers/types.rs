@@ -2976,6 +2976,17 @@ mod port_retired_model_tests {
             .is_none());
     }
 
+    /// `claude-3-5-sonnet-...` puts the version before the family name, so
+    /// `model_line` cannot read a line from it. Pinned so a parser change that
+    /// starts guessing one (and so rewrites a model the person chose) fails
+    /// here (LAC-9719).
+    #[test]
+    fn a_pre_4_naming_scheme_id_has_no_line_and_is_left_alone() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-3-5-sonnet-20241022")
+            .is_none());
+    }
+
     #[test]
     fn each_line_has_exactly_one_current_model() {
         // "The latest of the line" is only well defined if this holds. When a
