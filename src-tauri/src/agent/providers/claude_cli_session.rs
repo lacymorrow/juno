@@ -1371,6 +1371,9 @@ struct TurnRenderer {
     muted: bool,
     /// Set by a limit message; read when the turn's `result` arrives.
     limit: Option<crate::agent::usage_limit::UsageLimit>,
+    /// A `rejected` `rate_limit_event` frame from this turn. Its fields enrich
+    /// the limit the turn ends on; alone it never ends a turn (LAC-9774).
+    rate_event: Option<crate::agent::usage_limit::UsageLimit>,
     /// Which model this turn ran on, for the cost log. Empty when the renderer
     /// was built without one, in which case the turn is not priced — better a
     /// missing row than one attributed to the wrong model.
@@ -1394,6 +1397,7 @@ impl TurnRenderer {
             spoken: Vec::new(),
             muted: false,
             limit: None,
+            rate_event: None,
             model: String::new(),
         }
     }
@@ -1427,6 +1431,13 @@ impl TurnRenderer {
                         &mut self.accumulated,
                         &mut self.spoken,
                     );
+                }
+            }
+            "rate_limit_event" => {
+                if let Some(event) =
+                    crate::agent::usage_limit::UsageLimit::from_rate_limit_event(frame)
+                {
+                    self.rate_event = Some(event);
                 }
             }
             // Tool results come back as a `user` turn; their indicators come down.
@@ -1508,7 +1519,9 @@ impl TurnRenderer {
                 let limit = self
                     .limit
                     .take()
-                    .or_else(|| crate::agent::usage_limit::UsageLimit::from_cli_frame(frame));
+                    .or_else(|| crate::agent::usage_limit::UsageLimit::from_cli_frame(frame))
+                    .map(|l| l.with_event(self.rate_event.as_ref()));
+                self.rate_event = None;
                 return Some(TurnEnd {
                     aborted,
                     limit,
@@ -2256,6 +2269,24 @@ fn emit_chunk(handle: &tauri::AppHandle, display: String, msg_id: &str, blocks: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_usage_limit_ends_the_turn_with_the_limit_and_leaves_the_process_idle() {
+        use crate::agent::usage_limit::{LimitKind, UsageLimit};
+        let limit = UsageLimit {
+            kind: LimitKind::Weekly,
+            resets_at: Some(1_900_000_000),
+        };
+        let failure = TurnFailure::usage_limit(limit.clone());
+        // The CLI closed the turn itself, so the process takes the next message.
+        assert!(failure.process_idle);
+        assert_eq!(failure.shown, "Usage limit reached");
+        assert!(matches!(&failure.error, AgentError::UsageLimit(l) if *l == limit));
+        // Killing it on the way out keeps the limit and drops the reuse.
+        let killed = failure.killed();
+        assert!(!killed.process_idle);
+        assert!(matches!(killed.error, AgentError::UsageLimit(_)));
+    }
 
     #[test]
     fn user_frame_carries_the_attachment_as_an_image_block() {
