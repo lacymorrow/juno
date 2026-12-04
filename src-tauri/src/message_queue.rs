@@ -30,14 +30,22 @@ pub struct Message {
     pub text: String,
     /// Pictures pasted with it, as data URLs.
     pub images: Vec<String>,
+    /// Who sent it. Only a person's own message may write to Juno's memory.
+    pub origin: crate::agent::local_intents::QueryOrigin,
 }
 
 impl Message {
+    pub fn from_origin(mut self, origin: crate::agent::local_intents::QueryOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
     pub fn new(text: String, images: Option<Vec<String>>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             text,
             images: images.unwrap_or_default(),
+            origin: crate::agent::local_intents::QueryOrigin::Other,
         }
     }
 }
@@ -398,6 +406,24 @@ mod tests {
             .find(|c| c.text == text)
             .map(|c| c.id)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_person_message_queued_behind_a_turn_comes_out_person() {
+        use crate::agent::local_intents::QueryOrigin;
+        let queue = queue();
+        let first = run(&queue, "one");
+        assert!(first.is_some());
+
+        let queued = message("remember that I use bun").from_origin(QueryOrigin::Person);
+        assert!(matches!(queue.admit(queued), Admission::Queued));
+
+        let (turn, _) = first.expect("first turn runs");
+        let (_, next) = turn.finish().expect("the queued message runs next");
+        assert_eq!(next.origin, QueryOrigin::Person);
+
+        // Message::new alone is Other: origin is never inferred.
+        assert_eq!(message("x").origin, QueryOrigin::Other);
     }
 
     #[test]

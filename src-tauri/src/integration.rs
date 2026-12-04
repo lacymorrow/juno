@@ -237,7 +237,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -253,6 +253,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -283,6 +284,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
 
     // Listen for unified agent query submission events (from agent mode voice transcription or UI)
     let app_handle_for_agent_query_listener = app_handle.clone();
+    // Trust boundary: the payload's `origin` is asserted by whoever emitted the
+    // event (the webview via `dispatch_query`, or the backend). Any code that
+    // can emit here, or call that command, can claim `person`. That is
+    // accepted: the webview is Juno's own bundled UI, and a line saved this
+    // way is still length-capped, whitespace-collapsed and shown in Settings
+    // > Memory, where the person can delete it.
     app_handle.listen(crate::constants::events::agent::QUERY_READY, move |event| {
         info!("[Event] Received agent-query-ready event - triggering agent from voice transcription");
 
@@ -304,7 +311,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -320,6 +327,9 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images,
+                                    crate::agent::local_intents::QueryOrigin::from_payload(
+                                        payload_json.get("origin").and_then(|v| v.as_str()),
+                                    ),
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -794,9 +804,11 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
             if let Some(text_value) = payload_json.get("text") {
                 if let Some(text) = text_value.as_str() {
                     let trimmed_text = text.trim();
+                    // Chars only: this can be a "remember ..." line, and a spoken
+                    // line must never reach the log.
                     info!(
-                        "[AlwaysListening] Activating agent with query: '{}'",
-                        trimmed_text
+                        "[AlwaysListening] Activating agent with query ({} chars)",
+                        trimmed_text.chars().count()
                     );
 
                     // A per-send approval sheet (LAC-4058) speaks its ask on
@@ -827,8 +839,8 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // Voice dictation: type what was said after the
                                 // wake phrase, mirroring the dictation delivery path.
                                 info!(
-                                    "[AlwaysListening] Voice dictation -> typing: '{}'",
-                                    trimmed_text
+                                    "[AlwaysListening] Voice dictation -> typing ({} chars)",
+                                    trimmed_text.chars().count()
                                 );
                                 if let Err(e) = crate::commands::dictation::insert_dictation_text(
                                     app_handle,
@@ -850,12 +862,13 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // already dedup; the always-listening path did not.
                                 if is_duplicate_submission(trimmed_text) {
                                     info!(
-                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
-                                        trimmed_text
+                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring ({} chars)",
+                                        trimmed_text.chars().count()
                                     );
                                 } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle.clone(),
                                 )
@@ -872,7 +885,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                             }
                         }
                     } else {
-                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring: '{}'", trimmed_text);
+                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring ({} chars)", trimmed_text.chars().count());
                     }
                 } else {
                     warn!("[AlwaysListening] Text field in transcription payload is not a string");
