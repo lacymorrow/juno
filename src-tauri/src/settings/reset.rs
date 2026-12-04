@@ -424,9 +424,13 @@ mod tests {
         // model, so the settings defaults must not carry a second opinion.
         for entry in &AppSettings::default().providers.providers {
             let provider = Provider::from_str(&entry.id).expect("checked by the test above");
+            // A provider with no fixed catalog (Local) has an empty default:
+            // the model is chosen from the endpoint at run time, so the
+            // entry correctly carries none rather than an empty string.
+            let own_default = Some(provider.default_model()).filter(|m| !m.is_empty());
             assert_eq!(
                 entry.model.as_deref(),
-                Some(provider.default_model()),
+                own_default,
                 "default model for '{}' does not match the provider's own default",
                 entry.id
             );
