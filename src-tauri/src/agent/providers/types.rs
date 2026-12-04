@@ -1282,6 +1282,11 @@ impl Provider {
     /// is not a Claude id, its line has no `Current` model (Mythos), or it is
     /// not older than that model (a newer id the catalog has not caught up
     /// with is never walked back).
+    // Scope: ids shaped `claude-<line>-<version>` (4-5, 5.5). Old-style
+    // `claude-3-5-sonnet-...` ids have no line this parser can read, so they are
+    // not ported (LAC-6399 review, deliberate). Version segments of six digits or
+    // more are treated as date stamps (`model_version`), which holds for every id
+    // Anthropic has shipped.
     pub fn port_retired_model(&self, model: &str) -> Option<&'static ModelDefinition> {
         if !matches!(self, Provider::Anthropic | Provider::Copilot) || self.knows_model(model) {
             return None;
@@ -3010,6 +3015,8 @@ mod port_retired_model_tests {
         );
         assert_eq!(display_name_from_id("claude-opus-5.5"), "Claude Opus 5.5");
         assert_eq!(display_name_from_id("not-a-claude-id"), "not-a-claude-id");
+        assert_eq!(display_name_from_id("claude-opus-4-5"), "Claude Opus 4.5");
+        assert_eq!(display_name_from_id("claude-haiku-4.5"), "Claude Haiku 4.5");
         // No parsable version: no trailing space.
         let name = display_name_from_id("claude-opus-20250101");
         assert_eq!(name, name.trim());

@@ -100,10 +100,12 @@ pub fn announce(app_handle: &AppHandle, ported: &PortedModel) {
 }
 
 /// Save the ported choice without saying anything: the non-streaming path.
+///
+/// It deliberately does not touch the announce guard: a headless or specialist
+/// brain that gets here first must not use up the notice a streamed turn owes
+/// the person. The swap is a compare-and-swap, so repeating it is harmless.
 pub fn save_quietly(app_handle: &AppHandle, ported: &PortedModel) {
-    if first_announcement(ported) {
-        save_in_background(app_handle, ported);
-    }
+    save_in_background(app_handle, ported);
 }
 
 fn save_in_background(app_handle: &AppHandle, ported: &PortedModel) {
@@ -111,7 +113,10 @@ fn save_in_background(app_handle: &AppHandle, ported: &PortedModel) {
     let ported = ported.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(e) = persist(&app_handle, &ported).await {
-            warn!("[RetiredModel] Could not save the ported model: {e}");
+            warn!(
+                "[RetiredModel] Could not save {} -> {} for {}: {e}",
+                ported.from_id, ported.to_id, ported.provider_id
+            );
         }
     });
 }
