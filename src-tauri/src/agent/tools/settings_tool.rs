@@ -809,18 +809,34 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
                 .ok_or_else(|| format!("There is no {tier} dictation model on this Mac."))?;
             // The pane's own path. It refuses a model that is not downloaded
             // yet rather than starting a download of hundreds of megabytes
-            // that nobody asked for, so name the next step instead of leaving
-            // the agent at a dead end: it cannot download, but it can offer
-            // the tier and let the person press once.
-            stt::use_stt_model(model_id.to_string(), app.clone())
-                .await
-                .map_err(|e| {
-                    format!(
-                        "{e} To offer it instead of switching, send the person \
-                         juno://settings/models?suggest={tier} - that opens Settings \
-                         with one button and changes nothing until they press it."
-                    )
-                })?;
+            // that nobody asked for.
+            if let Err(e) = stt::use_stt_model(model_id.to_string(), app.clone()).await {
+                // Name the next step, but only for the one refusal it answers.
+                // An unreadable file or an engine fault is not something a
+                // link helps with, and telling the agent to send one would be
+                // a wrong next step rather than no next step. Which case this
+                // is comes from the catalog, never from the error text, which
+                // `detect-string-error-patterns.sh` exists to keep out.
+                let not_on_disk = stt::get_stt_models_status(app.clone())
+                    .await
+                    .ok()
+                    .and_then(|status| status.models.into_iter().find(|m| m.id == model_id))
+                    .is_some_and(|m| !m.downloaded);
+                // The link comes from `suggest_link`, the inverse of the
+                // `?suggest=` parser, rather than a `format!` here: a URL
+                // written by hand is one the parser can drift away from, and
+                // it returns `None` for anything the allowlist would refuse
+                // to read back, so an unofferable option names no link.
+                let offer = crate::deep_link::suggest_link(K::DictationModel, tier);
+                return Err(match (not_on_disk, offer) {
+                    (true, Some(link)) => format!(
+                        "{e} I cannot start a download. To offer it instead, send the \
+                         person {link} - that opens Settings with one button and \
+                         changes nothing until they press it."
+                    ),
+                    _ => e,
+                });
+            }
         }
         K::AccountConnectors => {
             let provider = manager(app)?.get_provider_settings().await?.active_provider;

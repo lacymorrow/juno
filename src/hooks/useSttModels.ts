@@ -159,8 +159,10 @@ export function useSttModels() {
 	/**
 	 * Start a download. `activate` asks for the model to become the active one
 	 * the moment it lands, which is what the one button on a suggested row
-	 * promises ("Download and use"); the plain Download button on a row asks
-	 * for nothing and the backend decides (`download_activates`).
+	 * promises ("Download and use"). The plain Download button sends `false`,
+	 * as it did before this parameter existed, and that is not a vote against
+	 * activating: `download_activates` is `requested || id == recommended_id`,
+	 * so Rust still promotes the Recommended row on its own.
 	 */
 	const download = useCallback(
 		async (modelId: string, activate = false): Promise<boolean> => {
