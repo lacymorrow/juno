@@ -156,12 +156,18 @@ export function useSttModels() {
 		reload();
 	});
 
+	/**
+	 * Start a download. `activate` asks for the model to become the active one
+	 * the moment it lands, which is what the one button on a suggested row
+	 * promises ("Download and use"); the plain Download button on a row asks
+	 * for nothing and the backend decides (`download_activates`).
+	 */
 	const download = useCallback(
-		async (modelId: string) => {
+		async (modelId: string, activate = false) => {
 			setDownloadError(null);
 			setActionError(null);
 			try {
-				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate: false });
+				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
