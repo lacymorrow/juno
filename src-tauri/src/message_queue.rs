@@ -30,14 +30,22 @@ pub struct Message {
     pub text: String,
     /// Pictures pasted with it, as data URLs.
     pub images: Vec<String>,
+    /// Who sent it. Only a person's own message may write to Juno's memory.
+    pub origin: crate::agent::local_intents::QueryOrigin,
 }
 
 impl Message {
+    pub fn from_origin(mut self, origin: crate::agent::local_intents::QueryOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
     pub fn new(text: String, images: Option<Vec<String>>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             text,
             images: images.unwrap_or_default(),
+            origin: crate::agent::local_intents::QueryOrigin::Other,
         }
     }
 }

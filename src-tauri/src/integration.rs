@@ -237,7 +237,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -253,6 +253,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -304,7 +305,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -320,6 +321,9 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images,
+                                    crate::agent::local_intents::QueryOrigin::from_payload(
+                                        payload_json.get("origin").and_then(|v| v.as_str()),
+                                    ),
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -850,12 +854,13 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // already dedup; the always-listening path did not.
                                 if is_duplicate_submission(trimmed_text) {
                                     info!(
-                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
-                                        trimmed_text
+                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring ({} chars)",
+                                        trimmed_text.chars().count()
                                     );
                                 } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle.clone(),
                                 )

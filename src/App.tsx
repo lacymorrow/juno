@@ -132,6 +132,8 @@ function App() {
         await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
           query,
           images: hasImages ? images : null,
+          // The composer is the person's own message; components send none.
+          origin: "person",
         });
       } catch (error) {
         console.error("❌ Failed to submit query:", error);
