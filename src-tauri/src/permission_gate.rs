@@ -655,9 +655,17 @@ async fn require_inner(
 ) -> Result<(), String> {
     let granted = is_granted(app_handle, capability).await;
     // Read fresh, after the grant check: behind the lock screen the OS says
-    // "not trusted" for a grant that is still there (LAC-9311).
-    match crate::platform::session_lock::decide(crate::platform::session_lock::is_locked(), granted)
-    {
+    // "not trusted" for a grant that is still there (LAC-9311). Only Accessibility
+    // and Screen Recording read wrong there; Microphone and Automation answer
+    // truthfully, so they are never held back by the lock.
+    let lock_distorts = matches!(
+        capability,
+        Capability::Accessibility | Capability::ScreenRecording
+    );
+    match crate::platform::session_lock::decide(
+        lock_distorts && crate::platform::session_lock::is_locked(),
+        granted,
+    ) {
         crate::platform::session_lock::Verdict::Granted => Ok(()),
         crate::platform::session_lock::Verdict::Locked => {
             Err(crate::platform::session_lock::LOCKED_MESSAGE.to_string())
