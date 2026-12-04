@@ -4,7 +4,9 @@ import {
   ConversationContent,
   ConversationEmptyState,
   ConversationScrollButton,
+  ConversationNewMarker,
   ConversationScrollOnSend,
+  ConversationScrollToNew,
 } from "@/components/ai-elements/conversation";
 import {
   ChatMessageComponent,
@@ -23,6 +25,7 @@ import { ExamplePrompts, type BackendStatus } from "@/components/ExamplePrompts"
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
 import { PermissionNotice } from "@/components/permissions/PermissionNotice";
 import { cn } from "@/lib/utils";
+import { useNewMessagesMarker } from "@/hooks/useNewMessagesMarker";
 import { ReplyChips } from "@/components/chat/ReplyChips";
 import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
@@ -152,6 +155,10 @@ const ChatPane = React.memo(function ChatPane({
     [conversation],
   );
 
+  // Where the "New" line goes: the first message that arrived while the
+  // window was hidden or unfocused. Rust decides; this draws it.
+  const newMarker = useNewMessagesMarker(conversation, sentCount);
+
   // Empty means nobody has said anything yet. Status notes the app writes to
   // itself ("Connected…") do not count: they used to replace the example
   // prompts the moment the backend came up, so in the main window the buttons
@@ -174,6 +181,12 @@ const ChatPane = React.memo(function ChatPane({
         .map((msg, index) => ({ msg, index }))
         .filter(({ msg }) => isVisible(msg, showToolDetails));
 
+      // The line sits above the first drawn message at or after the marker.
+      const markerPosition =
+        newMarker === null
+          ? -1
+          : visible.findIndex(({ index }) => index >= newMarker);
+
       return visible.map(({ msg, index }, position) => {
         const previousMsg = position > 0 ? visible[position - 1].msg : null;
         const showTimestamp = shouldShowTimestamp(msg, previousMsg);
@@ -191,6 +204,7 @@ const ChatPane = React.memo(function ChatPane({
           // fallback changes on every render, which remounts the row mid-stream
           // and throws away its scroll height, selection and open tool cards.
           <div key={msg.messageId ?? `msg-${index}-${msg.timestamp ?? "no-ts"}`}>
+            {position === markerPosition && <ConversationNewMarker />}
             {/* Timestamp header - minimal text-only */}
             {showTimestamp && msg.timestamp && (
               <div className="flex justify-center my-3">
@@ -257,6 +271,7 @@ const ChatPane = React.memo(function ChatPane({
       onApprovalUpdate,
       onContinuationUpdate,
       showToolDetails,
+      newMarker,
     ]
   );
 
@@ -269,6 +284,7 @@ const ChatPane = React.memo(function ChatPane({
             changes exactly once per send, while the array changes on every
             streamed token. */}
         <ConversationScrollOnSend signal={sentCount} />
+        <ConversationScrollToNew marker={newMarker} />
         {!hasExchange ? (
           // Scrolls, and centres with auto margins rather than flex centring:
           // flex centring clips both ends once the content is taller than the

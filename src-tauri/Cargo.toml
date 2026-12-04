@@ -1,6 +1,6 @@
 [package]
 name = "juno"
-version = "0.8.324"
+version = "0.8.332"
 description = "A Tauri App"
 authors = ["Lacy Morrow <me@lacymorrow.com>"]
 edition = "2021"
@@ -113,7 +113,7 @@ regex = "1.0"
 tauri-plugin-autostart = "2"
 which = "6.0"
 # Additional dependencies for UI Token Selection
-lru = "0.12"
+lru = "0.16"
 walkdir = "2.4"
 # System-level utilities for shell session management
 libc = "0.2"

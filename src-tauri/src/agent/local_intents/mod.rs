@@ -226,6 +226,12 @@ pub(crate) async fn osascript_for(
     run_for("osascript", args, timeout).await
 }
 
+/// Words that act on the running turn itself, so they never wait behind it:
+/// a bare stop, and quitting Juno.
+pub fn acts_on_the_running_turn(query: &str) -> bool {
+    stop::is_bare_stop(query) || quit::is_quit_juno(query)
+}
+
 /// Try to serve `query` locally. Returns `true` when it was handled and the
 /// caller must not run the agent.
 ///

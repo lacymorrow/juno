@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.331] - 2026-12-04
+
+### Added
+
+- **dictation:** drop thinking sounds, and stop the dictionary eating real words (LAC-9301) (#1109) (f2abf106)
+
+## [0.8.330] - 2026-12-04
+
+### Fixed
+
+- **computer:** one-prefix element ids, full:true hint on changes (LAC-9708) (#1160) (e431e8f5)
+
+## [0.8.329] - 2026-12-04
+
+### Added
+
+- **computer:** keep element ids stable and send only what changed (LAC-9306) (#1114) (43d645b5)
+- **chat:** type your next message while Juno is working (LAC-9319) (#1080) (6ae25bed)
+
+## [0.8.328] - 2026-12-03
+
+### Fixed
+
+- **scheduler:** record a failed automation run as failed (LAC-9465) (#1116) (ae81101c)
+
+## [0.8.326] - 2026-12-03
+
+### Added
+
+- **settings:** see and delete what Juno remembers (LAC-9327) (#1094) (f40e6852)
+- **onboarding:** finish screen names the CLI plan in one line (LAC-7686) (#972) (49c63a7c)
+- **chat:** hide legacy models from the chat input's model picker (LAC-9116) (#1067) (f986b0ef)
+
+### Fixed
+
+- **settings:** hide Providers pane until Advanced is on (#1016) (31c230c4)
+- **image:** ImageCard shows the picture, and edits upload at 1K (LAC-4204) (#1048) (82e6673b)
+- **island:** show a table or list answer with buttons in full (LAC-9069) (#1052) (514767b9)
+- **settings:** say when a missed automation run was skipped (LAC-9384) (#1093) (23c702e7)
+- **dictation:** move a Mac Juno left on Fast back up to Balanced (LAC-9296) (#1107) (0f3b9370)
+- **agent:** follow-ups from LAC-9644 review (LAC-9658) (#1151) (dface69d)
+
 ## [0.8.324] - 2026-12-03
 
 ### Fixed
@@ -2083,7 +2125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.324...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.331...HEAD
+[0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
+[0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
+[0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
+[0.8.328]: https://github.com/lacymorrow/juno/compare/cua-v0.8.327...v0.8.328
+[0.8.326]: https://github.com/lacymorrow/juno/compare/cua-v0.8.325...v0.8.326
 [0.8.324]: https://github.com/lacymorrow/juno/compare/cua-v0.8.323...v0.8.324
 [0.8.323]: https://github.com/lacymorrow/juno/compare/cua-v0.8.322...v0.8.323
 [0.8.322]: https://github.com/lacymorrow/juno/compare/cua-v0.8.321...v0.8.322
