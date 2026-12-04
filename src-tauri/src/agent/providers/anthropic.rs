@@ -2329,12 +2329,11 @@ impl AgentBrain for AnthropicBrain {
                                         source: Some(ApiImageSource {
                                             source_type: "base64".to_string(),
                                             // Screenshots are JPEG; zoom crops are PNG.
-                                            media_type: if base64_data.starts_with("iVBOR") {
-                                                "image/png"
-                                            } else {
-                                                "image/jpeg"
-                                            }
-                                            .to_string(),
+                                            media_type:
+                                                crate::agent::tools::anthropic_computer_use::screenshot_media_type(
+                                                    base64_data,
+                                                )
+                                                .to_string(),
                                             data: base64_data.to_string(),
                                         }),
                                         text: None,
