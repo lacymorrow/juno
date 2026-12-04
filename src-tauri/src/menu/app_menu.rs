@@ -1,6 +1,7 @@
 use crate::constants;
 use crate::constants::errors::{prefixes, templates};
 use crate::constants::events;
+use crate::menu::destinations;
 use tauri::{
     menu::{AboutMetadata, Menu, MenuItemBuilder, SubmenuBuilder},
     AppHandle, Emitter, Manager,
@@ -226,25 +227,14 @@ pub fn setup_app_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::
 
 /// Handle menu events for the application
 pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
+    if let Some(destination) = destinations::destination(event_id) {
+        info!("[Menu] {event_id} menu item clicked");
+        destinations::open(app_handle, destination);
+        return;
+    }
+
     match event_id {
         // Juno Menu — About is handled natively via PredefinedMenuItem::about()
-        constants::app_menu_ids::CHECK_FOR_UPDATES => {
-            info!("[Menu] Check for Updates menu item clicked");
-            // The item is not built in a demo build, but a keyboard accelerator
-            // or a restored menu could still reach here. Updating away from the
-            // demo key is never what the person wanted.
-            if crate::demo::is_demo_build() {
-                info!("[Menu] Ignoring update check: this is a demo build");
-                return;
-            }
-            if let Err(e) = app_handle.emit(constants::events::menu::UPDATE_CHECK_REQUESTED, ()) {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "update check", e)
-                );
-            }
-        }
         constants::app_menu_ids::SETTINGS => {
             info!("[Menu] Settings menu item clicked");
             let app_handle_clone = app_handle.clone();
@@ -275,27 +265,6 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
                 );
             }
         }
-        constants::app_menu_ids::IMPORT_CHAT => {
-            info!("[Menu] Import Chat menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::IMPORT_CHAT, ()) {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "import chat", e)
-                );
-            }
-        }
-        constants::app_menu_ids::EXPORT_CHAT => {
-            info!("[Menu] Export Chat menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::EXPORT_CHAT, ()) {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "export chat", e)
-                );
-            }
-        }
-
         constants::app_menu_ids::CLOSE_WINDOW => {
             info!("[Menu] Close Window menu item clicked");
             let app_handle_clone = app_handle.clone();
@@ -338,17 +307,6 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
                 );
             }
         }
-        constants::app_menu_ids::SHOW_PERMISSIONS => {
-            info!("[Menu] Permissions menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::VIEW_PERMISSIONS, ()) {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "permissions", e)
-                );
-            }
-        }
-
         // View Menu - Zoom controls
         constants::app_menu_ids::ZOOM_IN => {
             info!("[Menu] Zoom In menu item clicked");
@@ -386,46 +344,6 @@ pub fn handle_app_menu_events(app_handle: AppHandle, event_id: &str) {
         }
 
         // Help Menu
-        constants::app_menu_ids::HELP => {
-            info!("[Menu] Help menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::SHOW_HELP, "general") {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "help", e)
-                );
-            }
-        }
-        constants::app_menu_ids::KEYBOARD_SHORTCUTS => {
-            info!("[Menu] Keyboard Shortcuts menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::SHOW_HELP, "shortcuts") {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "keyboard shortcuts", e)
-                );
-            }
-        }
-        constants::app_menu_ids::SEND_FEEDBACK => {
-            info!("[Menu] Send Feedback menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::SHOW_FEEDBACK, "feedback") {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "feedback", e)
-                );
-            }
-        }
-        constants::app_menu_ids::REPORT_ISSUE => {
-            info!("[Menu] Report Issue menu item clicked");
-            if let Err(e) = app_handle.emit(constants::events::menu::SHOW_FEEDBACK, "issue") {
-                error!(
-                    "{} {}",
-                    prefixes::MENU,
-                    format_error(templates::FAILED_TO_EMIT, "report issue", e)
-                );
-            }
-        }
         constants::app_menu_ids::VISIT_WEBSITE => {
             info!("[Menu] Visit Website menu item clicked");
             // Open website in default browser

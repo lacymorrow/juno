@@ -20,6 +20,8 @@ pub mod endpoints {
     pub const GITHUB_URL: &str = "https://github.com/lacymorrow/juno";
     /// Juno's public site, opened by Help > Visit Website.
     pub const WEBSITE_URL: &str = "https://junebug.ai";
+    /// The documentation, opened by Help > Juno Help.
+    pub const DOCS_URL: &str = "https://junebug.ai/docs";
     /// Update manifest for the stable channel. Must match the endpoint in
     /// tauri.conf.json (a test checks).
     pub const UPDATE_FEED_STABLE: &str =

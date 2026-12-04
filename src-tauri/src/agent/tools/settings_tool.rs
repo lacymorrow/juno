@@ -289,6 +289,27 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
     }))
 }
 
+/// Open the window on a pane and, with `row`, point at that row. For rows that
+/// are not a setting, so have no [`SettingKey`] to highlight.
+pub(crate) async fn show_pane(
+    app: &AppHandle,
+    pane: registry::Pane,
+    row: Option<&'static str>,
+) -> Result<(), String> {
+    if pane.advanced() && !advanced_on(app).await {
+        set_advanced(app, true).await?;
+    }
+    show(
+        app,
+        Navigation {
+            pane: Some(pane.id()),
+            row,
+            reload: false,
+        },
+    )
+    .await
+}
+
 /// The tool's `highlight`: the name is resolved leniently (exact id, then an id's
 /// last segment or alias, then a pane) and falls back to General, the same
 /// resolution `juno://settings?highlight=` uses.

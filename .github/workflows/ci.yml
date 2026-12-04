@@ -89,6 +89,36 @@ jobs:
           echo "::notice title=Rust skipped::No changed file can reach the Rust suite."
           echo "rust=false" >> "$GITHUB_OUTPUT"
 
+  # Fails when Cargo.lock does not match the Cargo.toml files (LAC-9371).
+  #
+  # Without `--locked` cargo re-resolves a stale lock, builds, and throws the
+  # result away, so a dependency added with no lock entry went green (#1083).
+  # `cargo metadata` resolves and compiles nothing, so this fits on Linux. Do
+  # not add `--no-deps`: that skips resolution and the gate passes anything.
+  #
+  # The macOS jobs wait for it, so a stale lock does not take their runners,
+  # and the required check below reports its failure.
+  lockfile:
+    name: Cargo.lock in sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Check Cargo.lock
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null || {
+            echo "::error file=Cargo.lock::cargo metadata --locked failed. If the log says the lock file needs updating, run 'cargo metadata --format-version 1 > /dev/null' and commit Cargo.lock."
+            exit 1
+          }
+
+      # The root [patch.crates-io] swaps in vendor/any-tts only while its
+      # version satisfies every requirement. When it stops, cargo warns and
+      # quietly ships stock any-tts, twice as slow on an Intel Mac (LAC-9110).
+      - name: Check the vendored any-tts is the one in Cargo.lock
+        run: scripts/check-any-tts-patch-applied.sh
+
   # ESLint, vitest, TypeScript typecheck and the Vite bundle. Cheap and fast;
   # catches the most common breakage class in this codebase.
   frontend:
@@ -170,7 +200,7 @@ jobs:
   # and panicked on any clean checkout. See docs/ci-rust-blocker.md.)
   rust-macos:
     name: Rust (macOS fmt + clippy + test)
-    needs: changes
+    needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     # A cold build (any change to Cargo.lock) takes about 50 minutes here. At
@@ -229,6 +259,22 @@ jobs:
       - name: Test the voice plugin
         run: cargo test --manifest-path tauri-plugin-voice-transcription/Cargo.toml
 
+      # The vendored any-tts is excluded from the workspace, so `cargo test` at
+      # the root never builds its `#[cfg(test)]` code. Its conv, AdaIN and LSTM
+      # rewrites are numerical, and a candle or any-tts bump can break them
+      # without a compile error (LAC-9613, review of #1064). The script runs
+      # them in a copy with an empty `[workspace]`, seeded with the root
+      # Cargo.lock so candle resolves to the version Juno ships. Its own target
+      # dir keeps the feature set (no metal) from evicting the app's cache.
+      - name: Test the vendored any-tts
+        run: WORK_DIR="$RUNNER_TEMP" scripts/test-vendored-any-tts.sh
+
+      # A member crate too, so the step above never ran its tests. Filtered to
+      # the element listing: the crate's other tests include ones that drive a
+      # live desktop.
+      - name: Test the element listing
+        run: cargo test -p computer-use-ai-sdk --lib ax_elements
+
       # Same gap as the voice plugin, one step earlier in its life: a member
       # crate is not reached by `--manifest-path src-tauri`, which selects the
       # `juno` package alone. Without this step `audio-start-probe` would be a
@@ -237,6 +283,32 @@ jobs:
       # cpal + coreaudio; it adds seconds to a job that already built both.
       - name: Clippy the audio start probe
         run: cargo clippy -p audio-start-probe --all-targets -- -D warnings
+
+      - name: Test the audio start probe
+        run: cargo test -p audio-start-probe
+
+      # The no-unwrap deny (LAC-8449) lives in each crate's root, and clippy
+      # only reads it when it runs on that crate: `--manifest-path src-tauri`
+      # compiles these as dependencies and never lints them. No `-D warnings`
+      # here: these crates carry unrelated clippy debt (sort_by,
+      # type_complexity, module_inception) that would turn this red for
+      # reasons that have nothing to do with unwrap. The `deny` attribute
+      # alone fails the build on an unwrap or expect, which is the gate.
+      - name: Clippy the member crates (no-unwrap deny)
+        run: cargo clippy -p tauri-plugin-voice-transcription -p juno-cua -p computer-use-ai-sdk --all-targets
+
+      # Two more member crates `--manifest-path src-tauri` does not reach.
+      # Element numbering and listing diffs live in the accessibility library
+      # and `juno-cua` serves them too. The library's other tests are not run
+      # here: some expect a desktop session.
+      - name: Test element numbering and listing diffs
+        run: |
+          cargo test -p computer-use-ai-sdk --lib element_snapshots
+          cargo test -p computer-use-ai-sdk --lib ax_elements
+          cargo test -p computer-use-ai-sdk --lib ten_step_task -- --nocapture
+      # juno-cua is clippy-checked by the step above (no `-D warnings`: debt).
+      - name: Test juno-cua
+        run: cargo test -p juno-cua
 
   # The required check. Ruleset 25966443 requires the context
   # "Rust (fmt + clippy + test)", and a job that is skipped never posts a
@@ -248,10 +320,10 @@ jobs:
   #
   # Passes when Rust was not needed and `rust-macos` was skipped, or when it
   # was needed and `rust-macos` succeeded. Every other combination fails,
-  # including `changes` itself failing.
+  # including `changes` or `lockfile` failing.
   rust:
     name: Rust (fmt + clippy + test)
-    needs: [changes, rust-macos]
+    needs: [changes, lockfile, rust-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -259,11 +331,13 @@ jobs:
       - name: Report
         env:
           CHANGES: ${{ needs.changes.result }}
+          LOCKFILE: ${{ needs.lockfile.result }}
           NEEDED: ${{ needs.changes.outputs.rust }}
           MACOS: ${{ needs.rust-macos.result }}
         run: |
           set -euo pipefail
           [ "$CHANGES" = "success" ] || { echo "::error::change detection was '$CHANGES'"; exit 1; }
+          [ "$LOCKFILE" = "success" ] || { echo "::error::Cargo.lock check was '$LOCKFILE'"; exit 1; }
           if [ "$NEEDED" = "true" ]; then
             [ "$MACOS" = "success" ] || { echo "::error::Rust was needed and rust-macos was '$MACOS'"; exit 1; }
           else
@@ -271,76 +345,45 @@ jobs:
             echo "No Rust-relevant change; macOS job skipped."
           fi
 
-  # The Intel half of the universal build.
+  # The Intel half of the universal build, on pull requests.
   #
-  # The `rust` job above compiles the runner's own architecture (arm64), so
-  # nothing here ever checked x86_64 — and the release is the only build that
-  # does, which makes a release the worst possible place to find out. Parakeet
-  # is feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no
-  # prebuilt ONNX Runtime for `x86_64-apple-darwin`); the gate is a pile of
+  # The `rust-macos` job above compiles the runner's own architecture (arm64), so
+  # nothing here ever checked x86_64, and the release is the only other build
+  # that does, which makes a release a bad place to find out. Parakeet is
+  # feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no prebuilt
+  # ONNX Runtime for `x86_64-apple-darwin`); the gate is a pile of
   # `#[cfg(target_arch)]`, and a missed one is invisible on an arm64 runner.
   #
   # `cargo check`, not `clippy` or `test`: this job exists to prove the Intel
   # half *compiles*. Lints are architecture-independent and the suite ran above,
-  # so repeating either would only double the slowest job in CI. Tests that do
-  # differ by architecture assert against `cfg!(target_arch)` and so are checked
-  # here as code even though they are not run.
+  # so repeating either would only double the slowest job in CI. It does compile
+  # the arch-gated `#[cfg(test)]` code (`--all-targets`) without running it, and
+  # that is the part nothing else in the pipeline covers. The release build is a
+  # `tauri build`, which compiles the binary and no tests at all, so
+  # `release-tauri`'s universal build backstops an x86_64 break in lib or bin
+  # code only: a break confined to test code passes the release and is caught
+  # here or nowhere.
+  #
+  # Pull requests only, so a merge to `main` draws one macOS runner for the
+  # release path instead of three (LAC-9450). The release gate reads the whole
+  # `CI` run, so every macOS job in this file sits between a merge and its
+  # version. `main` still runs this same check on the merged tree, from
+  # `rust-x86_64-main.yml`, a workflow whose name is not `CI` and which that
+  # gate therefore cannot see.
+  #
+  # Keeping it on `main` is not only about the verdict. That run is the only
+  # writer of the `ci-x86_64` cache scope this job restores from, because a
+  # cache written on the default branch is readable by every branch while one
+  # written on a pull-request branch is readable only by that branch. Both
+  # callers share one definition for the same reason: changing the cache key,
+  # the pinned toolchain or the frontend build on one path only would silently
+  # turn every pull request cold, so the steps live in the reusable workflow
+  # rather than here.
   rust-intel:
     name: Rust (x86_64 check)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-
-      # Read the pin rather than using @stable. rustup honours
-      # `rust-toolchain.toml` and auto-installs that toolchain with only the
-      # *host* target, so `dtolnay/rust-toolchain@stable` would add
-      # x86_64-apple-darwin to a toolchain cargo never invokes and the build
-      # fails with `can't find crate for core`. The `rust` job above gets away
-      # with @stable because it only ever needs the host target. Same reasoning,
-      # same two steps, as release-tauri.yml and build-branch.yml.
-      - name: Read pinned Rust toolchain
-        id: toolchain
-        run: |
-          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
-          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust (pinned toolchain)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          targets: x86_64-apple-darwin
-
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-          # Its own key: a cross-target build shares almost no artifacts with
-          # the host-target one, and sharing the key would make each job
-          # repeatedly evict the other's cache.
-          shared-key: ci-x86_64
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
-
-      # tauri-build reads `frontendDist` (../dist) at compile time, so the
-      # frontend bundle has to exist before any cargo invocation.
-      - name: Build frontend for tauri-build
-        run: |
-          bun install
-          bun run build
-
-      # `--all-targets` so the arch-gated `#[cfg(test)]` code is compiled too.
-      # Those tests are where the Intel fallback is asserted, and a gate that
-      # only breaks the test build still breaks the release.
-      - name: Check (x86_64)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-apple-darwin
-
-      - name: Check the voice plugin (x86_64)
-        run: cargo check --manifest-path tauri-plugin-voice-transcription/Cargo.toml --all-targets --target x86_64-apple-darwin
+    needs: [changes, lockfile]
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
+    uses: ./.github/workflows/rust-x86_64.yml
 
   # The release-failure report. It is the only thing that speaks when a release
   # build dies, it is pure text generation from three API reads, and every bug
@@ -381,6 +424,8 @@ jobs:
             scripts/__tests__/notarize-dmg.test.sh \
             scripts/update-homebrew-formula.sh \
             scripts/__tests__/update-homebrew-formula.test.sh \
+            scripts/stamp-macos-floor.sh \
+            scripts/__tests__/stamp-macos-floor.test.sh \
             scripts/ci-rust-relevant.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
@@ -403,6 +448,12 @@ jobs:
       # instead, including the reformattings that make each pattern miss.
       - name: Rewrite the Homebrew formula against fixture formulas
         run: scripts/__tests__/update-homebrew-formula.test.sh
+
+      # The macOS floor the updater reads from latest.json. A release writes it
+      # once, and a wrong or missing value only shows on a Mac too old to open
+      # the build, which no runner here is.
+      - name: Stamp the macOS floor against stubbed gh
+        run: scripts/__tests__/stamp-macos-floor.test.sh
 
       # The skip list in "Detect Rust-relevant changes" is safe only while no
       # Rust code reads a skipped directory (LAC-8445), and its case arms must
@@ -434,8 +485,30 @@ jobs:
     name: Homebrew formula rewrite (macOS, release toolchain)
     # Not a required check, so it can be skipped outright. It tests scripts/,
     # which the change filter above never treats as skippable.
+    #
+    # Pull requests only, for the queue-draw reason on `rust-intel` above
+    # (LAC-9450). The ratio is what makes it worth doing: ~20 seconds of compute
+    # (measured 13s, 13s, 17s, 27s on 2026-12-01) for a full macOS queue draw on
+    # `main`'s release path, and on a push to main it re-runs a BSD-vs-GNU script
+    # test for a merge that may not have touched scripts/ at all. The detector
+    # cannot tell, because it short-circuits to rust=true on any non-PR event.
+    #
+    # Unlike `rust-intel`, this one is given up on `main` rather than moved. It
+    # is a smaller thing to give up than it looks, and worth being exact about:
+    # `release-report` above runs this same test file, has no `if:` and no
+    # `needs:`, and so still runs it on every push to `main`. What `main` loses
+    # is not the test but its BSD leg, which is the only reason this job exists
+    # separately at all. So the gap is precisely a scripts/ change that is
+    # correct under GNU tools and broken under BSD ones, merged without its
+    # pull-request run having caught it.
+    #
+    # Left as a gap rather than fixed because the next thing to run that script
+    # for real is `release-cua.yml`'s `homebrew` job, which is itself
+    # `macos-latest`, so such a break fails a release loudly rather than
+    # shipping. If one ever does slip through, the fix is a path-filtered `push`
+    # trigger of its own, not deleting the gate.
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
