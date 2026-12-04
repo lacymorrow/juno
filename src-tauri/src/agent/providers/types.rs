@@ -1478,6 +1478,9 @@ pub fn display_name_from_id(id: &str) -> String {
         })
         .collect();
     let version: Vec<String> = model_version(id).iter().map(u32::to_string).collect();
+    if version.is_empty() {
+        return words.join(" ");
+    }
     format!("{} {}", words.join(" "), version.join("."))
 }
 
@@ -3007,5 +3010,8 @@ mod port_retired_model_tests {
         );
         assert_eq!(display_name_from_id("claude-opus-5.5"), "Claude Opus 5.5");
         assert_eq!(display_name_from_id("not-a-claude-id"), "not-a-claude-id");
+        // No parsable version: no trailing space.
+        let name = display_name_from_id("claude-opus-20250101");
+        assert_eq!(name, name.trim());
     }
 }

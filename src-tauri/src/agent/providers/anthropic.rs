@@ -2912,6 +2912,20 @@ impl AgentBrain for AnthropicBrain {
                 ))),
             }
         } else {
+            // A ported model is saved here too, without a notice, so Settings
+            // stops reading "Select model" (LAC-6399). With no AppHandle
+            // (headless) there is no store to write to.
+            if let Some(ported) = self
+                .pending_port_notice
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.take())
+            {
+                if let Some(handle) = app_handle.as_ref() {
+                    super::retired_model::save_quietly(handle, &ported);
+                }
+            }
+
             // Handle non-streaming response (original logic)
             let response_body: AnthropicMessageResponse = response.json().await.map_err(|e| {
                 AgentError::LlmError(format!("Failed to parse API response: {}", e))
