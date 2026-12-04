@@ -1014,6 +1014,9 @@ mod tests {
         assert_eq!(pick_problem(why(), true, true), why());
         assert_eq!(pick_problem(why(), false, false), why());
         assert!(pick_problem(None, true, true).is_some_and(|p| p.contains("gh auth login")));
+        // Settings and setup render this as plain text, so a backtick shows literally
+        // (LAC-9759).
+        assert!(pick_problem(None, true, true).is_some_and(|p| !p.contains('`')));
         assert!(
             pick_problem(None, false, true).is_some_and(|p| p.contains("Could not reach GitHub"))
         );
