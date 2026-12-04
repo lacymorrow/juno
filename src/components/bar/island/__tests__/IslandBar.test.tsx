@@ -294,7 +294,7 @@ describe("IslandBar: one surface", () => {
     await send(UI.BAR_STATES_SUBMITTING, { lastSubmittedValue: "Send it" });
     expect(placeholder()).toHaveTextContent("Sending…");
     await send(UI.BAR_STATES_LOADING);
-    expect(placeholder()).toHaveTextContent("Working…");
+    expect(placeholder()).toHaveTextContent("Thinking…");
     await send(UI.BAR_STATES_ERROR, { currentError: "Connection unavailable" });
     expect(face()).toBe("compose");
     expect(placeholder()).toHaveTextContent("Connection unavailable");
@@ -350,7 +350,7 @@ describe("IslandBar: one surface", () => {
       render(<IslandBar />);
       await send(UI.BAR_STATES_LOADING);
       expect(screen.queryByTestId("island-mini")).toBeNull();
-      expect(placeholder()).toHaveTextContent("Working…");
+      expect(placeholder()).toHaveTextContent("Thinking…");
     });
   });
 

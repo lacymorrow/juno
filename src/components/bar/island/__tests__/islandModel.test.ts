@@ -476,8 +476,8 @@ describe("placeholder", () => {
     expect(say(UI.BAR_STATES_LISTENING).text).toBe("Listening…");
     expect(say(UI.BAR_STATES_TRANSCRIBING).text).toBe("Transcribing…");
     expect(say(UI.BAR_STATES_SUBMITTING).text).toBe("Sending…");
-    expect(say(UI.BAR_STATES_LOADING).text).toBe("Working…");
-    expect(say(UI.BAR_STATES_LOADING, { runningTool: "Reading the page" }).text).toBe("Reading the page…");
+    expect(say(UI.BAR_STATES_LOADING).text).toBe("Thinking…");
+    expect(say(UI.BAR_STATES_LOADING, { runningTool: "Reading the page" }).text).toBe("Reading the page");
     expect(say(UI.BAR_STATES_STOPPING).text).toBe("Stopping…");
     expect(say(UI.BAR_STATES_ERROR, { currentError: "Connection unavailable" })).toEqual({
       text: "Connection unavailable",
@@ -602,7 +602,7 @@ describe("words", () => {
     expect(
       wordsFor({ ...base, state: UI.BAR_STATES_LOADING, question: "Send it", runningTool: "Reading the page" }),
     ).toEqual({ text: "Reading the page", tone: "plain" });
-    expect(wordsFor({ ...base, state: UI.BAR_STATES_LOADING })).toEqual({ text: "Working", tone: "dim" });
+    expect(wordsFor({ ...base, state: UI.BAR_STATES_LOADING })).toEqual({ text: "Thinking…", tone: "dim" });
   });
 
   it("says what went wrong, in red, and stays in sentence case", () => {

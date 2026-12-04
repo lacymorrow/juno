@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
@@ -250,6 +251,7 @@ export function PersonaBar(_props: PersonaBarProps) {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -496,7 +498,7 @@ export function PersonaBar(_props: PersonaBarProps) {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     answerOpen,
     hasAnswerContent,

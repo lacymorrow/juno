@@ -188,7 +188,7 @@ describe("line", () => {
     expect(lineFor({ ...base, state: UI.BAR_STATES_SUBMITTING })).toEqual({ text: "Send it", tone: "dim" });
     expect(lineFor({ ...base, state: UI.BAR_STATES_LOADING })).toEqual({ text: "Send it", tone: "dim" });
     expect(lineFor({ ...base, state: UI.BAR_STATES_LOADING, runningTool: "open Mail" })).toEqual({
-      text: "Juno runs open Mail",
+      text: "open Mail",
       tone: "direction",
     });
     expect(lineFor({ ...base, state: UI.BAR_STATES_SUBMITTING, question: "" })).toEqual({
