@@ -567,7 +567,6 @@ impl AnthropicBrain {
     ) -> Result<Self, AgentError> {
         use crate::agent::providers::types::Provider;
 
-        // Use centralized defaults from provider configuration
         // A saved model the catalog has dropped is ported to the latest of its
         // line (LAC-6399) rather than sent to an API that now answers 404.
         let ported = model
@@ -577,6 +576,23 @@ impl AnthropicBrain {
             Some(p) => p.to_id.to_string(),
             None => model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string()),
         };
+        Self::build(api_key, model, ported, max_tokens, system_prompt)
+    }
+
+    /// Builds the brain around a model that is already resolved. Nothing here
+    /// consults a catalog: [`Self::new`] ports against the Anthropic catalog and
+    /// [`Self::for_copilot`] against Copilot's, and running the first rule over
+    /// the second's ids would rewrite a valid dotted Copilot id into one
+    /// Copilot rejects.
+    fn build(
+        api_key: String,
+        model: String,
+        ported: Option<super::retired_model::PortedModel>,
+        max_tokens: Option<u32>,
+        system_prompt: Option<String>,
+    ) -> Result<Self, AgentError> {
+        use crate::agent::providers::types::Provider;
+
         let max_tokens =
             max_tokens.unwrap_or(crate::constants::agent::config::DEFAULT_MAX_TOKENS_ANTHROPIC);
 
@@ -658,9 +674,10 @@ impl AnthropicBrain {
                 .filter(|m| Provider::Copilot.knows_model(m))
                 .unwrap_or_else(|| Provider::Copilot.default_model().to_string()),
         };
-        let mut brain = Self::new(
+        let mut brain = Self::build(
             String::new(),
-            Some(model),
+            model,
+            ported,
             config.max_tokens,
             config.system_prompt.clone(),
         )?;
@@ -668,7 +685,6 @@ impl AnthropicBrain {
             configured_token: crate::secrets::provider_key(&Provider::Copilot),
         };
         brain.catalog = Provider::Copilot;
-        brain.pending_port_notice = std::sync::Arc::new(std::sync::Mutex::new(ported));
         Ok(brain)
     }
 
@@ -4160,6 +4176,61 @@ mod copilot_endpoint_tests {
     fn message(role: &str, content: Value) -> ApiMessage {
         serde_json::from_value(serde_json::json!({"role": role, "content": content}))
             .expect("message deserializes")
+    }
+
+    /// LAC-6399 review: `for_copilot` once ran its result through `new`, which
+    /// ports against the *Anthropic* catalog. A dotted Copilot id is never
+    /// known there and `claude-haiku-4.5`, `claude-opus-5` and
+    /// `claude-sonnet-5` are older than Anthropic's current models, so each
+    /// was rewritten to an Anthropic id Copilot does not serve.
+    #[test]
+    fn every_copilot_catalog_model_survives_construction_unchanged() {
+        for def in Provider::Copilot.model_definitions() {
+            let brain = copilot_brain(Some(def.id));
+            assert_eq!(brain.model, def.id, "a valid Copilot id must not be ported");
+            assert!(
+                brain
+                    .pending_port_notice
+                    .lock()
+                    .map(|pending| pending.is_none())
+                    .unwrap_or(false),
+                "{} must not announce a switch",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_copilot_model_ports_within_the_copilot_catalog() {
+        let brain = copilot_brain(Some("claude-sonnet-4.5"));
+        assert!(
+            Provider::Copilot.knows_model(&brain.model),
+            "ported to {}, which Copilot does not list",
+            brain.model
+        );
+        assert_ne!(brain.model, "claude-sonnet-4.5");
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn a_retired_anthropic_model_ports_on_construction() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        assert!(Provider::Anthropic.knows_model(&brain.model));
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
     }
 
     /// A stand-in for the Copilot API: answers each request in turn with the

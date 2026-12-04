@@ -53,6 +53,10 @@ pub fn resolve(catalog: &Provider, saved: &str) -> Option<PortedModel> {
 /// The notice is its own tiny message with no spoken content, so a dictation
 /// user is not read a model name aloud. The save is best effort: if it fails
 /// the next query ports again, so the only cost is the notice repeating.
+///
+/// Only the streaming path calls this. A non-streaming turn still runs on the
+/// ported model but says nothing and does not save it, so it ports again next
+/// time. Settings can keep reading "Select model" until a streamed turn runs.
 pub fn announce(app_handle: &AppHandle, ported: &PortedModel) {
     let message_id = uuid::Uuid::new_v4().to_string();
     let text = ported.notice();

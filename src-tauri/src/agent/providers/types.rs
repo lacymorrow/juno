@@ -2991,6 +2991,15 @@ mod port_retired_model_tests {
     }
 
     #[test]
+    fn a_bare_major_is_older_than_its_point_release() {
+        // `claude-sonnet-5` must port to `claude-sonnet-5.5`: relies on
+        // `[5] < [5, 5]`, the ordering of Vec<u32>.
+        assert!(model_version("claude-sonnet-5") < model_version("claude-sonnet-5.5"));
+        assert!(model_version("claude-sonnet-4-5-20250929") < model_version("claude-sonnet-5"));
+        assert_eq!(model_version("claude-opus-4-5-20251101"), vec![4, 5]);
+    }
+
+    #[test]
     fn display_name_reads_like_a_model_name() {
         assert_eq!(
             display_name_from_id("claude-sonnet-4-5-20250929"),
