@@ -361,10 +361,7 @@ impl OpenAIBrain {
     /// prose, and the model did not say so — it read `width`/`height` out of the
     /// surrounding JSON and described a screen it could not see (LAC-9782).
     fn tool_screenshot(message: &Message) -> Option<ToolScreenshot> {
-        // NEGATIVE CONTROL (LAC-9782): one-token mutant that makes the gate
-        // never match a tool message, so the new behaviour is removed while the
-        // refactor stays intact. Reverted in the next commit.
-        if message.role != Role::System {
+        if message.role != Role::Tool {
             return None;
         }
         // Gate on the tool name, not on the key alone. `extract_screenshot_base64`
@@ -412,25 +409,23 @@ impl OpenAIBrain {
     /// this provider that was already wired and tested.
     fn screenshot_relay_message(images: Vec<String>) -> OpenAIMessage {
         let count = images.len();
-        let mut parts: Vec<OpenAIContentPart> = images
-            .into_iter()
-            .map(|url| OpenAIContentPart::ImageUrl {
-                image_url: OpenAIImageUrl { url },
-            })
-            .collect();
-        parts.push(OpenAIContentPart::Text {
+        // Text first, then the image. Anthropic's computer-use guidance is
+        // explicit that the instruction belongs before the picture, and
+        // LAC-4562 is open against the two existing call sites that do the
+        // opposite; a new path should not become the third.
+        let mut parts: Vec<OpenAIContentPart> = vec![OpenAIContentPart::Text {
+            // No "describe this" nudge: on a computer-use loop that buys a
+            // paragraph of narration on every step. The label only says where
+            // the picture came from.
             text: if count == 1 {
-                "The screenshot returned by the tool call above. Describe and act on this \
-                 image; the tool result text carries only its dimensions."
-                    .to_string()
+                "The screenshot returned by the tool call above.".to_string()
             } else {
-                format!(
-                    "The {count} screenshots returned by the tool calls above, in call order. \
-                     Describe and act on these images; the tool result text carries only their \
-                     dimensions."
-                )
+                format!("The {count} screenshots returned by the tool calls above, in call order.")
             },
-        });
+        }];
+        parts.extend(images.into_iter().map(|url| OpenAIContentPart::ImageUrl {
+            image_url: OpenAIImageUrl { url },
+        }));
         OpenAIMessage {
             role: "user".to_string(),
             content: Some(OpenAIContent::Parts(parts)),
@@ -781,6 +776,18 @@ mod tests {
             wire[3].tool_call_id.is_none(),
             "the relay turn is a user turn, not a second reply to the tool call"
         );
+        // LAC-4562: the label goes before the picture, not after it.
+        let Some(OpenAIContent::Parts(parts)) = &wire[3].content else {
+            panic!("the relay turn carries content parts");
+        };
+        assert!(
+            matches!(parts.first(), Some(OpenAIContentPart::Text { .. })),
+            "the text part leads the relay turn"
+        );
+        assert!(
+            matches!(parts.last(), Some(OpenAIContentPart::ImageUrl { .. })),
+            "the image follows the text"
+        );
     }
 
     /// `screenshot` encodes JPEG and only a `zoom` crop is PNG, so a wrong
@@ -890,6 +897,60 @@ mod tests {
         );
         // The reply carried nothing but the blob, so it gets a sentence, not `{}`.
         assert!(text_of(&wire[0]).contains("Screenshot taken"));
+    }
+
+    /// A tool block that mixes a screenshot with an ordinary reply: both replies
+    /// stay in the block, and only the picture is relayed.
+    #[test]
+    fn a_mixed_tool_block_relays_only_the_screenshot() {
+        let messages = vec![
+            assistant_tool_calls(&["call_1", "call_2"]),
+            tool_result(
+                "computer",
+                "call_1",
+                serde_json::json!({"base64_image": PNG_B64, "width": 1, "height": 1}),
+            ),
+            tool_result("read_file", "call_2", serde_json::json!({"content": "hi"})),
+        ];
+
+        let wire = OpenAIBrain::convert_messages_to_openai(&messages, None);
+
+        let roles: Vec<&str> = wire.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["assistant", "tool", "tool", "user"]);
+        assert_eq!(
+            image_urls(&wire[3]),
+            vec![format!("data:image/png;base64,{PNG_B64}")],
+            "one image, from the one reply that carried one"
+        );
+        assert!(
+            text_of(&wire[2]).contains("hi"),
+            "the plain reply is untouched"
+        );
+    }
+
+    /// A screenshot followed by the person's next turn: the relay goes in
+    /// between, so the picture still precedes what they said about it.
+    #[test]
+    fn a_relay_turn_lands_before_the_next_user_turn() {
+        let messages = vec![
+            assistant_tool_calls(&["call_1"]),
+            tool_result(
+                "computer",
+                "call_1",
+                serde_json::json!({"base64_image": PNG_B64, "width": 1, "height": 1}),
+            ),
+            Message::from_user("now click the red half", None),
+        ];
+
+        let wire = OpenAIBrain::convert_messages_to_openai(&messages, None);
+
+        assert_eq!(wire.len(), 4);
+        assert_eq!(
+            image_urls(&wire[2]).len(),
+            1,
+            "the relay turn is the third message, not appended at the end"
+        );
+        assert_eq!(text_of(&wire[3]), "now click the red half");
     }
 
     /// The system prompt still leads the list, and a user attachment still
