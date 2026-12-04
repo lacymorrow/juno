@@ -186,15 +186,18 @@ pub fn cover_of(target: &[ChainLink], hit: &[ChainLink]) -> Option<Cover> {
         let kind = match (link.role.as_str(), link.subrole.as_deref()) {
             ("AXSheet", _) => CoverKind::Sheet,
             ("AXPopover", _) => CoverKind::Popover,
-            ("AXWindow", subrole)
-                if link.modal || matches!(subrole, Some("AXDialog" | "AXSystemDialog")) =>
-            {
-                CoverKind::ModalWindow
-            }
+            // Only a window that says it is modal. `AXDialog` is also what
+            // inspectors and preferences panels report, and blocking on one of
+            // those would stop a click that works today.
+            ("AXWindow", _) if link.modal => CoverKind::ModalWindow,
             _ => return None,
         };
-        let name = link.name.clone().or_else(|| hit_self.name.clone());
-        Some(Cover { kind, name })
+        // The surface's own title or none: borrowing the hit element's title
+        // would name a button, not the sheet.
+        Some(Cover {
+            kind,
+            name: link.name.clone(),
+        })
     })
 }
 
@@ -294,11 +297,22 @@ mod macos_impl {
         ))
     }
 
+    /// The element's parent, with the short messaging timeout set on it: a
+    /// timeout belongs to one element object, so every node the walks below
+    /// reach needs its own.
     fn parent_of(element: &AXUIElement) -> Option<AXUIElement> {
-        element.attribute(&AXAttribute::parent()).ok()
+        let parent: AXUIElement = element.attribute(&AXAttribute::parent()).ok()?;
+        let _ = parent.set_messaging_timeout(1.0);
+        Some(parent)
     }
 
     /// The frame of the nearest scroll area around the element, if any.
+    ///
+    /// Known limits, both accepted: only the nearest area counts, so an element
+    /// clipped by an outer area (a web view inside a pane) reads as visible; and
+    /// the area's frame includes its scroll bars and any sticky header, so an
+    /// element under one reads as visible. The app's own `AXScrollToVisible`
+    /// copes with nesting when it is asked.
     fn viewport_of(element: &AXUIElement) -> Option<Frame> {
         let mut current = parent_of(element)?;
         for _ in 0..MAX_CHAIN {
@@ -371,7 +385,9 @@ mod macos_impl {
             return None;
         }
         // Create Rule: the caller owns the returned reference.
-        Some(unsafe { AXUIElement::wrap_under_create_rule(found) })
+        let hit = unsafe { AXUIElement::wrap_under_create_rule(found) };
+        let _ = hit.set_messaging_timeout(1.0);
+        Some(hit)
     }
 
     /// Ask the app to scroll the element into view, once. An app that does not
@@ -392,18 +408,23 @@ mod macos_impl {
             return PointerTarget::Gone;
         };
         let viewport = viewport_of(element);
+        // True only when the element actually moved: `AXScrollToVisible` can
+        // return success and leave everything where it was.
         let mut scrolled = false;
-        if viewport.is_some_and(|viewport| needs_scroll(frame, viewport)) {
-            scrolled = scroll_to_visible(element);
-            if scrolled {
-                match wait_until_settled(
-                    || frame_of(element),
-                    SETTLE_MAX_READS,
-                    || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
-                ) {
-                    Some(settled) => frame = settled,
-                    None => return PointerTarget::Gone,
+        if viewport.is_some_and(|viewport| needs_scroll(frame, viewport))
+            && scroll_to_visible(element)
+        {
+            let before = frame;
+            match wait_until_settled(
+                || frame_of(element),
+                SETTLE_MAX_READS,
+                || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
+            ) {
+                Some(settled) => {
+                    scrolled = !frames_settled(before, settled);
+                    frame = settled;
                 }
+                None => return PointerTarget::Gone,
             }
         }
         // The scroll area itself may have moved with the layout; read it fresh.
@@ -574,6 +595,26 @@ mod tests {
     }
 
     #[test]
+    fn an_untitled_sheet_is_not_named_after_the_button_that_was_hit() {
+        let hit = vec![
+            named(link(20, "AXButton"), "Cancel"),
+            link(21, "AXSheet"),
+            link(1, "AXWindow"),
+        ];
+        let cover = cover_of(&row_chain(), &hit).expect("covered");
+        assert_eq!(cover.name, None);
+        assert_eq!(cover.describe(), "a sheet");
+    }
+
+    #[test]
+    fn a_non_modal_dialog_window_does_not_block() {
+        // An inspector or a preferences panel reports AXDialog without AXModal.
+        let mut panel = link(70, "AXWindow");
+        panel.subrole = Some("AXDialog".to_string());
+        assert_eq!(cover_of(&row_chain(), &[link(71, "AXButton"), panel]), None);
+    }
+
+    #[test]
     fn a_popover_and_a_modal_window_cover_it_too() {
         let popover = vec![
             link(30, "AXStaticText"),
@@ -589,12 +630,6 @@ mod tests {
         let modal = vec![link(41, "AXButton"), dialog];
         assert_eq!(
             cover_of(&row_chain(), &modal).map(|c| c.kind),
-            Some(CoverKind::ModalWindow)
-        );
-        let mut alert = link(50, "AXWindow");
-        alert.subrole = Some("AXDialog".to_string());
-        assert_eq!(
-            cover_of(&row_chain(), &[link(51, "AXButton"), alert]).map(|c| c.kind),
             Some(CoverKind::ModalWindow)
         );
     }
