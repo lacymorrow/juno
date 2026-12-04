@@ -17,9 +17,15 @@
 //! Nothing here raises the window or moves the pointer: reading attributes and
 //! `AXPress` both work on a window that is behind others.
 
+use std::time::Instant;
+
 use serde::Serialize;
 #[cfg(any(test, target_os = "macos"))]
 use std::collections::VecDeque;
+
+use serde_json::{json, Value};
+
+use crate::element_snapshots::{element_id, Identity, Ledger, Report, WindowKey};
 
 /// Hard ceilings on one walk, so a huge tree (a long web page, a table with
 /// thousands of rows) costs a bounded amount of time and tokens.
@@ -67,6 +73,106 @@ pub struct ElementInfo {
     /// x, y, width, height in screen points.
     #[serde(skip)]
     pub frame: (f64, f64, f64, f64),
+}
+
+/// One element of a listing: what it reads as, and the handle to act on it.
+pub type Element = (ElementInfo, ElementRef);
+
+/// Same control as before: the same accessibility element, still of the same
+/// role (apps recycle table rows into other things).
+impl Identity for Element {
+    fn same_element(&self, other: &Self) -> bool {
+        self.0.role == other.0.role && self.1 == other.1
+    }
+}
+
+/// One listed element as the agent reads it. `at` is its centre in the
+/// coordinates the agent is using, when that frame can express it.
+pub fn element_entry(id: &str, info: &ElementInfo, at: Option<(f64, f64)>) -> Value {
+    let mut entry = json!({ "id": id, "role": info.role });
+    if let Some(name) = &info.name {
+        entry["name"] = json!(name);
+    }
+    if let Some(value) = &info.value {
+        entry["value"] = json!(value);
+    }
+    if !info.enabled {
+        entry["enabled"] = json!(false);
+    }
+    if let Some(count) = info.inactive_tabs_omitted {
+        entry["inactive_tabs_omitted"] = json!(count);
+    }
+    if let Some((x, y)) = at {
+        entry["at"] = json!([x.round() as i64, y.round() as i64]);
+    }
+    entry
+}
+
+/// Put what a listing has to say into `response`: every entry under
+/// `elements`, or what differs from the last listing under `changes`.
+pub fn write_report(response: &mut Value, mut entries: Vec<Value>, report: Report) {
+    match report {
+        Report::Full => response["elements"] = Value::Array(entries),
+        Report::NoChange => response["changes"] = json!("No change"),
+        Report::Changes { changed, removed } => {
+            let changed: Vec<Value> = changed
+                .into_iter()
+                .filter_map(|i| entries.get_mut(i).map(Value::take))
+                .collect();
+            let mut changes = json!({});
+            if !changed.is_empty() {
+                changes["changed"] = Value::Array(changed);
+            }
+            if let Some(removed) = removed {
+                changes["removed"] = json!(removed);
+            }
+            response["changes"] = changes;
+            response["note"] = json!(
+                "Since your last listing of this window. Controls not shown are unchanged and keep their ids."
+            );
+        }
+    }
+}
+
+/// Record a fresh read of a window in the agent's `ledger` and describe it:
+/// numbered entries, or only what changed since the agent last heard about
+/// this window (see [`Ledger::report`]). `at` places a frame in the
+/// coordinates the agent is using.
+pub fn describe_listing<T: Identity>(
+    ledger: &mut Ledger<T>,
+    key: WindowKey,
+    elements: Vec<T>,
+    info: impl Fn(&T) -> &ElementInfo,
+    at: impl Fn((f64, f64, f64, f64)) -> Option<(f64, f64)>,
+    want_full: bool,
+) -> Value {
+    // The entry's text is what is compared, so render before the ledger takes
+    // ownership; the ids are filled in once it has numbered them.
+    let rendered: Vec<Value> = elements
+        .iter()
+        .map(|element| {
+            let info = info(element);
+            element_entry("", info, at(info.frame))
+        })
+        .collect();
+    let numbers = ledger.record(key, elements);
+    let entries: Vec<Value> = numbers
+        .iter()
+        .zip(rendered)
+        .map(|(number, mut entry)| {
+            entry["id"] = json!(element_id(*number));
+            entry
+        })
+        .collect();
+    let lines = numbers
+        .iter()
+        .zip(&entries)
+        .map(|(number, entry)| (*number, entry.to_string()))
+        .collect();
+    let report = ledger.report(key, lines, want_full, Instant::now());
+    let mut response = json!({});
+    write_report(&mut response, entries, report);
+    response
 }
 
 /// Roles worth listing: things a person can act on, plus text to read.
@@ -260,7 +366,7 @@ pub use macos_impl::{
 };
 
 #[cfg(not(target_os = "macos"))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElementRef;
 
 #[cfg(not(target_os = "macos"))]
@@ -322,7 +428,7 @@ mod macos_impl {
     /// SAFETY: an `AXUIElementRef` is an immutable Core Foundation reference
     /// to a remote element; the Accessibility API may be called on it from any
     /// thread. Same reasoning as the crate's `ThreadSafeAXUIElement`.
-    #[derive(Clone)]
+    #[derive(Clone, PartialEq)]
     pub struct ElementRef(AXUIElement);
     unsafe impl Send for ElementRef {}
     unsafe impl Sync for ElementRef {}
@@ -834,6 +940,182 @@ mod tests {
         ] {
             assert!(!is_browser_bundle(id), "{id}");
         }
+    }
+
+    #[test]
+    fn a_listing_is_numbered_in_full_then_told_as_changes() {
+        #[derive(Clone)]
+        struct Fake(u32, ElementInfo);
+        impl Identity for Fake {
+            fn same_element(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        let fake = |identity: u32, name: &str| {
+            Fake(
+                identity,
+                ElementInfo {
+                    role: "button".into(),
+                    name: Some(name.into()),
+                    value: None,
+                    enabled: true,
+                    inactive_tabs_omitted: None,
+                    frame: (0.0, 0.0, 10.0, 10.0),
+                },
+            )
+        };
+        let key = WindowKey {
+            pid: 1,
+            window_id: 2,
+        };
+        let mut ledger = Ledger::default();
+        let mut elements: Vec<Fake> = (1..=6).map(|i| fake(i, "key")).collect();
+        let mut list = |elements: &[Fake]| {
+            describe_listing(
+                &mut ledger,
+                key,
+                elements.to_vec(),
+                |f| &f.1,
+                |_| None,
+                false,
+            )
+        };
+
+        let first = list(&elements);
+        assert_eq!(first["elements"].as_array().map(Vec::len), Some(6));
+        assert_eq!(first["elements"][0]["id"], json!("e1"));
+        assert_eq!(list(&elements)["changes"], json!("No change"));
+
+        elements[2] = fake(3, "pressed");
+        elements.pop();
+        let after = list(&elements);
+        assert!(after.get("elements").is_none());
+        assert_eq!(
+            after["changes"],
+            json!({
+                "changed": [{ "id": "e3", "role": "button", "name": "pressed" }],
+                "removed": "e6"
+            })
+        );
+    }
+
+    /// Ten presses on a calculator-sized window: what the agent was sent
+    /// before (the action's result, then the whole listing again) against what
+    /// it is sent now (the result with what changed). One step opens a history
+    /// panel, so the full-listing fallback is counted too. `--nocapture`
+    /// prints both transcripts for token counting.
+    #[test]
+    fn a_ten_step_task_sends_far_less_than_relisting() {
+        #[derive(Clone)]
+        struct Fake(u32, ElementInfo);
+        impl Identity for Fake {
+            fn same_element(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        let fake = |identity: u32, role: &str, name: Option<String>, value: Option<String>| {
+            let column = f64::from(identity % 4);
+            let row = f64::from(identity / 4);
+            Fake(
+                identity,
+                ElementInfo {
+                    role: role.into(),
+                    name,
+                    value,
+                    enabled: true,
+                    inactive_tabs_omitted: None,
+                    frame: (300.0 + column * 58.0, 200.0 + row * 50.0, 56.0, 48.0),
+                },
+            )
+        };
+        let keys = [
+            "All Clear",
+            "Change Sign",
+            "Percent",
+            "Divide",
+            "7",
+            "8",
+            "9",
+            "Multiply",
+            "4",
+            "5",
+            "6",
+            "Subtract",
+            "1",
+            "2",
+            "3",
+            "Add",
+            "Calculator",
+            "0",
+            "Decimal",
+            "Equals",
+            "Close",
+            "Minimize",
+            "Zoom",
+            "Show Sidebar",
+            "Mode",
+        ];
+        let mut window = vec![fake(0, "statictext", None, Some("0".into()))];
+        window.extend(
+            keys.iter()
+                .zip(1..)
+                .map(|(name, i)| fake(i, "button", Some((*name).into()), None)),
+        );
+
+        let key = WindowKey {
+            pid: 1,
+            window_id: 2,
+        };
+        let mut ledger = Ledger::default();
+        let mut list = |window: &[Fake], full: bool| {
+            describe_listing(
+                &mut ledger,
+                key,
+                window.to_vec(),
+                |f| &f.1,
+                |(x, y, w, h)| Some((x + w / 2.0, y + h / 2.0)),
+                full,
+            )
+        };
+        let pressed = json!({
+            "success": true,
+            "method": "AXPress",
+            "pressed": { "role": "button", "name": "7" },
+            "screen_point": [328, 274]
+        });
+
+        list(&window, false);
+        let (mut before, mut after) = (0, 0);
+        let displays = [
+            "7", "78", "78", "4", "42", "3,276", "3,276", "1", "12", "3,288",
+        ];
+        for (step, display) in displays.into_iter().enumerate() {
+            window[0].1.value = Some(display.into());
+            if step == 6 {
+                window.push(fake(90, "statictext", None, Some("78×42 = 3,276".into())));
+            }
+            let relisted = list(&window, true);
+            // The same state again: put the baseline back one step, as the app
+            // would have it, by listing the previous state in full first.
+            let mut previous = window.clone();
+            if step == 6 {
+                previous.pop();
+            }
+            previous[0].1.value =
+                Some(step.checked_sub(1).map_or("0", |i| displays[i]).to_string());
+            list(&previous, true);
+            let mut result = pressed.clone();
+            result["window_changes"] = list(&window, false);
+
+            for payload in [&pressed, &relisted] {
+                println!("TOKENS\tbefore\t{payload}");
+                before += payload.to_string().len();
+            }
+            println!("TOKENS\tafter\t{result}");
+            after += result.to_string().len();
+        }
+        println!("BYTES before={before} after={after}");
+        assert!(after * 3 < before, "before={before} after={after}");
     }
 
     #[test]

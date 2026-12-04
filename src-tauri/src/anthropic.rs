@@ -605,6 +605,7 @@ async fn run_turn(
     // A new task starts on the whole screen: the last task's working window,
     // element ids and window picture must not steer this one. Sessions with
     // their own id start fresh by construction; this clears the shared one.
+    crate::agent::tools::ax_targeting::forget_listing_baselines();
     crate::agent::tools::ax_targeting::reset_for_new_turn(
         crate::utils::coordinates::DEFAULT_AGENT_KEY,
     );
