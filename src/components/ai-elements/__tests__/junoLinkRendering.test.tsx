@@ -57,6 +57,32 @@ describe("juno:// links in a reply", () => {
     expect(safetyModal()).toBeNull();
   });
 
+  // The point of these: `juno` is now an allowed href scheme, and nothing else
+  // moved. Without them, a later widening of the patch (say to `"*"`, or to a
+  // regex) would look like it only affected juno links.
+  it.each([
+    ["javascript:", "javascript:alert(1)"],
+    ["data:", "data:text/html,<p>x</p>"],
+    // Uppercase is blocked too, and that is accepted rather than fixed.
+    // rehype-sanitize compares the scheme without lowercasing it, so only
+    // `juno` passes. Every juno link Juno itself writes is lowercase
+    // (`deep_link.rs::settings_link`), and `isJunoLink` stays case-insensitive
+    // because it guards the Rust side, where `url::Url` has already normalised
+    // the scheme. Chasing mixed case here would mean a scheme-lowercasing
+    // rehype plugin ahead of sanitize, which is more machinery than a model
+    // typing `JUNO://` is worth. If that ever shows up in the wild, this test
+    // is where to start.
+    ["uppercase JUNO:", "JUNO://settings/models"],
+  ])("still blocks %s", (_name, url) => {
+    const { container } = render(
+      <MessageResponse>{`[x](${url})`}</MessageResponse>
+    );
+
+    expect(container.textContent).toContain("[blocked]");
+    expect(linkIn(container)).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("leaves an https link to the library's own confirmation", async () => {
     const { container } = render(
       <MessageResponse>{"[junebug](https://junebug.ai)"}</MessageResponse>

@@ -44,10 +44,19 @@ describe("juno:// links in replies", () => {
       return Array.isArray(href) && href.includes("juno");
     });
     expect(patched).toHaveLength(1);
-    // ...and nothing was dropped on the way through: the pipeline is still
-    // rehype-raw, rehype-sanitize and rehype-harden, in Streamdown's own order.
+    // ...and nothing was dropped or reordered on the way through. The order
+    // matters to the library, not to us: sanitize has to run before harden or
+    // harden stops seeing hrefs. We inherit Streamdown's order rather than
+    // choose it, so this pins the thing we inherit. A failure here means
+    // Streamdown restructured its pipeline: re-read it before adjusting this.
+    expect(Object.keys(defaultRehypePlugins)).toEqual([
+      "raw",
+      "sanitize",
+      "harden",
+    ]);
     expect(junoRehypePlugins).toHaveLength(
       Object.keys(defaultRehypePlugins).length
     );
+    expect(junoRehypePlugins.indexOf(patched[0])).toBe(1);
   });
 });

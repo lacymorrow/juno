@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Streamdown } from "streamdown";
-import { defaultRehypePlugins } from "streamdown";
 import type { ComponentProps } from "react";
+import { defaultRehypePlugins, type Streamdown } from "streamdown";
 
 import { COMMANDS } from "@/lib/constants.generated";
 
