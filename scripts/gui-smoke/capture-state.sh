@@ -23,7 +23,10 @@ trap 'kill "$PID" 2>/dev/null || true; rm -rf "$H"' EXIT
 WIN=""
 for _ in $(seq 1 40); do
   kill -0 "$PID" 2>/dev/null || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
-  WIN=$(swift "$HERE/find-window.swift" "$PID" 2>/dev/null || true)
+  # The app re-execs itself; the window belongs to whichever process holds the binary.
+  PIDS="$PID $(pgrep -f "$BIN" | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  WIN=$(swift "$HERE/find-window.swift" $PIDS 2>/dev/null || true)
   [ -n "$WIN" ] && break
   sleep 1
 done
