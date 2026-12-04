@@ -163,15 +163,17 @@ export function useSttModels() {
 	 * for nothing and the backend decides (`download_activates`).
 	 */
 	const download = useCallback(
-		async (modelId: string, activate = false) => {
+		async (modelId: string, activate = false): Promise<boolean> => {
 			setDownloadError(null);
 			setActionError(null);
 			try {
 				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
+				return true;
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
 				setDownloadError({ modelId, error: DOWNLOAD_DID_NOT_START, cancelled: false });
+				return false;
 			}
 		},
 		[reload],
@@ -185,15 +187,19 @@ export function useSttModels() {
 		}
 	}, []);
 
+	/** Returns whether the switch happened, so a caller can tell. The error
+	 * itself stays in `actionError`, which is what the rows render. */
 	const use = useCallback(
-		async (modelId: string) => {
+		async (modelId: string): Promise<boolean> => {
 			setActionError(null);
 			try {
 				await invoke(COMMANDS.STT_MODELS_USE, { modelId });
 				setLastChange(null);
 				await reload();
+				return true;
 			} catch (error) {
 				setActionError({ modelId, error: String(error) });
+				return false;
 			}
 		},
 		[reload],

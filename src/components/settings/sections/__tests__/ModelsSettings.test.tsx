@@ -547,6 +547,47 @@ describe("a link's offer: one button, and nothing changes until it is pressed", 
     expect(onSettled).toHaveBeenCalled();
   });
 
+  /**
+   * A refused press must keep the offer. Neither `stt.use` nor `stt.download`
+   * rejects — both turn the refusal into the hook's error state and resolve —
+   * so settling the offer on every press (an `onSettled()` in `finally`) took
+   * the button away and showed nothing, and the only way back to the
+   * suggestion was the original link. Reviewer's call on #1166, by a
+   * different mechanism than the one reported: there is no rejection to
+   * catch, so the fix is to settle on the returned verdict.
+   */
+  it("keeps the offer and says why when the switch is refused", async () => {
+    const models = arm64Models().map((m) =>
+      m.id === "parakeet-ctc" ? { ...m, downloaded: true } : m,
+    );
+    const current = status(models);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === COMMANDS.STT_MODELS_GET_STATUS) return current;
+      if (command === COMMANDS.SETTINGS_GET_ADVANCED_SETTINGS_ENABLED) return false;
+      if (command === COMMANDS.STT_MODELS_USE) throw new Error("Model file is unreadable");
+      return undefined;
+    });
+    const onSettled = await mountOffering("balanced");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("take-suggestion"));
+    });
+
+    // The refusal is named, in the row that offered.
+    await waitFor(() =>
+      expect(screen.getByTestId("take-suggestion-error")).toHaveTextContent(
+        "Model file is unreadable",
+      ),
+    );
+    // And the button survives, so the person can try again without the link.
+    expect(screen.getByTestId("take-suggestion")).toBeInTheDocument();
+    expect(screen.getByTestId("take-suggestion")).not.toBeDisabled();
+    // The offer is not retired: nothing changed, so there is still an offer.
+    expect(onSettled).not.toHaveBeenCalled();
+    // And dictation is still on the model it was on.
+    expect(screen.getByTestId("active-tiny-en")).toBeInTheDocument();
+  });
+
   it("shows nothing extra when the suggestion is already the current model", async () => {
     mockBackend(() => status(arm64Models()));
     await mountOffering("fast");

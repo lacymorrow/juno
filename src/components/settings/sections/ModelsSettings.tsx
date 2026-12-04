@@ -328,6 +328,18 @@ function DictationModelRow({
 }) {
   const [busy, setBusy] = useState(false);
   const active = stt.status?.models.find((m) => m.active);
+  // The hook's own error channel, the one the model rows above already read.
+  // Neither `use` nor `download` ever rejects — both turn the refusal into
+  // this state — so a `catch` here would be unreachable and the only honest
+  // signal is what they return.
+  const refusal =
+    (offered &&
+      (stt.actionError?.modelId === offered.id
+        ? stt.actionError.error
+        : stt.downloadError?.modelId === offered.id
+          ? stt.downloadError.error
+          : null)) ||
+    null;
   const title = offered ? (offered.tier_name ?? offered.name) : null;
   // While it is downloading, the group's notice above already says so and says
   // dictation switches over when it lands. A second button for the same thing
@@ -341,11 +353,16 @@ function DictationModelRow({
       // The window's own write path, the same one the row's Use and Download
       // buttons call. `activate: true` is what makes this one press: the
       // backend switches to the model the moment it lands (LAC-9296).
-      if (offered.downloaded) await stt.use(offered.id);
-      else await stt.download(offered.id, true);
+      const done = offered.downloaded
+        ? await stt.use(offered.id)
+        : await stt.download(offered.id, true);
+      // Only a press that worked retires the offer, which is why this is not
+      // in `finally`. Both calls resolve either way, so settling regardless
+      // took the button away on a refusal and said nothing, leaving no route
+      // back to the suggestion but the original link.
+      if (done) onSettled();
     } finally {
       setBusy(false);
-      onSettled();
     }
   };
 
@@ -355,6 +372,13 @@ function DictationModelRow({
       label="Dictation model"
       description={
         active ? `Using ${active.tier_name ?? active.name}.` : "Checking which model is in use…"
+      }
+      below={
+        refusal ? (
+          <p role="alert" data-testid="take-suggestion-error" className="text-xs text-destructive">
+            {refusal}
+          </p>
+        ) : undefined
       }
     >
       {offered && !downloading ? (
