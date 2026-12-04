@@ -233,7 +233,7 @@ export function CliSetupButton({ tool, problem, label, primary, className }: Cli
   const handleClick = useCallback(async () => {
     setStatus("working");
     try {
-      const outcome = await invoke<CliSetupOutcome>("cli_setup_run", { tool });
+      const outcome = await invoke<CliSetupOutcome>(COMMANDS.AGENT_CLI_SETUP_RUN, { tool });
       if (typeof outcome === "object" && "ready" in outcome) {
         setStatus("idle");
         if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry);

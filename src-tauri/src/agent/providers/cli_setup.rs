@@ -302,8 +302,15 @@ mod tests {
 
     #[test]
     fn the_refused_message_is_kept_once_for_the_retry() {
-        let _ = setup_reply(CliTool::Claude, CliProblem::SignedOut, "what is on my screen");
-        assert_eq!(take_pending_retry().as_deref(), Some("what is on my screen"));
+        let _ = setup_reply(
+            CliTool::Claude,
+            CliProblem::SignedOut,
+            "what is on my screen",
+        );
+        assert_eq!(
+            take_pending_retry().as_deref(),
+            Some("what is on my screen")
+        );
         assert_eq!(take_pending_retry(), None);
     }
 }
