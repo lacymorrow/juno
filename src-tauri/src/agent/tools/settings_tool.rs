@@ -808,9 +808,19 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
             let model_id = stt::model_for_tier(&arch, tier)
                 .ok_or_else(|| format!("There is no {tier} dictation model on this Mac."))?;
             // The pane's own path. It refuses a model that is not downloaded
-            // yet, and says so, rather than starting a download of hundreds
-            // of megabytes that nobody asked for.
-            stt::use_stt_model(model_id.to_string(), app.clone()).await?;
+            // yet rather than starting a download of hundreds of megabytes
+            // that nobody asked for, so name the next step instead of leaving
+            // the agent at a dead end: it cannot download, but it can offer
+            // the tier and let the person press once.
+            stt::use_stt_model(model_id.to_string(), app.clone())
+                .await
+                .map_err(|e| {
+                    format!(
+                        "{e} To offer it instead of switching, send the person \
+                         juno://settings/models?suggest={tier} - that opens Settings \
+                         with one button and changes nothing until they press it."
+                    )
+                })?;
         }
         K::AccountConnectors => {
             let provider = manager(app)?.get_provider_settings().await?.active_provider;
