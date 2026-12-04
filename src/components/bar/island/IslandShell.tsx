@@ -147,7 +147,7 @@ export function IslandShell({
 
 // === THE DOT ===
 
-const DOT_KEYFRAMES = `
+export const DOT_KEYFRAMES = `
 @keyframes isl-slow {
   0%, 100% { opacity: 0.4; transform: scale(1); }
   50%      { opacity: 0.6; transform: scale(1.08); }
@@ -194,12 +194,15 @@ const DOT_KEYFRAMES = `
 /*
  * A table in the small answer pane: the rows and nothing around them, tight
  * enough that a short plan fits with its buttons. Columns that cannot fit are
- * reached by scrolling sideways. The frame's copy, download and fullscreen
+ * reached by scrolling sideways. Streamdown's scroller is overflow-x/y auto, so
+ * the sideways bar eats into its height and a second, vertical bar appears beside
+ * the pane's: the scroller never needs to scroll vertically (its height is its
+ * content), so it is clipped to x only. The frame's copy, download and fullscreen
  * controls stay in the full conversation, which has the room for them.
  */
 [data-surface="island"] [data-streamdown="table-wrapper"] { margin-block: 0; padding: 0; gap: 0; border: 0; background: transparent; }
 [data-surface="island"] [data-streamdown="table-wrapper"] > div:not(:last-child) { display: none; }
-[data-surface="island"] [data-streamdown="table-wrapper"] > div:last-child { background: transparent; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; }
+[data-surface="island"] [data-streamdown="table-wrapper"] > div:last-child { background: transparent; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; }
 [data-surface="island"] [data-streamdown="table-header-cell"],
 [data-surface="island"] [data-streamdown="table-cell"] { padding: 5px 8px; font-size: 12px; line-height: 1.4; vertical-align: top; }
 `;
