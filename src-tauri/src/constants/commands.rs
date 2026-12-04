@@ -418,6 +418,12 @@ pub mod conversations {
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
 }
 
+/// What is typed in a message box and not sent yet
+pub mod drafts {
+    pub const GET_DRAFT: &str = "get_draft";
+    pub const SAVE_DRAFT: &str = "save_draft";
+}
+
 /// Messages queued while Juno works
 pub mod message_queue {
     pub const GET: &str = "get_message_queue";

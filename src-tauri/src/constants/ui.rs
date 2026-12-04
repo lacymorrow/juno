@@ -324,7 +324,6 @@ pub mod interaction_types {
     pub const INPUT: &str = "input";
     pub const SUBMIT: &str = "submit";
     pub const ESCAPE: &str = "escape";
-    pub const ENTER: &str = "enter";
     pub const INPUT_CHANGE: &str = "input_change";
     pub const INITIALIZE: &str = "initialize";
     pub const SET_CLICK_THROUGH: &str = "set_click_through";

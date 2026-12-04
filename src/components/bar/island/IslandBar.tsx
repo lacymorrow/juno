@@ -31,6 +31,8 @@ import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useTypeToFocus } from "@/hooks/useTypeToFocus";
+import { useDraft } from "@/hooks/useDraft";
+import { useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useBarChatOpen } from "@/hooks/useBarChatOpen";
@@ -372,6 +374,12 @@ export function IslandBar() {
   draftRef.current = draft;
   const barRef = useRef(bar);
   barRef.current = bar;
+  // The draft is Rust's to keep, so it outlives this page. One put back (after
+  // a restart, or from another window) waits out of sight like a put-away one,
+  // unless the person is at the box.
+  useDraft(draft, setDraft, pasted, () => {
+    if (!composerFocused) setDismissed(true);
+  });
   // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
   // hands the text back here.
   const showReturnedEndRef = useRef(false);
@@ -639,14 +647,6 @@ export function IslandBar() {
     };
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
-
   // ── The way back to the last answer ──
   const hasTurn = !!(turn.question || turn.answer);
   const hasAnswer = !!(turn.answer || turn.approval);
@@ -854,6 +854,8 @@ export function IslandBar() {
     state: bar.barState,
     provisional: bar.transcriptionProvisional,
   });
+  // The textarea outlives every face: it is only on screen outside the capsule.
+  useSendOnCommandEnter(submit, () => face !== "idle" && !miniVoice);
 
   // ── Size ──
   const [measureEl, setMeasureEl] = useState<HTMLDivElement | null>(null);
@@ -1386,7 +1388,8 @@ export function IslandBar() {
               setDismissed(false);
               void sendInteraction(UI.INTERACTION_TYPES_FOCUS, { isFocused: true });
               // A draft kept through a put-away: Rust's mirror was emptied
-              // then, so Cmd+Enter (which sends Rust's copy) needs it back.
+              // then, and it shrinks the island on blur if it thinks the box
+              // is empty, so it needs the text back.
               if (draftRef.current !== "") {
                 void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value: draftRef.current });
               }

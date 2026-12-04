@@ -52,6 +52,7 @@ pub mod deep_link; // juno:// links: navigation only, never a change
 pub mod demo; // Golden demo builds that carry their own Anthropic key
 pub mod dictation_cleanup; // On-device grammar pass for dictation (Apple FoundationModels)
 pub mod dictation_monitor; // Module for intelligent dictation input handling
+pub mod drafts; // Half-typed messages, kept per conversation
 pub mod error_handling; // Error handling, recovery mechanisms, and graceful degradation
 pub mod events; // Event handling system for shortcuts and voice transcription
 pub mod export; // A response as a document: copy, share sheet, Save as Markdown/HTML
@@ -675,6 +676,8 @@ pub fn run() {
             commands::conversations::open_claude_turn_conversation,
             commands::conversations::new_conversation,
             commands::conversations::delete_conversation,
+            drafts::get_draft,
+            drafts::save_draft,
             commands::escape_key_coordinator::set_bar_pane_open,
             commands::escape_key_coordinator::get_escape_key_coordinator_status,
             commands::escape_key_coordinator::force_unregister_escape_key,

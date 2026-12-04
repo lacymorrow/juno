@@ -363,6 +363,9 @@ pub mod messages {
     /// A past conversation was reloaded; payload carries a `messages` array of
     /// ChatMessage for the frontend to drop straight into the chat.
     pub const CONVERSATION_LOADED: &str = "conversation-loaded";
+    /// A message box should show a different draft: another conversation is
+    /// on screen, or another window typed. Payload: `drafts::Draft`.
+    pub const DRAFT_CHANGED: &str = "draft-changed";
     /// The queue of messages sent while Juno works changed. Payload:
     /// `message_queue::Snapshot` (`revision`, `items`, `returnedTo`).
     pub const QUEUE_CHANGED: &str = "message-queue-changed";
