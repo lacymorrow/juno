@@ -631,7 +631,8 @@ impl AnthropicBrain {
     /// Nothing is checked here: the token is found and validated on the first
     /// request (see [`super::copilot::session`]), so creating the brain never
     /// fails for want of a sign-in and the error, when there is one, says how
-    /// to sign in.
+    /// to sign in. The model is settled then too (see
+    /// [`Self::on_copilot_plan`]).
     pub fn for_copilot(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
         let model = config
             .model
@@ -685,6 +686,18 @@ impl AnthropicBrain {
             }
             Endpoint::Anthropic { .. } => Ok(None),
         }
+    }
+
+    /// The Copilot credential for a turn, and this brain set to a model the
+    /// plan can call (a plan can have the picked one off and others on).
+    ///
+    /// In that order: the sign-in check is what reads the plan's model list,
+    /// and the model decides the shape of the whole request.
+    async fn on_copilot_plan(&self) -> Result<(Self, Option<super::copilot::Session>), AgentError> {
+        let session = self.copilot_session(false).await?;
+        let mut brain = self.clone();
+        brain.model = super::copilot::model_for(&self.model);
+        Ok((brain, session))
     }
 
     /// Send one Messages request, retrying what is worth retrying.
@@ -2208,6 +2221,52 @@ impl AgentBrain for AnthropicBrain {
         // ends a turn mid-answer instead of after it.
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
+        if !matches!(self.endpoint, Endpoint::Copilot { .. }) {
+            return self
+                .run_turn(
+                    messages,
+                    available_tools,
+                    app_handle,
+                    message_id,
+                    cancel_rx,
+                    None,
+                )
+                .await;
+        }
+        // Escape also ends a slow sign-in lookup (`gh`, then GitHub);
+        // dropping the future kills the `gh` child.
+        let (brain, session) = match cancel_rx.clone() {
+            Some(mut rx) => tokio::select! {
+                planned = self.on_copilot_plan() => planned?,
+                _ = until_cancelled(&mut rx) => return Err(AgentError::Terminated),
+            },
+            None => self.on_copilot_plan().await?,
+        };
+        brain
+            .run_turn(
+                messages,
+                available_tools,
+                app_handle,
+                message_id,
+                cancel_rx,
+                session,
+            )
+            .await
+    }
+}
+
+impl AnthropicBrain {
+    /// One turn with the model this brain names. `session` is the Copilot
+    /// credential already looked up for it, `None` on the Claude API.
+    async fn run_turn(
+        &self,
+        messages: &[Message],
+        available_tools: &[ToolDefinition],
+        app_handle: Option<tauri::AppHandle>,
+        message_id: Option<String>,
+        cancel_rx: Option<crate::state::CancelReceiver>,
+        session: Option<super::copilot::Session>,
+    ) -> Result<AgentAction, AgentError> {
         // --- 1. Prepare API Request ---
         let mut api_messages = Vec::new();
 
@@ -2685,10 +2744,16 @@ impl AgentBrain for AnthropicBrain {
         // record is written.
         let request_started = std::time::Instant::now();
         let initiator = super::copilot::initiator(ends_with_tool_result(&request_payload.messages));
-        // The sign-in lookup happens inside `send`, so Escape also ends a slow
-        // one (`gh`, then GitHub); dropping the future kills the `gh` child.
+        // The turn's credential was looked up before the payload was built;
+        // only a 401 asks again, inside `send` where Escape ends it too.
         let send = self.send_messages_request(&request_payload, initiator, |after_401| {
-            self.copilot_session(after_401)
+            let looked_up = session.clone().filter(|_| !after_401);
+            async move {
+                match looked_up {
+                    Some(session) => Ok(Some(session)),
+                    None => self.copilot_session(after_401).await,
+                }
+            }
         });
         // Escape while the request is in flight (or between retries) ends the
         // turn here; dropping the future drops the connection.
