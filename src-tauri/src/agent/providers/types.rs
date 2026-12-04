@@ -1287,6 +1287,11 @@ impl Provider {
     // not ported (LAC-6399 review, deliberate). Version segments of six digits or
     // more are treated as date stamps (`model_version`), which holds for every id
     // Anthropic has shipped.
+    //
+    // Custom ids: Juno has no base-URL override and the picker lists only
+    // catalog rows, so a `claude-` id the catalog lacks is a retired or
+    // hand-edited one. Unlisted ids on a non-Anthropic/Copilot provider are
+    // never touched (see the guard below).
     pub fn port_retired_model(&self, model: &str) -> Option<&'static ModelDefinition> {
         if !matches!(self, Provider::Anthropic | Provider::Copilot) || self.knows_model(model) {
             return None;

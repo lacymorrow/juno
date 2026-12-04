@@ -991,6 +991,44 @@ impl AnthropicBrain {
         self.catalog.supports_adaptive_thinking(&self.model)
     }
 
+    /// Take the port notice, if this brain still owes one. A poisoned lock is
+    /// recovered the way `retired_model::first_announcement` recovers its set:
+    /// the value is a plain `Option`, so a panic elsewhere cannot have left it
+    /// half-written, and swallowing the notice would hide the switch.
+    fn take_port_notice(&self) -> Option<super::retired_model::PortedModel> {
+        match self.pending_port_notice.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    /// Say a ported model is in use, and save it, before the request leaves
+    /// (LAC-6399). Done ahead of the send so a first request that fails still
+    /// tells the person why the model changed under them. Streaming turns get
+    /// the inline notice; the rest save quietly. No `AppHandle` (headless)
+    /// means no chat and no store, so there is nothing to do.
+    ///
+    /// The save ends in `update_provider_settings`, which emits
+    /// `provider_settings_changed` while the first request is in flight. Every
+    /// listener of that event was read (LAC-9722): the warm-spare and Codex
+    /// warm-thread re-primes (debounced, touch only their own spare), the
+    /// connectivity probe, and the frontend settings hook. None cancels,
+    /// restarts or rebuilds the running turn, whose brain is already built.
+    ///
+    /// Only the orchestrator's main brain is built before a turn starts;
+    /// specialists are built later, by delegation inside that turn. So the
+    /// main brain always settles the notice first, streaming or not.
+    fn settle_port_notice(&self, app_handle: Option<&tauri::AppHandle>, streaming: bool) {
+        let (Some(ported), Some(handle)) = (self.take_port_notice(), app_handle) else {
+            return;
+        };
+        if streaming {
+            super::retired_model::announce(handle, &ported);
+        } else {
+            super::retired_model::save_quietly(handle, &ported);
+        }
+    }
+
     /// `thinking` request parameter for the selected model, or `None` when the model does
     /// not accept adaptive thinking (older models would return 400).
     ///
@@ -1011,33 +1049,6 @@ impl AnthropicBrain {
     /// Models that do not run the prefix check accept the object and report only
     /// model-binding drops, so one request body is correct across the catalog and this
     /// needs no per-model capability flag.
-    /// Take the port notice, if this brain still owes one. A poisoned lock is
-    /// recovered the way `retired_model::first_announcement` recovers its set:
-    /// the value is a plain `Option`, so a panic elsewhere cannot have left it
-    /// half-written, and swallowing the notice would hide the switch.
-    fn take_port_notice(&self) -> Option<super::retired_model::PortedModel> {
-        match self.pending_port_notice.lock() {
-            Ok(mut pending) => pending.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        }
-    }
-
-    /// Say a ported model is in use, and save it, before the request leaves
-    /// (LAC-6399). Done ahead of the send so a first request that fails still
-    /// tells the person why the model changed under them. Streaming turns get
-    /// the inline notice; the rest save quietly. No `AppHandle` (headless)
-    /// means no chat and no store, so there is nothing to do.
-    fn settle_port_notice(&self, app_handle: Option<&tauri::AppHandle>, streaming: bool) {
-        let (Some(ported), Some(handle)) = (self.take_port_notice(), app_handle) else {
-            return;
-        };
-        if streaming {
-            super::retired_model::announce(handle, &ported);
-        } else {
-            super::retired_model::save_quietly(handle, &ported);
-        }
-    }
-
     fn thinking_param(&self) -> Option<Value> {
         if self.sends_thinking() {
             Some(serde_json::json!({
