@@ -48,22 +48,24 @@ function windowLabel(): string | null {
  * and the box works as it did without them.
  *
  * `onRestore` runs when saved text or pictures are put into the box, as
- * opposed to typed or pasted.
+ * opposed to typed or pasted. `onSkipped` runs when Rust left pictures out
+ * because they were too big to keep, so the box can say so.
  */
 export function useDraft(
   text: string,
   setText: (text: string) => void,
   pictures?: DraftPictures,
   onRestore?: () => void,
+  onSkipped?: (count: number) => void,
 ): void {
   const images = pictures?.images ?? NO_PICTURES;
 
   // The box as last rendered, and what to call, read by callbacks.
   const box = useRef({ text, images });
-  const handlers = useRef({ setText, replace: pictures?.replace, onRestore });
+  const handlers = useRef({ setText, replace: pictures?.replace, onRestore, onSkipped });
   useLayoutEffect(() => {
     box.current = { text, images };
-    handlers.current = { setText, replace: pictures?.replace, onRestore };
+    handlers.current = { setText, replace: pictures?.replace, onRestore, onSkipped };
   });
 
   /** The conversation the box belongs to; `null` until Rust has said. */
@@ -83,7 +85,14 @@ export function useDraft(
         text: changed.text ?? box.current.text,
         images: changed.images ?? null,
       }),
-    ).catch(() => {});
+    )
+      .then((saved) => {
+        const skipped = (saved as { skipped?: unknown } | null | undefined)?.skipped;
+        if (typeof skipped === "number" && skipped > 0) {
+          handlers.current.onSkipped?.(skipped);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const show = useCallback((draft: Draft) => {
