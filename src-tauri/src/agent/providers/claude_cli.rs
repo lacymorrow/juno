@@ -1612,6 +1612,8 @@ impl ClaudeCliBrain {
         let mut final_result: Option<String> = None;
         // The CLI saying the plan ran out (LAC-9323): kept, never shown.
         let mut usage_limit: Option<crate::agent::usage_limit::UsageLimit> = None;
+        // A `rejected` rate_limit_event frame; enriches the limit above.
+        let mut rate_event: Option<crate::agent::usage_limit::UsageLimit> = None;
         // Shared <TTS> extraction so the CLI speaks like the API provider.
         let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
         let mut spoken_blocks: Vec<String> = Vec::new();
@@ -1713,6 +1715,15 @@ impl ClaudeCliBrain {
                         // — otherwise a finished tool spins forever.
                         "user" => {
                             clear_finished_tools(&parsed, app_handle, msg_id, &mut pending_tools);
+                        }
+                        "rate_limit_event" => {
+                            if let Some(event) =
+                                crate::agent::usage_limit::UsageLimit::from_rate_limit_event(
+                                    &parsed,
+                                )
+                            {
+                                rate_event = Some(event);
+                            }
                         }
                         "assistant" => {
                             // The CLI's own "you've hit your limit" message is
@@ -1843,7 +1854,9 @@ impl ClaudeCliBrain {
         clear_pending_tools(app_handle, msg_id, &mut pending_tools);
 
         if let Some(limit) = usage_limit {
-            return Err(AgentError::UsageLimit(limit));
+            return Err(AgentError::UsageLimit(
+                limit.with_event(rate_event.as_ref()),
+            ));
         }
 
         // Flush the parser: a partial tag becomes display text, an unterminated
