@@ -78,8 +78,13 @@ export function useNewMessagesMarker(
   useEffect(() => {
     away.current = isAway();
 
-    const sync = () => {
+    const sync = (event?: Event) => {
       const nowAway = isAway();
+      // Which events a hidden bar panel's webview really fires is unmeasured
+      // (LAC-9753). Ids and counts only, so the log answers it.
+      console.info(
+        `[NewMarker] ${event?.type ?? "init"} hidden=${document.hidden} focused=${document.hasFocus()} wasAway=${away.current} count=${latest.current.length}`,
+      );
       if (nowAway === away.current) return;
       away.current = nowAway;
       const current = latest.current;
