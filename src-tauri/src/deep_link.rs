@@ -413,10 +413,47 @@ mod tests {
     /// and highlights through the settings tool and nothing else. Reads this
     /// file, so a call added later to `authorize_set`, the advanced switch or
     /// the tool's `set` fails here.
+    ///
+    /// A source scan is only as good as the window it reads, so the window is
+    /// checked before it is searched. It is the text before the first test
+    /// fence, which is the whole production body only while that fence is the
+    /// `mod tests` line below. A stray `cfg(test)` higher up the file would
+    /// shrink the window, and every assertion here would then pass without
+    /// reading any production code at all (LAC-9749).
     #[test]
     fn following_a_link_never_touches_a_write_path() {
+        // The one place this file spells the fence. Bound once so the count
+        // below can say exactly how often the spelling is allowed to appear.
+        const TEST_FENCE: &str = "#[cfg(test)]";
+        // The attribute on `mod tests`, and the literal above that names it.
+        const TEST_FENCE_OCCURRENCES: usize = 2;
+
         let source = include_str!("deep_link.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let production = source.split(TEST_FENCE).next().unwrap_or(source);
+
+        // The fence has not moved or been joined by another.
+        assert_eq!(
+            source.matches(TEST_FENCE).count(),
+            TEST_FENCE_OCCURRENCES,
+            "the test fence count changed, so the window this test reads is no \
+             longer the production body: a second fence shrinks it and the \
+             assertions below go vacuous"
+        );
+        // ... and the window really is the whole body: the query parser, the
+        // hop into the settings tool, and the last item in the file, so a
+        // fence inserted anywhere above the tests excludes one of them.
+        for anchor in [
+            "fn parse_settings(",
+            "pub async fn handle(",
+            "pub fn register(",
+        ] {
+            assert!(
+                production.contains(anchor),
+                "{anchor} is not in the scanned window, so the window is a \
+                 prefix of the production body rather than all of it"
+            );
+        }
+
         for forbidden in [
             "authorize_set",
             "apply(",
