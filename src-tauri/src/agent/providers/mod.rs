@@ -13,6 +13,7 @@ pub mod factory;
 pub mod gemini;
 pub mod juno_mcp;
 pub mod openai;
+pub mod retired_model;
 pub mod rig;
 pub mod startup_default;
 pub mod types;

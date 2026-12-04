@@ -443,7 +443,11 @@ impl BrainFactory {
         // Publish model name so the screenshot pipeline can pick the right
         // resolution tier (Opus 4.5+ → up to 2576px, legacy → XGA/WXGA/FWXGA).
         if let Some(ref model) = provider_config.model {
-            crate::utils::coordinates::set_current_model(model);
+            // The brain runs a retired saved id as its ported replacement, so
+            // the resolution tier is picked for that one (LAC-6399).
+            crate::utils::coordinates::set_current_model(&super::retired_model::effective_model(
+                &provider, model,
+            ));
         }
 
         ensure_can_run(&provider)?;
@@ -543,7 +547,11 @@ impl BrainFactory {
         // Publish model name so the screenshot pipeline can pick the right
         // resolution tier (Opus 4.5+ → up to 2576px, legacy → XGA/WXGA/FWXGA).
         if let Some(ref model) = provider_config.model {
-            crate::utils::coordinates::set_current_model(model);
+            // The brain runs a retired saved id as its ported replacement, so
+            // the resolution tier is picked for that one (LAC-6399).
+            crate::utils::coordinates::set_current_model(&super::retired_model::effective_model(
+                &provider, model,
+            ));
         }
 
         ensure_can_run(&provider)?;

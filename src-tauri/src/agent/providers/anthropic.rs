@@ -523,6 +523,10 @@ pub struct AnthropicBrain {
     streaming_enabled: bool,       // New field for streaming support
     #[allow(dead_code)]
     default_tool_choice: Option<ToolChoice>, // Default tool choice behavior
+    /// Set when the saved model was retired and ported at construction; taken
+    /// by the first streamed turn, which tells the person (LAC-6399).
+    pending_port_notice:
+        std::sync::Arc<std::sync::Mutex<Option<super::retired_model::PortedModel>>>,
     /// Thinking blocks captured from tool-use turns, keyed by the first tool_use id of that
     /// turn. The API requires the thinking blocks of the previous assistant turn to be
     /// replayed unchanged whenever that turn contained tool calls; our `Message` history only
@@ -563,8 +567,32 @@ impl AnthropicBrain {
     ) -> Result<Self, AgentError> {
         use crate::agent::providers::types::Provider;
 
-        // Use centralized defaults from provider configuration
-        let model = model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string());
+        // A saved model the catalog has dropped is ported to the latest of its
+        // line (LAC-6399) rather than sent to an API that now answers 404.
+        let ported = model
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Anthropic, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string()),
+        };
+        Self::build(api_key, model, ported, max_tokens, system_prompt)
+    }
+
+    /// Builds the brain around a model that is already resolved. Nothing here
+    /// consults a catalog: [`Self::new`] ports against the Anthropic catalog and
+    /// [`Self::for_copilot`] against Copilot's, and running the first rule over
+    /// the second's ids would rewrite a valid dotted Copilot id into one
+    /// Copilot rejects.
+    fn build(
+        api_key: String,
+        model: String,
+        ported: Option<super::retired_model::PortedModel>,
+        max_tokens: Option<u32>,
+        system_prompt: Option<String>,
+    ) -> Result<Self, AgentError> {
+        use crate::agent::providers::types::Provider;
+
         let max_tokens =
             max_tokens.unwrap_or(crate::constants::agent::config::DEFAULT_MAX_TOKENS_ANTHROPIC);
 
@@ -590,6 +618,7 @@ impl AnthropicBrain {
             model,
             max_tokens,
             system_prompt,
+            pending_port_notice: std::sync::Arc::new(std::sync::Mutex::new(ported)),
             streaming_enabled: true, // Default to streaming for real-time user experience
             default_tool_choice: None, // Default tool choice behavior
             thinking_cache: std::sync::Arc::new(std::sync::Mutex::new(
@@ -633,14 +662,22 @@ impl AnthropicBrain {
     /// fails for want of a sign-in and the error, when there is one, says how
     /// to sign in.
     pub fn for_copilot(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
-        let model = config
+        let ported = config
             .model
-            .clone()
-            .filter(|m| Provider::Copilot.knows_model(m))
-            .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
-        let mut brain = Self::new(
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Copilot, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => config
+                .model
+                .clone()
+                .filter(|m| Provider::Copilot.knows_model(m))
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string()),
+        };
+        let mut brain = Self::build(
             String::new(),
-            Some(model),
+            model,
+            ported,
             config.max_tokens,
             config.system_prompt.clone(),
         )?;
@@ -952,6 +989,44 @@ impl AnthropicBrain {
     /// field without the header is a 400 on every request.
     fn sends_thinking(&self) -> bool {
         self.catalog.supports_adaptive_thinking(&self.model)
+    }
+
+    /// Take the port notice, if this brain still owes one. A poisoned lock is
+    /// recovered the way `retired_model::first_announcement` recovers its set:
+    /// the value is a plain `Option`, so a panic elsewhere cannot have left it
+    /// half-written, and swallowing the notice would hide the switch.
+    fn take_port_notice(&self) -> Option<super::retired_model::PortedModel> {
+        match self.pending_port_notice.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    /// Say a ported model is in use, and save it, before the request leaves
+    /// (LAC-6399). Done ahead of the send so a first request that fails still
+    /// tells the person why the model changed under them. Streaming turns get
+    /// the inline notice; the rest save quietly. No `AppHandle` (headless)
+    /// means no chat and no store, so there is nothing to do.
+    ///
+    /// The save ends in `update_provider_settings`, which emits
+    /// `provider_settings_changed` while the first request is in flight. Every
+    /// listener of that event was read (LAC-9722): the warm-spare and Codex
+    /// warm-thread re-primes (debounced, touch only their own spare), the
+    /// connectivity probe, and the frontend settings hook. None cancels,
+    /// restarts or rebuilds the running turn, whose brain is already built.
+    ///
+    /// Only the orchestrator's main brain is built before a turn starts;
+    /// specialists are built later, by delegation inside that turn. So the
+    /// main brain always settles the notice first, streaming or not.
+    fn settle_port_notice(&self, app_handle: Option<&tauri::AppHandle>, streaming: bool) {
+        let (Some(ported), Some(handle)) = (self.take_port_notice(), app_handle) else {
+            return;
+        };
+        if streaming {
+            super::retired_model::announce(handle, &ported);
+        } else {
+            super::retired_model::save_quietly(handle, &ported);
+        }
     }
 
     /// `thinking` request parameter for the selected model, or `None` when the model does
@@ -2675,6 +2750,10 @@ impl AgentBrain for AnthropicBrain {
             Self::sanitize_request_for_logging(&request_payload)
         );
 
+        // Before the send, not after the reply: a first request that fails
+        // (bad key, offline) must not swallow the notice (LAC-6399).
+        self.settle_port_notice(app_handle.as_ref(), use_streaming);
+
         crate::turn_timing::note_llm(self.catalog.id(), &self.model);
         crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
         // A blip (connect failure, 429, 5xx, 529) before anything streamed is
@@ -4162,6 +4241,83 @@ mod copilot_endpoint_tests {
     fn message(role: &str, content: Value) -> ApiMessage {
         serde_json::from_value(serde_json::json!({"role": role, "content": content}))
             .expect("message deserializes")
+    }
+
+    /// LAC-6399 review: `for_copilot` once ran its result through `new`, which
+    /// ports against the *Anthropic* catalog. A dotted Copilot id is never
+    /// known there and `claude-haiku-4.5`, `claude-opus-5` and
+    /// `claude-sonnet-5` are older than Anthropic's current models, so each
+    /// was rewritten to an Anthropic id Copilot does not serve.
+    #[test]
+    fn every_copilot_catalog_model_survives_construction_unchanged() {
+        for def in Provider::Copilot.model_definitions() {
+            let brain = copilot_brain(Some(def.id));
+            assert_eq!(brain.model, def.id, "a valid Copilot id must not be ported");
+            assert!(
+                brain
+                    .pending_port_notice
+                    .lock()
+                    .map(|pending| pending.is_none())
+                    .unwrap_or(false),
+                "{} must not announce a switch",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_copilot_model_ports_within_the_copilot_catalog() {
+        let brain = copilot_brain(Some("claude-sonnet-4.5"));
+        assert!(
+            Provider::Copilot.knows_model(&brain.model),
+            "ported to {}, which Copilot does not list",
+            brain.model
+        );
+        assert_ne!(brain.model, "claude-sonnet-4.5");
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn a_retired_anthropic_model_ports_on_construction() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        assert!(Provider::Anthropic.knows_model(&brain.model));
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+    }
+
+    /// A panic elsewhere must not swallow the switch notice (LAC-9719): the
+    /// poisoned lock is recovered, like `retired_model::first_announcement`.
+    #[test]
+    fn a_poisoned_notice_lock_still_yields_the_notice() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        let lock = brain.pending_port_notice.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock();
+            panic!("poison the notice lock");
+        })
+        .join();
+        assert!(brain.pending_port_notice.is_poisoned());
+        assert!(brain.take_port_notice().is_some());
+        assert!(brain.take_port_notice().is_none(), "taken once");
     }
 
     /// A stand-in for the Copilot API: answers each request in turn with the
