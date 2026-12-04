@@ -105,7 +105,11 @@ pub async fn check_permissions_status_native(app: AppHandle) -> Result<Permissio
     // Behind the lock screen the OS reports Accessibility and Screen Recording
     // as untrusted whatever is granted. Answer with the last reading we have, even
     // a stale one, and never store this one: it would read as "missing" for the
-    // whole cache window after the unlock (LAC-9311).
+    // whole cache window after the unlock (LAC-9311). Known gap: with an empty
+    // cache (launched or invalidated while locked) there is nothing to return,
+    // so the OS reading is passed through uncached; the unlock notification
+    // re-reads it. Gates (`permission_gate::require`) are unaffected: they
+    // probe the lock themselves and never show a card while locked.
     let locked = crate::platform::session_lock::is_locked();
     if locked {
         if let Ok(cache) = PERMISSIONS_CACHE.lock() {
