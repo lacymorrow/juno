@@ -11,6 +11,9 @@ one is listed here with its licence and what was taken.
 | Juno | Orca | What was taken |
 |---|---|---|
 | `src-tauri/mcp-server-os-level/src/ax_elements.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/SnapshotRendering.swift` | The browser tab strip rule: with ten or more tabs, keep the active one, say how many were left out, and count only what is kept against the limit. Juno recognises a tab by its accessibility subrole and never collapses tabs inside a web page. |
+| `tauri-plugin-voice-transcription/src/fillers.rs` | `src/shared/speech/dictation/dictation-filler-words.ts` | The shapes of the English thinking sounds, and the rules for the punctuation around a removed one (the pause after it, the comma before it, the capital it hands on, when it is a question instead). Rewritten as a scanner: Rust's `regex` crate has no lookbehind, which is what the original uses to decide a sound stands alone. |
+| `tauri-plugin-voice-transcription/src/english_words.rs` | `src/shared/speech/dictation/dictation-word-filter.ts` | The Bloom filter: double hashing over two FNV-1a variants, about a byte a word. Juno builds its filter at runtime from the system word list instead of shipping one. |
+| `tauri-plugin-voice-transcription/src/dictionary.rs` | `src/shared/speech/dictation/dictation-near-miss.ts` | The idea the near-miss tier rests on: repair a heard word toward a term only when the heard word is not an ordinary word of the language, and exempt terms too short to be sure of. |
 | `src-tauri/mcp-server-os-level/src/element_snapshots.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/StableElementIndexes.swift`, `src/main/computer/computer-snapshot-tree-diff.ts` | Stable element numbers across listings of a window, and listings that carry only what changed (changed lines, removed ranges, or no change), falling back to the full list when elements were added or moved or the change is over half the list. Rewritten in Rust over Juno's flat element list. |
 
 ```
@@ -36,3 +39,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## The system word list
+
+`english_words.rs` reads `/usr/share/dict/words` at runtime on the machine
+Juno is running on. Nothing from it is redistributed. On macOS that file is
+the BSD `web2` list, drawn from Webster's Second International Dictionary
+(1934), which is in the public domain.
