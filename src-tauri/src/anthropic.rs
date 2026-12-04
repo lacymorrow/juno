@@ -1667,7 +1667,7 @@ async fn execute_agent_internal(
                 } => {
                     warn!("Agent run refused, the CLI needs setup: {}", message);
                     use crate::agent::providers::cli_setup::{setup_reply, CliProblem, CliTool};
-                    match (CliTool::from_id(&tool), CliProblem::from_id(&problem)) {
+                    match (CliTool::from_id(tool), CliProblem::from_id(problem)) {
                         (Some(tool), Some(problem)) => {
                             let reply = setup_reply(tool, problem, &query);
                             let spoken = reply.spoken.clone();
