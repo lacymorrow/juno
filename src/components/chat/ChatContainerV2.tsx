@@ -19,6 +19,7 @@ import {
   turnScreenshots,
 } from "@/lib/turn-summary";
 import type { ShareAnchor } from "@/hooks/useConversation";
+import { isCurrentReply } from "@/lib/replyLiveness";
 import { ExamplePrompts, type BackendStatus } from "@/components/ExamplePrompts";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
 import { PermissionNotice } from "@/components/permissions/PermissionNotice";
@@ -230,6 +231,12 @@ const ChatPane = React.memo(function ChatPane({
                     ? turnScreenshots(conversation, index)
                     : undefined
                 }
+                // Whether the conversation has moved past this reply. Decided
+                // here for the same reason as the screenshots: only the
+                // container can see what came after. A reply's QueryButtons
+                // and Forms go inert once it is no longer the latest word, so
+                // an old follow-up cannot land in, or end, a newer run.
+                isCurrent={isCurrentReply(conversation, index)}
               />
             </RecoverableBoundary>
 
