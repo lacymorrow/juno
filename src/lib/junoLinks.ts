@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Streamdown } from "streamdown";
-import { defaultRehypePlugins, defaultUrlTransform } from "streamdown";
+import { defaultRehypePlugins } from "streamdown";
 import type { ComponentProps } from "react";
 
 import { COMMANDS } from "@/lib/constants.generated";
@@ -13,16 +13,6 @@ import { COMMANDS } from "@/lib/constants.generated";
 export function isJunoLink(url: string): boolean {
   return /^juno:\/\//i.test(url.trim());
 }
-
-/**
- * Markdown keeps `juno://` hrefs. In streamdown 2.5.0 `defaultUrlTransform`
- * passes every scheme through (the hardening is the rehype pipeline below), so
- * this changes nothing today; it is here so a stricter default cannot quietly
- * take the scheme away again. The thing that actually blocks a juno link is
- * `junoRehypePlugins`.
- */
-export const junoUrlTransform: typeof defaultUrlTransform = (url, key, node) =>
-  isJunoLink(url) ? url : defaultUrlTransform(url, key, node);
 
 /** The scheme as rehype-sanitize lists it in `protocols`: no trailing colon. */
 const JUNO_PROTOCOL = "juno";
@@ -63,6 +53,15 @@ function asSanitizeSchema(options: unknown): SanitizeSchema | undefined {
  * caller that passes its own `rehypePlugins` to `MessageResponse` replaces this
  * list, which silently takes juno links back to "[blocked]". Nothing in Juno
  * does either today; anything that needs to has to extend this list.
+ *
+ * There is deliberately no matching `urlTransform`. #767 shipped one and it was
+ * measured to do nothing: streamdown 2.5.0's `defaultUrlTransform` passes every
+ * scheme through, `javascript:` included, because the hardening is this
+ * pipeline. Keeping it only pointed the next reader at the wrong layer — the
+ * LAC-9802 report did exactly that. If a future streamdown starts filtering
+ * there, the render test in `ai-elements/__tests__/junoLinkRendering.test.tsx`
+ * goes red and says so, which is a better guard than a line of code that might
+ * be helping.
  */
 export const junoRehypePlugins: RehypePlugins = Object.values(
   defaultRehypePlugins

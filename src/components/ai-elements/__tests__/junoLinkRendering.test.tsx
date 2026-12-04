@@ -2,9 +2,9 @@
  * A `juno://` link in a reply has to be a control the person can press, and
  * pressing it has to hand the URL to Rust.
  *
- * This is a render test on purpose (LAC-9802): `isJunoLink`, `junoUrlTransform`
- * and `checkLink` all passed their unit tests while every juno link in a reply
- * rendered as `Open Models [blocked]`. rehype-sanitize ran before rehype-harden
+ * This is a render test on purpose (LAC-9802): `isJunoLink` and `checkLink`
+ * both passed their unit tests while every juno link in a reply rendered as
+ * `Open Models [blocked]`. rehype-sanitize ran before rehype-harden
  * and dropped the href it did not recognise, so harden saw a bare anchor and
  * replaced it with its blocked indicator. Only a render covers that seam.
  */

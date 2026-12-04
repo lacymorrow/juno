@@ -9,7 +9,6 @@ import {
   checkLink,
   isJunoLink,
   junoRehypePlugins,
-  junoUrlTransform,
 } from "../junoLinks";
 
 describe("juno:// links in replies", () => {
@@ -19,12 +18,6 @@ describe("juno:// links in replies", () => {
     expect(isJunoLink("juno://settings/voice")).toBe(true);
     expect(isJunoLink("JUNO://settings")).toBe(true);
     expect(isJunoLink("https://junebug.ai")).toBe(false);
-  });
-
-  it("keeps a juno link through the markdown url check", () => {
-    expect(junoUrlTransform("juno://settings/voice", "href", {} as never)).toBe(
-      "juno://settings/voice",
-    );
   });
 
   it("hands a juno link to Rust and never lets the library open it", () => {
