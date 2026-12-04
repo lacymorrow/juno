@@ -448,7 +448,7 @@ pub(crate) async fn get_local_model_status(
             e,
         )
     })?;
-    let mut config = ProviderConfig::load_from_centralized_settings(&settings_manager)
+    let config = ProviderConfig::load_from_centralized_settings(&settings_manager)
         .await
         .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
     let local_id = crate::agent::providers::Provider::Local.id();
@@ -474,13 +474,28 @@ pub(crate) async fn get_local_model_status(
 
     if status.state == local::State::Ready && saved_model.as_deref() != Some(status.model.as_str())
     {
-        if let Some(entry) = config.providers.iter_mut().find(|p| p.id == local_id) {
-            entry.model = Some(status.model.clone());
-        }
-        config
-            .save_to_centralized_settings(&settings_manager)
+        // The probe above can take seconds, and the person may have changed the
+        // endpoint, the active provider or another setting meanwhile. Saving the
+        // snapshot taken before it would undo that. So read again now, write
+        // only the model, and only if the entry is still the one that was
+        // probed (same endpoint, same saved model).
+        let mut fresh = ProviderConfig::load_from_centralized_settings(&settings_manager)
             .await
-            .map_err(|e| format_error(templates::FAILED_TO_SAVE, "model", e))?;
+            .map_err(|e| {
+                format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e)
+            })?;
+        if let Some(entry) = fresh.providers.iter_mut().find(|p| p.id == local_id) {
+            let current_endpoint =
+                local::normalize_endpoint(entry.endpoint.as_deref().unwrap_or_default());
+            let still_probed = current_endpoint == status.endpoint && entry.model == saved_model;
+            if still_probed {
+                entry.model = Some(status.model.clone());
+                fresh
+                    .save_to_centralized_settings(&settings_manager)
+                    .await
+                    .map_err(|e| format_error(templates::FAILED_TO_SAVE, "model", e))?;
+            }
+        }
     }
     Ok(status)
 }
