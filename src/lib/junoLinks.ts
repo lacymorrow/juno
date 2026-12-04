@@ -57,10 +57,12 @@ function asSanitizeSchema(options: unknown): SanitizeSchema | undefined {
  * the schema is patched in place here and the rest of the pipeline, including
  * the hardening, is left exactly as the library ships it.
  *
- * Note this takes the `allowedTags` prop out of play: Streamdown only rebuilds
- * its schema for `allowedTags` while `rehypePlugins` is its own default array.
- * Nothing in Juno passes `allowedTags`; a caller that needs it has to extend
- * this list instead.
+ * Two things follow from passing `rehypePlugins` at all. It takes Streamdown's
+ * `allowedTags` prop out of play, because Streamdown only rebuilds its schema
+ * for `allowedTags` while `rehypePlugins` is still its own default array. And a
+ * caller that passes its own `rehypePlugins` to `MessageResponse` replaces this
+ * list, which silently takes juno links back to "[blocked]". Nothing in Juno
+ * does either today; anything that needs to has to extend this list.
  */
 export const junoRehypePlugins: RehypePlugins = Object.values(
   defaultRehypePlugins

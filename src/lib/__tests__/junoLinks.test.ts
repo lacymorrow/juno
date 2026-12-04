@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn(() => Promise.resolve()) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
+import { defaultRehypePlugins } from "streamdown";
+
 import {
   checkLink,
   isJunoLink,
@@ -49,5 +51,10 @@ describe("juno:// links in replies", () => {
       return Array.isArray(href) && href.includes("juno");
     });
     expect(patched).toHaveLength(1);
+    // ...and nothing was dropped on the way through: the pipeline is still
+    // rehype-raw, rehype-sanitize and rehype-harden, in Streamdown's own order.
+    expect(junoRehypePlugins).toHaveLength(
+      Object.keys(defaultRehypePlugins).length
+    );
   });
 });

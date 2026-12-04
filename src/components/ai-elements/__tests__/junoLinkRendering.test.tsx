@@ -8,7 +8,7 @@
  * and dropped the href it did not recognise, so harden saw a bare anchor and
  * replaced it with its blocked indicator. Only a render covers that seam.
  */
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invoke } = vi.hoisted(() => ({
@@ -22,6 +22,10 @@ import { COMMANDS } from "@/lib/constants.generated";
 /** Streamdown renders every link as a button when `linkSafety` is on. */
 const linkIn = (container: HTMLElement) =>
   container.querySelector<HTMLElement>('[data-streamdown="link"]');
+
+/** Streamdown's own "open this external link?" confirmation. */
+const safetyModal = () =>
+  document.querySelector('[data-streamdown="link-safety-modal"]');
 
 describe("juno:// links in a reply", () => {
   beforeEach(() => invoke.mockClear());
@@ -42,9 +46,15 @@ describe("juno:// links in a reply", () => {
 
     fireEvent.click(link);
 
-    expect(invoke).toHaveBeenCalledWith(COMMANDS.SETTINGS_OPEN_JUNO_LINK, {
-      url,
-    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(COMMANDS.SETTINGS_OPEN_JUNO_LINK, {
+        url,
+      })
+    );
+    // `checkLink` answers with a promise that never resolves, so the library
+    // asks nobody anything: Rust has already been handed the link. Asserted
+    // after the invoke, so the queue the modal would arrive on has drained.
+    expect(safetyModal()).toBeNull();
   });
 
   it("leaves an https link to the library's own confirmation", async () => {
@@ -58,6 +68,9 @@ describe("juno:// links in a reply", () => {
 
     fireEvent.click(link);
 
+    // The click did something: without this the case would also pass if the
+    // button were inert.
+    await waitFor(() => expect(safetyModal()).not.toBeNull());
     expect(invoke).not.toHaveBeenCalled();
   });
 });
