@@ -642,10 +642,12 @@ impl AgentBrain for OpenAIBrain {
         // Times the request for the cost log's `duration_ms`.
         let request_started = std::time::Instant::now();
         let response = self.post(&request).send().await.map_err(|e| {
-            if matches!(self.provider, crate::agent::providers::types::Provider::Local) {
-                AgentError::LlmError(format!(
-                    "Can't reach your local model at {}. Check that the server is running and the address in Settings is right.",
-                    self.chat_url
+            if matches!(
+                self.provider,
+                crate::agent::providers::types::Provider::Local
+            ) {
+                AgentError::LlmError(crate::agent::providers::local::unreachable_message(
+                    &self.chat_url,
                 ))
             } else {
                 AgentError::LlmError(format!("HTTP request failed: {}", e))

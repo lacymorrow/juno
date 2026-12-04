@@ -87,6 +87,44 @@ pub fn models_url(base: &str) -> String {
     format!("{}/models", base.trim_end_matches('/'))
 }
 
+/// Hide any `user:pass@` before a URL reaches a message, the UI or the log.
+///
+/// `normalize_endpoint` keeps userinfo verbatim, because the server may want
+/// it. Nothing that a person reads may carry it: every error and log line
+/// lands in `~/Library/Logs/Juno`, which is kept a week, and
+/// `.github/ISSUE_TEMPLATE/bug_report.yml` asks people to paste that log
+/// into a public issue. The `***@` is left in place deliberately, so the
+/// person can see their address carries a password and move it to
+/// `LOCAL_API_KEY`.
+///
+/// Call this at the point of display. The URL Juno dials stays untouched.
+pub fn redact_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    // `/` is ASCII, so the index `find` returns is a char boundary.
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    // Userinfo ends at the LAST `@` before the host, so split from the right.
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}{path}"),
+        None => url.to_string(),
+    }
+}
+
+/// What the person is told when their local server does not answer.
+///
+/// The redaction and the message live together so they cannot drift apart:
+/// a caller cannot reach for the message and forget the redaction.
+pub fn unreachable_message(chat_url: &str) -> String {
+    format!(
+        "Can't reach your local model at {}. Check that the server is running and the address in Settings is right.",
+        redact_credentials(chat_url)
+    )
+}
+
 /// The key to send, if the person's environment has one. Blank is none.
 pub fn api_key_from_env() -> Option<String> {
     std::env::var(API_KEY_ENV)
@@ -110,6 +148,12 @@ struct ModelEntry {
 /// them. Embedding models are left out: they cannot answer a question, and
 /// LM Studio lists them beside the chat models. Anything that is not the
 /// OpenAI list shape yields none.
+///
+/// The `embed` substring is a deliberate heuristic, not an oversight. There
+/// is no field in the OpenAI list shape that says what a model is for, so
+/// the name is all there is. A chat model with `embed` in its name is hidden
+/// by it; that is the accepted cost of not offering a model that cannot
+/// hold a conversation. Someone who needs such a model can type its id.
 pub fn parse_models(body: &str) -> Vec<String> {
     let Ok(list) = serde_json::from_str::<ModelList>(body) else {
         return Vec::new();
@@ -345,6 +389,53 @@ mod tests {
     fn urls_are_built_from_the_base() {
         assert_eq!(chat_url("http://h:1/v1"), "http://h:1/v1/chat/completions");
         assert_eq!(models_url("http://h:1/v1/"), "http://h:1/v1/models");
+    }
+
+    #[test]
+    fn redaction_hides_a_pasted_password_and_keeps_the_address_readable() {
+        assert_eq!(
+            redact_credentials("http://sam:hunter2@gpu.lan:1234/v1/chat/completions"),
+            "http://***@gpu.lan:1234/v1/chat/completions"
+        );
+        // A username on its own is a credential hint; it goes too.
+        assert_eq!(
+            redact_credentials("https://sam@gpu.lan/v1"),
+            "https://***@gpu.lan/v1"
+        );
+        // Userinfo ends at the LAST `@`, so a literal `@` in the password
+        // must not leave the tail of it behind.
+        assert_eq!(
+            redact_credentials("http://sam:a@b@gpu.lan:1234/v1"),
+            "http://***@gpu.lan:1234/v1"
+        );
+        // No credentials: the address must survive untouched, port and all.
+        assert_eq!(
+            redact_credentials("http://100.111.32.113:1234/v1"),
+            "http://100.111.32.113:1234/v1"
+        );
+        assert_eq!(
+            redact_credentials("http://[::1]:8080/v1"),
+            "http://[::1]:8080/v1"
+        );
+        // No authority to parse: hand it back rather than mangle it.
+        assert_eq!(redact_credentials("not a url"), "not a url");
+    }
+
+    #[test]
+    fn the_unreachable_message_carries_no_password() {
+        let message = unreachable_message(&chat_url(&normalize_endpoint(
+            "http://sam:hunter2@gpu.lan:1234",
+        )));
+        assert!(
+            !message.contains("hunter2"),
+            "the password reached the message, which reaches ~/Library/Logs/Juno: {message}"
+        );
+        assert!(
+            !message.contains("sam"),
+            "the username reached the message: {message}"
+        );
+        // Still useful: it must name the address the person has to fix.
+        assert!(message.contains("gpu.lan:1234"), "{message}");
     }
 
     #[test]
