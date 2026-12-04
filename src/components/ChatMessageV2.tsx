@@ -15,21 +15,6 @@ import {
   ReasoningTrigger,
   ReasoningContent,
 } from "@/components/ai-elements/reasoning";
-import {
-  Tool,
-  ToolHeader,
-  ToolContent,
-  ToolInput,
-  ToolOutput,
-} from "@/components/ai-elements/tool";
-import {
-  Confirmation,
-  ConfirmationRequest,
-  ConfirmationAccepted,
-  ConfirmationRejected,
-  ConfirmationActions,
-  ConfirmationAction,
-} from "@/components/ai-elements/confirmation";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Button } from "@/components/ui/button";
 import { MessageCard } from "@/components/ui/agent-cards/message-card";
@@ -46,8 +31,6 @@ import {
   WifiOff,
   Square,
   Play,
-  AlertTriangle,
-  ShieldAlert,
   Clock,
   AppWindow,
   Image as ImageIcon,
@@ -63,27 +46,6 @@ import { hasMixedContent } from "@/lib/mixedContent";
 import type { ShareAnchor } from "@/hooks/useConversation";
 import type { TurnScreenshot } from "@/lib/turn-summary";
 
-const ACTION_VERB: Record<string, string> = {
-  left_click: "Clicked",
-  right_click: "Right-clicked",
-  double_click: "Double-clicked",
-  middle_click: "Middle-clicked",
-};
-
-function formatAxActionTitle(msg: ChatMessage): string | undefined {
-  if (!msg.ax_action) return undefined;
-  const verb = ACTION_VERB[msg.ax_action] ?? msg.ax_action;
-  if (msg.ax_grounded && msg.ax_role) {
-    const label = msg.ax_label ? ` '${msg.ax_label}'` : "";
-    return `${verb} ${msg.ax_role}${label}`;
-  }
-  if (msg.ax_screen_coordinate) {
-    const [x, y] = msg.ax_screen_coordinate;
-    return `${verb} at (${Math.round(x)}, ${Math.round(y)})`;
-  }
-  return `${verb}`;
-}
-
 interface ChatMessageProps {
   msg: ChatMessage;
   index: number;
@@ -94,12 +56,6 @@ interface ChatMessageProps {
   onShareResponse: (response: ResponseExportInput, anchor: ShareAnchor) => void;
   onApprovalUpdate?: (toolId: string, state: "approved" | "denied") => void;
   onContinuationUpdate?: (requestId: string, state: "stopped" | "continued") => void;
-  /**
-   * Whether to draw the tool cards: the tool name, its JSON arguments and its
-   * output. Development only. Production keeps the approval question and drops
-   * the rest, so the default here is the production answer.
-   */
-  showToolDetails?: boolean;
   /**
    * Every capture this turn made, for an assistant reply.
    *
@@ -179,7 +135,7 @@ function CaptureProblem({ text }: { text: string }) {
  * strings sit in the conversation either way, so this decides what is decoded,
  * never what is retained.
  */
-function ScreenshotDisclosure({
+export function ScreenshotDisclosure({
   screenshots,
 }: {
   screenshots?: TurnScreenshot[];
@@ -387,46 +343,6 @@ function ContinuationActions({
         Continue (+20)
       </button>
     </div>
-  );
-}
-
-type RiskLevel = "low" | "medium" | "high" | "critical";
-
-const RISK_CONFIG: Record<
-  RiskLevel,
-  { label: string; className: string; Icon: React.ComponentType<{ className?: string }> }
-> = {
-  low: {
-    label: "Low risk",
-    className: "text-muted-foreground bg-muted/40",
-    Icon: ShieldAlert,
-  },
-  medium: {
-    label: "Medium risk",
-    className: "text-yellow-700 dark:text-yellow-400 bg-yellow-50/60 dark:bg-yellow-950/30",
-    Icon: AlertTriangle,
-  },
-  high: {
-    label: "High risk",
-    className: "text-orange-700 dark:text-orange-400 bg-orange-50/60 dark:bg-orange-950/30",
-    Icon: AlertTriangle,
-  },
-  critical: {
-    label: "Critical",
-    className: "text-red-700 dark:text-red-400 bg-red-50/60 dark:bg-red-950/30",
-    Icon: ShieldAlert,
-  },
-};
-
-function RiskBadge({ level }: { level: RiskLevel }) {
-  const { label, className, Icon } = RISK_CONFIG[level] ?? RISK_CONFIG.low;
-  return (
-    <span
-      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium ${className}`}
-    >
-      <Icon className="size-3" />
-      {label}
-    </span>
   );
 }
 
@@ -728,7 +644,6 @@ export function ChatMessageComponent({
   onShareResponse,
   onApprovalUpdate,
   onContinuationUpdate,
-  showToolDetails = false,
   screenshots,
 }: ChatMessageProps) {
   const copied = copiedMessageId === `copy-${index}`;
@@ -811,152 +726,26 @@ export function ChatMessageComponent({
     );
   }
 
-  // Tool call requests — with inline approval if pending
+  // Tool rows. A step is drawn by the activity block (`ActivityBlock`), so the
+  // only tool row that reaches here is the one Juno is waiting on: a question,
+  // at the top level of the transcript where it cannot be missed.
   if (msg.role === "tool_call_request") {
-    // Outside development a tool call is not shown at all, with one exception:
-    // one Juno is waiting on. ChatContainerV2 filters the rest out of the list
-    // before they reach here, so this branch only has the question to draw.
-    if (!showToolDetails) {
-      if (!awaitsApproval(msg)) return null;
-      return (
-        <div className="flex justify-start w-full">
-          <ApprovalPrompt
-            msg={msg}
-            onApprove={handleApprove}
-            onDeny={handleDeny}
-            onAlwaysAllow={handleAlwaysAllow}
-            grantedLabel={grantedLabel}
-          />
-        </div>
-      );
-    }
-
-    // One row per tool call. `success` is undefined until the result folds in,
-    // so the same message carries the call through running -> done/failed
-    // instead of spawning a second row underneath it.
-    const hasResult = msg.success !== undefined;
-    const toolState = msg.approval_state === "pending"
-      ? "approval-requested" as const
-      : msg.approval_state === "denied"
-        ? "output-denied" as const
-        : hasResult
-          ? (msg.success ? "output-available" as const : "output-error" as const)
-          : "input-available" as const;
-
+    if (!awaitsApproval(msg)) return null;
     return (
       <div className="flex justify-start w-full">
-        <Tool className="border-border/40">
-          <ToolHeader
-            type="dynamic-tool"
-            state={toolState}
-            toolName={msg.tool_name || "unknown"}
-            title={formatAxActionTitle(msg) ?? msg.tool_name}
-          />
-          <ToolContent>
-            {msg.tool_args && <ToolInput input={msg.tool_args} />}
-            {hasResult && (
-              <ToolOutput
-                output={msg.tool_output}
-                errorText={msg.success ? undefined : msg.result_content}
-              />
-            )}
-            <ScreenshotDisclosure
-              screenshots={
-                msg.screenshot_base64
-                  ? [{ base64: msg.screenshot_base64, toolName: msg.tool_name }]
-                  : undefined
-              }
-            />
-            {msg.tool_id && (
-              <Confirmation
-                state={
-                  msg.approval_state === "pending"
-                    ? "approval-requested"
-                    : msg.approval_state === "denied"
-                      ? "output-denied"
-                      : "approval-responded"
-                }
-              >
-                <ConfirmationRequest>
-                  <div className="flex flex-col gap-2 py-1">
-                    {/* Risk level + target app row */}
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {msg.risk_level && msg.risk_level !== "low" && (
-                        <RiskBadge level={msg.risk_level} />
-                      )}
-                      {msg.target_app && (
-                        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                          <AppWindow className="size-3" />
-                          {msg.target_app}
-                        </span>
-                      )}
-                    </div>
-
-                    <ConfirmationActions>
-                      <ConfirmationAction onClick={() => handleApprove(msg.tool_id!)}>
-                        Approve
-                      </ConfirmationAction>
-                      <ConfirmationAction variant="outline" onClick={() => handleDeny(msg.tool_id!)}>
-                        Deny
-                      </ConfirmationAction>
-                      {/* No standing-yes answer here on purpose. This is the
-                          development card, which #644 deliberately left as it
-                          was, and the third answer belongs with the question a
-                          person actually reads, not in a debug disclosure. */}
-                    </ConfirmationActions>
-
-                    <ApprovalCountdown
-                      timeoutSeconds={msg.approval_timeout_seconds ?? 60}
-                      isPending={msg.approval_state === "pending"}
-                    />
-                  </div>
-                </ConfirmationRequest>
-                <ConfirmationAccepted>Tool execution approved</ConfirmationAccepted>
-                <ConfirmationRejected>Tool execution denied</ConfirmationRejected>
-              </Confirmation>
-            )}
-          </ToolContent>
-        </Tool>
+        <ApprovalPrompt
+          msg={msg}
+          onApprove={handleApprove}
+          onDeny={handleDeny}
+          onAlwaysAllow={handleAlwaysAllow}
+          grantedLabel={grantedLabel}
+        />
       </div>
     );
   }
 
-  // Tool call results
-  if (msg.role === "tool_call_result") {
-    // A result that arrived without its call. Nothing to ask, so production
-    // shows nothing; the container has already filtered it out.
-    if (!showToolDetails) return null;
-
-    const resultState = (msg.success ?? true)
-      ? "output-available" as const
-      : "output-error" as const;
-
-    return (
-      <div className="flex justify-start w-full">
-        <Tool className="border-border/40">
-          <ToolHeader
-            type="dynamic-tool"
-            state={resultState}
-            toolName={msg.tool_name || "unknown"}
-            title={formatAxActionTitle(msg) ?? msg.tool_name}
-          />
-          <ToolContent>
-            <ToolOutput
-              output={msg.tool_output}
-              errorText={(msg.success ?? true) ? undefined : msg.content}
-            />
-            <ScreenshotDisclosure
-              screenshots={
-                msg.screenshot_base64
-                  ? [{ base64: msg.screenshot_base64, toolName: msg.tool_name }]
-                  : undefined
-              }
-            />
-          </ToolContent>
-        </Tool>
-      </div>
-    );
-  }
+  // A result that arrived without its call is a step too, in the block.
+  if (msg.role === "tool_call_result") return null;
 
   const from = msg.role === "user" ? "user" : "assistant";
 
