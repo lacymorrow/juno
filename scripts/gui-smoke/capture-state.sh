@@ -31,8 +31,16 @@ for _ in $(seq 1 40); do
   sleep 1
 done
 [ -n "$WIN" ] || { echo "FAIL: no window found for pid $PID"; swift "$HERE/dump-windows.swift" "$PID" || true; screencapture -x "$OUT/$STATE-fullscreen-debug.png" || true; exit 1; }
-sleep 3  # let the first paint settle
+# A window can exist before its webview paints (title bar over a white body).
+# Retake until the content check passes, up to a deadline; the check itself stays
+# strict, so a window that never paints still fails the job.
 PNG="$OUT/$STATE.png"
-screencapture -x -o -l "$WIN" "$PNG" || { echo "FAIL: screencapture exited non-zero"; exit 1; }
 echo "state=$STATE pid=$PID win=$WIN"
-swift "$HERE/check-png.swift" "$PNG"
+ok=0
+for try in $(seq 1 15); do
+  sleep 2
+  screencapture -x -o -l "$WIN" "$PNG" || { echo "FAIL: screencapture exited non-zero"; exit 1; }
+  if swift "$HERE/check-png.swift" "$PNG"; then ok=1; break; fi
+  echo "try $try: not painted yet"
+done
+[ "$ok" = 1 ] || { echo "FAIL: $STATE never produced a painted window"; exit 1; }
