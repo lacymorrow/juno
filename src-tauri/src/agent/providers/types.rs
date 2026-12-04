@@ -2595,7 +2595,7 @@ mod tests {
             Provider::Local.computer_use("qwen3.8-27b"),
             ComputerUse::FunctionTools
         );
-        assert!(Provider::Local.uses_computer_toolset("qwen3.8-27b") == false);
+        assert!(!Provider::Local.uses_computer_toolset("qwen3.8-27b"));
         assert!(Provider::Local.computer_use_beta_flag("anything").is_none());
         assert!(Provider::Local.computer_use_refusal("anything").is_none());
     }
