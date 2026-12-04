@@ -1443,10 +1443,15 @@ async fn attach_window_changes(response: &mut Value) {
                 continue;
             }
         }
-        // The tool description already says how to read these.
+        // The tool description already says how to read these. What it cannot
+        // say is that the model may have lost the earlier list (the baseline is
+        // marked heard on description, not delivery), so keep one short hint.
         if let Some(changes) = changes.as_object_mut() {
-            changes.remove("note");
             changes.remove("how");
+            changes.insert(
+                "note".to_string(),
+                json!(computer_use_ai_sdk::ax_elements::FULL_LISTING_HINT),
+            );
         }
         if let Some(response) = response.as_object_mut() {
             response.insert("window_changes".to_string(), changes);

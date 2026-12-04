@@ -108,6 +108,12 @@ pub fn element_entry(id: &str, info: &ElementInfo, at: Option<(f64, f64)>) -> Va
     entry
 }
 
+/// Said with every changes-only report: the baseline is marked heard when a
+/// listing is described, not delivered, so the model cannot always tell it
+/// lost the earlier list.
+pub const FULL_LISTING_HINT: &str =
+    "If a control you expect is missing, list again with full:true.";
+
 /// Put what a listing has to say into `response`: every entry under
 /// `elements`, or what differs from the last listing under `changes`.
 pub fn write_report(response: &mut Value, mut entries: Vec<Value>, report: Report) {
@@ -127,9 +133,9 @@ pub fn write_report(response: &mut Value, mut entries: Vec<Value>, report: Repor
                 changes["removed"] = json!(removed);
             }
             response["changes"] = changes;
-            response["note"] = json!(
-                "Since your last listing of this window. Controls not shown are unchanged and keep their ids."
-            );
+            response["note"] = json!(format!(
+                "Since your last listing of this window. Controls not shown are unchanged and keep their ids. {FULL_LISTING_HINT}"
+            ));
         }
     }
 }
@@ -714,6 +720,21 @@ mod macos_impl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_changes_report_carries_the_full_listing_hint() {
+        let mut response = json!({});
+        write_report(
+            &mut response,
+            vec![],
+            Report::Changes {
+                changed: vec![],
+                removed: Some("e2".to_string()),
+            },
+        );
+        let note = response["note"].as_str().unwrap_or_default();
+        assert!(note.contains(FULL_LISTING_HINT), "{note}");
+    }
+
     use super::*;
 
     #[test]
