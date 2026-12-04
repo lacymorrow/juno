@@ -617,6 +617,9 @@ pub struct SttModelInfo {
     /// it out loud, so removing the model you are dictating on cannot quietly
     /// drop you onto a worse one (LAC-6448).
     pub removal_activates: Option<String>,
+    /// Juno keeps its own copy, so a network that blocks Hugging Face does not
+    /// stop this row from downloading.
+    pub mirrored: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -907,9 +910,10 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
                 speed: def.speed,
                 accuracy: def.accuracy,
                 removal_activates,
+                mirrored: crate::model_mirror::dictation_model(def.id).is_some(),
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
 
     // Offer whatever this Mac's Balanced row is, not Parakeet specifically.
     // The gate used to be `is_arm64`, from when Intel had no build at all; an
@@ -943,6 +947,15 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
         crate::model_host::ensure_in_background();
     }
 
+    // "Not available on this network" above a row whose Download works would
+    // be wrong about that row.
+    let some_still_download = models.iter().any(|m| m.mirrored && !m.downloaded);
+    let network_note = if network == crate::model_host::HostStatus::Blocked && some_still_download {
+        Some(SOME_NOT_ON_THIS_NETWORK.to_string())
+    } else {
+        network.note().map(str::to_string)
+    };
+
     Ok(SttModelsStatus {
         arch,
         models,
@@ -951,7 +964,7 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
         offer_recommended,
         quality_notice,
         network,
-        network_note: network.note().map(str::to_string),
+        network_note,
     })
 }
 
@@ -1019,6 +1032,9 @@ pub async fn get_stt_models_status(app: AppHandle) -> Result<SttModelsStatus, St
 // Download
 // ---------------------------------------------------------------------------
 
+/// The line above the list when some rows download here and some do not.
+const SOME_NOT_ON_THIS_NETWORK: &str = "Some models aren't available on this network.";
+
 struct FetchFile {
     url: String,
     name: String,
@@ -1027,6 +1043,8 @@ struct FetchFile {
     expected_bytes: Option<u64>,
     /// Smallest honest size, when only an approximate one is known.
     min_bytes: Option<u64>,
+    /// Checked once the file is complete. Set for mirrored files.
+    sha256: Option<&'static str>,
 }
 
 /// The smallest a model file could honestly be, for the files the catalog
@@ -1044,6 +1062,7 @@ fn fetch_plan(def: &ModelDef) -> Vec<FetchFile> {
             name: def.filename.to_string(),
             expected_bytes: None,
             min_bytes: min_bytes_for(def),
+            sha256: None,
         }],
         Engine::Parakeet => {
             let variant = parakeet_variant(def);
@@ -1056,10 +1075,24 @@ fn fetch_plan(def: &ModelDef) -> Vec<FetchFile> {
                     // Pinned exactly by the manifest, so a floor adds nothing.
                     expected_bytes: Some(f.bytes),
                     min_bytes: None,
+                    sha256: None,
                 })
                 .collect()
         }
     }
+}
+
+fn mirror_plan(files: &[crate::model_mirror::MirrorFile]) -> Vec<FetchFile> {
+    files
+        .iter()
+        .map(|f| FetchFile {
+            url: f.url(),
+            name: f.path.to_string(),
+            expected_bytes: Some(f.bytes),
+            min_bytes: None,
+            sha256: Some(f.sha256),
+        })
+        .collect()
 }
 
 fn expected_total_bytes(model_id: &str) -> u64 {
@@ -1174,26 +1207,8 @@ pub fn start_download(
                 ""
             }
         );
-        // Pressing Download is the person asking, so a stale "no" is never
-        // allowed to stand: it is re-checked before it refuses anything, and
-        // a network that has since been fixed works from this button alone.
-        // A known-good or not-yet-asked network is not probed at all, because
-        // the download about to start is the better probe and the person is
-        // not made to wait for a worse one.
-        let known = crate::model_host::status();
-        let host = if known.may_fetch() {
-            known
-        } else {
-            crate::model_host::recheck().await
-        };
-        let outcome = if !host.may_fetch() {
-            info!("[SttModels] Not downloading {}: {:?}", model_id, host);
-            // Which refusal this is matters to the person reading it: a
-            // machine with no route is not a machine behind a proxy. See
-            // `FetchError::for_host`.
-            Err(FetchError::for_host(host))
-        } else {
-            match run_download(&app, def, &state, &cancel, activate_when_done).await {
+        let outcome =
+            match download_from_any_host(&app, def, &state, &cancel, activate_when_done).await {
                 Ok(()) => Ok(()),
                 Err(_) if cancel.load(Ordering::SeqCst) => {
                     info!("[SttModels] Download of {} cancelled", model_id);
@@ -1205,16 +1220,9 @@ pub fn start_download(
                         model_id,
                         e.detail()
                     );
-                    // The download is the most faithful probe there is, so what
-                    // it ran into settles the question for every other model
-                    // fetch, Kokoro's voice included.
-                    if matches!(e, FetchError::Network(_) | FetchError::HostUnavailable) {
-                        crate::model_host::recheck_in_background();
-                    }
                     Err(e)
                 }
-            }
-        };
+            };
 
         // Read back, not the value this task started with: a press may have
         // joined the download while it ran (`join_active_download`). Taken
@@ -1268,12 +1276,77 @@ async fn remove_staging(staging: &Path, validators: &Path) {
     let _ = tokio::fs::remove_dir_all(validators).await;
 }
 
+/// Download a model from Hugging Face, or from Juno's own copy when this
+/// network blocks Hugging Face and the model has one.
+async fn download_from_any_host(
+    app: &AppHandle,
+    def: &ModelDef,
+    state: &SharedDownloadState,
+    cancel: &AtomicBool,
+    activate_when_done: bool,
+) -> Result<(), FetchError> {
+    use crate::model_host::{self, HostStatus};
+
+    let mirror = crate::model_mirror::dictation_model(def.id);
+    // Pressing Download is the person asking, so a stale "no" is never allowed
+    // to stand: it is re-checked before it refuses anything, and a network
+    // that has since been fixed works from this button alone. A known-good
+    // network is not probed at all, because the download about to start is
+    // the better probe. One nobody has asked about is probed only when there
+    // is a second host to choose: finding out from the download can take
+    // fifteen minutes of retries.
+    let known = model_host::status();
+    let host = match known {
+        HostStatus::Unknown if mirror.is_some() => model_host::settle().await,
+        known if known.may_fetch() => known,
+        _ => model_host::recheck().await,
+    };
+    let outcome = if host.may_fetch() {
+        let files = fetch_plan(def);
+        let outcome = run_download(app, def, state, cancel, activate_when_done, files).await;
+        // The download is the most faithful probe there is, so what it ran
+        // into settles the question for every other model fetch, Kokoro's
+        // voice included.
+        if matches!(
+            outcome,
+            Err(FetchError::Network(_) | FetchError::HostUnavailable)
+        ) && !cancel.load(Ordering::SeqCst)
+        {
+            model_host::recheck_in_background();
+        }
+        outcome
+    } else {
+        info!(
+            "[SttModels] Not downloading {} from Hugging Face: {:?}",
+            def.id, host
+        );
+        // Which refusal this is matters to the person reading it: a machine
+        // with no route is not a machine behind a proxy. See
+        // `FetchError::for_host`.
+        Err(FetchError::for_host(host))
+    };
+
+    let Some(files) = mirror else {
+        return outcome;
+    };
+    if outcome != Err(FetchError::HostUnavailable)
+        || cancel.load(Ordering::SeqCst)
+        || !crate::model_mirror::answers().await
+    {
+        return outcome;
+    }
+    info!("[SttModels] Downloading {} from Juno's own copy", def.id);
+    let files = mirror_plan(files);
+    run_download(app, def, state, cancel, activate_when_done, files).await
+}
+
 async fn run_download(
     app: &AppHandle,
     def: &ModelDef,
     state: &SharedDownloadState,
     cancel: &AtomicBool,
     activate_when_done: bool,
+    files: Vec<FetchFile>,
 ) -> Result<(), FetchError> {
     let models_dir = models_dir(app).map_err(FetchError::Permanent)?;
     if models_dir
@@ -1292,17 +1365,13 @@ async fn run_download(
         .await
         .map_err(|e| FetchError::Permanent(format!("create download directory: {}", e)))?;
 
-    if let Err(e) = fetch_all(
-        app,
-        def,
-        state,
-        cancel,
-        activate_when_done,
-        &staging,
-        &validators,
-    )
-    .await
-    {
+    let plan = DownloadPlan {
+        model_id: def.id,
+        files,
+        staging: &staging,
+        validators: &validators,
+    };
+    if let Err(e) = fetch_all(app, plan, state, cancel, activate_when_done).await {
         if !e.keeps_partial() {
             remove_staging(&staging, &validators).await;
         }
@@ -1388,16 +1457,27 @@ impl Reporter<'_> {
     }
 }
 
+/// What one download fetches, and where it is put while it arrives.
+struct DownloadPlan<'a> {
+    model_id: &'static str,
+    files: Vec<FetchFile>,
+    staging: &'a Path,
+    validators: &'a Path,
+}
+
 async fn fetch_all(
     app: &AppHandle,
-    def: &ModelDef,
+    plan: DownloadPlan<'_>,
     state: &SharedDownloadState,
     cancel: &AtomicBool,
     activate_when_done: bool,
-    staging: &Path,
-    validators: &Path,
 ) -> Result<(), FetchError> {
-    let files = fetch_plan(def);
+    let DownloadPlan {
+        model_id,
+        files,
+        staging,
+        validators,
+    } = plan;
     // No overall timeout: a 3 GB model on slow Wi-Fi is legitimately long.
     // A stalled body is caught per chunk by the policy's idle timeout.
     let client = reqwest::Client::builder()
@@ -1410,7 +1490,7 @@ async fn fetch_all(
     let mut reporter = Reporter {
         app,
         state,
-        model_id: def.id,
+        model_id,
         activate_when_done,
         total_bytes: files.iter().filter_map(|f| f.expected_bytes).sum(),
         done_bytes: 0,
@@ -1450,6 +1530,9 @@ async fn fetch_all(
             FetchEvent::Waiting => reporter.emit(current, true, true),
         };
         let size = fetch_resumable(&client, &target, &policy, cancel, &mut on_event).await?;
+        if let Some(sha256) = file.sha256 {
+            crate::model_mirror::verify(&path, sha256).await?;
+        }
         if unsized_file {
             reporter.total_bytes = base_total + size;
         }
@@ -2530,6 +2613,14 @@ mod tests {
         assert_eq!(plan.len(), 3);
         assert!(plan.iter().all(|f| f.expected_bytes.is_some()));
         assert!(plan.iter().all(|f| f.url.contains("/resolve/0bbb45a3")));
+        // Juno's own copy is the same files, each with a checksum.
+        let mirrored = mirror_plan(crate::model_mirror::dictation_model(PARAKEET_ID).unwrap());
+        assert_eq!(mirrored.len(), plan.len());
+        for (copy, original) in mirrored.iter().zip(&plan) {
+            assert_eq!(copy.expected_bytes, original.expected_bytes);
+            assert_eq!(copy.name, original.name);
+            assert!(copy.sha256.is_some());
+        }
         assert_eq!(expected_total_bytes(PARAKEET_ID), 661_191_684);
         // The pane shows the same number the download verifies.
         assert_eq!(def.size_mb, 661);

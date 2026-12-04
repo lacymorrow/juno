@@ -46,3 +46,14 @@ SOFTWARE.
 Juno is running on. Nothing from it is redistributed. On macOS that file is
 the BSD `web2` list, drawn from Webster's Second International Dictionary
 (1934), which is in the public domain.
+
+## Speech models
+
+Juno downloads these when they are first needed. Unmodified copies are kept on
+the `models-v1` GitHub release for networks that block Hugging Face.
+
+- **Parakeet TDT 0.6B v2** by NVIDIA, licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). ONNX export by
+  [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx).
+- **Kokoro-82M** by [hexgrad](https://huggingface.co/hexgrad/Kokoro-82M),
+  licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).

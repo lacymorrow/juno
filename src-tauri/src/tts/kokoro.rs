@@ -28,6 +28,7 @@
 //!   `.await`.
 
 use super::kokoro_recovery::{guard, with_recovery, Engine, Fault, GpuHealth};
+use crate::model_host::HostStatus;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use std::io::Read as _;
 use std::path::Path;
@@ -303,16 +304,28 @@ fn real_time_factor(synthesis_ms: u128, audio_secs: f32) -> Option<f32> {
 /// or the person pressing Try again. A failure that has nothing to do with
 /// the network simply stays latched, which is the calm outcome: the Mac's
 /// voice speaks, and the reason sits in Settings for whoever goes looking.
-static LAST_FAILURE: StdMutex<Option<(crate::model_host::HostStatus, String)>> =
-    StdMutex::new(None);
+///
+/// A failure on a blocked network also re-arms when the route changes: there
+/// the fetch was from Juno's own copy, and the next network may be blocked for
+/// Hugging Face too and still let that copy through.
+static LAST_FAILURE: StdMutex<Option<LoadFailure>> = StdMutex::new(None);
+
+struct LoadFailure {
+    host: crate::model_host::HostStatus,
+    network: u64,
+    reason: String,
+}
 
 /// The reason to refuse a fresh load without attempting one, if the last
 /// failure still stands under the host answer in force now.
 fn latched_failure() -> Option<String> {
     let host = crate::model_host::status();
     let slot = LAST_FAILURE.lock().ok()?;
-    let (at, reason) = slot.as_ref()?;
-    (!may_try_again(Some(*at), host)).then(|| reason.clone())
+    let last = slot.as_ref()?;
+    if last.host == HostStatus::Blocked && last.network != crate::model_host::network_generation() {
+        return None;
+    }
+    (!may_try_again(Some(last.host), host)).then(|| last.reason.clone())
 }
 
 /// Whether a load should be attempted, given what the last one did and
@@ -327,7 +340,11 @@ fn may_try_again(
 
 fn latch_failure(reason: &str) {
     if let Ok(mut slot) = LAST_FAILURE.lock() {
-        *slot = Some((crate::model_host::status(), reason.to_string()));
+        *slot = Some(LoadFailure {
+            host: crate::model_host::status(),
+            network: crate::model_host::network_generation(),
+            reason: reason.to_string(),
+        });
     }
 }
 
@@ -362,8 +379,34 @@ fn can_arrive(on_disk: bool, may_fetch: bool) -> bool {
 fn kokoro_can_arrive() -> bool {
     can_arrive(
         crate::tts::voices::kokoro_model_on_disk(),
-        crate::model_host::may_fetch(),
+        crate::model_host::may_fetch() || MIRROR_FETCHING.load(Ordering::SeqCst),
     )
+}
+
+/// Juno's own copy of the voice has answered and is downloading, so "One
+/// minute while I download my voice" is true on a network that blocks Hugging
+/// Face.
+static MIRROR_FETCHING: AtomicBool = AtomicBool::new(false);
+
+/// Fetch the voice from Juno's own copy. Blocking: every caller of
+/// `load_kokoro` is on a blocking thread.
+fn fetch_from_mirror() -> Result<(), String> {
+    use crate::commands::model_download::FetchError;
+    let dir = crate::tts::voices::kokoro_model_dir().ok_or("No home directory for the voice")?;
+    let fetched = tauri::async_runtime::block_on(async {
+        if !crate::model_mirror::answers().await {
+            return Err(FetchError::HostUnavailable);
+        }
+        info!("[Kokoro] Downloading the voice from Juno's own copy (about 327 MB)");
+        MIRROR_FETCHING.store(true, Ordering::SeqCst);
+        let fetched = crate::model_mirror::fetch_into(crate::model_mirror::KOKORO, &dir).await;
+        MIRROR_FETCHING.store(false, Ordering::SeqCst);
+        fetched
+    });
+    fetched.map_err(|e| {
+        warn!("[Kokoro] Could not fetch the voice: {}", e.detail());
+        e.human_message().trim_end_matches('.').to_string()
+    })
 }
 
 /// Whether a cached file is a web page. Nothing Kokoro downloads starts with
@@ -413,7 +456,14 @@ fn fault(error: any_tts::TtsError) -> Fault {
 }
 
 fn build_kokoro(use_gpu: bool) -> Result<KokoroModel, Fault> {
-    let config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro);
+    let mut config = any_tts::TtsConfig::new(any_tts::ModelType::Kokoro);
+    // Given no directory, any-tts asks Hugging Face for files this model does
+    // not have, even with the whole model on disk.
+    if let Some(dir) = crate::tts::voices::kokoro_model_dir() {
+        if crate::model_mirror::complete(crate::model_mirror::KOKORO, &dir) {
+            config = config.with_model_path(dir.to_string_lossy());
+        }
+    }
     let config = if use_gpu {
         // Metal where the Mac has it, CPU otherwise.
         config.with_preferred_runtime()
@@ -441,9 +491,10 @@ fn build_kokoro(use_gpu: bool) -> Result<KokoroModel, Fault> {
 /// A new engine, on the GPU while the GPU is worth trying.
 fn load_kokoro() -> Result<KokoroModel, String> {
     // Kokoro's weights come from Hugging Face, so on a network that blocks it
-    // no number of attempts produces a voice. The attempt is simply not made:
-    // the Mac's own voice is already next in the chain and `tts::mod` falls
-    // to it the moment this returns an error.
+    // no number of attempts there produces a voice. Juno's own copy is asked
+    // once instead; if that is out of reach too, the Mac's own voice is
+    // already next in the chain and `tts::mod` falls to it the moment this
+    // returns an error.
     //
     // This is the guard that matters, because it sits in the one function
     // every path to a download goes through: the warm-up in
@@ -455,7 +506,7 @@ fn load_kokoro() -> Result<KokoroModel, String> {
     let on_disk = crate::tts::voices::kokoro_model_on_disk();
     if !on_disk {
         let host = crate::model_host::status();
-        if !host.may_fetch() {
+        if !host.may_fetch() && host != HostStatus::Blocked {
             return Err(note_unavailable(host));
         }
         // A load that already failed under this same answer is not tried
@@ -463,8 +514,15 @@ fn load_kokoro() -> Result<KokoroModel, String> {
         if let Some(reason) = latched_failure() {
             return Err(reason);
         }
+        if host == HostStatus::Blocked {
+            if let Err(reason) = fetch_from_mirror() {
+                set_load_problem(Some(reason.clone()));
+                latch_failure(&reason);
+                return Err(reason);
+            }
+        }
     }
-    info!("[Kokoro] Loading Kokoro-82M (first run downloads ~82MB from HuggingFace Hub)");
+    info!("[Kokoro] Loading Kokoro-82M (the first run downloads about 327 MB)");
     let use_gpu = GPU_SUPPORTED && GPU.usable();
     let mut result = guard(|| build_kokoro(use_gpu));
     if let (true, Err(Fault::Broken(e))) = (use_gpu, &result) {
@@ -537,8 +595,10 @@ pub fn sync_with_engine(engine: &str, on_settled: impl FnOnce() + Send + 'static
     // utterance does not spend a blocking thread learning what is already
     // known. `stand_in` calls this for everything Juno says while Kokoro is
     // not ready, which is what made this the loop (LAC-7938).
-    if !kokoro_can_arrive() {
-        note_unavailable(crate::model_host::status());
+    // A blocked network is not answered here: Juno's own copy may get through.
+    let host = crate::model_host::status();
+    if !kokoro_can_arrive() && host != HostStatus::Blocked {
+        note_unavailable(host);
         return;
     }
     // Nothing Juno says starts a load that already failed under this same

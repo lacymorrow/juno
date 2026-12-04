@@ -176,8 +176,9 @@ function ModelRow({ model, stt, advanced }: RowProps) {
     // away: pressing it is how the person says "try this network again", and
     // the backend re-probes before it fetches. One control, not a disabled
     // button plus a separate Retry somewhere else. No internet at all is
-    // different: there is nothing to try until it comes back.
-    const blocked = stt.network === "blocked";
+    // different: there is nothing to try until it comes back. A mirrored model
+    // downloads either way.
+    const blocked = stt.network === "blocked" && !model.mirrored;
     const label = failed || blocked ? "Try again" : "Download";
     action = (
       <Button
