@@ -361,7 +361,10 @@ impl OpenAIBrain {
     /// prose, and the model did not say so — it read `width`/`height` out of the
     /// surrounding JSON and described a screen it could not see (LAC-9782).
     fn tool_screenshot(message: &Message) -> Option<ToolScreenshot> {
-        if message.role != Role::Tool {
+        // NEGATIVE CONTROL (LAC-9782): one-token mutant that makes the gate
+        // never match a tool message, so the new behaviour is removed while the
+        // refactor stays intact. Reverted in the next commit.
+        if message.role != Role::System {
             return None;
         }
         // Gate on the tool name, not on the key alone. `extract_screenshot_base64`
