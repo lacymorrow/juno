@@ -398,7 +398,7 @@ mod macos_impl {
         children
             .iter()
             .filter(|child| string_attr(child, "AXRole").as_deref() != Some("AXScrollBar"))
-            .filter_map(|child| frame_of(child))
+            .filter_map(frame_of)
             .map(|frame| frame.3)
             .reduce(f64::max)
     }
