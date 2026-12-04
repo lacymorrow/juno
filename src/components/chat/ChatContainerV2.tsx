@@ -12,11 +12,7 @@ import { isBlockRow } from "@/lib/stepActivity";
 import { useEventListener } from "@/hooks/useEventListener";
 import { EVENTS } from "@/lib/constants.generated";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
-import {
-  formatTurnSummary,
-  summarizeTurn,
-  turnScreenshots,
-} from "@/lib/turn-summary";
+import { turnScreenshots } from "@/lib/turn-summary";
 import type { ShareAnchor } from "@/hooks/useConversation";
 import { ExamplePrompts, type BackendStatus } from "@/components/ExamplePrompts";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
@@ -261,19 +257,6 @@ const ChatPane = React.memo(function ChatPane({
               />
             </RecoverableBoundary>
             )}
-
-            {/* What the turn cost, for turns that spent anything. A reply that
-                used no tools returns null and renders nothing, so ordinary
-                chat stays clean and only real work reports itself. */}
-            {(() => {
-              const summary = summarizeTurn(conversation, index);
-              if (!summary) return null;
-              return (
-                <div className="mt-1 text-[11px] text-muted-foreground/60 cursor-default tabular-nums">
-                  {formatTurnSummary(summary)}
-                </div>
-              );
-            })()}
           </div>
         );
       });
