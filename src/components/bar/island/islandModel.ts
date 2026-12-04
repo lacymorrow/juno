@@ -78,10 +78,10 @@ export function composerHeightFor(textHeight: number, images = 0): number {
 
 /**
  * Whether the composer has something to send: words, or a picture on its own
- * ("what is this?"), and no turn already on its way.
+ * ("what is this?"). While Juno works it is queued by Rust, not refused.
  */
-export function canSend({ draft, images, working }: { draft: string; images: number; working: boolean }): boolean {
-  return !working && (draft.trim() !== "" || images > 0);
+export function canSend({ draft, images }: { draft: string; images: number }): boolean {
+  return draft.trim() !== "" || images > 0;
 }
 
 /** The tallest the shape gets. Taller answers scroll inside it. */
@@ -591,9 +591,9 @@ export function composerPlaceholder(input: PlaceholderInput): Words {
       return { text: "Sending…", tone: "dim" };
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return input.runningTool
-        ? { text: input.runningTool, tone: "plain" }
-        : { text: "Thinking…", tone: "dim" };
+      if (input.runningTool) return { text: input.runningTool, tone: "plain" };
+      // Beside an answer the box invites the next message: it is queued.
+      return { text: input.answerShown ? "Type your next message" : "Thinking…", tone: "dim" };
     case UI.BAR_STATES_SPEAKING:
       return input.answerShown
         ? { text: "Follow up", tone: "dim" }

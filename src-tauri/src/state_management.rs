@@ -515,6 +515,10 @@ pub async fn handle_agent_capture_state_transition(
     if bar == CaptureBar::Follows {
         if active {
             crate::commands::ui_commands::handle_agent_started(app_handle).await;
+        } else if app_state.is_agent_executing() {
+            // A capture that ends while a run is going (a spoken follow-up,
+            // cancelled) puts the bar back on that run.
+            crate::commands::ui_commands::handle_dictation_finished(app_handle, None).await;
         } else {
             crate::commands::ui_commands::handle_agent_stopped(app_handle).await;
         }
@@ -571,6 +575,8 @@ pub async fn handle_agent_execution_state_transition(
             Some(steps) => app_state.mark_agent_execution_started_with_steps(id, steps)?,
             None => app_state.mark_agent_execution_started(id)?,
         }
+        let conversation_id = app_state.current_conversation_id.lock().await.clone();
+        app_state.set_executing_conversation_id(conversation_id);
     } else {
         app_state.mark_agent_execution_finished();
     }

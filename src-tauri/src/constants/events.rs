@@ -222,22 +222,14 @@ pub mod menu {
     pub const TOGGLE_FLOATING_BAR_REQUESTED: &str = "toggle-floating-bar-requested";
     pub const CENTER_FLOATING_BAR_REQUESTED: &str = "center-floating-bar-requested";
     pub const TOGGLE_DEV_PANEL_REQUESTED: &str = "toggle-dev-panel-requested";
-    pub const UPDATE_CHECK_REQUESTED: &str = "update-check-requested";
     pub const ABOUT_REQUESTED: &str = "about-requested";
 
     // View menu events
     pub const VIEW_CHAT: &str = "menu-view-chat";
     pub const VIEW_DEVTOOLS: &str = "menu-view-devtools";
-    pub const VIEW_PERMISSIONS: &str = "menu-view-permissions";
 
     // Chat menu events
     pub const CLEAR_CHAT: &str = "menu-clear-chat";
-
-    // Modal events
-    pub const SHOW_HELP: &str = "menu-show-help";
-    pub const SHOW_FEEDBACK: &str = "menu-show-feedback";
-    pub const EXPORT_CHAT: &str = "menu-export-chat";
-    pub const IMPORT_CHAT: &str = "menu-import-chat";
     pub const OPEN_SETTINGS: &str = "menu-open-settings";
 
     // Reload events
@@ -371,6 +363,9 @@ pub mod messages {
     /// A past conversation was reloaded; payload carries a `messages` array of
     /// ChatMessage for the frontend to drop straight into the chat.
     pub const CONVERSATION_LOADED: &str = "conversation-loaded";
+    /// The queue of messages sent while Juno works changed. Payload:
+    /// `message_queue::Snapshot` (`revision`, `items`, `returnedTo`).
+    pub const QUEUE_CHANGED: &str = "message-queue-changed";
 }
 
 /// Cloud and connection events
@@ -557,6 +552,12 @@ pub mod scheduler {
     pub const AUTOMATIONS_CHANGED: &str = "scheduled-automations-changed";
     /// Emitted when a scheduled automation fires, with id/name/query/success payload
     pub const AUTOMATION_FIRED: &str = "scheduled-automation-fired";
+}
+
+/// What Juno remembers about the person (`persistent_memory.rs`)
+pub mod memory {
+    /// Emitted whenever a remembered line is added, changed or deleted
+    pub const CHANGED: &str = "persistent-memory-changed";
 }
 
 /// Plugin events (namespaced with plugin:)

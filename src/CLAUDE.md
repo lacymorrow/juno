@@ -151,10 +151,11 @@ return () => { unlisten.then((fn) => fn()); };
 ### Common Tauri Commands
 
 - `media_get_state` / `media_control` - Live player state for the agent-rendered `NowPlayingCard` (Spotify and Apple Music via AppleScript; the app is addressed as `Music`, shown as "Apple Music"). Music has no artwork URL, so the backend exports the track's artwork bytes once into `$APPCACHE/media-artwork/` and returns an `asset://` URL (asset protocol scope + `img-src` CSP in `tauri.conf.json`). Components that show live state (play/pause, progress) must read it from a live source like this; a `QueryButton` is a one-shot request and is never a play/pause toggle.
-- Bare playback commands ("pause Spotify", "what's playing?") never reach the model: `src-tauri/src/agent/local_intents.rs` answers them in `submit_query` with one AppleScript call and the pre-built `NowPlayingCard`, emitting the same stream events as an agent run. Extend the grammar there, not in the prompt.
+- Bare playback commands ("pause Spotify", "what's playing?") never reach the model: `src-tauri/src/agent/local_intents/` answers them in `run_turn` with one AppleScript call and the pre-built `NowPlayingCard`, emitting the same stream events as an agent run. Extend the grammar there, not in the prompt.
 - `<Why>…</Why>` in an agent response is method rationale. `mixed-content-renderer.tsx` lifts it out before JSX parsing and renders it through `WhyBlock` (collapsed by default); a legacy `**Why X instead of Y:**` paragraph is collapsed the same way.
 - `dispatch_query` - Submit a user query from any UI surface (chat input, example prompt, agent-rendered `QueryButton`). Fire-and-forget: the backend emits `user-message-submitted` (append the message, set processing) and runs the agent. Never call `submit_query` from the frontend.
-- `submit_query` - Backend entry point that runs the agent; used by the `agent-query-ready` listener, CLI, cloud, and scheduler
+- `submit_query` - Backend entry point that replaces the running turn; used by the CLI, cloud, and scheduler
+- `submit_person_message` - Backend entry point for what the person types or speaks (the `agent-query-ready` and voice listeners). While Juno is working the message waits in the queue (`message_queue.rs`)
 - `get_settings` / `update_settings` - Settings management
 - `start_dictation` / `stop_dictation` - Voice control
 - `capture_screenshot` - Screenshot functionality

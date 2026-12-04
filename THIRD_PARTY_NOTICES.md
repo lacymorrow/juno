@@ -11,6 +11,7 @@ one is listed here with its licence and what was taken.
 | Juno | Orca | What was taken |
 |---|---|---|
 | `src-tauri/mcp-server-os-level/src/ax_elements.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/SnapshotRendering.swift` | The browser tab strip rule: with ten or more tabs, keep the active one, say how many were left out, and count only what is kept against the limit. Juno recognises a tab by its accessibility subrole and never collapses tabs inside a web page. |
+| `src-tauri/mcp-server-os-level/src/element_snapshots.rs` | `native/computer-use-macos/Sources/OrcaComputerUseMacOSCore/StableElementIndexes.swift`, `src/main/computer/computer-snapshot-tree-diff.ts` | Stable element numbers across listings of a window, and listings that carry only what changed (changed lines, removed ranges, or no change), falling back to the full list when elements were added or moved or the change is over half the list. Rewritten in Rust over Juno's flat element list. |
 
 ```
 MIT License
