@@ -47,6 +47,8 @@ interface ConversationContextValue {
   isAtBottom: boolean;
   /** Jump to the newest message and re-arm autoscroll. */
   scrollToBottom: () => void;
+  /** Scroll the "New" line to the top and stop following new content. */
+  scrollToNew: () => void;
   /** Callback ref for the element that actually scrolls. */
   scrollRef: (el: HTMLDivElement | null) => void;
   /** Callback ref for the message list inside the scroller. */
@@ -107,6 +109,18 @@ function useConversationAutoScroll(): ConversationContextValue {
     selfScrollAt.current = performance.now();
     el.scrollTop = el.scrollHeight;
     setIsAtBottom(true);
+  }, []);
+
+  const scrollToNew = useCallback(() => {
+    const el = scrollElement.current;
+    const line = el?.querySelector("[data-new-marker]");
+    if (!el || !line) return;
+    // The reader now starts at the line, so new content must stop pulling the
+    // view down. Marked as our own write so the scroll event does not re-pin.
+    pinned.current = false;
+    selfScrollAt.current = performance.now();
+    line.scrollIntoView({ block: "start" });
+    setIsAtBottom(distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX);
   }, []);
 
   /** Run after layout, whenever the scroller or the list changes size. */
@@ -193,8 +207,8 @@ function useConversationAutoScroll(): ConversationContextValue {
   );
 
   return useMemo(
-    () => ({ isAtBottom, scrollToBottom, scrollRef, contentRef }),
-    [isAtBottom, scrollToBottom, scrollRef, contentRef],
+    () => ({ isAtBottom, scrollToBottom, scrollToNew, scrollRef, contentRef }),
+    [isAtBottom, scrollToBottom, scrollToNew, scrollRef, contentRef],
   );
 }
 
@@ -250,6 +264,40 @@ export const ConversationScrollOnSend = ({
     seen.current = signal;
     scrollToBottom();
   }, [signal, scrollToBottom]);
+
+  return null;
+};
+
+/**
+ * The "New" line: everything below it arrived while the person was away.
+ * `ConversationScrollToNew` finds it by the data attribute.
+ */
+export const ConversationNewMarker = () => (
+  <div
+    data-new-marker=""
+    role="separator"
+    aria-label="New messages"
+    className="flex items-center gap-3 text-[11px] font-medium text-primary"
+  >
+    <span className="h-px flex-1 bg-primary/40" />
+    <span>New</span>
+    <span className="h-px flex-1 bg-primary/40" />
+  </div>
+);
+
+/**
+ * Bring the "New" line into view when it appears, but only for a reader who
+ * was at the end. Someone scrolled up reading keeps their place; autoscroll
+ * would otherwise have pulled a pinned reader past everything that arrived.
+ */
+export const ConversationScrollToNew = ({ marker }: { marker: number | null }) => {
+  const { isAtBottom, scrollToNew } = useConversationContext();
+  const wasAtBottom = useRef(isAtBottom);
+  wasAtBottom.current = isAtBottom;
+
+  useEffect(() => {
+    if (marker !== null && wasAtBottom.current) scrollToNew();
+  }, [marker, scrollToNew]);
 
   return null;
 };

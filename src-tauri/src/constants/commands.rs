@@ -413,6 +413,8 @@ pub mod conversations {
     pub const NEW_CONVERSATION: &str = "new_conversation";
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
     pub const GET_CURRENT_CONVERSATION_ID: &str = "get_current_conversation_id";
+    pub const CONVERSATION_SEEN_COMMIT: &str = "conversation_seen_commit";
+    pub const CONVERSATION_UNSEEN_SINCE: &str = "conversation_unseen_since";
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
 }
 
