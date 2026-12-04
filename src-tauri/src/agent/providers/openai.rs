@@ -467,10 +467,11 @@ impl OpenAIBrain {
                     converted_messages.push(converted);
                 }
                 Err(e) => {
-                    // Nothing reaches this today. The conversion's only
-                    // fallible step is serialising a tool call's `input`, and
-                    // that is a `serde_json::Value`, which always serialises.
-                    // Logged, not handled, for that reason.
+                    // Nothing reaches this today, and the way to re-check
+                    // that is the single `?` in `convert_message_to_openai`:
+                    // `serde_json::to_string` on a tool call's `input`, which
+                    // is a `serde_json::Value` and so always serialises. A
+                    // second `?` there would make this arm live again.
                     log::warn!("Error converting message to OpenAI format: {}", e);
                 }
             }
