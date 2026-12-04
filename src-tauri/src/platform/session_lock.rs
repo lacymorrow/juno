@@ -92,6 +92,7 @@ pub fn is_locked() -> bool {
 
 /// The session came back: forget what was read behind the lock and what was
 /// asked on the strength of it.
+#[cfg(target_os = "macos")]
 fn on_unlocked() {
     tracing::info!("[SessionLock] Screen unlocked; permission state will be read again");
     crate::commands::permissions::invalidate_permissions_cache();
