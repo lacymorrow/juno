@@ -262,8 +262,9 @@ mod macos_impl {
     const MAX_CHAIN: usize = 60;
 
     fn string_attr(element: &AXUIElement, name: &str) -> Option<String> {
-        let attr = AXAttribute::<CFString>::new(&CFString::new(name));
-        element.attribute(&attr).ok().map(|s| s.to_string())
+        let attr = AXAttribute::<CFType>::new(&CFString::new(name));
+        let value = element.attribute(&attr).ok()?;
+        value.downcast::<CFString>().map(|s| s.to_string())
     }
 
     fn frame_of(element: &AXUIElement) -> Option<Frame> {
