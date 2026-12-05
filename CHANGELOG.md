@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.336] - 2026-12-05
+
+### Fixed
+
+- **logs:** stop logging the signed-in account email on CLI sign-in (LAC-9865) (#1193) (cccc77e6)
+- **single-instance:** chmod failure keeps the lock, 0700 at create, pin socket limit (LAC-9828) (#1195) (8bf0f8ff)
+
 ## [0.8.335] - 2026-12-05
 
 ### Fixed
@@ -2157,7 +2164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.335...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.336...HEAD
+[0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
 [0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
 [0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
 [0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
