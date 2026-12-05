@@ -441,8 +441,7 @@ pub fn run() {
             configure_screenshot_compression,
             // Persistent Cross-Session Memory Commands
             get_persistent_memory,
-            add_persistent_memory,
-            update_persistent_memory,
+            get_memory_pane_note,
             delete_persistent_memory,
             clear_persistent_memory,
             preview_memory_injection,
