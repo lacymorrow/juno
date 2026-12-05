@@ -332,6 +332,13 @@ pub struct AudioSettings {
     /// first-run introduction is not governed by this.
     #[serde(default = "defaults::launch_greeting")]
     pub launch_greeting: bool,
+    /// Whether Juno introduces herself aloud when onboarding finishes.
+    #[serde(default = "defaults::first_run_intro")]
+    pub first_run_intro: bool,
+    /// Whether Juno stays silent when she opens as a login item, shortly
+    /// after the Mac boots.
+    #[serde(default = "defaults::quiet_at_login")]
+    pub quiet_at_login: bool,
     /// Legacy single clipboard knob, kept so older stores migrate cleanly.
     /// Read through [`AudioSettings::dictation_copy_to_clipboard`], which
     /// prefers the explicit `dictation_copy_to_clipboard` field.
@@ -762,6 +769,8 @@ impl Default for AudioSettings {
             voice_rate: Self::default_voice_rate(),
             sound_enabled: defaults::SOUND_ENABLED,
             launch_greeting: defaults::LAUNCH_GREETING,
+            first_run_intro: defaults::FIRST_RUN_INTRO,
+            quiet_at_login: defaults::QUIET_AT_LOGIN,
             dictation_clipboard_enabled: defaults::DICTATION_CLIPBOARD_ENABLED,
             dictation_insertion_mode: defaults::dictation_insertion_mode(),
             dictation_copy_to_clipboard: Some(defaults::DICTATION_CLIPBOARD_ENABLED),

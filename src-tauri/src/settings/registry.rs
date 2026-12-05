@@ -359,6 +359,8 @@ setting_keys! {
     DictationInsertionMode,
     LivePartialTranscription,
     AgentMode,
+    FirstRunIntro,
+    QuietAtLogin,
     ChatterboxExaggeration,
     ChatterboxHd,
     SupertonicSpeed,
@@ -535,6 +537,30 @@ impl SettingKey {
                 V::Bool,
                 "audio.launch_greeting",
             ),
+            K::FirstRunIntro => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.first_run_intro",
+                    "Introduce Juno after setup",
+                    Pane::General,
+                    "first-run-intro",
+                    V::Bool,
+                    "audio.first_run_intro",
+                )
+            },
+            K::QuietAtLogin => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.quiet_at_login",
+                    "Stay quiet at login",
+                    Pane::General,
+                    "quiet-at-login",
+                    V::Bool,
+                    "audio.quiet_at_login",
+                )
+            },
             K::CursorColor => row(
                 self,
                 "general.cursor_color",

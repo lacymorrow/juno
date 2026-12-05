@@ -25,6 +25,8 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
   const [cursorColorSaving, setCursorColorSaving] = useState(false);
   const [launchGreeting, setLaunchGreeting] = useState(true);
   const [launchGreetingSaving, setLaunchGreetingSaving] = useState(false);
+  const [firstRunIntro, setFirstRunIntro] = useState(true);
+  const [quietAtLogin, setQuietAtLogin] = useState(true);
 
   // Load auto-launch status on component mount
   useEffect(() => {
@@ -49,11 +51,21 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         // catch below and switch "Open at login" off on a person who has it on.
         // Unreadable leaves the greeting on, the answer the backend also gives.
         try {
-          const audio = await invoke<{ launch_greeting?: boolean }>(
+          const audio = await invoke<{
+            launch_greeting?: boolean;
+            first_run_intro?: boolean;
+            quiet_at_login?: boolean;
+          }>(
             COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
           );
           if (typeof audio?.launch_greeting === "boolean") {
             setLaunchGreeting(audio.launch_greeting);
+          }
+          if (typeof audio?.first_run_intro === "boolean") {
+            setFirstRunIntro(audio.first_run_intro);
+          }
+          if (typeof audio?.quiet_at_login === "boolean") {
+            setQuietAtLogin(audio.quiet_at_login);
           }
         } catch (greetingError) {
           console.error("Failed to load the launch greeting setting:", greetingError);
@@ -142,6 +154,24 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
     }
   };
 
+  const saveSpeechSwitch = async (
+    command: string,
+    enabled: boolean,
+    previous: boolean,
+    set: (value: boolean) => void,
+  ) => {
+    set(enabled);
+    try {
+      await invoke(command, { enabled });
+    } catch (error) {
+      console.error("Failed to update setting:", error);
+      set(previous);
+      toast.error("Failed to update setting", {
+        description: error as string,
+      });
+    }
+  };
+
   const handleLaunchGreetingChange = async (enabled: boolean) => {
     if (launchGreetingSaving) return;
     const previous = launchGreeting;
@@ -225,6 +255,34 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             checked={launchGreeting}
             onCheckedChange={handleLaunchGreetingChange}
             disabled={launchGreetingSaving}
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="first-run-intro"
+          label="Introduce Juno after setup"
+          description="Juno says who she is once, when setup finishes."
+        >
+          <Switch
+            id="first-run-intro"
+            checked={firstRunIntro}
+            onCheckedChange={(on) =>
+              saveSpeechSwitch(COMMANDS.GREETING_SET_FIRST_RUN_INTRO, on, firstRunIntro, setFirstRunIntro)
+            }
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="quiet-at-login"
+          label="Stay quiet at login"
+          description="No spoken hello when Juno opens right after your Mac starts."
+        >
+          <Switch
+            id="quiet-at-login"
+            checked={quietAtLogin}
+            onCheckedChange={(on) =>
+              saveSpeechSwitch(COMMANDS.GREETING_SET_QUIET_AT_LOGIN, on, quietAtLogin, setQuietAtLogin)
+            }
           />
         </SettingsRow>
       </SettingsGroup>

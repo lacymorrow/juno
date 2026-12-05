@@ -837,6 +837,8 @@ export const COMMANDS = {
   SHORTCUTS_GET_KEYBOARD_SHORTCUTS: 'get_keyboard_shortcuts',
   SHORTCUTS_VALIDATE_KEYBOARD_SHORTCUT: 'validate_keyboard_shortcut',
   GREETING_SET_LAUNCH_GREETING: 'set_launch_greeting',
+  GREETING_SET_FIRST_RUN_INTRO: 'set_first_run_intro',
+  GREETING_SET_QUIET_AT_LOGIN: 'set_quiet_at_login',
   SOUND_GET_SOUND_ENABLED: 'get_sound_enabled',
   SOUND_SET_SOUND_ENABLED: 'set_sound_enabled',
   SOUND_PLAY_ERROR_SOUND: 'play_error_sound',

@@ -228,6 +228,20 @@ pub mod defaults {
     pub fn launch_greeting() -> bool {
         LAUNCH_GREETING
     }
+    /// Juno introduces herself once, when onboarding finishes. On unless the
+    /// person turns it off.
+    pub const FIRST_RUN_INTRO: bool = true;
+
+    pub fn first_run_intro() -> bool {
+        FIRST_RUN_INTRO
+    }
+    /// Stay quiet when Juno opens as a login item, within two minutes of the
+    /// Mac booting. On unless the person turns it off.
+    pub const QUIET_AT_LOGIN: bool = true;
+
+    pub fn quiet_at_login() -> bool {
+        QUIET_AT_LOGIN
+    }
     /// The personal dictionary starts with the one word every speech model
     /// misspells in this app: its name. The person adds their own.
     pub fn dictation_dictionary() -> Vec<String> {

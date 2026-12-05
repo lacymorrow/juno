@@ -491,6 +491,8 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
         }
         K::PlaySounds => json!(manager(app)?.get_audio_settings().await?.sound_enabled),
         K::LaunchGreeting => json!(manager(app)?.get_audio_settings().await?.launch_greeting),
+        K::FirstRunIntro => json!(manager(app)?.get_audio_settings().await?.first_run_intro),
+        K::QuietAtLogin => json!(manager(app)?.get_audio_settings().await?.quiet_at_login),
         K::FollowCursorDisplay => json!(
             manager(app)?
                 .get_floating_bar_settings()
@@ -735,6 +737,12 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         }
         K::LaunchGreeting => {
             crate::greeting::set_launch_greeting(app.clone(), want_bool(change)?).await?;
+        }
+        K::FirstRunIntro => {
+            crate::greeting::set_first_run_intro(app.clone(), want_bool(change)?).await?;
+        }
+        K::QuietAtLogin => {
+            crate::greeting::set_quiet_at_login(app.clone(), want_bool(change)?).await?;
         }
         K::FollowCursorDisplay => {
             // Read-modify-write, as the window does: the command takes the whole object.

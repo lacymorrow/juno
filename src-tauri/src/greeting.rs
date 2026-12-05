@@ -68,6 +68,45 @@ async fn launch_greeting_on(app: &AppHandle) -> bool {
     }
 }
 
+/// One audio switch, read the way the launch greeting reads its own: an
+/// unreadable store counts as on, the behaviour before there were switches.
+async fn audio_flag(app: &AppHandle, pick: fn(&crate::settings::AudioSettings) -> bool) -> bool {
+    match crate::settings::manager::SettingsManager::new(app.clone()) {
+        Ok(manager) => manager
+            .get_audio_settings()
+            .await
+            .map(|audio| pick(&audio))
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// Save the "Introduce Juno after setup" switch.
+#[tauri::command]
+pub async fn set_first_run_intro(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = crate::settings::manager::SettingsManager::new(app)
+        .map_err(|e| format!("Failed to initialize settings manager: {e}"))?;
+    manager
+        .update_audio_settings(|audio| audio.first_run_intro = enabled)
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {e}"))?;
+    info!("[Greeting] First-run introduction set to {enabled}");
+    Ok(())
+}
+
+/// Save the "Stay quiet at login" switch.
+#[tauri::command]
+pub async fn set_quiet_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = crate::settings::manager::SettingsManager::new(app)
+        .map_err(|e| format!("Failed to initialize settings manager: {e}"))?;
+    manager
+        .update_audio_settings(|audio| audio.quiet_at_login = enabled)
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {e}"))?;
+    info!("[Greeting] Quiet at login set to {enabled}");
+    Ok(())
+}
+
 /// Save the "Say hello at launch" switch. Used by the Settings window and by
 /// the agent's `settings` tool. Turning it back on renders the line right
 /// away so the next launch can play it at once.
@@ -101,6 +140,10 @@ pub async fn on_launch(app: &AppHandle) {
 
 /// Introduce herself. Called once, the moment onboarding finishes.
 pub async fn on_first_run(app: &AppHandle) {
+    if !audio_flag(app, |audio| audio.first_run_intro).await {
+        debug!("[Greeting] First-run introduction is off; staying quiet");
+        return;
+    }
     speak(app, introduction(app), false).await;
 }
 
@@ -198,7 +241,7 @@ fn spoken(combo: &str) -> String {
 
 /// Speak a line, unless this launch is one where speaking would be rude.
 async fn speak(app: &AppHandle, line: String, rendered_ahead: bool) {
-    if booted_just_now() {
+    if booted_just_now() && audio_flag(app, |audio| audio.quiet_at_login).await {
         debug!("[Greeting] Machine just booted; this is a login item, staying quiet");
         return;
     }

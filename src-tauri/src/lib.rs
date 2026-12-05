@@ -642,6 +642,8 @@ pub fn run() {
             commands::dock_icon::set_dock_icon_visible,
 
             greeting::set_launch_greeting,
+            greeting::set_first_run_intro,
+            greeting::set_quiet_at_login,
             // Sound Commands
             play_error_sound,
             get_sound_enabled,
