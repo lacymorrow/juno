@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.337] - 2026-12-05
+
+### Fixed
+
+- **deps:** clear the critical zip advisory from the lock (LAC-9858) (#1189) (05fe5735)
+
 ## [0.8.336] - 2026-12-05
 
 ### Fixed
@@ -2164,7 +2170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.336...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.337...HEAD
+[0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
 [0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
 [0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
 [0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
