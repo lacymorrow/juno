@@ -4,7 +4,7 @@ name: Release freshness
 # it cannot starve in the macOS queue it is watching, and it reads the one
 # artifact that matters (the canary latest.json) instead of any run status.
 # A red run here is the alarm: it shows in the run list, and GitHub emails
-# the user who last edited the cron line above (scheduled-workflow failures go
+# the user who last edited the cron line below (scheduled-workflow failures go
 # to that one person, not to everyone watching Actions). It gates nothing.
 
 on:
