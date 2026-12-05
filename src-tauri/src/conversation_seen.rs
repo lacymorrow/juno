@@ -57,7 +57,16 @@ fn watermarks() -> &'static Mutex<HashMap<String, Seen>> {
 }
 
 /// Record that the person has now seen `now` of conversation `id`.
+///
+/// The mark only moves forward. The chat pane and the bar both commit on blur,
+/// so one of them can hold a stale view; letting it overwrite the other would
+/// lower the watermark and draw a "New" line over messages already seen. A
+/// higher `count` wins; at an equal `count` the longer tail wins; a lower
+/// `count` is ignored.
 pub fn commit(id: &str, now: Seen) {
+    if id.is_empty() {
+        return;
+    }
     // An empty conversation is committed too: a person who leaves a new chat
     // right after sending, before the message reached the view, still has a
     // baseline, and everything that arrives after it is new (LAC-9642).
@@ -67,7 +76,15 @@ pub fn commit(id: &str, now: Seen) {
     if marks.len() >= MAX_REMEMBERED && !marks.contains_key(id) {
         marks.clear();
     }
-    marks.insert(id.to_string(), now);
+    let kept = match marks.get(id).copied() {
+        Some(prev) if prev.count > now.count => prev,
+        Some(prev) if prev.count == now.count => Seen {
+            count: now.count,
+            tail_chars: prev.tail_chars.max(now.tail_chars),
+        },
+        _ => now,
+    };
+    marks.insert(id.to_string(), kept);
 }
 
 /// The first message of conversation `id` the person has not seen, if any.
@@ -114,6 +131,30 @@ mod tests {
         commit("seen-test-a", seen(3, 10));
         assert_eq!(unseen_since("seen-test-a", seen(5, 1)), Some(3));
         assert_eq!(unseen_since("seen-test-b", seen(5, 1)), None);
+    }
+
+    #[test]
+    fn a_stale_window_cannot_lower_the_mark() {
+        commit("seen-test-stale", seen(8, 40));
+        commit("seen-test-stale", seen(5, 90));
+        // Still 8 messages seen, so 8 is not new, 9 is.
+        assert_eq!(unseen_since("seen-test-stale", seen(8, 40)), None);
+        assert_eq!(unseen_since("seen-test-stale", seen(9, 1)), Some(8));
+    }
+
+    #[test]
+    fn an_equal_count_keeps_the_longer_tail() {
+        commit("seen-test-tail", seen(4, 90));
+        commit("seen-test-tail", seen(4, 20));
+        assert_eq!(unseen_since("seen-test-tail", seen(4, 90)), None);
+        commit("seen-test-tail", seen(6, 3));
+        assert_eq!(unseen_since("seen-test-tail", seen(6, 3)), None);
+    }
+
+    #[test]
+    fn an_empty_id_is_never_committed() {
+        commit("", seen(3, 10));
+        assert_eq!(unseen_since("", seen(5, 1)), None);
     }
 
     #[test]
