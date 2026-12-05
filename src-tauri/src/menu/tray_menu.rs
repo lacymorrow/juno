@@ -284,7 +284,7 @@ impl TrayIconManager {
 /// once, already marked as a template. On Windows and Linux, where there is no
 /// such flag, it falls through to a plain `set_icon`.
 fn apply_tray_frame(tray_icon: &TrayIcon<tauri::Wry>, image: TauriImage<'_>) -> tauri::Result<()> {
-    tray_icon.set_icon_with_as_template(Some(image), true)
+    tray_icon.set_icon_templated(Some(image))
 }
 
 /// One frame decoded to raw RGBA, so a running animation never has to touch a
@@ -902,8 +902,7 @@ pub fn setup_tray_icon(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>
     let tray_icon = TrayIconBuilder::new()
         .menu(&tray_menu)
         .show_menu_on_left_click(true)
-        .icon(default_icon)
-        .icon_as_template(true)
+        .icon_templated(default_icon)
         .tooltip(TrayIconState::Idle.tooltip())
         .on_tray_icon_event(|tray, event| {
             handle_tray_icon_event(tray.app_handle(), event);

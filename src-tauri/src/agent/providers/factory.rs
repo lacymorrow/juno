@@ -713,6 +713,10 @@ impl BrainFactory {
         crate::agent::tools::schedule_tools::register_schedule_tools(provider, app_handle.clone())
             .await;
 
+        // Register Juno's own settings tool (LAC-9893): API providers never saw it
+        crate::agent::tools::settings_tool::register_settings_tool(provider, app_handle.clone())
+            .await;
+
         // Register Reminders, Calendar and Contacts tools (per-provider instance)
         crate::agent::tools::mac_apps::register_mac_apps_tools(provider).await;
 
