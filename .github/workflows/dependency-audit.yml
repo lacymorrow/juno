@@ -4,8 +4,9 @@ name: Dependency audit
 # (LAC-9858 / LAC-9911). `bun audit` checks the lockfile against the GitHub
 # advisory database and needs no token.
 #
-# Report-only for now: it prints a per-package table into the job summary and
-# never fails the run. At the time it was added the tree carried 2 critical
+# The tripwire and count-assertion steps are blocking; the real audit is
+# report-only. It prints a per-package table into the job summary and never
+# fails the run on findings. At the time it was added the tree carried 2 critical
 # advisories (node-tar, cross-spawn) that LAC-9910 and a follow-up clear.
 # Flip `continue-on-error` to false once the critical count is 0 so a new
 # critical advisory turns a PR red.
@@ -34,6 +35,24 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
+      # Tripwire: a scanner that fails open reads as "covered". Audit a lockfile
+      # that pins a known-vulnerable package; if bun audit does not flag it, the
+      # scanner (or its advisory feed) is broken and this job goes red.
+      - name: Tripwire (known-bad fixture must be flagged)
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/fixture"
+          cd "$RUNNER_TEMP/fixture"
+          echo '{"name":"audit-fixture","private":true,"dependencies":{"minimist":"1.2.0"}}' > package.json
+          bun install --lockfile-only
+          bun audit --json > out.json || true
+          python3 -I -c "
+          import json
+          d = json.load(open('out.json'))
+          n = len(d.get('minimist', []))
+          assert n >= 1, f'tripwire: expected advisories for minimist@1.2.0, got {n}'
+          print(f'tripwire ok: {n} advisories for minimist@1.2.0')
+          "
       - name: bun audit (bun.lock)
         continue-on-error: true
         run: |
@@ -64,3 +83,10 @@ jobs:
           PY
           } >> "$GITHUB_STEP_SUMMARY"
           exit $code
+      # Blocking, unlike the audit above: a silent parse miss must not read as clean.
+      - name: Count assertion (output parsed, lockfile non-trivial)
+        run: |
+          python3 -I -c "import json; json.load(open('audit.json'))"
+          n=$(grep -c '^    "' bun.lock)
+          echo "bun.lock entries: $n"
+          [ "$n" -gt 100 ]
