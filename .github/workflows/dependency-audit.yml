@@ -1,0 +1,66 @@
+name: Dependency audit
+
+# Dependabot does not read bun.lock, so the root JS tree was never scanned
+# (LAC-9858 / LAC-9911). `bun audit` checks the lockfile against the GitHub
+# advisory database and needs no token.
+#
+# Report-only for now: it prints a per-package table into the job summary and
+# never fails the run. At the time it was added the tree carried 2 critical
+# advisories (node-tar, cross-spawn) that LAC-9910 and a follow-up clear.
+# Flip `continue-on-error` to false once the critical count is 0 so a new
+# critical advisory turns a PR red.
+
+on:
+  pull_request:
+    paths:
+      - bun.lock
+      - package.json
+      - .github/workflows/dependency-audit.yml
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bun-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - name: bun audit (bun.lock)
+        continue-on-error: true
+        run: |
+          set +e
+          bun audit --json > audit.json 2> audit.err
+          code=$?
+          {
+            echo "## bun audit"
+            echo
+            echo '| package | critical | high | moderate | low |'
+            echo '|---|---|---|---|---|'
+            python3 -I - <<'PY'
+          import json
+          try:
+              data = json.load(open("audit.json"))
+          except Exception as err:
+              print(f"| (could not parse audit output: {err}) | | | | |")
+              data = {}
+          rows = []
+          for pkg, advisories in data.items():
+              c = {"critical": 0, "high": 0, "moderate": 0, "low": 0}
+              for a in advisories:
+                  c[a.get("severity", "low")] = c.get(a.get("severity", "low"), 0) + 1
+              rows.append((pkg, c))
+          rows.sort(key=lambda r: (-r[1]["critical"], -r[1]["high"], r[0]))
+          for pkg, c in rows:
+              print(f"| {pkg} | {c['critical']} | {c['high']} | {c['moderate']} | {c['low']} |")
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
