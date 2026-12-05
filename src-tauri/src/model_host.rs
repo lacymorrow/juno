@@ -62,6 +62,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::commands::model_download::looks_like_a_web_page;
@@ -176,6 +177,8 @@ static STATUS: LazyLock<Mutex<HostStatus>> = LazyLock::new(|| Mutex::new(HostSta
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// One probe at a time, however many callers ask at once.
 static PROBING: AtomicBool = AtomicBool::new(false);
+/// Fired when a probe ends, for a caller that needs its answer.
+static PROBE_DONE: Notify = Notify::const_new();
 /// Which network the answer describes, bumped every time the route changes.
 ///
 /// A probe takes seconds, and the laptop this bug was found on moves between
@@ -257,6 +260,26 @@ pub async fn ensure() -> HostStatus {
     probe().await
 }
 
+/// Like [`ensure`], but waits for a probe somebody else started instead of
+/// taking `Unknown`. For a download that has another host to choose: opening
+/// Models starts a probe, and pressing Download lands in the middle of it.
+pub async fn settle() -> HostStatus {
+    // Created before the flag is read, so a probe ending in between is heard.
+    let done = PROBE_DONE.notified();
+    let known = ensure().await;
+    if known != HostStatus::Unknown || !PROBING.load(Ordering::SeqCst) {
+        return status();
+    }
+    done.await;
+    status()
+}
+
+/// Which network the answer describes. Changes whenever the route does, so a
+/// caller can tell "still this network" from "the same answer on another one".
+pub fn network_generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
 /// Ask again whatever is known. The person pressed Retry, or something that
 /// should have worked did not.
 pub async fn recheck() -> HostStatus {
@@ -312,6 +335,7 @@ struct ProbeInFlight;
 impl Drop for ProbeInFlight {
     fn drop(&mut self) {
         PROBING.store(false, Ordering::SeqCst);
+        PROBE_DONE.notify_waiters();
     }
 }
 

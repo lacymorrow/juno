@@ -29,6 +29,8 @@ export interface SttModelInfo {
 	 * removing the model you dictate on is never a silent downgrade.
 	 */
 	removal_activates: string | null;
+	/** Downloads even on a network that blocks Hugging Face. */
+	mirrored: boolean;
 }
 
 export interface SttDownloadProgress {

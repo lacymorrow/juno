@@ -59,6 +59,7 @@ function row(
     speed: 3,
     accuracy: 3,
     removal_activates: null,
+    mirrored: false,
     ...overrides,
   };
 }
@@ -315,6 +316,19 @@ describe("Models pane: exactly one action per row state, exactly one Active", ()
       expect(screen.getByRole("button", { name: "Download: Balanced" })).toBeEnabled(),
     );
     expect(screen.queryByTestId("model-network-note")).not.toBeInTheDocument();
+  });
+
+  it("on a blocked network, a model Juno keeps a copy of still downloads", async () => {
+    const models = arm64Models().map((m) => ({ ...m, mirrored: m.recommended }));
+    mockBackend(() => blockedStatus(models));
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Download: Balanced" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(COMMANDS.STT_MODELS_DOWNLOAD, expect.anything()),
+    );
+    expect(invokeMock).not.toHaveBeenCalledWith(COMMANDS.MODEL_HOST_RECHECK);
+    // The others still say what they can do here.
+    expect(screen.getByRole("button", { name: "Try again: Most accurate" })).toBeEnabled();
   });
 
   it("with no internet, the state reads offline and never blames the model host", async () => {
