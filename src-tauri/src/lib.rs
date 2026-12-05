@@ -75,7 +75,6 @@ pub mod secrets; // API keys and the cloud device key, in the OS credential stor
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
-pub mod tmpdir_guard; // repairs an inherited, deleted TMPDIR (LAC-9916)
 pub mod single_instance; // a second launch brings the running Juno forward
 pub mod startup; // Application startup, initialization, and bootstrapping
 pub mod startup_timing; // [Startup] log lines: milliseconds to each launch milestone
@@ -83,6 +82,7 @@ pub mod startup_windows; // Which windows are built at launch, in what order, an
 pub mod state;
 pub mod state_management; // Application state management, initialization, and monitoring
 pub mod testing; // Test harness and mock implementations for headless integration tests
+pub mod tmpdir_guard; // repairs an inherited, deleted TMPDIR (LAC-9916)
 pub mod tools;
 pub mod trash; // Deleting is recoverable: the shell session deletes to the Trash
 pub mod triggers; // Unified activation model (methods x targets)

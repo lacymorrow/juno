@@ -277,7 +277,7 @@ tokio::task::spawn_blocking(|| { std::process::Command::new("say").output() });
 - Use `AgentError` enum for agent errors, `Result<T, String>` for Tauri commands
 - Never use `std::process::exit()` — use `app_handle.exit(0)` for Tauri-managed shutdown
 - No string-based error detection (`.contains("timeout")`) — use structured error types
-- Never use `std::env::set_var()` — it is unsafe in multithreaded programs
+- Never use `std::env::set_var()` — it is unsafe in multithreaded programs (sole exception: `tmpdir_guard::repair()`, first call in `run()`, before any thread)
 - Run `./scripts/detect-string-error-patterns.sh` to check
 
 ### Rust: String Safety

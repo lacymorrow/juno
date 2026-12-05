@@ -65,9 +65,20 @@ fn darwin_user_temp_dir() -> Option<PathBuf> {
 /// unsound once there are other threads.
 pub fn repair() {
     let current = std::env::var("TMPDIR").ok();
-    if let Some(dir) = replacement(current.as_deref(), |p| p.is_dir(), darwin_user_temp_dir()) {
-        // Single-threaded here: called at process start, before any spawn.
-        std::env::set_var("TMPDIR", &dir);
+    let user_dir = darwin_user_temp_dir();
+    let no_fallback = user_dir.is_none();
+    match replacement(current.as_deref(), |p| p.is_dir(), user_dir) {
+        Some(dir) => {
+            // Exception to the "never set_var" rule: this is the first call in
+            // `run()`, before any thread exists, so it cannot race a reader.
+            // Logging is not up yet, hence eprintln.
+            eprintln!("[tmpdir_guard] TMPDIR {current:?} unusable, using {dir:?}");
+            std::env::set_var("TMPDIR", &dir);
+        }
+        None if no_fallback && current.as_deref().map_or(true, |c| !Path::new(c).is_dir()) => {
+            eprintln!("[tmpdir_guard] TMPDIR {current:?} unusable, no per-user temp dir");
+        }
+        None => {}
     }
 }
 
@@ -81,7 +92,11 @@ mod tests {
 
     #[test]
     fn deleted_scoped_dir_is_replaced() {
-        let r = replacement(Some("/var/folders/x/T/paperclip-run-lac-9802-1"), |p| p == Path::new("/var/folders/ab/T/"), user());
+        let r = replacement(
+            Some("/var/folders/x/T/paperclip-run-lac-9802-1"),
+            |p| p == Path::new("/var/folders/ab/T/"),
+            user(),
+        );
         assert_eq!(r, user());
     }
 
@@ -93,7 +108,8 @@ mod tests {
 
     #[test]
     fn missing_dir_is_replaced() {
-        assert_eq!(replacement(Some("/nope"), |p| p == Path::new("/var/folders/ab/T/"), user()), user());
+        let exists = |p: &Path| p == Path::new("/var/folders/ab/T/");
+        assert_eq!(replacement(Some("/nope"), exists, user()), user());
         assert_eq!(replacement(None, |_| true, user()), user());
         assert_eq!(replacement(Some(""), |_| true, user()), user());
     }
