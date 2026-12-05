@@ -1869,10 +1869,8 @@ async fn execute_agent_internal(
                     message,
                 } => {
                     warn!("Agent run refused, the CLI needs setup: {}", message);
-                    use crate::agent::providers::cli_setup::{setup_reply, CliProblem, CliTool};
-                    match (CliTool::from_id(tool), CliProblem::from_id(problem)) {
-                        (Some(tool), Some(problem)) => {
-                            let reply = setup_reply(tool, problem, &query);
+                    match crate::agent::providers::cli_setup::refusal_card(tool, problem, &query) {
+                        Some(reply) => {
                             let spoken = reply.spoken.clone();
                             crate::agent::local_intents::emit_reply_message(
                                 &app_handle,
@@ -1884,7 +1882,7 @@ async fn execute_agent_internal(
                                 spoken,
                             )
                         }
-                        _ => ("Failed".to_string(), FAILED_REPLY.to_string()),
+                        None => ("Failed".to_string(), FAILED_REPLY.to_string()),
                     }
                 }
                 _ if crate::connectivity::signed_out() => {

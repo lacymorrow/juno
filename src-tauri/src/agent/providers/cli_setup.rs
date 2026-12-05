@@ -169,6 +169,16 @@ fn take_pending_retry(retry_id: Option<&str>) -> Option<String> {
     retries.remove(at).map(|(_, query)| query)
 }
 
+/// The reply for a `CliSetup` refusal, from the ids the error carries. `None`
+/// for an id this build does not know: the caller answers with its generic
+/// failure instead of a card that cannot work. Headless runs never get here;
+/// the caller prints the error itself before asking.
+pub fn refusal_card(tool_id: &str, problem_id: &str, query: &str) -> Option<Reply> {
+    let tool = CliTool::from_id(tool_id)?;
+    let problem = CliProblem::from_id(problem_id)?;
+    Some(setup_reply(tool, problem, query))
+}
+
 /// What happened, for the button to show.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -198,29 +208,58 @@ async fn is_signed_in(tool: CliTool) -> bool {
     }
 }
 
-/// Run a command to its end, or give up and kill it.
-async fn run_to_end(mut command: tokio::process::Command, limit: Duration) -> bool {
+/// The one log line a step leaves: which step, how it ended, how much it said
+/// on stderr. Never the text: every log line lands in ~/Library/Logs/Juno for
+/// a week, and an installer's stderr can carry paths and tokens.
+fn step_line(step: &str, exit: Option<i32>, stderr_bytes: u64) -> String {
+    let exit = exit.map_or_else(|| "none".to_string(), |code| code.to_string());
+    format!("[CliSetup] step={step} exit={exit} stderr_bytes={stderr_bytes}")
+}
+
+/// Run a command to its end, or give up and kill it. Stderr is drained and
+/// counted, never kept or logged.
+async fn run_to_end(step: &str, mut command: tokio::process::Command, limit: Duration) -> bool {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            warn!("[CliSetup] Could not start: {e}");
+            warn!("[CliSetup] step={step} could not start: {e}");
             return false;
         }
     };
-    match tokio::time::timeout(limit, child.wait()).await {
-        Ok(Ok(status)) => status.success(),
+    let drain = child.stderr.take().map(|mut stderr| {
+        tauri::async_runtime::spawn(async move {
+            tokio::io::copy(&mut stderr, &mut tokio::io::sink())
+                .await
+                .unwrap_or(0)
+        })
+    });
+    let waited = tokio::time::timeout(limit, child.wait()).await;
+    if waited.is_err() {
+        let _ = child.kill().await;
+    }
+    let stderr_bytes = match drain {
+        Some(handle) => handle.await.unwrap_or(0),
+        None => 0,
+    };
+    match waited {
+        Ok(Ok(status)) => {
+            info!("{}", step_line(step, status.code(), stderr_bytes));
+            status.success()
+        }
         Ok(Err(e)) => {
-            warn!("[CliSetup] Wait failed: {e}");
+            warn!("[CliSetup] step={step} wait failed: {e}");
             false
         }
         Err(_) => {
-            warn!("[CliSetup] Gave up after {}s", limit.as_secs());
-            let _ = child.kill().await;
+            warn!(
+                "[CliSetup] step={step} gave up after {}s stderr_bytes={stderr_bytes}",
+                limit.as_secs()
+            );
             false
         }
     }
@@ -237,7 +276,14 @@ fn shell(script: &str) -> tokio::process::Command {
 /// npm; use whichever the Mac already has.
 async fn install(tool: CliTool) -> bool {
     match tool {
-        CliTool::Claude => run_to_end(shell(CLAUDE_INSTALL_SCRIPT), INSTALL_TIMEOUT).await,
+        CliTool::Claude => {
+            run_to_end(
+                "install_claude",
+                shell(CLAUDE_INSTALL_SCRIPT),
+                INSTALL_TIMEOUT,
+            )
+            .await
+        }
         CliTool::Codex => {
             let script = if crate::user_env::find_on_user_path("brew").is_some() {
                 "brew install --cask codex"
@@ -247,7 +293,7 @@ async fn install(tool: CliTool) -> bool {
                 warn!("[CliSetup] No Homebrew or npm to install Codex with");
                 return false;
             };
-            run_to_end(shell(script), INSTALL_TIMEOUT).await
+            run_to_end("install_codex", shell(script), INSTALL_TIMEOUT).await
         }
     }
 }
@@ -274,7 +320,7 @@ async fn sign_in(tool: CliTool) -> bool {
             Err(_) => return false,
         },
     };
-    run_to_end(command, SIGN_IN_TIMEOUT).await
+    run_to_end("sign_in", command, SIGN_IN_TIMEOUT).await
 }
 
 /// Install if needed, then sign in if needed, then say whether the tool is
@@ -403,5 +449,47 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_string(&outcome).as_deref().ok(), Some(text));
         }
+    }
+
+    #[test]
+    fn the_step_line_counts_stderr_and_never_quotes_it() {
+        let line = step_line("install_claude", Some(1), 412);
+        assert_eq!(
+            line,
+            "[CliSetup] step=install_claude exit=1 stderr_bytes=412"
+        );
+        assert_eq!(
+            step_line("sign_in", None, 0),
+            "[CliSetup] step=sign_in exit=none stderr_bytes=0"
+        );
+    }
+
+    #[test]
+    fn the_claude_install_fails_when_the_download_fails() {
+        assert!(CLAUDE_INSTALL_SCRIPT.starts_with("set -o pipefail;"));
+    }
+
+    #[tokio::test]
+    async fn run_to_end_reports_exit_status() {
+        let ok = run_to_end("t", shell("exit 0"), Duration::from_secs(5)).await;
+        let bad = run_to_end(
+            "t",
+            shell("echo secret-text >&2; exit 3"),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(ok);
+        assert!(!bad);
+    }
+
+    #[test]
+    fn a_known_refusal_becomes_a_card_and_an_unknown_one_does_not() {
+        let card = refusal_card("claude", "signed_out", "hello");
+        assert!(card
+            .as_ref()
+            .is_some_and(|r| r.display.contains("<CliSetupButton")));
+        assert!(refusal_card("codex", "missing", "hello").is_some());
+        assert!(refusal_card("gemini", "missing", "hello").is_none());
+        assert!(refusal_card("claude", "on_fire", "hello").is_none());
     }
 }
