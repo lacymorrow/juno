@@ -805,6 +805,22 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                     // likeliest answers, "no" and "ok", are 2 chars and would
                     // be dropped by it. The helper is a no-op when nothing is
                     // pending or the text is not a clear yes/no.
+                    //
+                    // Not while Juno is speaking or just finished (LAC-9596): a
+                    // send card reads a model-written body aloud, and a "send
+                    // it" the mic picks up from her own voice is not a person
+                    // approving. The capture mute covers playback; this covers
+                    // the tail and any path that missed the mute.
+                    //
+                    // The transcript is dropped, not passed on: `submit_query`
+                    // answers approvals too (as a deliberate reply), so a
+                    // fall-through would approve the same "send it".
+                    if crate::tts::heard_own_voice_recently()
+                        && !app_state.get_pending_tool_approvals().await.is_empty()
+                    {
+                        info!("[AlwaysListening] Dropped speech inside Juno's own speech window while an approval waits");
+                        return;
+                    }
                     if crate::agent::providers::cli_approval::try_answer_pending_approval(
                         &app_state,
                         trimmed_text,
