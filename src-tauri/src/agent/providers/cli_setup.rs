@@ -216,6 +216,9 @@ fn step_line(step: &str, exit: Option<i32>, stderr_bytes: u64) -> String {
     format!("[CliSetup] step={step} exit={exit} stderr_bytes={stderr_bytes}")
 }
 
+/// How long to keep reading stderr after the step has ended.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Run a command to its end, or give up and kill it. Stderr is drained and
 /// counted, never kept or logged.
 async fn run_to_end(step: &str, mut command: tokio::process::Command, limit: Duration) -> bool {
@@ -231,7 +234,7 @@ async fn run_to_end(step: &str, mut command: tokio::process::Command, limit: Dur
             return false;
         }
     };
-    let drain = child.stderr.take().map(|mut stderr| {
+    let mut drain = child.stderr.take().map(|mut stderr| {
         tauri::async_runtime::spawn(async move {
             tokio::io::copy(&mut stderr, &mut tokio::io::sink())
                 .await
@@ -242,8 +245,18 @@ async fn run_to_end(step: &str, mut command: tokio::process::Command, limit: Dur
     if waited.is_err() {
         let _ = child.kill().await;
     }
-    let stderr_bytes = match drain {
-        Some(handle) => handle.await.unwrap_or(0),
+    // The pipe closes only when every holder of stderr exits. A backgrounded
+    // grandchild can keep it open long after the step itself ended, so the
+    // drain gets a short grace, then is aborted. Awaiting it unbounded would
+    // defeat `limit` and leave the setup slot held.
+    let stderr_bytes = match drain.as_mut() {
+        Some(handle) => match tokio::time::timeout(DRAIN_GRACE, &mut *handle).await {
+            Ok(joined) => joined.unwrap_or(0),
+            Err(_) => {
+                handle.abort();
+                0
+            }
+        },
         None => 0,
     };
     match waited {
@@ -480,6 +493,22 @@ mod tests {
         .await;
         assert!(ok);
         assert!(!bad);
+    }
+
+    #[tokio::test]
+    async fn a_backgrounded_child_holding_stderr_does_not_hold_the_step() {
+        let start = std::time::Instant::now();
+        let ok = run_to_end("t", shell("sleep 20 & exit 0"), Duration::from_secs(5)).await;
+        assert!(ok);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_step_with_a_stderr_holder_still_returns() {
+        let start = std::time::Instant::now();
+        let ok = run_to_end("t", shell("sleep 20 & sleep 20"), Duration::from_secs(1)).await;
+        assert!(!ok);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
