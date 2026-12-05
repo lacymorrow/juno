@@ -512,15 +512,19 @@ impl SettingKey {
                 V::Bool,
                 "autostart_enabled",
             ),
-            K::LaunchGreeting => row(
-                self,
-                "general.launch_greeting",
-                "Say hello at launch",
-                Pane::General,
-                "launch-greeting",
-                V::Bool,
-                "audio.launch_greeting",
-            ),
+            // Behind the advanced toggle in the General pane, so the row is too.
+            K::LaunchGreeting => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "general.launch_greeting",
+                    "Say hello at launch",
+                    Pane::General,
+                    "launch-greeting",
+                    V::Bool,
+                    "audio.launch_greeting",
+                )
+            },
             K::CursorColor => row(
                 self,
                 "general.cursor_color",

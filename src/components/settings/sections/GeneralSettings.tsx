@@ -209,6 +209,7 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
           />
         </SettingsRow>
         <SettingsRow
+          advanced
           htmlFor="launch-greeting"
           label="Say hello at launch"
           description="Juno says a quick hello each time she starts."
