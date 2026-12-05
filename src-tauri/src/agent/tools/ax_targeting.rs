@@ -11,19 +11,23 @@
 //! (`elements`) and press controls by id; pixels are the last resort, and
 //! even then a click aimed at one app is refused if it would land on another.
 //!
-//! Three pieces of state live here, all reset at the start of each turn:
+//! Three pieces of state live here. At the start of each turn the working
+//! window and frame are forgotten, and no id is accepted until listed again:
 //!
 //! - the **working window**: once the agent names a window, unnamed actions
 //!   that follow go there, never to "whatever is on top";
-//! - the latest **element listing**, whose ids `left_click`, `right_click` and
-//!   `type` accept as `element`;
+//! - the **element ledger**: which ids were given to which controls, so an id
+//!   keeps naming one control, a repeat listing says only what changed, and
+//!   `left_click`, `right_click` and `type` accept an id as `element`;
 //! - the **coordinate frame** (in `utils::coordinates`): a screenshot of one
 //!   window makes coordinates relative to that window's picture.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
-use computer_use_ai_sdk::ax_elements::{self, ElementInfo, ElementRef};
+use computer_use_ai_sdk::ax_elements::{self, Element, ElementInfo, ElementRef};
+use computer_use_ai_sdk::element_snapshots::{parse_element_id, Ledger, WindowKey};
 use computer_use_ai_sdk::window_target::PinnedWindow;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
@@ -47,7 +51,7 @@ const MAX_PICTURE_HEIGHT: u32 = 800;
 #[derive(Default)]
 struct AgentTargets {
     working: Option<PinnedWindow>,
-    snapshot: Option<Snapshot>,
+    elements: Ledger<Element>,
 }
 
 static TARGETS: Lazy<Mutex<HashMap<String, AgentTargets>>> =
@@ -89,18 +93,35 @@ pub fn working_window() -> Option<PinnedWindow> {
     }
 }
 
-/// Forget an agent's working window, element listing and window frame. Runs
-/// at the start of every turn so one task's window never steers the next.
+/// Forget an agent's working window and window frame, and accept no element id
+/// until something is listed again. Runs at the start of every turn so one
+/// task's window never steers the next. Elements keep their numbers.
 pub fn reset_for_new_turn(agent: &str) {
     if let Ok(mut targets) = TARGETS.lock() {
-        targets.remove(agent);
+        if let Some(targets) = targets.get_mut(agent) {
+            targets.working = None;
+            targets.elements.new_task();
+        }
         // Each API run has its own session id, so finished runs leave entries
-        // behind. Runs are serialized today; keep the map from growing anyway.
+        // behind. Runs are serialized today; keep the map from growing anyway,
+        // without restarting this agent's element numbers.
         if targets.len() > MAX_REMEMBERED_AGENTS {
-            targets.clear();
+            targets.retain(|key, _| key == agent);
         }
     }
     coordinates::reset_frame(agent);
+}
+
+/// Send the next listing of every window in full, for every agent. Runs when a
+/// query or an agent run starts: its model may never have seen the earlier
+/// listings that "only what changed" would refer to. Forgetting too much costs
+/// one full listing.
+pub fn forget_listing_baselines() {
+    if let Ok(mut targets) = TARGETS.lock() {
+        for targets in targets.values_mut() {
+            targets.elements.forget_baselines();
+        }
+    }
 }
 
 /// How many agents' targets are kept before old ones are dropped.
@@ -154,46 +175,6 @@ pub fn pinned_point_refusal(pin: PinnedWindow, screen_x: f64, screen_y: f64) -> 
 
 // ── Element listing ─────────────────────────────────────────────────────────
 
-struct Snapshot {
-    pid: i32,
-    window_id: u32,
-    elements: Vec<(ElementInfo, ElementRef)>,
-}
-
-/// `e1`, `e2`, ... for listing positions 0, 1, ...
-pub fn element_id(index: usize) -> String {
-    format!("e{}", index + 1)
-}
-
-/// The listing position an id names. Accepts `e12`, `E12` and a bare `12`.
-pub fn parse_element_id(id: &str) -> Option<usize> {
-    let digits = id.trim().trim_start_matches(['e', 'E']);
-    digits
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n > 0)
-        .map(|n| n - 1)
-}
-
-/// One listed element as the agent reads it. `at` is its centre in the
-/// coordinates the agent is using, when that frame can express it.
-pub fn element_entry(id: &str, info: &ElementInfo, at: Option<(f64, f64)>) -> Value {
-    let mut entry = json!({ "id": id, "role": info.role });
-    if let Some(name) = &info.name {
-        entry["name"] = json!(name);
-    }
-    if let Some(value) = &info.value {
-        entry["value"] = json!(value);
-    }
-    if !info.enabled {
-        entry["enabled"] = json!(false);
-    }
-    if let Some((x, y)) = at {
-        entry["at"] = json!([x.round() as i64, y.round() as i64]);
-    }
-    entry
-}
-
 fn center(frame: (f64, f64, f64, f64)) -> (f64, f64) {
     (frame.0 + frame.2 / 2.0, frame.1 + frame.3 / 2.0)
 }
@@ -223,10 +204,35 @@ pub fn read_elements(pin: PinnedWindow) -> Result<ElementListing, String> {
     })
 }
 
-/// Remember a listing for `element` ids, make its window the working window,
-/// and describe it for the agent. Runs on the agent's task, where its state
-/// lives.
-pub fn present_elements(listing: ElementListing) -> Value {
+type FrameKey = (u64, u64, u64, u64);
+
+fn frame_key(f: (f64, f64, f64, f64)) -> FrameKey {
+    (f.0.to_bits(), f.1.to_bits(), f.2.to_bits(), f.3.to_bits())
+}
+
+/// Each distinct frame's centre in the agent's coordinates, `None` when the
+/// frame it is reading does not fit this window. Takes no lock.
+fn placed_centres(
+    frames: impl Iterator<Item = (f64, f64, f64, f64)>,
+    frame_fits: bool,
+) -> std::collections::HashMap<FrameKey, Option<(f64, f64)>> {
+    let mut placed = std::collections::HashMap::new();
+    for frame in frames {
+        placed.entry(frame_key(frame)).or_insert_with(|| {
+            frame_fits.then(|| {
+                let (x, y) = center(frame);
+                coordinates::screen_to_frame(x, y)
+            })
+        });
+    }
+    placed
+}
+
+/// Number a listing's elements, make its window the working window, and
+/// describe it for the agent: every control, or what changed since it last
+/// heard about this window unless it asked for `full`. Runs on the agent's
+/// task, where its state lives.
+pub fn present_elements(listing: ElementListing, full: bool) -> Value {
     let ElementListing {
         pin,
         elements,
@@ -240,49 +246,60 @@ pub fn present_elements(listing: ElementListing) -> Value {
         None => true,
         Some((_, id)) => id == pin.window_id,
     };
-    let entries: Vec<Value> = elements
-        .iter()
-        .enumerate()
-        .map(|(i, (info, _))| {
-            let at = frame_fits.then(|| {
-                let (x, y) = center(info.frame);
-                coordinates::screen_to_frame(x, y)
-            });
-            element_entry(&element_id(i), info, at)
-        })
-        .collect();
-    tracing::info!(
-        "[AX] Listed {} elements of window {} ({:?})",
-        entries.len(),
-        pin.window_id,
-        target.app
-    );
-
-    with_targets(|t| {
-        t.snapshot = Some(Snapshot {
-            pid: pin.pid,
-            window_id: pin.window_id,
+    let count = elements.len();
+    let key = WindowKey {
+        pid: pin.pid,
+        window_id: pin.window_id,
+    };
+    // Placing a centre can list every window on screen (`screen_to_frame`
+    // re-reads the window's live origin), so do it for each distinct frame
+    // BEFORE taking the targets lock; the lock is held only to record (Rule 5).
+    let placed = placed_centres(elements.iter().map(|(info, _)| info.frame), frame_fits);
+    let described = with_targets(|t| {
+        ax_elements::describe_listing(
+            &mut t.elements,
+            key,
             elements,
-        })
+            |(info, _)| info,
+            |frame| placed.get(&frame_key(frame)).copied().flatten(),
+            full,
+        )
     });
     set_working_window(pin);
 
-    let mut response = json!({
-        "window": {
-            "id": pin.window_id,
-            "app": target.app,
-            "title": target.window_title,
-        },
-        "elements": entries,
-        "how": "Press a control with {\"action\": \"left_click\", \"element\": \"e1\"}. Type into a \
-                field with {\"action\": \"type\", \"element\": \"e3\", \"text\": \"...\"}. Read results \
-                from the values here (list again after acting) before taking a screenshot. Ids last \
-                until the next listing.",
+    let mut response = described.unwrap_or_else(|| json!({ "elements": [] }));
+    response["window"] = json!({
+        "id": pin.window_id,
+        "app": target.app,
+        "title": target.window_title,
     });
-    if entries_is_empty(&response) {
+    // Only a full listing carries the tab strip; a changes-only reply has no
+    // `elements` to read it from (LAC-9308 note, LAC-9306 diff).
+    if let Some(note) = omitted_tabs_note(&response["elements"]) {
+        response["tabs"] = json!(note);
+    }
+    tracing::info!(
+        "[AX] Listed {} elements of window {} ({:?}), {}",
+        count,
+        pin.window_id,
+        target.app,
+        if response.get("elements").is_some() {
+            "sent in full"
+        } else {
+            "sent as changes"
+        }
+    );
+    if count == 0 {
         response["how"] = json!(
             "This window exposes no controls to accessibility (a game, canvas or remote screen). \
              Take a screenshot with this 'window' and click by coordinates instead."
+        );
+    } else if response.get("elements").is_some() {
+        response["how"] = json!(
+            "Press a control with {\"action\": \"left_click\", \"element\": \"<id>\"}. Type into a \
+             field with {\"action\": \"type\", \"element\": \"<id>\", \"text\": \"...\"}. A control \
+             keeps its id while it exists. After an action the result says what changed; read \
+             results there before taking a screenshot."
         );
     }
     if truncated {
@@ -291,10 +308,33 @@ pub fn present_elements(listing: ElementListing) -> Value {
     response
 }
 
-fn entries_is_empty(response: &Value) -> bool {
-    response["elements"]
-        .as_array()
-        .is_none_or(|elements| elements.is_empty())
+/// Said once when a browser's tab strip was collapsed, so the model knows the
+/// other tabs are not missing from the window and how to reach one.
+fn omitted_tabs_note(entries: &Value) -> Option<String> {
+    let omitted: u64 = entries
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry["inactive_tabs_omitted"].as_u64())
+        .sum();
+    (omitted > 0).then(|| {
+        format!(
+            "{omitted} inactive browser tabs are left out of this list. To switch tab, press the \
+             browser's shortcut (cmd+shift+] for the next tab) or click the tab in a screenshot."
+        )
+    })
+}
+
+/// The window the agent is working in, when it has recently been told that
+/// window's controls, so an action there can report what changed.
+pub fn window_to_report_on() -> Option<PinnedWindow> {
+    let pin = working_window()?;
+    let key = WindowKey {
+        pid: pin.pid,
+        window_id: pin.window_id,
+    };
+    with_targets(|t| t.elements.has_baseline(key, Instant::now()))
+        .filter(|known| *known)
+        .map(|_| pin)
 }
 
 /// An element from the latest listing, ready to act on.
@@ -334,26 +374,22 @@ fn live_click_point(live: Option<(f64, f64, f64, f64)>) -> Option<(f64, f64)> {
     live.map(center)
 }
 
-/// Look up an `element` id from the latest listing.
-pub fn resolve_element(id: &str) -> Result<ResolvedElement, String> {
-    let index = parse_element_id(id)
+/// Look up an `element` id from the latest listing. `named` is the window the
+/// action also named, if any: an id from any other window is refused.
+pub fn resolve_element(id: &str, named: Option<u32>) -> Result<ResolvedElement, String> {
+    let number = parse_element_id(id)
         .ok_or_else(|| format!("'{id}' is not an element id; ids look like \"e12\""))?;
-    let found = with_targets(|t| {
-        let snapshot = t.snapshot.as_ref().ok_or_else(|| {
-            "No elements have been listed yet. Call {\"action\": \"elements\"} first".to_string()
-        })?;
-        let (info, element) = snapshot.elements.get(index).ok_or_else(|| {
-            format!(
-                "There is no {id} in the latest listing ({} elements). List again",
-                snapshot.elements.len()
-            )
-        })?;
+    let found = with_targets(|t| -> Result<ResolvedElement, String> {
+        let (key, (info, element)) = t
+            .elements
+            .resolve(number, named)
+            .map_err(|refusal| refusal.reason(id))?;
         Ok(ResolvedElement {
             info: info.clone(),
             element: element.clone(),
             pin: PinnedWindow {
-                pid: snapshot.pid,
-                window_id: snapshot.window_id,
+                pid: key.pid,
+                window_id: key.window_id,
             },
         })
     });
@@ -470,7 +506,31 @@ pub fn adopt_picture(picture: WindowPicture) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tab_note_belongs_to_full_listings_only() {
+        // A changes-only reply has no `elements`, so there is no strip to
+        // explain and the note must not appear (LAC-9308 note, LAC-9306 diff).
+        let changes_only =
+            json!({ "changes": { "changed": [{ "id": "e1", "inactive_tabs_omitted": 29 }] } });
+        assert_eq!(omitted_tabs_note(&changes_only["elements"]), None);
+        let full = json!({ "elements": [{ "id": "e1", "inactive_tabs_omitted": 3 }] });
+        assert!(omitted_tabs_note(&full["elements"]).is_some());
+    }
+
+    #[test]
+    fn a_collapsed_tab_strip_is_explained_once() {
+        let listing = json!([
+            { "id": "e1", "role": "radiobutton", "inactive_tabs_omitted": 29 },
+            { "id": "e2", "role": "button" }
+        ]);
+        let note = omitted_tabs_note(&listing).expect("note");
+        assert!(note.starts_with("29 inactive browser tabs"));
+        assert_eq!(omitted_tabs_note(&json!([{ "id": "e1" }])), None);
+        assert_eq!(omitted_tabs_note(&json!([])), None);
+    }
+
     use super::*;
+    use computer_use_ai_sdk::ax_elements::element_entry;
 
     #[test]
     fn a_fallback_click_aims_at_the_control_where_it_is_now() {
@@ -484,22 +544,13 @@ mod tests {
     }
 
     #[test]
-    fn element_ids_round_trip() {
-        assert_eq!(element_id(0), "e1");
-        assert_eq!(parse_element_id("e1"), Some(0));
-        assert_eq!(parse_element_id("E12"), Some(11));
-        assert_eq!(parse_element_id(" 3 "), Some(2));
-        assert_eq!(parse_element_id("e0"), None);
-        assert_eq!(parse_element_id("button"), None);
-    }
-
-    #[test]
     fn an_entry_names_the_control_and_says_where_it_is() {
         let info = ElementInfo {
             role: "button".into(),
             name: Some("1".into()),
             value: None,
             enabled: true,
+            inactive_tabs_omitted: None,
             frame: (368.0, 700.0, 57.0, 48.0),
         };
         let entry = element_entry("e7", &info, Some((352.4, 649.6)));
@@ -516,6 +567,7 @@ mod tests {
             name: None,
             value: Some("1,035".into()),
             enabled: false,
+            inactive_tabs_omitted: None,
             frame: (0.0, 0.0, 10.0, 10.0),
         };
         let entry = element_entry("e1", &info, None);
@@ -535,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_id_is_refused_with_how_to_get_one() {
         let err = coordinates::scoped_to_agent(Some("test-unknown-id"), async {
-            resolve_element("e1").err().unwrap_or_default()
+            resolve_element("e1", None).err().unwrap_or_default()
         })
         .await;
         assert!(err.contains("elements"), "{err}");

@@ -1,4 +1,5 @@
 pub mod anthropic;
+mod attachments;
 pub mod claude_cli;
 pub mod claude_cli_own_turn;
 pub mod claude_cli_session;

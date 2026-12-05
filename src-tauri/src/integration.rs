@@ -54,6 +54,34 @@ fn is_duplicate_submission(query: &str) -> bool {
     false
 }
 
+/// The pictures in a query event's payload, as data URLs. `None` when there
+/// are none.
+fn images_in(payload: &serde_json::Value) -> Option<Vec<String>> {
+    payload
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+}
+
+/// What makes two submissions the same one: the words, and the pictures sent
+/// with them. Two different pictures with no words are two messages.
+fn submission_key(text: &str, images: Option<&[String]>) -> String {
+    use std::hash::{Hash, Hasher};
+    match images {
+        Some(images) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            images.hash(&mut hasher);
+            format!("{text}\u{1f}{:x}", hasher.finish())
+        }
+        None => text.to_string(),
+    }
+}
+
 /// Setup comprehensive application integration including plugins, event coordination, and component initialization
 pub fn setup_application_integration(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     info!("🔧 Setting up application integration...");
@@ -172,6 +200,18 @@ async fn show_listening(app_handle: &AppHandle) {
     }
 }
 
+/// Text for the live bar from a raw Whisper partial, or `None` when the shared
+/// final-text filter (artifact strip, ellipsis strip, name correction) leaves
+/// only whitespace. `None` means "don't update the bar".
+fn partial_bar_text(raw: &str) -> Option<String> {
+    let filtered = tauri_plugin_voice_transcription::utils::filter_transcription_text(raw);
+    if filtered.trim().is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
 /// Setup voice transcription event listeners for specialized behavior
 fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
     // Listen for app-dictation-finished events to trigger the agent (legacy UI path)
@@ -187,15 +227,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                 Ok(payload_json) => {
                     // Images ride in the same payload, so a pasted picture
                     // reaches the model with the sentence it belongs to.
-                    let images: Option<Vec<String>> = payload_json
-                        .get("images")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .filter(|v: &Vec<String>| !v.is_empty());
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
@@ -205,7 +237,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -218,9 +250,10 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -251,6 +284,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
 
     // Listen for unified agent query submission events (from agent mode voice transcription or UI)
     let app_handle_for_agent_query_listener = app_handle.clone();
+    // Trust boundary: the payload's `origin` is asserted by whoever emitted the
+    // event (the webview via `dispatch_query`, or the backend). Any code that
+    // can emit here, or call that command, can claim `person`. That is
+    // accepted: the webview is Juno's own bundled UI, and a line saved this
+    // way is still length-capped, whitespace-collapsed and shown in Settings
+    // > Memory, where the person can delete it.
     app_handle.listen(crate::constants::events::agent::QUERY_READY, move |event| {
         info!("[Event] Received agent-query-ready event - triggering agent from voice transcription");
 
@@ -260,16 +299,19 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
             let payload_str = event.payload();
             match serde_json::from_str::<serde_json::Value>(payload_str) {
                 Ok(payload_json) => {
+                    // A pasted picture arrives here too, typed or queued.
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
-                            if !trimmed_query.is_empty() {
+                            // A picture on its own is a message.
+                            if !trimmed_query.is_empty() || images.is_some() {
                                 // Check for duplicate submission
-                                if is_duplicate_submission(trimmed_query) {
+                                if is_duplicate_submission(&submission_key(trimmed_query, images.as_deref())) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -282,9 +324,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
-                                    None,
+                                    images,
+                                    crate::agent::local_intents::QueryOrigin::from_payload(
+                                        payload_json.get("origin").and_then(|v| v.as_str()),
+                                    ),
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -329,7 +374,14 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                 if let Some(text_value) = payload_json.get("text") {
                     if let Some(text) = text_value.as_str() {
                         let app_handle_clone = app_handle_for_listener.clone();
-                        let partial_text = text.to_string();
+                        // Same filter the final text goes through (LAC-8264,
+                        // juno#1014). Nothing left means nothing to show: skip,
+                        // and the bar keeps whatever it already had ("Listening"
+                        // before the first words, the last partial after). The
+                        // freeze is intended.
+                        let Some(partial_text) = partial_bar_text(text) else {
+                            return;
+                        };
                         // Live streaming partials carry `provisional: true` so the
                         // bar can render them dimmed/italic. Absent = coarse (solid).
                         let provisional = payload_json
@@ -752,9 +804,11 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
             if let Some(text_value) = payload_json.get("text") {
                 if let Some(text) = text_value.as_str() {
                     let trimmed_text = text.trim();
+                    // Chars only: this can be a "remember ..." line, and a spoken
+                    // line must never reach the log.
                     info!(
-                        "[AlwaysListening] Activating agent with query: '{}'",
-                        trimmed_text
+                        "[AlwaysListening] Activating agent with query ({} chars)",
+                        trimmed_text.chars().count()
                     );
 
                     // A per-send approval sheet (LAC-4058) speaks its ask on
@@ -785,8 +839,8 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // Voice dictation: type what was said after the
                                 // wake phrase, mirroring the dictation delivery path.
                                 info!(
-                                    "[AlwaysListening] Voice dictation -> typing: '{}'",
-                                    trimmed_text
+                                    "[AlwaysListening] Voice dictation -> typing ({} chars)",
+                                    trimmed_text.chars().count()
                                 );
                                 if let Err(e) = crate::commands::dictation::insert_dictation_text(
                                     app_handle,
@@ -808,12 +862,13 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // already dedup; the always-listening path did not.
                                 if is_duplicate_submission(trimmed_text) {
                                     info!(
-                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
-                                        trimmed_text
+                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring ({} chars)",
+                                        trimmed_text.chars().count()
                                     );
-                                } else if let Err(e) = crate::anthropic::submit_query(
+                                } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle.clone(),
                                 )
@@ -830,7 +885,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                             }
                         }
                     } else {
-                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring: '{}'", trimmed_text);
+                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring ({} chars)", trimmed_text.chars().count());
                     }
                 } else {
                     warn!("[AlwaysListening] Text field in transcription payload is not a string");
@@ -2011,5 +2066,67 @@ mod capture_failure_scope_tests {
         };
         assert_eq!(capture_failure_scope(r#"{"code":"x"}"#), both);
         assert_eq!(capture_failure_scope("not json"), both);
+    }
+}
+
+#[cfg(test)]
+mod partial_bar_text_tests {
+    use super::partial_bar_text;
+
+    #[test]
+    fn a_blank_audio_marker_is_skipped() {
+        assert_eq!(partial_bar_text("[BLANK_AUDIO]"), None);
+    }
+
+    #[test]
+    fn a_sound_description_is_skipped() {
+        assert_eq!(partial_bar_text("(music)"), None);
+    }
+
+    #[test]
+    fn a_marker_inside_speech_is_stripped() {
+        assert_eq!(
+            partial_bar_text("hello [BLANK_AUDIO] world"),
+            Some("hello world".to_string())
+        );
+    }
+
+    #[test]
+    fn plain_speech_passes_through() {
+        assert_eq!(partial_bar_text("hello"), Some("hello".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod query_payload_tests {
+    use super::{images_in, submission_key};
+    use serde_json::json;
+
+    /// The typed path dropped every pasted picture here (LAC-9339).
+    #[test]
+    fn a_query_payload_keeps_its_pictures() {
+        let payload = json!({ "query": "", "images": ["data:image/png;base64,AA=="] });
+        assert_eq!(
+            images_in(&payload),
+            Some(vec!["data:image/png;base64,AA==".to_string()])
+        );
+        assert_eq!(images_in(&json!({ "query": "hi" })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": null })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": [] })), None);
+    }
+
+    #[test]
+    fn different_pictures_with_no_words_are_different_messages() {
+        let one = ["data:image/png;base64,AA==".to_string()];
+        let two = ["data:image/png;base64,BB==".to_string()];
+        assert_ne!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&two))
+        );
+        assert_eq!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&one))
+        );
+        assert_eq!(submission_key("hi", None), "hi");
     }
 }

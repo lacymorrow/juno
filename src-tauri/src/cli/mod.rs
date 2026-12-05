@@ -1,7 +1,11 @@
+// A closed pipe must not panic: write through `output::{outln, errln}`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 pub mod headless;
+pub(crate) mod output;
 pub mod runner;
 
 // Default constants
@@ -94,7 +98,7 @@ pub enum Commands {
         save_transcript: Option<String>,
 
         /// Model to use for the query
-        #[arg(long, help = "AI model to use (e.g., claude-fable-5-1)")]
+        #[arg(long, help = "AI model to use (e.g., claude-opus-5-5)")]
         model: Option<String>,
 
         /// Provider to use for the query
@@ -363,7 +367,7 @@ pub enum ConfigCommands {
     #[command(about = "Set configuration value")]
     Set {
         /// Configuration key
-        #[arg(help = "Configuration key (e.g., provider.anthropic.api_key)")]
+        #[arg(help = "Configuration key (e.g., agent.permission_mode)")]
         key: String,
 
         /// Configuration value

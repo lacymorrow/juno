@@ -16,32 +16,21 @@ fn format_error(template: &str, context: &str, error: impl std::fmt::Display) ->
 
 /// Get the list of available providers
 #[tauri::command]
-pub(crate) async fn get_providers(
-    app_handle: tauri::AppHandle,
-) -> Result<Vec<ProviderInfo>, String> {
+pub(crate) async fn get_providers() -> Result<Vec<ProviderInfo>, String> {
     // The listing is synchronous and reads Copilot's last known sign-in. Ask
     // GitHub once, the first time, so it is not "unknown" for the session.
     use crate::agent::providers::claude_cli::SignIn;
     use crate::agent::providers::copilot;
     if copilot::last_known_sign_in() == SignIn::Unknown {
-        let token = saved_copilot_token(&app_handle).await;
-        copilot::status(token.as_deref()).await;
+        copilot::status(saved_copilot_token().as_deref()).await;
     }
-    Ok(BrainFactory::list_providers_with_app_handle(Some(
-        &app_handle,
-    )))
+    Ok(BrainFactory::list_providers())
 }
 
-/// The token saved in settings for Copilot, when somebody pasted or imported
-/// one. Usually `None`: the GitHub sign-in is found where it already lives.
-async fn saved_copilot_token(app_handle: &tauri::AppHandle) -> Option<String> {
-    let settings_manager = SettingsManager::new(app_handle.clone()).ok()?;
-    ProviderConfig::load_from_centralized_settings(&settings_manager)
-        .await
-        .ok()?
-        .resolve_provider(crate::agent::providers::Provider::Copilot)?
-        .api_key
-        .filter(|k| !k.is_empty())
+/// The token saved for Copilot, when somebody pasted or imported one.
+/// Usually `None`: the GitHub sign-in is found where it already lives.
+fn saved_copilot_token() -> Option<String> {
+    crate::secrets::provider_key(&crate::agent::providers::Provider::Copilot)
 }
 
 /// Whether GitHub Copilot can run, as whom, and on what plan.
@@ -54,8 +43,22 @@ async fn saved_copilot_token(app_handle: &tauri::AppHandle) -> Option<String> {
 pub(crate) async fn get_copilot_status(
     app_handle: tauri::AppHandle,
 ) -> Result<crate::agent::providers::copilot::CopilotStatus, String> {
-    let token = saved_copilot_token(&app_handle).await;
-    Ok(crate::agent::providers::copilot::status_for_display(token.as_deref()).await)
+    use crate::agent::providers::{copilot, Provider};
+    let token = saved_copilot_token();
+    let mut status = copilot::status_for_display(token.as_deref()).await;
+    // The note is about a saved choice, so unreadable settings just mean none.
+    if let Ok(manager) = SettingsManager::new(app_handle) {
+        if let Ok(config) = ProviderConfig::load_from_centralized_settings(&manager).await {
+            let wanted = config
+                .providers
+                .iter()
+                .find(|p| p.id == Provider::Copilot.id())
+                .and_then(|p| p.model.clone())
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
+            status.model_note = copilot::substitution_note(&wanted, &status.usable_models);
+        }
+    }
+    Ok(status)
 }
 
 /// Use the Copilot CLI's sign-in: read its token from the Keychain (macOS
@@ -182,49 +185,6 @@ pub(crate) async fn validate_provider_model(
     Ok(is_valid)
 }
 
-/// Get available models for a specific provider
-#[tauri::command]
-pub(crate) async fn get_provider_models(
-    provider_id: String,
-) -> Result<Vec<serde_json::Value>, String> {
-    let providers = BrainFactory::list_providers();
-    let provider = providers
-        .iter()
-        .find(|p| p.id == provider_id)
-        .ok_or_else(|| format!("Provider '{}' not found", provider_id))?;
-
-    // Return enhanced model info if available, otherwise fall back to simple model list
-    if !provider.model_info.is_empty() {
-        Ok(provider
-            .model_info
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "supports_computer_use": m.supports_computer_use,
-                    "is_recommended": m.is_recommended,
-                    "is_legacy": m.is_legacy
-                })
-            })
-            .collect())
-    } else {
-        Ok(provider
-            .models
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m,
-                    "name": m,
-                    "supports_computer_use": false,
-                    "is_recommended": false,
-                    "is_legacy": false
-                })
-            })
-            .collect())
-    }
-}
-
 /// Get settings for a specific provider
 #[tauri::command]
 pub(crate) async fn get_provider_settings(
@@ -249,45 +209,63 @@ pub(crate) async fn get_provider_settings(
     }
 }
 
-/// Update API key for a provider
+/// The secret a provider's key is saved as, or why it has none.
+fn provider_secret(provider_id: &str) -> Result<crate::secrets::Secret, String> {
+    crate::secrets::Secret::for_provider_id(provider_id)
+        .ok_or_else(|| format!("Provider '{}' does not take an API key", provider_id))
+}
+
+/// Tell everything that follows provider settings that a key changed: the
+/// connectivity dot, the Claude CLI warm spare, and open Settings windows. The
+/// payload is the settings section, which holds no key.
+async fn announce_key_change(app_handle: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let settings = match SettingsManager::new(app_handle.clone()) {
+        Ok(manager) => manager.get_provider_settings().await,
+        Err(e) => Err(e),
+    };
+    match settings {
+        Ok(settings) => {
+            if let Err(e) = app_handle.emit(
+                crate::constants::settings::events::PROVIDER_SETTINGS_CHANGED,
+                &settings,
+            ) {
+                tracing::warn!("Could not announce the API key change: {}", e);
+            }
+        }
+        Err(e) => tracing::warn!("Could not read provider settings after a key change: {}", e),
+    }
+}
+
+/// Save a provider's API key in the credential store. The key arrives from
+/// the page once, here, and never goes back to it.
 #[tauri::command]
 pub(crate) async fn update_provider_api_key(
     app_handle: tauri::AppHandle,
     provider_id: String,
     api_key: String,
 ) -> Result<(), String> {
-    let settings_manager = SettingsManager::new(app_handle).map_err(|e| {
-        format_error(
-            templates::FAILED_TO_INITIALIZE,
-            components::SETTINGS_MANAGER,
-            e,
-        )
-    })?;
-
-    let mut config = ProviderConfig::load_from_centralized_settings(&settings_manager)
-        .await
-        .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
-
-    // Find the provider and update its API key
-    let mut found = false;
-    for provider in &mut config.providers {
-        if provider.id == provider_id {
-            provider.api_key = Some(api_key);
-            found = true;
-            break;
-        }
-    }
-
-    if !found {
-        return Err(format!("Provider '{}' not found", provider_id));
-    }
-
-    config
-        .save_to_centralized_settings(&settings_manager)
+    let secret = provider_secret(&provider_id)?;
+    crate::secrets::save(secret, api_key)
         .await
         .map_err(|e| format_error(templates::FAILED_TO_SAVE, "API key", e))?;
+    info!("Saved an API key for provider: {}", provider_id);
+    announce_key_change(&app_handle).await;
+    Ok(())
+}
 
-    info!("Updated API key for provider: {}", provider_id);
+/// Delete a provider's saved API key.
+#[tauri::command]
+pub(crate) async fn clear_provider_api_key(
+    app_handle: tauri::AppHandle,
+    provider_id: String,
+) -> Result<(), String> {
+    let secret = provider_secret(&provider_id)?;
+    crate::secrets::delete(secret)
+        .await
+        .map_err(|e| format!("Could not remove the API key: {}", e))?;
+    info!("Removed the API key for provider: {}", provider_id);
+    announce_key_change(&app_handle).await;
     Ok(())
 }
 
@@ -302,28 +280,17 @@ pub(crate) async fn update_provider_api_key(
 /// the subprocess runs exactly in the case where the alternative is showing
 /// somebody a wall.
 #[tauri::command]
-pub(crate) async fn check_api_keys_available(app_handle: tauri::AppHandle) -> Result<bool, String> {
+pub(crate) async fn check_api_keys_available() -> Result<bool, String> {
+    use crate::secrets::Secret;
     use std::env;
 
-    // Check settings store for saved keys
-    let settings_manager = SettingsManager::new(app_handle).map_err(|e| {
-        format_error(
-            templates::FAILED_TO_INITIALIZE,
-            components::SETTINGS_MANAGER,
-            e,
-        )
-    })?;
-
-    let config = ProviderConfig::load_from_centralized_settings(&settings_manager)
-        .await
-        .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
-
-    // Check if any provider has an API key in the store
-    for provider in &config.providers {
-        if provider.api_key.as_ref().is_some_and(|k| !k.is_empty()) {
-            info!("API key found in store for provider: {}", provider.id);
-            return Ok(true);
-        }
+    // Any provider's saved key
+    if let Some(saved) = Secret::all()
+        .into_iter()
+        .find(|s| matches!(s, Secret::Provider(_)) && crate::secrets::is_saved(s))
+    {
+        info!("A saved API key was found: {:?}", saved);
+        return Ok(true);
     }
 
     // A demo build carries its own key, so the onboarding key step is moot.
@@ -651,7 +618,9 @@ pub(crate) enum KeyCheck {
     Ok,
     /// The provider says this is not a key it knows.
     Rejected,
-    /// The key is real and its account has nothing left to spend.
+    /// The key is real and its account cannot spend: no credit left, a billing
+    /// problem, or a spending limit already reached. Trying again will not help;
+    /// whoever owns the account has to change something.
     NoCredit,
     /// No verdict: offline, a timeout, or an answer that is not about the key.
     /// Never shown as a failure.
@@ -661,6 +630,48 @@ pub(crate) enum KeyCheck {
 /// How long the check may take before it gives up and says nothing.
 const KEY_CHECK_TIMEOUT_SECS: u64 = 8;
 
+/// Error identifiers that mean the account cannot spend, wherever a provider
+/// puts them: Anthropic `error.type` and `error.details.error_code`, OpenAI
+/// `error.code` (its `error.type` "can still be" `insufficient_quota`, so both
+/// are read).
+/// <https://platform.claude.com/docs/en/api/errors>
+/// <https://developers.openai.com/api/docs/guides/error-codes>
+const CANNOT_SPEND_CODES: &[&str] = &[
+    "billing_error",
+    "enforced_spend_limit_reached",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+];
+
+/// Whether an error body says the account behind the key cannot spend.
+fn says_account_cannot_spend(status: u16, body: &str) -> bool {
+    let coded = serde_json::from_str::<serde_json::Value>(body).is_ok_and(|json| {
+        ["/error/type", "/error/code", "/error/details/error_code"]
+            .iter()
+            .filter_map(|path| json.pointer(path).and_then(|v| v.as_str()))
+            .any(|code| CANNOT_SPEND_CODES.contains(&code))
+    });
+    if coded {
+        return true;
+    }
+    // Some of these answers carry no code of their own, only the sentence. A
+    // spend limit the account owner set is a plain `invalid_request_error`.
+    // Only a client error can be about the account: a 5xx body is the provider's
+    // own trouble, whatever words it carries.
+    if !(400..500).contains(&status) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    body.contains("credit balance")
+        || body.contains("reached your specified api usage limits")
+        || body.contains("reached your specified workspace api usage limits")
+        // Gemini, past-due billing.
+        || (status == 403 && body.contains("outstanding balance"))
+}
+
 /// Read a provider's answer. Only a definite statement about the key or its
 /// balance counts against it; everything else (a retired model id, a rate
 /// limit, a server error) is `Unknown`, because telling someone a good key is
@@ -669,10 +680,12 @@ fn classify_key_response(status: u16, body: &str) -> KeyCheck {
     if (200..300).contains(&status) {
         return KeyCheck::Ok;
     }
-    let body = body.to_ascii_lowercase();
-    if body.contains("credit balance") || body.contains("insufficient_quota") {
+    // Payment Required: Anthropic `billing_error`, Gemini with prepaid credit
+    // used up.
+    if status == 402 || says_account_cannot_spend(status, body) {
         return KeyCheck::NoCredit;
     }
+    let body = body.to_ascii_lowercase();
     if status == 401 || body.contains("api key not valid") || body.contains("api_key_invalid") {
         return KeyCheck::Rejected;
     }
@@ -704,12 +717,13 @@ pub(crate) async fn check_provider_api_key(
         return Ok(KeyCheck::Unknown);
     };
 
-    // The smallest request that makes each provider look at the key and, where
-    // it has one, the balance behind it. Listing models would be free and would
-    // catch a bad key, but it answers 200 for an account with no credit, which
-    // is the failure a person handed a key is most likely to meet. So Anthropic
-    // and OpenAI get one real, tiny message. A retired default model answers
-    // 404, which reads as `Unknown`, never as a bad key.
+    // The smallest request that makes each provider look at the key and the
+    // balance behind it. Listing models would be free and would catch a bad key,
+    // but it answers 200 for an account with no credit (Google says its model
+    // list does not check billing), which is the failure a person handed a key
+    // is most likely to meet. So each provider gets one real, tiny message. A
+    // retired default model answers 404, which reads as `Unknown`, never as a
+    // bad key.
     let request = match provider_id.as_str() {
         "anthropic" => client
             .post("https://api.anthropic.com/v1/messages")
@@ -729,8 +743,14 @@ pub(crate) async fn check_provider_api_key(
                 "messages": [{ "role": "user", "content": "hi" }],
             })),
         "gemini" => client
-            .get("https://generativelanguage.googleapis.com/v1beta/models")
-            .header("x-goog-api-key", api_key),
+            .post(format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            ))
+            .header("x-goog-api-key", api_key)
+            .json(&serde_json::json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                "generationConfig": { "maxOutputTokens": 16 },
+            })),
         _ => return Ok(KeyCheck::Unknown),
     };
 
@@ -787,6 +807,78 @@ mod key_check_tests {
         assert_eq!(
             classify_key_response(429, r#"{"error":{"type":"insufficient_quota"}}"#),
             KeyCheck::NoCredit
+        );
+    }
+
+    /// LAC-9512: the documented ways each provider says the account cannot pay.
+    #[test]
+    fn documented_billing_answers_are_no_credit() {
+        let cases = [
+            (
+                402,
+                r#"{"type":"error","error":{"type":"billing_error","message":"There's an issue with your billing or payment information."}}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits."}}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits."}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+            ),
+            (429, r#"{"error":{"code":"credit_balance_exhausted"}}"#),
+            (
+                429,
+                r#"{"error":{"type":"x","code":"organization_spend_limit_exceeded"}}"#,
+            ),
+            (429, r#"{"error":{"code":"project_spend_limit_exceeded"}}"#),
+            (
+                429,
+                r#"{"error":{"code":"organization_usage_limit_exceeded"}}"#,
+            ),
+            (
+                402,
+                r#"{"error":{"code":402,"message":"Your Prepay credit balance is depleted."}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Your project has an outstanding balance."}}"#,
+            ),
+        ];
+        for (status, body) in cases {
+            assert_eq!(
+                classify_key_response(status, body),
+                KeyCheck::NoCredit,
+                "{status} {body}"
+            );
+        }
+    }
+
+    /// A limit that clears by waiting says nothing about the account's balance.
+    #[test]
+    fn a_passing_limit_is_not_no_credit() {
+        for body in [
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            r#"{"error":{"type":"requests","code":"rate_limit_exceeded"}}"#,
+            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#,
+        ] {
+            assert_eq!(
+                classify_key_response(429, body),
+                KeyCheck::Unknown,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_error_is_not_no_credit_whatever_it_says() {
+        assert_eq!(
+            classify_key_response(500, "upstream: your credit balance lookup failed"),
+            KeyCheck::Unknown
         );
     }
 

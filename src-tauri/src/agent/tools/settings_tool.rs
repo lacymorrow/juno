@@ -109,6 +109,22 @@ pub fn definition() -> ToolDefinition {
     }
 }
 
+/// Offer the settings tool to the API providers (Anthropic, OpenAI, Gemini,
+/// Copilot). The CLI providers get it through `juno_mcp`; without this the
+/// API paths never saw it, so "stop saying hello" could not work there
+/// (LAC-9893). Same definition, same `run`, same guardrails.
+pub async fn register_settings_tool(
+    provider: &crate::agent::implementations::tool_provider::LocalToolProvider,
+    app_handle: AppHandle,
+) {
+    let executor = move |input: Value| {
+        let handle = app_handle.clone();
+        async move { run(&handle, input).await }
+    };
+    provider.register_async_tool(definition(), executor).await;
+    info!("Registered settings tool");
+}
+
 /// Run one call. An `Err` is a message for the model to read and act on.
 pub async fn run(app: &AppHandle, input: Value) -> Result<Value, String> {
     let action = input
@@ -289,6 +305,27 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
     }))
 }
 
+/// Open the window on a pane and, with `row`, point at that row. For rows that
+/// are not a setting, so have no [`SettingKey`] to highlight.
+pub(crate) async fn show_pane(
+    app: &AppHandle,
+    pane: registry::Pane,
+    row: Option<&'static str>,
+) -> Result<(), String> {
+    if pane.advanced() && !advanced_on(app).await {
+        set_advanced(app, true).await?;
+    }
+    show(
+        app,
+        Navigation {
+            pane: Some(pane.id()),
+            row,
+            reload: false,
+        },
+    )
+    .await
+}
+
 /// The tool's `highlight`: the name is resolved leniently (exact id, then an id's
 /// last segment or alias, then a pane) and falls back to General, the same
 /// resolution `juno://settings?highlight=` uses.
@@ -385,6 +422,19 @@ fn shortcut_row(triggers: &[crate::triggers::Trigger], target: TriggerTarget) ->
     triggers
         .iter()
         .position(|t| t.target == target && t.gesture != Gesture::Say)
+}
+
+/// What Juno says when it is asked to rebind a shortcut and there is no key or
+/// mouse row to rebind. The pane is named from [`registry::Pane::name`] rather
+/// than typed out, because a typed-out label drifts: the sidebar has read
+/// "Shortcuts" since #870 while this message still sent people to "Triggers"
+/// (LAC-7989). `Pane::Triggers` is the variant; "Shortcuts" is what it shows.
+fn no_shortcut_row_message() -> String {
+    format!(
+        "There is no key or mouse trigger for that yet. \
+         Ask the person to add one in Settings > {}.",
+        registry::Pane::Triggers.name()
+    )
 }
 
 fn binding_value(binding: Option<&Binding>) -> Value {
@@ -502,9 +552,8 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
                 K::Model => json!(active.and_then(|p| p.model.clone())),
                 // Never the key or the prompt themselves: only whether there is one.
                 K::ApiKey => set_or_not(
-                    active
-                        .and_then(|p| p.api_key.as_deref())
-                        .is_some_and(|k| !k.trim().is_empty()),
+                    crate::agent::providers::Provider::from_str(&providers.active_provider)
+                        .is_some_and(|p| crate::secrets::provider_key(&p).is_some()),
                 ),
                 K::SystemPrompt => set_or_not(
                     active
@@ -679,10 +728,7 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
             let shortcut = want_text(change)?.to_string();
             let target = shortcut_target(key);
             let mut triggers = app_state(app)?.get_triggers()?;
-            let index = shortcut_row(&triggers, target).ok_or(
-                "There is no key or mouse trigger for that yet. Ask the person to add one in \
-                 Settings > Triggers.",
-            )?;
+            let index = shortcut_row(&triggers, target).ok_or_else(no_shortcut_row_message)?;
             if let Some(row) = triggers.get_mut(index) {
                 row.binding = Some(Binding::Keyboard { shortcut });
             }
@@ -817,6 +863,26 @@ async fn apply_mcp(app: &AppHandle, change: McpChange) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message that sends someone to the pane must name the pane the way
+    /// the sidebar does. It said "Settings > Triggers" while the sidebar read
+    /// "Shortcuts" (LAC-7989, the same drift as the onboarding hint in #991).
+    #[test]
+    fn the_missing_shortcut_message_names_the_pane_as_the_sidebar_does() {
+        let msg = no_shortcut_row_message();
+        // Pinned as one substring, so the pane has to be named in the place
+        // that actually routes the person, not merely mentioned somewhere.
+        let route = format!("Settings > {}", registry::Pane::Triggers.name());
+        assert!(
+            msg.contains(&route),
+            "must route to the pane as the sidebar shows it (\"{route}\"): {msg}"
+        );
+        assert!(
+            !msg.contains("Triggers"),
+            "\"Triggers\" is the enum variant and the store key, never a label \
+             shown to a person; the sidebar has read \"Shortcuts\" since #870: {msg}"
+        );
+    }
 
     #[test]
     fn the_definition_offers_every_action_and_names_the_tool() {
@@ -966,5 +1032,17 @@ mod tests {
         for key in SettingKey::ALL.iter().filter(|k| k.spec().protected) {
             assert!(registry::authorize_set(*key, &json!(true)).is_err());
         }
+    }
+
+    /// The API providers must be offered the tool: the factory that builds
+    /// every provider's tool set has to register it (LAC-9893).
+    #[test]
+    fn factory_registers_the_settings_tool_for_api_providers() {
+        let factory = include_str!("../providers/factory.rs");
+        assert!(
+            factory.contains("settings_tool::register_settings_tool("),
+            "providers/factory.rs must register the settings tool"
+        );
+        assert_eq!(definition().name, tool_names::SETTINGS);
     }
 }

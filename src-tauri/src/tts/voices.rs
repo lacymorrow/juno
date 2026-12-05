@@ -34,7 +34,7 @@ use crate::constants::events::juno_voice::{
 };
 use crate::state::AppState;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -938,12 +938,16 @@ fn kokoro_voices_dir() -> Option<PathBuf> {
     )
 }
 
+/// The directory holding Kokoro's weights, config and voices. Same cache
+/// layout as [`kokoro_voices_dir`].
+pub fn kokoro_model_dir() -> Option<PathBuf> {
+    kokoro_voices_dir()?.parent().map(Path::to_path_buf)
+}
+
 /// Whether Kokoro's weights are on disk, so loading it is a parse and not a
-/// download. Same cache layout as [`kokoro_voices_dir`].
+/// download.
 pub fn kokoro_model_on_disk() -> bool {
-    kokoro_voices_dir()
-        .and_then(|voices| voices.parent().map(|dir| dir.join("kokoro-v1_0.pth")))
-        .is_some_and(|weights| weights.is_file())
+    kokoro_model_dir().is_some_and(|dir| dir.join("kokoro-v1_0.pth").is_file())
 }
 
 /// The Kokoro voices on disk, by id.
@@ -1108,7 +1112,7 @@ fn audition(app_handle: &AppHandle, state: &AppState, engine: &str, voice: &str)
         }
 
         let sample = VOICE_SAMPLE_TEXT.to_string();
-        let rendered = crate::tts::render_sample(sample, &engine, app_state).await;
+        let rendered = crate::tts::render_sample(sample, &engine, app_state.clone()).await;
 
         let outcome = match rendered {
             // The engine spoke it as it rendered it.
@@ -1118,7 +1122,7 @@ fn audition(app_handle: &AppHandle, state: &AppState, engine: &str, voice: &str)
                     return;
                 }
                 report_audition(&app, &voice, &engine, EVENT_SPEAKING, None);
-                crate::tts::play_sample(&audio).await
+                crate::tts::play_sample(&audio, &app_state).await
             }
             Err(e) => Err(e),
         };
@@ -1196,7 +1200,6 @@ static ENGINE_SYNC_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// (`tts::effective_engine_now`, LAC-6340). Returns immediately.
 pub fn sync_engine_model(app_handle: &AppHandle, provider: &str) {
     crate::tts::kokoro::remember_app(app_handle);
-    crate::tts::account_keys::remember_app(app_handle);
     // The greeting rendered ahead follows the engine and voice in force.
     crate::greeting::refresh_cache(app_handle);
     let generation = ENGINE_SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1980,7 +1983,11 @@ mod tests {
     fn silence_is_a_switch_and_the_rows_stay_the_engines() {
         let list = list_for(OFF_PROVIDER, &kokoro_mac(), None).with_rate(1.0);
         assert!(list.silent);
-        assert_eq!(list.engine, "kokoro");
+        assert_eq!(
+            list.engine,
+            crate::constants::settings::defaults::TTS_PROVIDER,
+            "with nothing remembered, the rows are the default engine's"
+        );
         assert!(list.options.iter().all(|o| o.kind != "silent"));
         assert!(list.speed.is_none(), "no speed row while silent");
         assert!(!list_for("kokoro", &kokoro_mac(), None).silent);
@@ -2050,17 +2057,25 @@ mod tests {
 
     // -- the default engine ------------------------------------------------
 
-    /// The default is Kokoro: local, no key, no network once it is on disk.
-    /// The one thing it needs is the first download. See `tts::fallback_chain`
-    /// for what speaks until it lands.
+    /// LAC-7987. On a Mac the default is the Mac's own voice, which needs
+    /// nothing at all, so a fresh install speaks its first sentence with no
+    /// download and no account. Off macOS there is no `say`, so the default is
+    /// Kokoro and its one need is the first download. See
+    /// `tts::fallback_chain` for what speaks until that lands.
     #[test]
-    fn the_default_engine_is_kokoro_and_needs_only_a_download() {
+    fn the_default_engine_needs_nothing_on_a_mac() {
         let default = crate::constants::settings::defaults::TTS_PROVIDER;
-        assert_eq!(engine_in_force(default, None), "kokoro");
         assert!(ENGINES.contains(&default));
+        assert_eq!(engine_in_force(default, None), default);
         let needs = engine_needs(default);
-        assert!(needs.download);
-        assert!(!needs.account_key && !needs.network && !needs.server);
+        if cfg!(target_os = "macos") {
+            assert_eq!(default, "system");
+            assert!(needs.nothing());
+        } else {
+            assert_eq!(default, "kokoro");
+            assert!(needs.download);
+            assert!(!needs.account_key && !needs.network && !needs.server);
+        }
     }
 
     /// The Mac's voice is the one engine that needs nothing at all. Every
@@ -2076,12 +2091,15 @@ mod tests {
         }
     }
 
-    /// The same default on an Intel Mac. Nothing about it is gated by
-    /// architecture, and this pins that it stays so on the x86_64 build.
-    #[cfg(target_arch = "x86_64")]
+    /// The same default on an Intel Mac. The choice is gated by platform and
+    /// by nothing else, so this pins that it stays the Mac's voice on the
+    /// x86_64 Mac build too. The `target_os` arm matters: since LAC-7987 the
+    /// default differs by platform, and x86_64 alone would also match a
+    /// non-Mac build, where the answer is Kokoro.
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
     #[test]
     fn an_intel_mac_gets_the_same_default_engine() {
-        assert_eq!(crate::constants::settings::defaults::TTS_PROVIDER, "kokoro");
+        assert_eq!(crate::constants::settings::defaults::TTS_PROVIDER, "system");
     }
 
     // -- each engine lists its own voices ----------------------------------

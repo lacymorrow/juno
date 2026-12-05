@@ -11,19 +11,23 @@ export interface PastedKey {
   provider: { id: string; name: string };
 }
 
-// Order matters: an Anthropic key also starts with "sk-". A key starts on its
+// An Anthropic key also starts with "sk-", so the OpenAI pattern refuses
+// "sk-ant-" outright: a half-typed or truncated Anthropic key, too short for its
+// own pattern, would otherwise be sent to OpenAI to be checked. A key starts on its
 // own: without the boundary, "risk-assessment-for-the-project" reads as one.
-const START = "(?<![A-Za-z0-9_-])";
+// A captured group, not a lookbehind: WebKit before Safari 16.4 cannot parse
+// one, and this runs when the module loads. The key is the second group.
+const START = "(^|[^A-Za-z0-9_-])";
 const PATTERNS: Array<{ id: string; name: string; pattern: RegExp }> = [
-  { id: "anthropic", name: "Anthropic", pattern: new RegExp(`${START}sk-ant-[A-Za-z0-9_-]{20,}`) },
-  { id: "openai", name: "OpenAI", pattern: new RegExp(`${START}sk-[A-Za-z0-9_-]{20,}`) },
-  { id: "gemini", name: "Google Gemini", pattern: new RegExp(`${START}AIza[A-Za-z0-9_-]{30,}`) },
+  { id: "anthropic", name: "Anthropic", pattern: new RegExp(`${START}(sk-ant-[A-Za-z0-9_-]{20,})`) },
+  { id: "openai", name: "OpenAI", pattern: new RegExp(`${START}(sk-(?!ant-)[A-Za-z0-9_-]{20,})`) },
+  { id: "gemini", name: "Google Gemini", pattern: new RegExp(`${START}(AIza[A-Za-z0-9_-]{30,})`) },
 ];
 
 export function findPastedKey(text: string): PastedKey | null {
   for (const { id, name, pattern } of PATTERNS) {
     const match = text.match(pattern);
-    if (match) return { key: match[0], provider: { id, name } };
+    if (match) return { key: match[2], provider: { id, name } };
   }
   return null;
 }

@@ -26,7 +26,7 @@
  */
 
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import {
@@ -44,17 +44,14 @@ import {
   wellForSlot,
   type MonitorRect,
   type Well,
-  type WellSlot,
 } from "@/lib/snapWells";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
 import {
   getDockIntent,
-  getDockSlot,
   monitorIndexAt,
   predictedWindowOrigin,
   setDockProjection,
   setDockSlot,
-  subscribeDockSlot,
 } from "@/lib/barDock";
 import {
   cursorInPoints,
@@ -660,39 +657,6 @@ export function barSnapBusy(): boolean {
 // ── Hooks ─────────────────────────────────────────────────────────────────
 
 /**
- * The well this window is docked in. Every look reads it to lay itself out
- * against the docked edges, and `useWindowSize` reads it to anchor resizes on
- * the same edges, so the two cannot disagree.
- */
-export function useDockSlot(): WellSlot | null {
-  const label = useMemo(() => currentWindowLabel(), []);
-  const subscribe = useCallback(
-    (fn: () => void) => subscribeDockSlot(label, fn),
-    [label],
-  );
-  const snapshot = useCallback(() => getDockSlot(label), [label]);
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
-}
-
-/**
- * Where the bar re-homes when the cursor moves to another display, or null
- * when it stays. Pure, so the hop is unit tested on mixed desks: the same
- * slot on the cursor's display, when the bar is not already there. All in
- * global points.
- */
-export function displayFollowTarget(
-  rects: MonitorRect[],
-  slot: WellSlot,
-  cursor: { x: number; y: number },
-  currentDisplay: number,
-  wells: Well[],
-): Well | null {
-  const targetIdx = monitorIndexAt(rects, cursor.x, cursor.y);
-  if (targetIdx < 0 || targetIdx === currentDisplay) return null;
-  return wellForSlot(slot, targetIdx, wells);
-}
-
-/**
  * Follow the cursor between displays: when the backend reports the cursor has
  * moved to another display, re-home the bar to the same well slot there, so it
  * is always where the user is looking.
@@ -713,63 +677,157 @@ export function displayFollowTarget(
  * the choice away: the bar came back to the big screen's centre column instead
  * of the quarter-point one it was dragged to. Projecting from the intent every
  * time means a trip across a smaller display is exactly round-trip.
+ *
+ * It also answers `bar-displays-changed` (a monitor plugged in, pulled or
+ * rearranged), which puts the bar back in its well on a display that exists.
+ * Both go through `requestBarRehome`, one at a time.
  */
 export function useBarDisplayFollow(paused = false): void {
-  const onCursorDisplayChange = useCallback(
-    async (cursor: { x: number; y: number }) => {
-      if (paused || !isBarWindow()) return;
-      if (barSnapBusy()) return;
-      const win = getCurrentWindow();
-      const slot = getDockIntent(win.label);
-      if (!slot) return;
-      const steady = getSteady(win.label);
-      try {
-        const mons = await availableMonitors();
-        if (!mons.length) return;
-        const rects = toMonitorRects(mons);
-        if (steady?.layout) {
-          const target = displayFollowTarget(
-            rects,
-            slot,
-            cursor,
-            steady.layout.monitorIndex,
-            steadyWells(rects, steady.spec),
-          );
-          if (!target) return;
-          const next = steadyLayoutFor(target, rects, steady.spec);
-          if (!next) return;
-          await swapSteadyLayout(win.label, next, applySteadyFrame);
-          setDockProjection(win.label, { fx: target.fx, fy: target.fy });
-          await invoke(COMMANDS.BAR_SET_BAR_POSITION, { x: target.x, y: target.y }).catch(
-            () => {},
-          );
-          return;
-        }
-        const [logical, origin] = await Promise.all([logicalWindowSize(win), windowOrigin(win)]);
-        const target = displayFollowTarget(
-          rects,
-          slot,
-          cursor,
-          monitorIndexAt(rects, origin.x, origin.y),
-          computeWells(rects, { ...logical, includeCenter: true }),
-        );
-        if (!target) return;
-        await win.setPosition(new LogicalPosition(target.x, target.y));
-        setDockProjection(win.label, { fx: target.fx, fy: target.fy });
-        await invoke(COMMANDS.BAR_SET_BAR_POSITION, { x: target.x, y: target.y }).catch(
-          () => {},
-        );
-      } catch (error) {
-        console.debug("barSnap: cursor-follow move failed:", error);
-      }
-    },
-    [paused],
-  );
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
 
-  // `useEventListener` keeps the latest handler in a ref, so the listener is
-  // registered once and still sees the current `paused`.
-  useEventListener<{ x: number; y: number }>(
-    EVENTS.BAR_CURSOR_DISPLAY_CHANGED,
-    (payload) => void onCursorDisplayChange(payload),
+  // `useEventListener` keeps the latest handler in a ref, so the listeners are
+  // registered once and still see the current `paused`.
+  useEventListener<{ x: number; y: number }>(EVENTS.BAR_CURSOR_DISPLAY_CHANGED, (payload) => {
+    if (pausedRef.current) return;
+    requestBarRehome({ cursor: payload, follow: true, displaysChanged: false });
+  });
+
+  // The displays themselves changed. Not paused by a busy look: a bar left on
+  // a display that is gone is out of reach whatever it was doing.
+  useEventListener<{ x: number; y: number; follow?: boolean }>(
+    EVENTS.BAR_DISPLAYS_CHANGED,
+    (payload) => {
+      requestBarRehome({
+        cursor: { x: payload.x, y: payload.y },
+        follow: payload.follow === true && !pausedRef.current,
+        displaysChanged: true,
+      });
+    },
   );
+}
+
+/** One request to put the bar where it belongs. All in global points. */
+export interface RehomeRequest {
+  cursor: { x: number; y: number };
+  /** Go to the cursor's display (the follow setting is on and the look is free). */
+  follow: boolean;
+  /** The display list changed: re-place the bar even on the display it is on. */
+  displaysChanged: boolean;
+}
+
+/**
+ * Which display the bar belongs on, or -1 to leave it alone. Pure.
+ *
+ * `current` is the display the window is really on, from its frame as the
+ * system reports it now, or -1 when it is on none. It is never the index a
+ * layout remembered: after a monitor is plugged in or pulled the list is
+ * renumbered, and a remembered index names a different display, or none. That
+ * is how the bar came to be left on a display that was gone while believing
+ * it was already beside the cursor.
+ *
+ * - Following: the cursor's display, unless the bar is already there and the
+ *   displays did not change.
+ * - Not following: the bar stays on its display. It is only re-placed when the
+ *   displays changed (its well has moved with the resolution), and only moved
+ *   to another display when its own is gone: then the cursor's, else the first.
+ */
+export function rehomeDisplay(
+  rects: MonitorRect[],
+  request: RehomeRequest,
+  current: number,
+): number {
+  if (!rects.length) return -1;
+  const cursorIdx = monitorIndexAt(rects, request.cursor.x, request.cursor.y);
+  if (request.follow && cursorIdx >= 0) {
+    return cursorIdx === current && !request.displaysChanged ? -1 : cursorIdx;
+  }
+  if (current < 0) return cursorIdx >= 0 ? cursorIdx : 0;
+  return request.displaysChanged ? current : -1;
+}
+
+// One re-home at a time, and only the newest request waits. Moving the cursor
+// back and forth used to run two hops at once: the second read the bar's
+// display before the first had moved it, decided the bar was already where
+// the cursor was going, and did nothing, so the bar finished on the display
+// the cursor had just left.
+let rehomePending: RehomeRequest | null = null;
+let rehomeRunning = false;
+
+/** Ask for a re-home. Requests that arrive while one runs collapse into the last. */
+export function requestBarRehome(request: RehomeRequest): void {
+  // A display change must not be lost to a later cursor hop.
+  const displaysChanged = request.displaysChanged || rehomePending?.displaysChanged === true;
+  rehomePending = { ...request, displaysChanged };
+  if (rehomeRunning) return;
+  rehomeRunning = true;
+  void (async () => {
+    try {
+      while (rehomePending) {
+        const next: RehomeRequest = rehomePending;
+        rehomePending = null;
+        try {
+          await rehomeBar(next);
+        } catch (error) {
+          console.debug("barSnap: re-home failed:", error);
+        }
+      }
+    } finally {
+      rehomeRunning = false;
+    }
+  })();
+}
+
+/** Resolves once no re-home is running or waiting. For tests. */
+export async function barRehomeSettled(): Promise<void> {
+  while (rehomeRunning || rehomePending) await new Promise((r) => setTimeout(r, 0));
+}
+
+async function rehomeBar(request: RehomeRequest): Promise<void> {
+  if (!isBarWindow()) return;
+  // A dragging or gliding bar is the person's; its settle reads the live
+  // display list anyway.
+  if (barSnapBusy()) return;
+  const win = getCurrentWindow();
+  const steady = getSteady(win.label);
+  // Whatever swap is in flight has to land before the window is measured.
+  await steadySwapsSettled(win.label);
+  const mons = await availableMonitors();
+  if (!mons.length) return;
+  const rects = toMonitorRects(mons);
+  const [logical, origin] = await Promise.all([logicalWindowSize(win), windowOrigin(win)]);
+  // The display under the middle of the window: a frame can overhang an edge.
+  const current = monitorIndexAt(
+    rects,
+    origin.x + logical.windowWidth / 2,
+    origin.y + logical.windowHeight / 2,
+  );
+  const targetIdx = rehomeDisplay(rects, request, current);
+  if (targetIdx < 0) return;
+
+  const wells = steady
+    ? steadyWells(rects, steady.spec)
+    : computeWells(rects, { ...logical, includeCenter: true });
+  // The slot the person chose; a bar that was never dropped anywhere goes to
+  // the well nearest where it is.
+  const slot = getDockIntent(win.label);
+  const onTarget = wells.filter((w) => w.monitorIndex === targetIdx);
+  const target = slot ? wellForSlot(slot, targetIdx, wells) : nearestWell(origin, onTarget);
+  if (!target) return;
+
+  if (steady) {
+    const next = steadyLayoutFor(target, rects, steady.spec);
+    if (!next) return;
+    await swapSteadyLayout(win.label, next, applySteadyFrame);
+  } else {
+    await win.setPosition(new LogicalPosition(target.x, target.y));
+  }
+  setDockProjection(win.label, { fx: target.fx, fy: target.fy });
+  await invoke(COMMANDS.BAR_SET_BAR_POSITION, { x: target.x, y: target.y }).catch(() => {});
+}
+
+/** Forget any queued re-home. For tests. */
+export function resetBarRehome(): void {
+  rehomePending = null;
+  rehomeRunning = false;
 }

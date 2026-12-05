@@ -27,11 +27,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::Duration;
 use tracing::{debug, error, info, warn};
 
+use super::attachments;
 use super::claude_cli::ClaudeCliBrain;
 use super::codex_session;
 use super::juno_mcp;
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
 use crate::agent::traits::AgentBrain;
+use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
 
 /// Codex CLI model ids, passed as `-m`. The catalog lives in
@@ -47,6 +49,14 @@ pub mod model_aliases {
 /// provider uses, kept generous because somebody's ChatGPT plan is on the
 /// other end of the request.
 const CODEX_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Picture types OpenAI's models read: PNG, JPEG, WebP and non-animated GIF
+/// (<https://developers.openai.com/api/docs/guides/images-vision>).
+const CODEX_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// The prompt for `codex exec` when a picture came with no words. It requires
+/// one alongside `--image`.
+const NO_WORDS_PROMPT: &str = "(The person sent a picture with no words.)";
 
 /// Which login the local CLI has, if any.
 ///
@@ -274,9 +284,8 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
     detect_codex_cli()?;
     let status = cli_status().await;
     if status.is_signed_in() {
-        if let Some(email) = status.email {
-            info!("Codex CLI authenticated as: {}", email);
-        }
+        // Never log the account email: this log is pasted into public issues.
+        info!("Codex CLI sign-in found");
         Ok(())
     } else {
         Err(AgentError::ConfigurationError(
@@ -317,10 +326,9 @@ impl CodexCliBrain {
         })
     }
 
-    /// Extract the latest user query from the message history. Codex has no
-    /// in-process concept of a conversation, so each turn is sent on its own;
-    /// prior turns live in the memory the orchestrator already stitches into
-    /// its prompt.
+    /// Extract the latest user query from the message history. A warm Codex
+    /// thread holds the earlier turns; anything starting fresh is given them
+    /// by `conversation_history::with_earlier_turns`.
     fn extract_query(messages: &[Message]) -> String {
         messages
             .iter()
@@ -328,6 +336,27 @@ impl CodexCliBrain {
             .find(|m| m.role == Role::User)
             .map(|m| m.content.clone())
             .unwrap_or_else(|| "Hello".to_string())
+    }
+
+    /// Why this turn's pictures cannot go to Codex, in words for the person.
+    fn picture_problem(images: &[String]) -> Option<String> {
+        images
+            .iter()
+            .any(|url| attachments::readable(url, &CODEX_IMAGE_TYPES).is_none())
+            .then(|| attachments::unreadable_reply("Codex", "PNG, JPEG, WebP and GIF"))
+    }
+
+    /// Show `text` as the whole reply to a turn Codex was never asked to run.
+    fn reply_without_running(
+        app_handle: Option<&tauri::AppHandle>,
+        msg_id: String,
+        text: String,
+    ) -> String {
+        if let Some(handle) = app_handle {
+            crate::agent::tool_logger::emit_stream_start(handle, msg_id.clone());
+            crate::agent::tool_logger::emit_stream_end(handle, msg_id, text.clone());
+        }
+        text
     }
 
     /// Build the subprocess command line. Read-only sandbox is deliberate:
@@ -347,7 +376,12 @@ impl CodexCliBrain {
         instructions
     }
 
-    fn build_args(&self, query: &str, mcp: Option<&juno_mcp::Endpoint>) -> Vec<String> {
+    fn build_args(
+        &self,
+        query: &str,
+        image_paths: &[PathBuf],
+        mcp: Option<&juno_mcp::Endpoint>,
+    ) -> Vec<String> {
         let mut args = vec![
             "exec".to_string(),
             "--json".to_string(),
@@ -366,6 +400,18 @@ impl CodexCliBrain {
         if let Some(mcp) = mcp {
             args.extend(codex_session::mcp_config_args(&mcp.url));
         }
+        for path in image_paths {
+            args.push("--image".to_string());
+            args.push(path.display().to_string());
+        }
+        // `--image` takes any number of files, so without this the prompt is
+        // read as one more of them.
+        args.push("--".to_string());
+        let query = if query.trim().is_empty() && !image_paths.is_empty() {
+            NO_WORDS_PROMPT
+        } else {
+            query
+        };
         let instructions = self.developer_instructions(mcp.is_some());
         if instructions.is_empty() {
             args.push(query.to_string());
@@ -382,11 +428,23 @@ impl CodexCliBrain {
     async fn run_streaming(
         &self,
         query: &str,
+        // `query` with the earlier turns, for a thread or process that has none.
+        opening: &str,
+        images: &[String],
         app_handle: Option<tauri::AppHandle>,
         message_id: Option<String>,
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<String, AgentError> {
         check_cli_auth_status().await?;
+
+        if let Some(reply) = Self::picture_problem(images) {
+            let msg_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            return Ok(Self::reply_without_running(
+                app_handle.as_ref(),
+                msg_id,
+                reply,
+            ));
+        }
 
         // Juno's own computer tool, served in-process. Without an app handle
         // (headless, tests) there is no desktop and Codex runs toolless.
@@ -415,6 +473,8 @@ impl CodexCliBrain {
                     },
                     conversation_id: &conversation_id,
                     query,
+                    opening,
+                    images,
                     app_handle: handle,
                     message_id: message_id.clone(),
                     cancel_rx: cancel_rx.clone(),
@@ -432,11 +492,23 @@ impl CodexCliBrain {
         }
 
         let msg_id = message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // `codex exec` reads pictures from files.
+        let image_paths = super::claude_cli::save_attachment_files(images);
+        if image_paths.len() < images.len() {
+            let reply = "I couldn't save that picture to send it to Codex, so I haven't seen it. \
+                         Attach it once more and resend your message.";
+            return Ok(Self::reply_without_running(
+                app_handle.as_ref(),
+                msg_id,
+                reply.to_string(),
+            ));
+        }
         if let Some(ref handle) = app_handle {
             crate::agent::tool_logger::emit_stream_start(handle, msg_id.clone());
         }
 
-        let args = self.build_args(query, mcp.as_ref());
+        // `exec --ephemeral` remembers nothing between turns.
+        let args = self.build_args(opening, &image_paths, mcp.as_ref());
         info!(
             "Spawning Codex CLI: {} {}",
             self.binary_path.display(),
@@ -752,7 +824,11 @@ impl AgentBrain for CodexCliBrain {
         _available_tools: &[ToolDefinition],
     ) -> Result<AgentAction, AgentError> {
         let query = Self::extract_query(messages);
-        let result = self.run_streaming(&query, None, None, None).await?;
+        let images = attachments::latest_user_images(messages);
+        let opening = conversation_history::with_earlier_turns(messages, &query);
+        let result = self
+            .run_streaming(&query, &opening, images, None, None, None)
+            .await?;
         Ok(AgentAction::Finish(result))
     }
 
@@ -769,8 +845,10 @@ impl AgentBrain for CodexCliBrain {
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
         let query = Self::extract_query(messages);
+        let opening = conversation_history::with_earlier_turns(messages, &query);
+        let images = attachments::latest_user_images(messages);
         let result = self
-            .run_streaming(&query, app_handle, message_id, cancel_rx)
+            .run_streaming(&query, &opening, images, app_handle, message_id, cancel_rx)
             .await?;
         Ok(AgentAction::Finish(result))
     }
@@ -858,7 +936,7 @@ mod tests {
             model: "gpt-6-luna".to_string(),
             system_prompt: None,
         };
-        let args = brain.build_args("hi", None);
+        let args = brain.build_args("hi", &[], None);
         assert!(args.contains(&"--skip-git-repo-check".to_string()));
         assert!(args.contains(&"--ephemeral".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("hi"));
@@ -876,7 +954,7 @@ mod tests {
             hook_url: "http://127.0.0.1:51234/hook/pretooluse".to_string(),
             token: "secret".to_string(),
         };
-        let args = brain.build_args("hi", Some(&endpoint));
+        let args = brain.build_args("hi", &[], Some(&endpoint));
         let joined = args.join(" ");
         assert!(joined.contains("mcp_servers.juno.url"));
         assert!(!joined.contains("secret"), "the token never reaches argv");
@@ -884,6 +962,31 @@ mod tests {
         assert!(last.starts_with("System: You are Juno."));
         assert!(last.contains("`computer`"), "steered toward Juno's tool");
         assert!(last.ends_with("User: hi"));
+    }
+
+    #[test]
+    fn exec_gets_the_pictures_and_a_prompt_that_is_never_empty() {
+        let brain = CodexCliBrain {
+            binary_path: PathBuf::from("/usr/bin/false"),
+            model: "gpt-6-luna".to_string(),
+            system_prompt: None,
+        };
+        let args = brain.build_args("", &[PathBuf::from("/tmp/a.png")], None);
+
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--image", "/tmp/a.png", "--", NO_WORDS_PROMPT]
+        );
+    }
+
+    #[test]
+    fn a_picture_codex_cannot_read_is_said_plainly() {
+        let png = "data:image/png;base64,aGk=".to_string();
+        let tiff = "data:image/tiff;base64,aGk=".to_string();
+
+        assert!(CodexCliBrain::picture_problem(std::slice::from_ref(&png)).is_none());
+        let reply = CodexCliBrain::picture_problem(&[png, tiff]).expect("a reply");
+        assert!(reply.contains("haven't seen it"), "{reply}");
     }
 
     #[test]

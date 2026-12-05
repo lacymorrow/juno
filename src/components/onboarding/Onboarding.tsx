@@ -345,8 +345,11 @@ interface DictationOffer {
   sizeMb: number;
 }
 
-/** What `check_provider_api_key` says, plus the wait for it. */
-type KeyCheck = "checking" | "ok" | "rejected" | "no_credit" | "unknown";
+/**
+ * What `check_provider_api_key` says, plus the two waits before it: `typing`
+ * until the person pauses, then `checking` until the provider answers.
+ */
+type KeyCheck = "typing" | "checking" | "ok" | "rejected" | "no_credit" | "unknown";
 
 /** How long a hand-typed key sits still before it is tried. */
 const KEY_CHECK_TYPING_PAUSE_MS = 600;
@@ -528,6 +531,29 @@ export function demoPressEvent(hints: TriggerHints | null): string | null {
     return EVENTS.SHORTCUTS_DICTATION_INPUT;
   }
   return null;
+}
+
+/**
+ * The one line the finish screen says about a CLI plan Juno is running on.
+ * Null means say nothing: an API key, no provider, or a CLI the backend has
+ * not confirmed all leave the line absent rather than guessing. Claude also
+ * needs a confirmed sign-in, because it is the one CLI whose status this
+ * screen reads.
+ */
+export function cliPlanLine(
+  activeProvider: string | null,
+  claudeSignedIn: boolean
+): string | null {
+  switch (activeProvider) {
+    case "claude_cli":
+      return claudeSignedIn ? "Juno is using your Claude subscription." : null;
+    case "codex_cli":
+      return "Juno is using your Codex subscription.";
+    case "copilot":
+      return "Juno is using your Copilot subscription.";
+    default:
+      return null;
+  }
 }
 
 /** The one step that teaches the trigger. Presses anywhere else do not count. */
@@ -919,7 +945,7 @@ export default function OnboardingFlow({
   const setCopilotStatus = copilot.setStatus;
   const copilotText = describeCopilotStatus(copilot.status);
   const [copilotImporting, setCopilotImporting] = useState(false);
-  const [cliEmail, setCliEmail] = useState<string | null>(null);
+  const [, setCliEmail] = useState<string | null>(null);
   // Which provider Juno is actually on. Read rather than assumed, because
   // when the Claude CLI is signed in the backend selects it on launch and the
   // "Connect Your AI" step never appears — so this screen is the only place
@@ -1274,7 +1300,7 @@ export default function OnboardingFlow({
   // only the key. The key is tried against its provider so the person learns
   // here, in plain words, whether it works. A paste is tried at once; a key
   // typed or edited by hand waits for a pause, so each keystroke is not a
-  // request to the provider.
+  // request to the provider, and nothing is said about a half-typed one.
   const handleApiKeyChange = useCallback((value: string, pasted = false) => {
     const found = findPastedKey(value);
     setApiKey(found ? found.key : value);
@@ -1284,13 +1310,18 @@ export default function OnboardingFlow({
 
     const run = ++keyCheckRun.current;
     if (keyCheckTimer.current) clearTimeout(keyCheckTimer.current);
-    if (!found) {
+    if (!found && !value.trim()) {
       setKeyCheck(null);
       return;
     }
-    setKeyCheck("checking");
+    setKeyCheck(found && pasted ? "checking" : "typing");
     keyCheckTimer.current = setTimeout(
       () => {
+        if (!found) {
+          setKeyCheck(null);
+          return;
+        }
+        setKeyCheck("checking");
         invoke<KeyCheck>(COMMANDS.PROVIDERS_CHECK_PROVIDER_API_KEY, {
           providerId: found.provider.id,
           apiKey: found.key,
@@ -2032,8 +2063,11 @@ export default function OnboardingFlow({
   // Role step is intentionally optional — no guard here; handleNext saves only when a role is selected
   const isContinueDisabled =
     (step.id === "api-key" && !detectedProvider && !cliSelected) ||
-    // A key its provider turned down is not one to save and move on with.
-    (step.id === "api-key" && keyCheck === "rejected" && !cliSelected) ||
+    // A key its provider turned down is not one to save and move on with, and
+    // neither is one it has not answered about yet.
+    (step.id === "api-key" &&
+      (keyCheck === "typing" || keyCheck === "checking" || keyCheck === "rejected") &&
+      !cliSelected) ||
     (step.id === "api-key" && apiKeySaving);
 
   // Skip stays available on the permissions step however little is granted:
@@ -2194,11 +2228,9 @@ export default function OnboardingFlow({
                       they are connected to. One line, and where to change it.
                       Shown only once the backend confirms it, so it can never
                       claim a subscription that is not being used. */}
-                  {activeProvider === "claude_cli" && cliAuthenticated && (
+                  {cliPlanLine(activeProvider, cliAuthenticated) && (
                     <p className="mt-4 text-[12px] leading-snug text-muted-foreground">
-                      {cliEmail
-                        ? `Using your Claude subscription (${cliEmail}). No API key needed. You can change this in Settings.`
-                        : "Using your Claude subscription. No API key needed. You can change this in Settings."}
+                      {cliPlanLine(activeProvider, cliAuthenticated)}
                     </p>
                   )}
                   {activeProvider === "copilot" && copilot.status?.signed_in && (
@@ -2315,8 +2347,8 @@ export default function OnboardingFlow({
                             : `Use the Copilot CLI sign-in (${copilot.status?.copilot_cli_login})`}
                         </button>
                       ) : copilot.status?.problem ? (
-                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                          <AlertCircle className="h-3 w-3" /> {copilot.status.problem}
+                        <span className="inline-flex items-start gap-1.5 text-muted-foreground">
+                          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" /> {copilot.status.problem}
                         </span>
                       ) : undefined
                     }
@@ -2376,7 +2408,7 @@ export default function OnboardingFlow({
                       </span>
                     ) : keyCheck === "no_credit" ? (
                       <span className="text-red-600 dark:text-red-400">
-                        This key's account has no credit left. Ask whoever sent it to add some.
+                        This key's account has no credit left or has hit its spending limit. Ask whoever sent it to check billing.
                       </span>
                     ) : apiKeySaved ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
@@ -2384,14 +2416,14 @@ export default function OnboardingFlow({
                       </span>
                     ) : keyCheck === "checking" ? (
                       <span className="text-muted-foreground">Checking your key…</span>
-                    ) : detectedProvider ? (
+                    ) : detectedProvider && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                         <CheckGlyph className={`h-3 w-3 ${GREEN}`} />{" "}
                         {keyCheck === "ok"
                           ? `Your ${detectedProvider.name} key works.`
                           : `${detectedProvider.name} key found.`}
                       </span>
-                    ) : apiKey.trim().length > 0 ? (
+                    ) : apiKey.trim().length > 0 && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                         <AlertCircle className="h-3 w-3" /> Juno can't find a key in that. Paste the whole message you were sent.
                       </span>
