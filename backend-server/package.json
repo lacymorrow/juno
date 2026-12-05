@@ -38,7 +38,7 @@
     "@types/node": "^22.14.1"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
     "websocket",
@@ -48,5 +48,9 @@
     "real-time"
   ],
   "author": "Juno AI",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "tar": "^8.0.2",
+    "glob": "^14.0.6"
+  }
 }
