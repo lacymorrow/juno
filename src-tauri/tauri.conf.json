@@ -202,7 +202,7 @@
     "macOS": {
       "entitlements": "juno.entitlements",
       "hardenedRuntime": true,
-      "minimumSystemVersion": "12.3",
+      "minimumSystemVersion": "14.0",
       "dmg": {
         "background": "dmg/background@2x.png",
         "windowPosition": { "x": 390, "y": 220 },

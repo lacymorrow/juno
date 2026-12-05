@@ -1418,6 +1418,8 @@ pub fn handle_tray_menu_events(app_handle: AppHandle, event_id: &str) {
 /// Quit Juno. The one quit path: the tray menu's Quit row and the "quit"
 /// voice/typed command both call this.
 pub fn quit_app(app_handle: &AppHandle) {
+    // Before the exit starts, so a launch in flight waits (LAC-9538).
+    crate::single_instance::quitting();
     app_handle.exit(0);
 }
 

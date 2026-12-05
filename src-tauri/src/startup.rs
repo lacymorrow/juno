@@ -461,25 +461,29 @@ pub fn init_app_state(desktop_arc: Option<Arc<Desktop>>) -> state::AppState {
     app_state
 }
 
+/// Logging, first: everything after it, the single-instance check included, has
+/// something to say. Call once, before [`StartupSequence::run`].
+pub fn init_logging() {
+    init_tracing();
+    info!("🚀 Starting Juno application...");
+}
+
 /// Startup sequence coordinator
 pub struct StartupSequence;
 
 impl StartupSequence {
     /// Execute the complete startup sequence
     pub fn run() -> Result<(Option<Arc<Desktop>>, state::AppState), String> {
-        // Step 1: Initialize logging
-        Self::init_logging();
-
-        // Step 2: Load environment variables
+        // Step 1: Load environment variables
         Self::init_environment();
 
-        // Step 3: Initialize desktop engine
+        // Step 2: Initialize desktop engine
         let desktop_arc = Self::init_desktop();
 
-        // Step 4: Initialize AI providers
+        // Step 3: Initialize AI providers
         Self::init_providers();
 
-        // Step 5: Handle CLI commands (may exit early)
+        // Step 4: Handle CLI commands (may exit early)
         match Self::handle_cli(&desktop_arc) {
             Ok(should_continue) => {
                 if !should_continue {
@@ -492,15 +496,10 @@ impl StartupSequence {
             }
         }
 
-        // Step 6: Initialize application state
+        // Step 5: Initialize application state
         let app_state = Self::init_state(desktop_arc.clone());
 
         Ok((desktop_arc, app_state))
-    }
-
-    fn init_logging() {
-        init_tracing();
-        info!("🚀 Starting Juno application...");
     }
 
     fn init_environment() {
