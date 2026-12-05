@@ -205,6 +205,81 @@ export function OpenButton({ url, path, app, label, primary, className }: OpenBu
 }
 
 // ============================================================
+// CliSetupButton — sign in to, or install, the AI tool (LAC-9324)
+// ============================================================
+
+interface CliSetupButtonProps extends ButtonCommonProps {
+  /** Which tool: "claude" or "codex" */
+  tool: string;
+  /** What is wrong: "missing" or "signed_out" */
+  problem?: string;
+  label?: string;
+  /** Id of the refused message to send again. Without a known one nothing is sent. */
+  retry?: string;
+}
+
+type CliSetupOutcome =
+  | { ready: { retry: string | null } }
+  | "still_signed_out"
+  | "install_failed"
+  | "busy";
+
+/**
+ * Display only: Rust installs the tool or runs its sign-in, waits for the
+ * browser, reads the sign-in state from the tool, and hands back the message
+ * to send again. This button just asks and sends it.
+ */
+export function CliSetupButton({ tool, problem, label, retry, primary, className }: CliSetupButtonProps) {
+  const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
+  const [hint, setHint] = useState("");
+  const missing = problem === "missing";
+
+  const handleClick = useCallback(async () => {
+    setStatus("working");
+    try {
+      const outcome = await invoke<CliSetupOutcome>(COMMANDS.AGENT_CLI_SETUP_RUN, {
+        tool,
+        retry: retry ?? null,
+      });
+      if (typeof outcome === "object" && "ready" in outcome) {
+        setStatus("idle");
+        if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry);
+        return;
+      }
+      setHint(
+        outcome === "install_failed"
+          ? "That didn't install. Try again."
+          : outcome === "busy"
+            ? "Already working on it."
+            : "Not signed in yet. Try again.",
+      );
+      setStatus("retry");
+    } catch {
+      setHint("That didn't finish. Try again.");
+      setStatus("retry");
+    }
+  }, [tool, retry]);
+
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "working"}
+        className={className}
+      >
+        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (label ?? "Sign in")}
+      </Button>
+      {status === "retry" && (
+        <span className="text-[11px] text-muted-foreground">{hint}</span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================
 // CopyButton — copy text to clipboard
 // ============================================================
 

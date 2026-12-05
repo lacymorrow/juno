@@ -1861,6 +1861,30 @@ async fn execute_agent_internal(
                 _ if crate::cli::headless::is_headless_mode() => {
                     ("Failed".to_string(), format!("Agent error: {}", e))
                 }
+                // The AI tool is missing or signed out: a button fixes it, so
+                // the person gets that, never a command to type (LAC-9324).
+                AgentError::CliSetup {
+                    tool,
+                    problem,
+                    message,
+                } => {
+                    warn!("Agent run refused, the CLI needs setup: {}", message);
+                    match crate::agent::providers::cli_setup::refusal_card(tool, problem, &query) {
+                        Some(reply) => {
+                            let spoken = reply.spoken.clone();
+                            crate::agent::local_intents::emit_reply_message(
+                                &app_handle,
+                                reply,
+                                crate::constants::ui::agent_status::FINISHED,
+                            );
+                            (
+                                crate::constants::ui::agent_status::FINISHED.to_string(),
+                                spoken,
+                            )
+                        }
+                        None => ("Failed".to_string(), FAILED_REPLY.to_string()),
+                    }
+                }
                 _ if crate::connectivity::signed_out() => {
                     // Not a failure either: the person isn't signed in, which
                     // they can fix. Say so plainly, with the button, no alarm.
