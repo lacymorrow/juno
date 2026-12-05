@@ -7,6 +7,13 @@ Approved by Lacy on 2026-12-05. Tickets: LAC-9896 (epic), LAC-9902 (cursor), LAC
 `states.html` is the same board as a plain page. Open it in any browser to inspect exact values.
 The island is drawn at 3x there. Sizes below are real (1x) unless marked.
 
+**Where this README and the board disagree, this README wins.** The board is a picture. Only the
+island rows are drawn at 3x (its 48 px pill is the real 16 px `IDLE_SHAPE` height, an 18 px dot is
+the real 6 px); the cursor section is 1x. Known disagreements as of `96fcc7ba`: the board draws the
+cursor name tag 28 px tall at radius 14 against the 26 and 13 below, and draws the opened island
+400 wide against 360. Build the numbers below. Verified in code today: `ISLAND_WIDTH` is 360 and
+`IDLE_SHAPE` is 56 x 16 radius 8, both exactly as quoted here.
+
 ## The rule
 
 Every step a session takes has a visible sign, in its color, at the place it happens.
@@ -60,7 +67,8 @@ The rule that makes the table above true without regressing the Settings choice:
 Both tests above are written against the slot values by name, not against literal hexes, so
 changing the roster palette does not break them. `src/lib/constants.generated.ts` is
 generated from the Rust constants: regenerate it, never hand-edit it. Past 5 sessions is
-undecided; the launch cap is 3.
+undecided (the launch cap is 3). That is about which colors
+sessions 6+ take, not about the island width, which grows past 5 as described above.
 
 ## Island, idle shape
 
@@ -77,7 +85,8 @@ Keeps today's `IDLE_SHAPE` (56 x 16, radius 8).
 
 - Dots sit in the order sessions started, 4 px apart, centered.
 - Up to 3 dots at launch. Past 5, the island grows wider. Dots never shrink below 6 px.
-- Each dot is a real button with a label such as "Figma export: Clicking Export", and a hit area larger than the dot.
+- Each dot is a real button with a label that includes the state, such as
+  "Figma export: Clicking Export, working", and a hit area larger than the dot.
 - Reduced motion: no pulse; working is shown by a static ring.
 
 ## Hover or keyboard focus on a dot
@@ -113,3 +122,9 @@ Build the step list on the activity block from PR #1190, keyed by session.
 ## States to show in the PR
 
 No sessions, one working, two, three, cursor out, needs you, hover, open, docking, stopped, failed, session on a second display.
+
+Four of those have no section above and are not on the board: stopped, failed, over the 3 session
+cap, and a session on a second display. **Do not invent them.** Stopped and failed extend states
+Juno already draws, so carry the existing treatment through per session; "overlay on every display"
+is already in the epic's Step 2 list. Anything that needs a genuinely new visual goes back to Lacy
+before it is built, never at QA.
