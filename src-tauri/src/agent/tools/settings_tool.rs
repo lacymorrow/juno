@@ -981,7 +981,10 @@ mod tests {
         assert!(!listed(false).contains(&"audio.speaking_speed"));
         assert!(listed(true).contains(&"audio.speaking_speed"));
         assert!(listed(false).contains(&"general.beta_features"));
-        assert_eq!(registry::beta_unlocks(), vec!["Speaking speed"]);
+        assert_eq!(
+            registry::beta_unlocks(),
+            vec!["Speaking speed", "Clean up dictation", "Smart routing"]
+        );
     }
 
     #[test]
