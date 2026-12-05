@@ -204,6 +204,22 @@ impl QueryOutcome {
     }
 }
 
+/// The setup card for a `CliSetup` error, or `None` for any other error or an
+/// id this build does not know. Shared by brain init and the run-time arm, so
+/// a missing tool and a signed-out one reach the person the same way.
+fn cli_setup_card(
+    error: &AgentError,
+    query: &str,
+    conversation: Option<&str>,
+) -> Option<crate::agent::local_intents::Reply> {
+    match error {
+        AgentError::CliSetup { tool, problem, .. } => {
+            crate::agent::providers::cli_setup::refusal_card(tool, problem, query, conversation)
+        }
+        _ => None,
+    }
+}
+
 // --- Helper Functions ---
 
 /// Does this text contain a component-style tag the frontend should render?
@@ -1316,6 +1332,43 @@ async fn execute_agent_internal(
             let brain = match brain_result {
                 Ok(brain) => brain,
                 Err(e) => {
+                    // The AI tool is missing: the brain cannot even be built.
+                    // That is the same fixable setup problem the run-time arm
+                    // answers with a card, so it gets the card too, never the
+                    // raw "not found" text (LAC-9860).
+                    if !crate::cli::headless::is_headless_mode() {
+                        if let AgentError::CliSetup { message, .. } = &e {
+                            warn!("Brain init refused, the CLI needs setup: {}", message);
+                            let conversation =
+                                crate::agent::providers::cli_setup::conversation_of_turn(
+                                    &app_handle,
+                                )
+                                .await;
+                            if let Some(reply) = cli_setup_card(&e, &query, conversation.as_deref())
+                            {
+                                let spoken = reply.spoken.clone();
+                                crate::agent::local_intents::emit_reply_message(
+                                    &app_handle,
+                                    reply,
+                                    crate::constants::ui::agent_status::FINISHED,
+                                );
+                                let coordinator =
+                                    crate::commands::escape_key_coordinator::get_escape_key_coordinator();
+                                let _ = coordinator
+                                    .unregister_escape_user(&app_handle, "agent_execution")
+                                    .await;
+                                finish_session_terminal_state(
+                                    session_handle.as_ref(),
+                                    &app_handle,
+                                    &state,
+                                    crate::agents::AgentSessionStatus::Failed,
+                                    message,
+                                )
+                                .await;
+                                return Ok(QueryOutcome::Failed(spoken));
+                            }
+                        }
+                    }
                     let err_msg = format!("Failed to initialize single agent brain: {}", e);
                     error!("{}", err_msg);
 
@@ -2702,5 +2755,37 @@ mod approval_answer_tests {
             approval_answer(&state, "send it", false).await,
             PendingAnswer::Answered
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_setup_card_tests {
+    use super::{cli_setup_card, AgentError};
+
+    fn setup(tool: &str, problem: &str) -> AgentError {
+        AgentError::CliSetup {
+            tool: tool.to_string(),
+            problem: problem.to_string(),
+            message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+                .to_string(),
+        }
+    }
+
+    /// LAC-9860: a missing tool at brain init answers with the card, never the
+    /// raw "Failed to initialize" text.
+    #[test]
+    fn a_missing_tool_at_brain_init_is_a_card() {
+        for tool in ["claude", "codex"] {
+            let reply = cli_setup_card(&setup(tool, "missing"), "What is two plus two?", None)
+                .expect("a card");
+            assert!(reply.display.contains("<CliSetupButton"), "{tool}");
+            assert!(!reply.display.contains("Failed to initialize"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn other_errors_get_no_card() {
+        assert!(cli_setup_card(&AgentError::ConfigurationError("x".into()), "q", None).is_none());
+        assert!(cli_setup_card(&setup("nope", "missing"), "q", None).is_none());
     }
 }

@@ -771,16 +771,33 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
             AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AgentError::ConfigurationError(format!(
-            "Claude CLI auth check failed: {}",
-            stderr.chars().take(200).collect::<String>()
-        )));
+    read_auth_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// Turn what `claude auth status --json` printed into an answer.
+///
+/// Signed out, the CLI exits 1 and still prints `{"loggedIn":false}` on stdout
+/// with nothing on stderr (claude 2.1.337). So a non-zero exit is only a failed
+/// check when stdout has no answer in it; otherwise the answer is read like any
+/// other (LAC-9860).
+fn read_auth_output(exited_ok: bool, stdout: &str, stderr: &str) -> Result<(), AgentError> {
+    if !exited_ok {
+        let answered = serde_json::from_str::<Value>(stdout)
+            .ok()
+            .is_some_and(|json| json.get("loggedIn").and_then(Value::as_bool).is_some());
+        if !answered {
+            return Err(AgentError::ConfigurationError(format!(
+                "Claude CLI auth check failed: {}",
+                stderr.chars().take(200).collect::<String>()
+            )));
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match serde_json::from_str::<Value>(&stdout) {
+    match serde_json::from_str::<Value>(stdout) {
         Ok(json) => {
             let logged_in = json
                 .get("loggedIn")
@@ -4505,5 +4522,31 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         assert!(curr_char_count > prev_char_count);
         let delta: String = text2.chars().skip(prev_char_count).collect();
         assert_eq!(delta, " world!");
+    }
+
+    /// LAC-9860: signed out, claude 2.1.337 exits 1 and prints the answer on
+    /// stdout. That must reach the card, not the generic auth-check failure.
+    #[test]
+    fn signed_out_exit_one_with_json_is_a_setup_card() {
+        let err = read_auth_output(false, "{\"loggedIn\":false}\n", "")
+            .expect_err("signed out is an error");
+        assert!(
+            matches!(&err, AgentError::CliSetup { tool, problem, .. } if tool == "claude" && problem == "signed_out"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn non_zero_exit_without_an_answer_is_still_a_failed_check() {
+        let err = read_auth_output(false, "", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
+        let err = read_auth_output(false, "not json", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
     }
 }
