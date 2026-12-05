@@ -1,6 +1,6 @@
 [package]
 name = "computer-use-ai-sdk"
-version = "0.8.331"
+version = "0.8.333"
 edition = "2021"
 description = "Desktop UI automation through accessibility APIs"
 authors = ["m13v, louis030195"]
@@ -46,8 +46,10 @@ once_cell = "1.19"
 # comment here used to imply that was already handled. SCScreenshotManager's
 # Objective-C class is weak-imported, so on an older host the classref is NULL
 # and the crate's Swift bridge waits forever on a completion handler that
-# never fires. Juno's minimumSystemVersion is 12.3, so every call site checks
-# platforms::macos::capture_backend first.
+# never fires. Juno's minimumSystemVersion is 14.0, which is the version that
+# class arrived in, so the margin is zero: every call site still checks
+# platforms::macos::capture_backend first, because an unreadable host version
+# must pick CoreGraphics rather than guess.
 screencapturekit = { version = "1.5.4", optional = true, features = ["macos_14_0"] }
 
 # Clipboard functionality now implemented using arboard (cross-platform, modern)

@@ -16,6 +16,8 @@ export interface ProviderInfo {
     is_legacy: boolean;
   }[];
   is_available: boolean;
+  /** Why signing in or adding a key would not help. Shown verbatim. */
+  unavailable_reason?: string | null;
   is_default: boolean;
   computer_use_supported: boolean;
   /** Installed, but signed out: a CLI (Claude, Codex) or GitHub Copilot with

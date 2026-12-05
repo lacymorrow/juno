@@ -246,6 +246,55 @@ pub struct PersistentMemoryStore {
     app_handle: AppHandle,
 }
 
+/// The four store calls `commit` needs, so a test can fail `save` on demand.
+trait KeyValueStore {
+    fn get(&self, key: &str) -> Option<Value>;
+    fn set(&self, key: &str, value: Value);
+    fn delete(&self, key: &str);
+    fn save(&self) -> Result<(), String>;
+}
+
+impl<R: tauri::Runtime> KeyValueStore for tauri_plugin_store::Store<R> {
+    fn get(&self, key: &str) -> Option<Value> {
+        tauri_plugin_store::Store::get(self, key)
+    }
+
+    fn set(&self, key: &str, value: Value) {
+        tauri_plugin_store::Store::set(self, key, value);
+    }
+
+    fn delete(&self, key: &str) {
+        tauri_plugin_store::Store::delete(self, key);
+    }
+
+    fn save(&self) -> Result<(), String> {
+        tauri_plugin_store::Store::save(self).map_err(|e| e.to_string())
+    }
+}
+
+/// Write `next` and save it. If the save fails, put every key back as it was
+/// (removed, if it had no prior value). `set` already changed what readers see,
+/// so without this the list would show a change that never reached the disk.
+fn commit(
+    store: &(impl KeyValueStore + ?Sized),
+    next: [(&'static str, Value); 2],
+) -> Result<(), String> {
+    let prior = next.each_ref().map(|(key, _)| (*key, store.get(key)));
+    for (key, value) in next {
+        store.set(key, value);
+    }
+    if let Err(e) = store.save() {
+        for (key, value) in prior {
+            match value {
+                Some(value) => store.set(key, value),
+                None => store.delete(key),
+            }
+        }
+        return Err(format!("Failed to save memory store: {}", e));
+    }
+    Ok(())
+}
+
 impl PersistentMemoryStore {
     pub fn new(app_handle: AppHandle) -> Self {
         Self { app_handle }
@@ -276,24 +325,7 @@ impl PersistentMemoryStore {
         let mut data = MemoryData::from_stored(|key| store.get(key))?;
         let result = change(&mut data)?;
 
-        let next = data.to_stored()?;
-        let prior = next.each_ref().map(|(key, _)| (*key, store.get(key)));
-        for (key, value) in next {
-            store.set(key, value);
-        }
-        if let Err(e) = store.save() {
-            // `set` already changed what readers see. Put it back, or the list
-            // would show a change that never reached the disk.
-            for (key, value) in prior {
-                match value {
-                    Some(value) => store.set(key, value),
-                    None => {
-                        store.delete(key);
-                    }
-                }
-            }
-            return Err(format!("Failed to save memory store: {}", e));
-        }
+        commit(&*store, data.to_stored()?)?;
 
         Ok(result)
     }
@@ -417,6 +449,66 @@ mod tests {
             entries: contents.iter().map(|c| line(c)).collect(),
             deleted: Vec::new(),
         }
+    }
+
+    #[derive(Default)]
+    struct FakeStore {
+        values: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+        fail_save: bool,
+    }
+
+    impl KeyValueStore for FakeStore {
+        fn get(&self, key: &str) -> Option<Value> {
+            self.values.lock().ok()?.get(key).cloned()
+        }
+        fn set(&self, key: &str, value: Value) {
+            if let Ok(mut v) = self.values.lock() {
+                v.insert(key.to_string(), value);
+            }
+        }
+        fn delete(&self, key: &str) {
+            if let Ok(mut v) = self.values.lock() {
+                v.remove(key);
+            }
+        }
+        fn save(&self) -> Result<(), String> {
+            if self.fail_save {
+                Err("disk full".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_save_puts_both_keys_back() -> Result<(), String> {
+        let next = data_with(&["Uses bun"]).to_stored()?;
+        let [(first, _), (second, _)] = &next;
+        let (first, second) = (*first, *second);
+
+        // First key had a prior value, second had none.
+        let store = FakeStore {
+            fail_save: true,
+            ..Default::default()
+        };
+        store.set(first, Value::from("before"));
+
+        assert!(commit(&store, next).is_err());
+        assert_eq!(store.get(first), Some(Value::from("before")));
+        assert_eq!(store.get(second), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_good_save_keeps_the_new_values() -> Result<(), String> {
+        let next = data_with(&["Uses bun"]).to_stored()?;
+        let [(first, value), _] = &next;
+        let (first, value) = (*first, value.clone());
+
+        let store = FakeStore::default();
+        commit(&store, next)?;
+        assert_eq!(store.get(first), Some(value));
+        Ok(())
     }
 
     #[test]
