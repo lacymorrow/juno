@@ -4,6 +4,10 @@
 # silently degrade to an empty screenshot. Runs only on demand: dispatch it, or
 # add the `gui-smoke` label to a PR. It never builds, and never runs on every PR,
 # because macOS runners are the scarce queue that gates releases.
+#
+# EVIDENCE IS THE NEWEST RELEASE, NOT THE PR HEAD. The app launched is a published
+# tag (see "Release tag" in the run summary), so a PR label does not test that PR's
+# code. Use it to prove the smoke rig and the shipped build, not an unmerged change.
 name: GUI smoke
 on:
   workflow_dispatch:
@@ -16,8 +20,12 @@ on:
     types: [labeled]
 permissions:
   contents: read
+# The group is evaluated before the job-level `if`, so a run triggered by an
+# unrelated label (bug, qa...) would otherwise join the group, skip, and still
+# cancel an in-flight smoke. Keying on the label name gives each label its own
+# group; dispatch runs share the "dispatch" group.
 concurrency:
-  group: gui-smoke-${{ github.ref }}
+  group: gui-smoke-${{ github.ref }}-${{ github.event.label.name || 'dispatch' }}
   cancel-in-progress: true
 jobs:
   smoke:
@@ -34,6 +42,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/app"
           [ -n "$TAG" ] || TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 --json tagName --jq '[.[].tagName | select(test("^v[0-9]"))][0]')
           echo "Launching $TAG"
+          {
+            echo "### GUI smoke"
+            echo "Release tag: \`$TAG\`"
+            echo "Evidence is the newest published release (or the dispatched tag), not the PR head."
+          } >> "$GITHUB_STEP_SUMMARY"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'Juno_universal.app.tar.gz' --dir "$RUNNER_TEMP/app"
           tar -xzf "$RUNNER_TEMP/app/Juno_universal.app.tar.gz" -C "$RUNNER_TEMP/app"
           ls "$RUNNER_TEMP/app"
@@ -50,6 +63,14 @@ jobs:
             scripts/gui-smoke/capture-state.sh "$BIN" "$s" "$RUNNER_TEMP/shots" || rc=1
           done
           exit $rc
+      - name: Distinct states (two states with identical pixels fail)
+        run: |
+          # LAC-9826: a state that captured another state's window passes the
+          # per-image check, so compare the images themselves.
+          cd "$RUNNER_TEMP/shots"
+          dups=$(shasum -a 256 signedin.png signedout.png notinstalled.png | sort | awk 'prev==$1{print $2} {prev=$1}')
+          if [ -n "$dups" ]; then echo "FAIL: identical pixels captured for different states: $dups"; exit 1; fi
+          echo "all three states captured distinct images"
       - name: Negative control (each mutant must fail with its own message)
         if: always()
         run: |

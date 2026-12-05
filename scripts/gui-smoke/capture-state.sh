@@ -46,9 +46,11 @@ trap cleanup EXIT
 # Poll for the window instead of sleeping a fixed time.
 WIN=""
 for _ in $(seq 1 40); do
-  kill -0 "$PID" 2>/dev/null || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
-  # The app re-execs itself; the window belongs to whichever process holds the binary.
-  PIDS="$PID $(app_pids | tr '\n' ' ')"
+  # The launched pid can exit after the re-exec while the app lives on under a new
+  # one, so liveness is "any process matches the binary", not kill -0 on $PID.
+  LIVE=$(app_pids | tr '\n' ' ')
+  [ -n "$LIVE" ] || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
+  PIDS="$PID $LIVE"
   # shellcheck disable=SC2086
   WIN=$(swift "$HERE/find-window.swift" $PIDS 2>/dev/null || true)
   [ -n "$WIN" ] && break
