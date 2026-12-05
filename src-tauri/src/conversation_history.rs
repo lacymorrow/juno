@@ -622,9 +622,39 @@ pub fn emit_loaded(
     messages: &[Message],
     agent_running: bool,
 ) -> Result<(), String> {
+    emit_loaded_at(app, messages, agent_running, None)
+}
+
+/// Whether a UI row is something a person said or Juno answered (the rows a
+/// search can match), as opposed to a tool step.
+pub(crate) fn is_spoken_row(row: &serde_json::Value) -> bool {
+    matches!(
+        row.get("role").and_then(|r| r.as_str()),
+        Some("user") | Some("assistant")
+    )
+}
+
+/// Same, and ask the chat to bring one message into view (a search hit's match).
+/// `focus_ordinal` counts user and assistant rows only, which does not move when
+/// `to_ui_messages_for` adds "stopped" rows; it is resolved to a row of the
+/// payload actually sent, so the chat scrolls to the right one either way.
+pub fn emit_loaded_at(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+    focus_ordinal: Option<usize>,
+) -> Result<(), String> {
+    let rows = to_ui_messages_for(messages, !agent_running);
+    let focus_index = focus_ordinal.and_then(|n| {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| is_spoken_row(row))
+            .nth(n)
+            .map(|(i, _)| i)
+    });
     app.emit(
         events::messages::CONVERSATION_LOADED,
-        serde_json::json!({ "messages": to_ui_messages_for(messages, !agent_running) }),
+        serde_json::json!({ "messages": rows, "focus_index": focus_index }),
     )
     .map_err(|e| e.to_string())
 }
