@@ -28,6 +28,7 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
   const [firstRunIntro, setFirstRunIntro] = useState(true);
   const [quietAtLogin, setQuietAtLogin] = useState(true);
   const [noVoiceNotice, setNoVoiceNotice] = useState(true);
+  const [cues, setCues] = useState({ listening: true, got_it: true, failed: true });
 
   // Load auto-launch status on component mount
   useEffect(() => {
@@ -57,6 +58,9 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             first_run_intro?: boolean;
             quiet_at_login?: boolean;
             no_voice_notice?: boolean;
+            listening_cue?: boolean;
+            got_it_cue?: boolean;
+            failed_cue?: boolean;
           }>(
             COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
           );
@@ -72,6 +76,11 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
           if (typeof audio?.no_voice_notice === "boolean") {
             setNoVoiceNotice(audio.no_voice_notice);
           }
+          setCues((current) => ({
+            listening: audio?.listening_cue ?? current.listening,
+            got_it: audio?.got_it_cue ?? current.got_it,
+            failed: audio?.failed_cue ?? current.failed,
+          }));
         } catch (greetingError) {
           console.error("Failed to load the launch greeting setting:", greetingError);
         }
@@ -302,6 +311,66 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             onCheckedChange={(on) =>
               saveSpeechSwitch(COMMANDS.GREETING_SET_NO_VOICE_NOTICE, on, noVoiceNotice, setNoVoiceNotice)
             }
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="listening-cue"
+          label="Listening sound"
+          description="Plays the short sound when Juno starts listening. Play sounds turns all of them off."
+        >
+          <Switch
+            id="listening-cue"
+            checked={cues.listening}
+            onCheckedChange={(on) => {
+              const previous = cues.listening;
+              setCues((c) => ({ ...c, listening: on }));
+              invoke(COMMANDS.SOUND_SET_CUE_ENABLED, { cue: "listening", enabled: on }).catch((error) => {
+                console.error("Failed to update setting:", error);
+                setCues((c) => ({ ...c, listening: previous }));
+                toast.error("Failed to update setting", { description: String(error) });
+              });
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="got-it-cue"
+          label="Got-it sound"
+          description="Plays the falling sound when you let go and she is working. Play sounds turns all of them off."
+        >
+          <Switch
+            id="got-it-cue"
+            checked={cues.got_it}
+            onCheckedChange={(on) => {
+              const previous = cues.got_it;
+              setCues((c) => ({ ...c, got_it: on }));
+              invoke(COMMANDS.SOUND_SET_CUE_ENABLED, { cue: "got_it", enabled: on }).catch((error) => {
+                console.error("Failed to update setting:", error);
+                setCues((c) => ({ ...c, got_it: previous }));
+                toast.error("Failed to update setting", { description: String(error) });
+              });
+            }}
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="failed-cue"
+          label="Failed sound"
+          description="Plays the sound when something you asked for did not happen. Play sounds turns all of them off."
+        >
+          <Switch
+            id="failed-cue"
+            checked={cues.failed}
+            onCheckedChange={(on) => {
+              const previous = cues.failed;
+              setCues((c) => ({ ...c, failed: on }));
+              invoke(COMMANDS.SOUND_SET_CUE_ENABLED, { cue: "failed", enabled: on }).catch((error) => {
+                console.error("Failed to update setting:", error);
+                setCues((c) => ({ ...c, failed: previous }));
+                toast.error("Failed to update setting", { description: String(error) });
+              });
+            }}
           />
         </SettingsRow>
       </SettingsGroup>

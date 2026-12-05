@@ -241,6 +241,24 @@ pub mod defaults {
     /// Post a notification when no voice is allowed to speak (LAC-8231). On
     /// unless the person turns it off.
     pub const NO_VOICE_NOTICE: bool = true;
+    /// Play the short sound when Juno starts listening. On unless turned off; "Play sounds" still mutes everything.
+    pub const LISTENING_CUE: bool = true;
+
+    pub fn listening_cue() -> bool {
+        LISTENING_CUE
+    }
+    /// Play the falling sound when you let go and she is working. On unless turned off; "Play sounds" still mutes everything.
+    pub const GOT_IT_CUE: bool = true;
+
+    pub fn got_it_cue() -> bool {
+        GOT_IT_CUE
+    }
+    /// Play the sound when something you asked for did not happen. On unless turned off; "Play sounds" still mutes everything.
+    pub const FAILED_CUE: bool = true;
+
+    pub fn failed_cue() -> bool {
+        FAILED_CUE
+    }
 
     pub fn no_voice_notice() -> bool {
         NO_VOICE_NOTICE

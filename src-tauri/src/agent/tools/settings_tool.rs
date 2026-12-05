@@ -494,6 +494,9 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
         K::FirstRunIntro => json!(manager(app)?.get_audio_settings().await?.first_run_intro),
         K::QuietAtLogin => json!(manager(app)?.get_audio_settings().await?.quiet_at_login),
         K::NoVoiceNotice => json!(manager(app)?.get_audio_settings().await?.no_voice_notice),
+        K::ListeningCue => json!(manager(app)?.get_audio_settings().await?.listening_cue),
+        K::GotItCue => json!(manager(app)?.get_audio_settings().await?.got_it_cue),
+        K::FailedCue => json!(manager(app)?.get_audio_settings().await?.failed_cue),
         K::FollowCursorDisplay => json!(
             manager(app)?
                 .get_floating_bar_settings()
@@ -747,6 +750,30 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         }
         K::NoVoiceNotice => {
             crate::greeting::set_no_voice_notice(app.clone(), want_bool(change)?).await?;
+        }
+        K::ListeningCue => {
+            crate::commands::sound::set_cue_enabled(
+                app.clone(),
+                "listening".to_string(),
+                want_bool(change)?,
+            )
+            .await?;
+        }
+        K::GotItCue => {
+            crate::commands::sound::set_cue_enabled(
+                app.clone(),
+                "got_it".to_string(),
+                want_bool(change)?,
+            )
+            .await?;
+        }
+        K::FailedCue => {
+            crate::commands::sound::set_cue_enabled(
+                app.clone(),
+                "failed".to_string(),
+                want_bool(change)?,
+            )
+            .await?;
         }
         K::FollowCursorDisplay => {
             // Read-modify-write, as the window does: the command takes the whole object.

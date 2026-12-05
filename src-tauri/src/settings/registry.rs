@@ -362,6 +362,9 @@ setting_keys! {
     FirstRunIntro,
     QuietAtLogin,
     NoVoiceNotice,
+    ListeningCue,
+    GotItCue,
+    FailedCue,
     ChatterboxExaggeration,
     ChatterboxHd,
     SupertonicSpeed,
@@ -572,6 +575,42 @@ impl SettingKey {
                     "no-voice-notice",
                     V::Bool,
                     "audio.no_voice_notice",
+                )
+            },
+            K::ListeningCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.listening_cue",
+                    "Listening sound",
+                    Pane::General,
+                    "listening-cue",
+                    V::Bool,
+                    "audio.listening_cue",
+                )
+            },
+            K::GotItCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.got_it_cue",
+                    "Got-it sound",
+                    Pane::General,
+                    "got-it-cue",
+                    V::Bool,
+                    "audio.got_it_cue",
+                )
+            },
+            K::FailedCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.failed_cue",
+                    "Failed sound",
+                    Pane::General,
+                    "failed-cue",
+                    V::Bool,
+                    "audio.failed_cue",
                 )
             },
             K::CursorColor => row(

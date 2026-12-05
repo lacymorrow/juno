@@ -842,6 +842,7 @@ export const COMMANDS = {
   GREETING_SET_NO_VOICE_NOTICE: 'set_no_voice_notice',
   SOUND_GET_SOUND_ENABLED: 'get_sound_enabled',
   SOUND_SET_SOUND_ENABLED: 'set_sound_enabled',
+  SOUND_SET_CUE_ENABLED: 'set_cue_enabled',
   SOUND_PLAY_ERROR_SOUND: 'play_error_sound',
   TOOLS_APPROVE_TOOL_EXECUTION: 'approve_tool_execution',
   TOOLS_DENY_TOOL_EXECUTION: 'deny_tool_execution',

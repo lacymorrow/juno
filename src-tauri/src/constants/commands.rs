@@ -549,6 +549,7 @@ pub mod greeting {
 pub mod sound {
     pub const GET_SOUND_ENABLED: &str = "get_sound_enabled";
     pub const SET_SOUND_ENABLED: &str = "set_sound_enabled";
+    pub const SET_CUE_ENABLED: &str = "set_cue_enabled";
     pub const PLAY_ERROR_SOUND: &str = "play_error_sound";
 }
 

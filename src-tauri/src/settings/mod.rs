@@ -342,6 +342,15 @@ pub struct AudioSettings {
     /// Whether Juno posts a notification when no voice can speak.
     #[serde(default = "defaults::no_voice_notice")]
     pub no_voice_notice: bool,
+    /// Whether the listening sound plays. "Play sounds" overrides it.
+    #[serde(default = "defaults::listening_cue")]
+    pub listening_cue: bool,
+    /// Whether the got-it sound plays. "Play sounds" overrides it.
+    #[serde(default = "defaults::got_it_cue")]
+    pub got_it_cue: bool,
+    /// Whether the failed sound plays. "Play sounds" overrides it.
+    #[serde(default = "defaults::failed_cue")]
+    pub failed_cue: bool,
     /// Legacy single clipboard knob, kept so older stores migrate cleanly.
     /// Read through [`AudioSettings::dictation_copy_to_clipboard`], which
     /// prefers the explicit `dictation_copy_to_clipboard` field.
@@ -775,6 +784,9 @@ impl Default for AudioSettings {
             first_run_intro: defaults::FIRST_RUN_INTRO,
             quiet_at_login: defaults::QUIET_AT_LOGIN,
             no_voice_notice: defaults::NO_VOICE_NOTICE,
+            listening_cue: defaults::LISTENING_CUE,
+            got_it_cue: defaults::GOT_IT_CUE,
+            failed_cue: defaults::FAILED_CUE,
             dictation_clipboard_enabled: defaults::DICTATION_CLIPBOARD_ENABLED,
             dictation_insertion_mode: defaults::dictation_insertion_mode(),
             dictation_copy_to_clipboard: Some(defaults::DICTATION_CLIPBOARD_ENABLED),

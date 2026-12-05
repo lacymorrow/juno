@@ -649,6 +649,7 @@ pub fn run() {
             play_error_sound,
             get_sound_enabled,
             set_sound_enabled,
+            set_cue_enabled,
             // Tool Configuration Commands
             get_tool_configurations,
             get_tool_config,
