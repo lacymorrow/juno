@@ -4,6 +4,7 @@ import {
   formatSeconds,
   middleTruncate,
   stepLine,
+  stepResultLine,
   stepState,
   stepTitle,
   turnActivity,
@@ -75,5 +76,71 @@ describe("a stored result with no verdict", () => {
     expect(stepState({ role: "tool_call_result", content: "ok" })).toBe("unknown");
     expect(stepState(req({ result_content: "ok" }))).toBe("unknown");
     expect(turnActivity([req({ title: "Reading a.rs", result_content: "ok" })]).runningTool).toBeNull();
+  });
+});
+
+describe("stepResultLine", () => {
+  it("prefers the sentence Rust sent", () => {
+    expect(
+      stepResultLine({
+        content: "Ran git status",
+        tool_output: "ignored",
+        tool_name: "Bash",
+        success: true,
+      })
+    ).toBe("Ran git status");
+  });
+
+  it("shows the first line of the error when Rust sent no sentence", () => {
+    // LAC-9720 defect 2: the CLI puts the error in tool_output and sends no
+    // content, and the row used to read a generic "Tool Bash failed."
+    expect(
+      stepResultLine({
+        tool_output: "cat: /nope.txt: No such file or directory\nexit 1",
+        tool_name: "Bash",
+        success: false,
+      })
+    ).toBe("cat: /nope.txt: No such file or directory");
+  });
+
+  it("skips blank leading lines", () => {
+    expect(
+      stepResultLine({
+        tool_output: "\n  \nnpm ERR! missing script: buidl\n",
+        tool_name: "Bash",
+        success: false,
+      })
+    ).toBe("npm ERR! missing script: buidl");
+  });
+
+  it("falls back to the generic line when there is no output to read", () => {
+    expect(stepResultLine({ tool_name: "Bash", success: false })).toBe("Tool Bash failed.");
+    expect(stepResultLine({ tool_output: "   ", tool_name: "Bash", success: false })).toBe(
+      "Tool Bash failed."
+    );
+    expect(stepResultLine({ tool_output: { code: 1 }, tool_name: "Read", success: false })).toBe(
+      "Tool Read failed."
+    );
+  });
+
+  it("keeps a success generic: its output belongs behind the disclosure", () => {
+    expect(
+      stepResultLine({ tool_output: "a\nb\nc", tool_name: "Read", success: true })
+    ).toBe("Tool Read executed successfully.");
+  });
+
+  it("truncates a very long error line", () => {
+    const line = stepResultLine({
+      tool_output: "x".repeat(400),
+      tool_name: "Bash",
+      success: false,
+    });
+    expect(line).toHaveLength(200);
+    expect(line.endsWith("…")).toBe(true);
+  });
+
+  it("says what it can when the row carries no tool name", () => {
+    expect(stepResultLine({ success: false })).toBe("The step failed.");
+    expect(stepResultLine({ success: true })).toBe("The step finished.");
   });
 });

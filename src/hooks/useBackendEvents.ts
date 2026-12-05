@@ -6,6 +6,7 @@ import { EVENTS, COMMANDS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { hasMixedContent } from "@/lib/mixedContent";
 import { shapeOf } from "@/lib/logShape";
+import { stepResultLine } from "@/lib/stepActivity";
 
 /** Index of the last element matching `predicate`, or -1. */
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
@@ -342,10 +343,12 @@ export function useBackendEvents({
 					const resultFields = {
 						tool_output: payload.tool_output,
 						success: payload.success,
-						result_content: payload.content ||
-							(payload.success
-								? `Tool ${payload.tool_name} executed successfully.`
-								: `Tool ${payload.tool_name} failed.`),
+						result_content: stepResultLine({
+							content: payload.content,
+							tool_output: payload.tool_output,
+							tool_name: payload.tool_name,
+							success: payload.success,
+						}),
 						screenshot_base64: payload.screenshot_base64,
 						...(payload.execution_time_ms !== undefined && {
 							duration_ms: payload.execution_time_ms,

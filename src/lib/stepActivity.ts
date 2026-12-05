@@ -91,6 +91,48 @@ export function stepTitle(msg: ChatMessage): string {
   );
 }
 
+/** How much of an error line a step row carries. The row truncates in CSS too. */
+const ERROR_LINE_MAX = 200;
+
+/**
+ * The line a finished step shows under its title.
+ *
+ * Rust's own sentence when it sent one. Otherwise, for a failure, the first
+ * line of the tool's output — which is exactly where the error is: the Claude
+ * CLI provider puts the `tool_result` text there (`tool_result_output` in
+ * `claude_cli.rs`) and sends no `content`. Falling straight through to
+ * "Tool Bash failed." threw away the only sentence worth reading
+ * ("cat: /nope.txt: No such file or directory"), which is LAC-9720 defect 2.
+ *
+ * This formats what is already on the row; it decides nothing. A success with
+ * no sentence keeps its generic line, because a step that worked has nothing
+ * to say and its output belongs behind the disclosure.
+ */
+export function stepResultLine(result: {
+  content?: string | null;
+  tool_output?: unknown;
+  tool_name?: string;
+  success?: boolean;
+}): string {
+  const fromRust = result.content?.trim();
+  if (fromRust) return fromRust;
+  const name = result.tool_name?.trim();
+  if (result.success) {
+    return name ? `Tool ${name} executed successfully.` : "The step finished.";
+  }
+  const firstLine =
+    typeof result.tool_output === "string"
+      ? result.tool_output
+          .split("\n")
+          .map((line) => line.trim())
+          .find((line) => line.length > 0)
+      : undefined;
+  if (!firstLine) return name ? `Tool ${name} failed.` : "The step failed.";
+  return firstLine.length > ERROR_LINE_MAX
+    ? `${firstLine.slice(0, ERROR_LINE_MAX - 1)}…`
+    : firstLine;
+}
+
 /** 0.3s under a second, then 9s, 12s, 1m 05s. */
 export function formatSeconds(ms: number): string {
   const secs = Math.max(0, ms) / 1000;
