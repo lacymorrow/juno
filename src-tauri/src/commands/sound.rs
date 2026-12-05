@@ -58,6 +58,15 @@ impl Cue {
         Cue::Failed,
     ];
 
+    /// The name a log line uses for this cue: ids only, never a payload.
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Cue::Listening(_) => "listening",
+            Cue::GotIt(_) => "got_it",
+            Cue::Failed => "failed",
+        }
+    }
+
     /// The clip's resource-relative path for this platform.
     pub fn file_path(self) -> String {
         let name = match self {
@@ -166,6 +175,25 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
     final_path
 }
 
+/// Why a cue is not played, or `None` when it is. The one place the decision
+/// is made, so the log line and the behavior cannot disagree.
+fn skip_reason(sounds_enabled: bool) -> Option<&'static str> {
+    if sounds_enabled {
+        None
+    } else {
+        Some("sounds off")
+    }
+}
+
+/// The log line for one cue decision: `Cue got_it played` or
+/// `Cue got_it skipped (sounds off)`.
+fn decision_line(cue: Cue, skipped: Option<&str>) -> String {
+    match skipped {
+        None => format!("Cue {} played", cue.log_name()),
+        Some(reason) => format!("Cue {} skipped ({})", cue.log_name(), reason),
+    }
+}
+
 /// Play a cue now.
 ///
 /// Returns at once, so the gesture that triggered it is never held up. On
@@ -174,15 +202,19 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
 /// start an `afplay` process per cue, and the process launch alone put the
 /// sound a few hundred milliseconds behind the key.
 pub fn play_cue(app: &AppHandle, cue: Cue) {
+    // Every decision leaves one INFO line, so a cue setting can be checked
+    // from the log instead of from audio-device activity (LAC-9894).
     // Respect the user's sound toggle — a cheap in-memory read. Default to
     // playing if state is somehow unavailable.
     let enabled = app
         .try_state::<crate::state::AppState>()
         .and_then(|s| s.get_sound_enabled().ok())
         .unwrap_or(true);
-    if !enabled {
+    if let Some(reason) = skip_reason(enabled) {
+        info!("{}", decision_line(cue, Some(reason)));
         return;
     }
+    info!("{}", decision_line(cue, None));
 
     let file_path = cue.file_path();
     let Some(path) = resolve_sound_path(app, &file_path) else {
@@ -456,6 +488,22 @@ mod tests {
             let path = public.join(cue.file_path());
             assert!(path.exists(), "{:?} has no clip at {:?}", cue, path);
         }
+    }
+
+    #[test]
+    fn a_cue_skipped_because_sounds_are_off_says_so() {
+        let reason = skip_reason(false);
+        assert_eq!(reason, Some("sounds off"));
+        assert_eq!(
+            decision_line(Cue::Listening(VoiceTarget::Agent), reason),
+            "Cue listening skipped (sounds off)"
+        );
+        assert_eq!(skip_reason(true), None);
+        assert_eq!(decision_line(Cue::Failed, None), "Cue failed played");
+        assert_eq!(
+            decision_line(Cue::GotIt(VoiceTarget::Dictation), None),
+            "Cue got_it played"
+        );
     }
 
     #[test]
