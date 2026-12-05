@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useDraft } from "@/hooks/useDraft";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
@@ -95,6 +95,71 @@ describe("useDraft", () => {
     expect(saves()).toEqual([
       { conversationId: "one", text: "look", images: ["data:image/png;base64,AA=="] },
     ]);
+  });
+
+  it("says so when Rust left a picture out for being too big", async () => {
+    const onSkipped = vi.fn();
+    invoke.mockImplementation((command: string) =>
+      command === COMMANDS.DRAFTS_GET_DRAFT
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : Promise.resolve({ skipped: 1 }),
+    );
+    const { result } = renderHook(() => {
+      const [text, setText] = useState("");
+      const [images, setImages] = useState<string[]>([]);
+      useDraft(text, setText, { images, replace: setImages }, undefined, onSkipped);
+      return { setImages };
+    });
+    await give(draft());
+    act(() => result.current.setImages(["data:image/png;base64,AA=="]));
+    await waitFor(() => expect(onSkipped).toHaveBeenCalledWith(1));
+  });
+
+  it("stays quiet when nothing was left out", async () => {
+    const onSkipped = vi.fn();
+    invoke.mockImplementation((command: string) =>
+      command === COMMANDS.DRAFTS_GET_DRAFT
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : Promise.resolve({ skipped: 0 }),
+    );
+    const { result } = renderHook(() => {
+      const [text, setText] = useState("");
+      useDraft(text, setText, undefined, undefined, onSkipped);
+      return { setText };
+    });
+    await give(draft());
+    act(() => result.current.setText("hi"));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(onSkipped).not.toHaveBeenCalled();
+  });
+
+  // LAC-9457 item 4. The Pill used to copy a non-empty `barState.inputValue`
+  // (Rust's mirror, last written by another look) into its box on mount. That
+  // reads as typing before Rust has answered, so it beat the saved draft.
+  it("a mirror copied in on mount beats the saved draft (why the Pill stopped doing it)", async () => {
+    const { result } = renderHook(() => {
+      const [text, setText] = useState("");
+      useEffect(() => {
+        setText("stale mirror");
+      }, []);
+      useDraft(text, setText);
+      return { text };
+    });
+    await give(draft({ text: "saved draft" }));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(result.current.text).toBe("stale mirror");
+    expect(saves()[0]).toMatchObject({ text: "stale mirror" });
+  });
+
+  it("without the copy, the saved draft is what the box shows", async () => {
+    const { result } = box();
+    await give(draft({ text: "saved draft" }));
+    expect(result.current.text).toBe("saved draft");
+    expect(saves()).toEqual([]);
   });
 
   it("keeps what was typed before Rust answered", async () => {

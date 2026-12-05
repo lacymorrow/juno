@@ -72,6 +72,14 @@ pub struct Draft {
     source: Option<String>,
 }
 
+/// What `save_draft` answers, so the page can say what was not kept.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    /// Pictures left out because they would pass [`MAX_IMAGE_BYTES`].
+    skipped: usize,
+}
+
 fn slot_for(id: &str, saved: bool) -> String {
     if saved {
         id.to_string()
@@ -174,6 +182,19 @@ fn adopt(entries: &mut Entries, images: &mut Images, id: &str) -> bool {
     true
 }
 
+/// Where drafts live. The slot logic below only talks to this, so tests can
+/// run it against memory instead of an `AppHandle`.
+trait Backing {
+    fn entries(&self) -> Entries;
+    fn images(&self) -> Images;
+    fn save_entries(&self, entries: &Entries) -> Result<(), String>;
+    fn save_images(&self, images: &Images) -> Result<(), String>;
+    fn is_saved(&self, id: &str) -> bool;
+}
+
+/// The two store files, and the conversation history.
+struct Disk<'a>(&'a AppHandle);
+
 fn read<T: Default + for<'de> Deserialize<'de>>(app: &AppHandle, file: &str) -> T {
     app.store(file)
         .ok()
@@ -189,35 +210,48 @@ fn write<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), Str
     store.save().map_err(|e| e.to_string())
 }
 
-fn is_saved(app: &AppHandle, id: &str) -> bool {
-    conversation_history::list(app)
-        .iter()
-        .any(|meta| meta.id == id)
+impl Backing for Disk<'_> {
+    fn entries(&self) -> Entries {
+        read(self.0, DRAFTS_FILE)
+    }
+    fn images(&self) -> Images {
+        read(self.0, IMAGES_FILE)
+    }
+    fn save_entries(&self, entries: &Entries) -> Result<(), String> {
+        write(self.0, DRAFTS_FILE, entries)
+    }
+    fn save_images(&self, images: &Images) -> Result<(), String> {
+        write(self.0, IMAGES_FILE, images)
+    }
+    fn is_saved(&self, id: &str) -> bool {
+        conversation_history::list(self.0)
+            .iter()
+            .any(|meta| meta.id == id)
+    }
 }
 
 /// [`adopt`], on disk, if it is still owed. Everything that touches a saved
 /// conversation's draft does this first: between the history write and
 /// [`conversation_saved`], clearing the box would otherwise leave the new
 /// chat's older draft behind to come back.
-fn move_new_draft(app: &AppHandle, entries: &mut Entries, id: &str) -> Result<(), String> {
+fn move_new_draft(back: &dyn Backing, entries: &mut Entries, id: &str) -> Result<(), String> {
     if !owns_new_draft(entries, id) {
         return Ok(());
     }
-    let mut images: Images = read(app, IMAGES_FILE);
+    let mut images = back.images();
     adopt(entries, &mut images, id);
-    write(app, IMAGES_FILE, &images)?;
-    write(app, DRAFTS_FILE, entries)
+    back.save_images(&images)?;
+    back.save_entries(entries)
 }
 
 /// The draft belonging to a conversation. Showing the new chat's draft makes
 /// this conversation its owner, so the draft follows it into history.
-fn load(app: &AppHandle, id: &str) -> Draft {
-    let _guard = lock();
-    let saved = is_saved(app, id);
+fn load_from(back: &dyn Backing, id: &str) -> Draft {
+    let saved = back.is_saved(id);
     let slot = slot_for(id, saved);
-    let mut entries: Entries = read(app, DRAFTS_FILE);
+    let mut entries = back.entries();
     if saved {
-        if let Err(e) = move_new_draft(app, &mut entries, id) {
+        if let Err(e) = move_new_draft(back, &mut entries, id) {
             log::warn!("[Drafts] could not move a draft to its conversation: {e}");
         }
     }
@@ -231,14 +265,12 @@ fn load(app: &AppHandle, id: &str) -> Draft {
         entry.owner = id.to_string();
     }
     if claimed {
-        if let Err(e) = write(app, DRAFTS_FILE, &entries) {
+        if let Err(e) = back.save_entries(&entries) {
             log::warn!("[Drafts] could not update the draft's conversation: {e}");
         }
     }
     let images = if has_images {
-        read::<Images>(app, IMAGES_FILE)
-            .remove(&slot)
-            .unwrap_or_default()
+        back.images().remove(&slot).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -250,22 +282,31 @@ fn load(app: &AppHandle, id: &str) -> Draft {
     }
 }
 
-fn store_draft(
-    app: &AppHandle,
+fn load(app: &AppHandle, id: &str) -> Draft {
+    let _guard = lock();
+    load_from(&Disk(app), id)
+}
+
+/// Saves one box. Returns how many pictures were left out for being too large.
+fn store_in(
+    back: &dyn Backing,
     id: &str,
     text: &str,
     images: Option<&[String]>,
-) -> Result<(), String> {
-    let _guard = lock();
-    let saved = is_saved(app, id);
+) -> Result<usize, String> {
+    let saved = back.is_saved(id);
     let slot = slot_for(id, saved);
-    let mut entries: Entries = read(app, DRAFTS_FILE);
+    let mut entries = back.entries();
     if saved {
-        move_new_draft(app, &mut entries, id)?;
+        move_new_draft(back, &mut entries, id)?;
     }
     let fitted = images.map(fitting);
-    if images.map(<[String]>::len) != fitted.as_ref().map(Vec::len) {
-        log::warn!("[Drafts] some pictures are too large to keep; the rest is saved");
+    // `fitting` only filters, so this cannot go below zero.
+    let skipped = images
+        .map_or(0, <[String]>::len)
+        .saturating_sub(fitted.as_ref().map_or(0, Vec::len));
+    if skipped > 0 {
+        log::warn!("[Drafts] {skipped} picture(s) too large to keep; the rest is saved");
     }
     let kept = fitted.as_ref().map(|list| !list.is_empty());
     let had_images: Vec<String> = entries
@@ -278,23 +319,35 @@ fn store_draft(
     let new_images = fitted.filter(|list| !list.is_empty());
     // The pictures file is only opened when pictures are involved.
     if new_images.is_some() || !dropped.is_empty() {
-        let mut pictures: Images = read(app, IMAGES_FILE);
+        let mut pictures = back.images();
         for slot in &dropped {
             pictures.remove(slot);
         }
         if let Some(list) = new_images {
             pictures.insert(slot, list);
         }
-        write(app, IMAGES_FILE, &pictures)?;
+        back.save_images(&pictures)?;
     }
-    write(app, DRAFTS_FILE, &entries)
+    back.save_entries(&entries)?;
+    Ok(skipped)
+}
+
+fn store_draft(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    images: Option<&[String]>,
+) -> Result<usize, String> {
+    let _guard = lock();
+    store_in(&Disk(app), id, text, images)
 }
 
 /// A conversation was written to history for the first time.
 pub(crate) fn conversation_saved(app: &AppHandle, id: &str) {
     let _guard = lock();
-    let mut entries: Entries = read(app, DRAFTS_FILE);
-    if let Err(e) = move_new_draft(app, &mut entries, id) {
+    let back = Disk(app);
+    let mut entries = back.entries();
+    if let Err(e) = move_new_draft(&back, &mut entries, id) {
         log::warn!("[Drafts] could not move a draft to its conversation: {e}");
     }
 }
@@ -302,14 +355,19 @@ pub(crate) fn conversation_saved(app: &AppHandle, id: &str) {
 /// A conversation was deleted, and its draft goes with it.
 pub(crate) fn forget(app: &AppHandle, id: &str) {
     let _guard = lock();
-    let mut entries: Entries = read(app, DRAFTS_FILE);
+    forget_in(&Disk(app), id);
+}
+
+fn forget_in(back: &dyn Backing, id: &str) {
+    let mut entries = back.entries();
     if entries.remove(id).is_none() {
         return;
     }
-    let mut images: Images = read(app, IMAGES_FILE);
+    let mut images = back.images();
     images.remove(id);
-    if let Err(e) =
-        write(app, IMAGES_FILE, &images).and_then(|()| write(app, DRAFTS_FILE, &entries))
+    if let Err(e) = back
+        .save_images(&images)
+        .and_then(|()| back.save_entries(&entries))
     {
         log::warn!("[Drafts] could not remove a deleted conversation's draft: {e}");
     }
@@ -341,8 +399,8 @@ pub fn save_draft(
     conversation_id: String,
     text: String,
     images: Option<Vec<String>>,
-) -> Result<(), String> {
-    store_draft(&app, &conversation_id, &text, images.as_deref())?;
+) -> Result<Saved, String> {
+    let skipped = store_draft(&app, &conversation_id, &text, images.as_deref())?;
     // Other windows may be showing the same conversation's box.
     app.emit(
         events::messages::DRAFT_CHANGED,
@@ -353,7 +411,8 @@ pub fn save_draft(
             source: Some(window.label().to_string()),
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(Saved { skipped })
 }
 
 #[cfg(test)]
@@ -470,5 +529,120 @@ mod tests {
         assert_eq!(entries.len(), MAX_DRAFTS);
         assert_eq!(dropped, vec!["c1".to_string()]);
         assert!(entries.contains_key("c0"));
+    }
+
+    /// The store, in memory.
+    #[derive(Default)]
+    struct Mem {
+        entries: std::cell::RefCell<Entries>,
+        images: std::cell::RefCell<Images>,
+        history: Vec<String>,
+    }
+
+    impl Backing for Mem {
+        fn entries(&self) -> Entries {
+            self.entries.borrow().clone()
+        }
+        fn images(&self) -> Images {
+            self.images.borrow().clone()
+        }
+        fn save_entries(&self, entries: &Entries) -> Result<(), String> {
+            *self.entries.borrow_mut() = entries.clone();
+            Ok(())
+        }
+        fn save_images(&self, images: &Images) -> Result<(), String> {
+            *self.images.borrow_mut() = images.clone();
+            Ok(())
+        }
+        fn is_saved(&self, id: &str) -> bool {
+            self.history.iter().any(|saved| saved == id)
+        }
+    }
+
+    fn pic(n: u8) -> String {
+        format!("data:image/png;base64,{n}")
+    }
+
+    #[test]
+    fn a_saved_draft_loads_back_with_its_pictures() {
+        let mem = Mem {
+            history: vec!["a".into()],
+            ..Mem::default()
+        };
+        assert_eq!(store_in(&mem, "a", "hello", Some(&[pic(1)])), Ok(0));
+        let draft = load_from(&mem, "a");
+        assert_eq!(draft.text, "hello");
+        assert_eq!(draft.images, Some(vec![pic(1)]));
+    }
+
+    #[test]
+    fn a_conversation_with_no_draft_loads_empty() {
+        let draft = load_from(&Mem::default(), "nothing");
+        assert_eq!(draft.text, "");
+        assert_eq!(draft.images, Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_unsaved_chat_writes_to_the_shared_slot() {
+        let mem = Mem::default();
+        store_in(&mem, "fresh", "typing", None).unwrap();
+        assert_eq!(mem.entries()[NEW_SLOT].text, "typing");
+        assert_eq!(mem.entries()[NEW_SLOT].owner, "fresh");
+    }
+
+    #[test]
+    fn loading_the_new_chats_draft_after_it_is_saved_moves_it() {
+        let mut mem = Mem::default();
+        store_in(&mem, "abc", "kept", Some(&[pic(1)])).unwrap();
+        mem.history.push("abc".into());
+        let draft = load_from(&mem, "abc");
+        assert_eq!(draft.text, "kept");
+        assert_eq!(draft.images, Some(vec![pic(1)]));
+        assert!(!mem.entries().contains_key(NEW_SLOT));
+        assert!(mem.images().contains_key("abc"));
+    }
+
+    #[test]
+    fn emptying_the_box_deletes_the_draft_and_its_pictures() {
+        let mem = Mem {
+            history: vec!["a".into()],
+            ..Mem::default()
+        };
+        store_in(&mem, "a", "hello", Some(&[pic(1)])).unwrap();
+        store_in(&mem, "a", "", Some(&[])).unwrap();
+        assert!(mem.entries().is_empty());
+        assert!(mem.images().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_conversation_deletes_its_draft() {
+        let mem = Mem {
+            history: vec!["a".into(), "b".into()],
+            ..Mem::default()
+        };
+        store_in(&mem, "a", "one", Some(&[pic(1)])).unwrap();
+        store_in(&mem, "b", "two", None).unwrap();
+        forget_in(&mem, "a");
+        assert!(!mem.entries().contains_key("a"));
+        assert!(!mem.images().contains_key("a"));
+        assert_eq!(mem.entries()["b"].text, "two");
+        forget_in(&mem, "missing");
+        assert_eq!(mem.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_lone_oversize_picture_is_counted_so_the_page_can_say_so() {
+        let mem = Mem {
+            history: vec!["a".into()],
+            ..Mem::default()
+        };
+        let huge = "b".repeat(MAX_IMAGE_BYTES + 1);
+        assert_eq!(
+            store_in(&mem, "a", "", Some(std::slice::from_ref(&huge))),
+            Ok(1)
+        );
+        assert!(mem.entries().is_empty());
+        assert_eq!(store_in(&mem, "a", "t", Some(&[pic(1), huge])), Ok(1));
+        assert_eq!(mem.images()["a"], vec![pic(1)]);
     }
 }

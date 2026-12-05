@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { X } from "lucide-react";
+import { toast } from "sonner";
 import {
   PromptInputHeader,
   usePromptInputAttachments,
@@ -67,7 +68,18 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
     [add, clear],
   );
 
-  useDraft(query, onQueryChange, { images, replace });
+  useDraft(query, onQueryChange, { images, replace }, undefined, (count) => {
+    // One id, so a second oversize picture replaces the notice, not stacks it.
+    toast.warning(
+      count === 1
+        ? "That picture is too big to keep as a draft."
+        : `${count} pictures are too big to keep as drafts.`,
+      {
+        id: "draft-picture-too-big",
+        description: "It stays in the box now. Send it before you close the chat, or it will be gone.",
+      },
+    );
+  });
 
   const shown = files.filter((file) => file.mediaType?.startsWith("image/"));
   if (shown.length === 0) return null;
