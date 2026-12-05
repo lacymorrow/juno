@@ -640,6 +640,7 @@ pub fn run() {
             commands::frontend_log::frontend_log,
             commands::dock_icon::set_dock_icon_visible,
 
+            greeting::set_launch_greeting,
             // Sound Commands
             play_error_sound,
             get_sound_enabled,

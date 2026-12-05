@@ -538,6 +538,11 @@ pub mod shortcuts {
     pub const VALIDATE_KEYBOARD_SHORTCUT: &str = "validate_keyboard_shortcut";
 }
 
+/// Launch greeting
+pub mod greeting {
+    pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
+}
+
 /// Sound effects
 pub mod sound {
     pub const GET_SOUND_ENABLED: &str = "get_sound_enabled";
