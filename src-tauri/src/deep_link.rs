@@ -45,7 +45,7 @@ const MAX_LINK_LEN: usize = 2048;
 
 /// How long a link that launched the app waits, so the bar and the settings
 /// store are up before a window is asked for.
-const COLD_LAUNCH_SETTLE_MS: u64 = 1500;
+pub(crate) const COLD_LAUNCH_SETTLE_MS: u64 = 1500;
 
 /// Where a link goes. Navigation only: there is deliberately no value here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
