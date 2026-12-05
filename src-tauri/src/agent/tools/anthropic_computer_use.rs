@@ -1576,14 +1576,23 @@ async fn run_element_action(
             // at a point a sheet, popover or modal window sits on.
             let reach = resolved.clone_element();
             let reach_pid = pin.pid;
-            let reached = tokio::task::spawn_blocking(move || {
+            let reached = match tokio::task::spawn_blocking(move || {
                 computer_use_ai_sdk::ax_reach::pointer_target(&reach, reach_pid)
             })
             .await
-            .unwrap_or_else(|e| {
-                warn!("[AX] pointer_target task failed: {e}");
-                computer_use_ai_sdk::ax_reach::PointerTarget::Gone
-            });
+            {
+                Ok(reached) => reached,
+                // Not `Gone`: the element may well still be there. Saying it
+                // has gone sends the model off to list the elements again for
+                // a change that never happened.
+                Err(e) => {
+                    warn!("[AX] pointer_target task failed: {e}");
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} could not be checked for where it is and what is on top \
+                         of it, so nothing was clicked. Try again"
+                    )));
+                }
+            };
             match reached {
                 computer_use_ai_sdk::ax_reach::PointerTarget::Point { x, y, scrolled } => {
                     (center_x, center_y) = (x, y);
