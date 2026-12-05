@@ -6,6 +6,16 @@ set -euo pipefail
 BIN=$1; STATE=$2; OUT=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
+# Match the app by command-line prefix. Unanchored, pgrep -f would also match
+# this script and its shells, whose arguments contain $BIN.
+PAT="^$(printf '%s' "$BIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+app_pids() { pgrep -f "$PAT" || true; }
+# A leftover process from an earlier state would be matched below and its window
+# captured under this state's name (run 47419435464: signedout reused signedin's
+# window). Never launch while one exists.
+if [ -n "$(app_pids)" ]; then
+  echo "FAIL: app process already running before launch: $(app_pids | tr '\n' ' ')"; exit 1
+fi
 H=$(mktemp -d "${TMPDIR:-/tmp}/juno-smoke-home.XXXXXX")
 D="$H/Library/Application Support/com.juno.desktop"
 mkdir -p "$H/.local/bin" "$H/.codex" "$D"
@@ -17,14 +27,28 @@ echo '{"last_phase":"api-key"}' > "$D/onboarding_analytics.json"
 
 (cd "$H" && HOME="$H" PATH=/usr/bin:/bin nohup "$BIN" >"$OUT/run-$STATE.log" 2>&1 & echo $! > "$H/pid")
 PID=$(cat "$H/pid")
-trap 'kill "$PID" 2>/dev/null || true; rm -rf "$H"' EXIT
+# The app re-execs itself, so $PID alone leaves the sibling alive. Kill every
+# match, wait for none to remain, and fail loudly if one survives SIGKILL.
+cleanup() {
+  local rc=$? i
+  for sig in TERM KILL; do
+    # shellcheck disable=SC2046
+    kill -"$sig" "$PID" $(app_pids) 2>/dev/null || true
+    for i in $(seq 1 10); do [ -z "$(app_pids)" ] && break; sleep 0.5; done
+    [ -z "$(app_pids)" ] && break
+  done
+  if [ -n "$(app_pids)" ]; then echo "FAIL: leaked app processes: $(app_pids | tr '\n' ' ')"; rc=1; fi
+  rm -rf "$H"
+  exit "$rc"
+}
+trap cleanup EXIT
 
 # Poll for the window instead of sleeping a fixed time.
 WIN=""
 for _ in $(seq 1 40); do
   kill -0 "$PID" 2>/dev/null || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
   # The app re-execs itself; the window belongs to whichever process holds the binary.
-  PIDS="$PID $(pgrep -f "$BIN" | tr '\n' ' ')"
+  PIDS="$PID $(app_pids | tr '\n' ' ')"
   # shellcheck disable=SC2086
   WIN=$(swift "$HERE/find-window.swift" $PIDS 2>/dev/null || true)
   [ -n "$WIN" ] && break

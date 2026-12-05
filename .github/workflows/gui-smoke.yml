@@ -9,8 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published Juno release tag to launch
-        default: v0.8.281
+        description: Published Juno release tag to launch (empty = newest v* release, prereleases included)
+        default: ''
+        required: false
   pull_request:
     types: [labeled]
 permissions:
@@ -28,10 +29,12 @@ jobs:
       - name: Download release app
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || 'v0.8.281' }}
+          TAG: ${{ inputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/app"
-          gh release download "$TAG" --pattern 'Juno_universal.app.tar.gz' --dir "$RUNNER_TEMP/app"
+          [ -n "$TAG" ] || TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 --json tagName --jq '[.[].tagName | select(test("^v[0-9]"))][0]')
+          echo "Launching $TAG"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'Juno_universal.app.tar.gz' --dir "$RUNNER_TEMP/app"
           tar -xzf "$RUNNER_TEMP/app/Juno_universal.app.tar.gz" -C "$RUNNER_TEMP/app"
           ls "$RUNNER_TEMP/app"
       - name: Session facts
@@ -47,11 +50,24 @@ jobs:
             scripts/gui-smoke/capture-state.sh "$BIN" "$s" "$RUNNER_TEMP/shots" || rc=1
           done
           exit $rc
-      - name: Negative control (assertion must reject a flat image)
+      - name: Negative control (each mutant must fail with its own message)
         run: |
-          swift -e 'import CoreGraphics;import ImageIO;import UniformTypeIdentifiers;let c=CGContext(data:nil,width:800,height:600,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!;c.setFillColor(CGColor(red:0.9,green:0.9,blue:0.9,alpha:1));c.fill(CGRect(x:0,y:0,width:800,height:600));let d=CGImageDestinationCreateWithURL(URL(fileURLWithPath:CommandLine.arguments[1]) as CFURL,UTType.png.identifier as CFString,1,nil)!;CGImageDestinationAddImage(d,c.makeImage()!,nil);CGImageDestinationFinalize(d)' "$RUNNER_TEMP/blank.png"
-          if swift scripts/gui-smoke/check-png.swift "$RUNNER_TEMP/blank.png"; then echo "assertion accepted a blank image"; exit 1; fi
-          echo "blank image correctly rejected"
+          # A swift crash also exits non-zero, so a bare "it failed" proves nothing.
+          # Every mutant must print the exact rejection text, and a good image must pass.
+          C=scripts/gui-smoke; T="$RUNNER_TEMP/mutants"; mkdir -p "$T"
+          mutant() { # name width height colors dominant expected-text
+            swift $C/make-png.swift "$T/$1.png" "$2" "$3" "$4" "$5"
+            out=$(swift $C/check-png.swift "$T/$1.png" 2>&1) && { echo "mutant $1 was ACCEPTED: $out"; exit 1; }
+            case "$out" in *"$6"*) echo "mutant $1 rejected: $6";; *) echo "mutant $1 failed for the wrong reason: $out"; exit 1;; esac
+          }
+          mutant tiny 250 150 30 0.5 "image too small"
+          mutant six-colors 800 600 6 0.5 "uniform or near-uniform"
+          mutant dominant 800 600 30 0.99 "uniform or near-uniform"
+          head -c 2000 /dev/urandom > "$T/garbage.png"
+          out=$(swift $C/check-png.swift "$T/garbage.png" 2>&1) && { echo "garbage was ACCEPTED"; exit 1; }
+          case "$out" in *"unreadable png"*) echo "garbage rejected";; *) echo "garbage failed for the wrong reason: $out"; exit 1;; esac
+          swift $C/make-png.swift "$T/good.png" 800 600 30 0.5
+          swift $C/check-png.swift "$T/good.png" | tee /dev/stderr | grep -q '^OK$' || { echo "good image rejected"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
