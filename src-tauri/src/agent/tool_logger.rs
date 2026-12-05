@@ -3,9 +3,59 @@ use chrono::{DateTime, Local};
 use futures::FutureExt;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{error, info, warn};
+
+tokio::task_local! {
+    /// The agent session whose run this task belongs to (LAC-9898). Set around
+    /// a run with [`scope_session`]; every step event emitted inside it is
+    /// tagged with the session id, and sets and clears its `current_action`.
+    static EVENT_SESSION: Arc<crate::agents::AgentSession>;
+}
+
+/// Run `fut` with `session` as the owner of every step event it emits.
+pub async fn scope_session<F: std::future::Future>(
+    session: Arc<crate::agents::AgentSession>,
+    fut: F,
+) -> F::Output {
+    EVENT_SESSION.scope(session, fut).await
+}
+
+fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
+    EVENT_SESSION.try_with(Arc::clone).ok()
+}
+
+/// The id of the session this task is running for, if any.
+pub fn current_session_id() -> Option<String> {
+    event_session().map(|s| s.id().to_string())
+}
+
+/// What the roster shows while a step runs: the step's title, or its tool name
+/// when the title is empty. `None` when the step ends, however it ends.
+fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
+    match payload {
+        AgentEventPayload::ToolCallRequest(p) => {
+            let text = if p.title.trim().is_empty() {
+                p.tool_name.clone()
+            } else {
+                p.title.clone()
+            };
+            Some(Some(text))
+        }
+        AgentEventPayload::ToolCallResult(_) => Some(None),
+        _ => None,
+    }
+}
+
+/// Add `session_id` to an event or pending payload when a session owns it.
+fn tag_session(mut value: Value, session_id: Option<String>) -> Value {
+    if let (Some(id), Some(map)) = (session_id, value.as_object_mut()) {
+        map.insert("session_id".to_string(), Value::String(id));
+    }
+    value
+}
 
 /// Type for tool usage events sent to the frontend
 #[derive(Serialize, Clone)]
@@ -521,18 +571,32 @@ struct StreamEndPayload {
 }
 
 fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
+    let session = event_session();
+    let session_id = session.as_ref().map(|s| s.id().to_string());
+    if let (Some(session), Some(action)) = (session, action_for(&event.payload)) {
+        session.set_current_action_sync(action);
+        if let Some(state) = app_handle.try_state::<crate::state::AppState>() {
+            let registry = state.agent_sessions();
+            let app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::agents::broadcast_sessions_updated(&app, &registry).await;
+            });
+        }
+    }
     // Step rows log one compact line: what ran, how long, did it work. Their
     // arguments and output can hold file contents, commands and tokens, and
     // this line lands in ~/Library/Logs/Juno for a week.
     match &event.payload {
         AgentEventPayload::ToolCallRequest(p) => info!(
-            "[Step] request id={} tool={} title={:?}",
+            "[Step] request session={} id={} tool={} title={:?}",
+            session_id.as_deref().unwrap_or("-"),
             p.tool_use_id.as_deref().unwrap_or("-"),
             p.tool_name,
             p.title
         ),
         AgentEventPayload::ToolCallResult(p) => info!(
-            "[Step] result id={} tool={} success={} stopped={} execution_time_ms={}",
+            "[Step] result session={} id={} tool={} success={} stopped={} execution_time_ms={}",
+            session_id.as_deref().unwrap_or("-"),
             p.tool_use_id.as_deref().unwrap_or("-"),
             p.tool_name,
             p.success,
@@ -547,7 +611,11 @@ fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
             sanitize_event_for_logging(&event)
         ),
     }
-    if let Err(e) = app_handle.emit(events::agent::EVENT, event) {
+    let emitted = match serde_json::to_value(&event) {
+        Ok(value) => app_handle.emit(events::agent::EVENT, tag_session(value, session_id)),
+        Err(_) => app_handle.emit(events::agent::EVENT, event),
+    };
+    if let Err(e) = emitted {
         warn!("Failed to emit agent-event: {}", e);
     }
 }
@@ -734,6 +802,7 @@ pub fn emit_tool_pending(
         "tool_name": tool_name,
         "description": description,
     });
+    let event_data = tag_session(event_data, current_session_id());
 
     if let Err(e) = app_handle.emit(
         crate::constants::events::streaming::TOOL_PENDING,
@@ -756,6 +825,7 @@ pub fn emit_tool_pending_cleared(
         "tool_use_id": tool_use_id,
         "tool_name": tool_name,
     });
+    let event_data = tag_session(event_data, current_session_id());
 
     if let Err(e) = app_handle.emit(
         crate::constants::events::streaming::TOOL_PENDING_CLEARED,
@@ -1751,6 +1821,95 @@ pub fn emit_stream_end_with_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(title: &str, tool: &str) -> AgentEventPayload {
+        AgentEventPayload::ToolCallRequest(ToolCallRequestPayload {
+            tool_name: tool.to_string(),
+            title: title.to_string(),
+            tool_use_id: Some("t1".to_string()),
+            tool_args: Value::Null,
+            content: None,
+            tool_category: None,
+            tool_description: None,
+            notification_level: "standard".to_string(),
+            estimated_duration: None,
+        })
+    }
+
+    fn result(success: bool, stopped: bool) -> AgentEventPayload {
+        AgentEventPayload::ToolCallResult(ToolCallResultPayload {
+            tool_name: "Read".to_string(),
+            tool_use_id: Some("t1".to_string()),
+            stopped,
+            tool_output: Value::Null,
+            success,
+            content: None,
+            screenshot_base64: None,
+            tool_category: None,
+            execution_time_ms: None,
+            notification_level: "standard".to_string(),
+        })
+    }
+
+    #[test]
+    fn an_event_is_tagged_with_its_session() {
+        let event = AgentEvent {
+            event_type: "tool_call_request".to_string(),
+            payload: request("Reading a.rs", "Read"),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        let tagged = tag_session(value.clone(), Some("s-1".to_string()));
+        assert_eq!(tagged["session_id"], "s-1");
+        assert_eq!(tagged["type"], "tool_call_request");
+        // No session, no field: the payload is left as it was.
+        assert!(tag_session(value, None).get("session_id").is_none());
+    }
+
+    #[test]
+    fn a_pending_payload_is_tagged_with_its_session() {
+        let pending = serde_json::json!({"tool_use_id": "t1"});
+        let tagged = tag_session(pending, Some("s-2".to_string()));
+        assert_eq!(tagged["session_id"], "s-2");
+    }
+
+    #[test]
+    fn a_request_sets_the_action_and_every_result_clears_it() {
+        assert_eq!(
+            action_for(&request("Reading a.rs", "Read")),
+            Some(Some("Reading a.rs".to_string()))
+        );
+        // An empty title falls back to the tool name.
+        assert_eq!(
+            action_for(&request("", "Bash")),
+            Some(Some("Bash".to_string()))
+        );
+        // Completion, failure and stop are all results.
+        for (success, stopped) in [(true, false), (false, false), (false, true)] {
+            assert_eq!(action_for(&result(success, stopped)), Some(None));
+        }
+        assert_eq!(
+            action_for(&AgentEventPayload::Thinking(ThinkingPayload {
+                content: "x".to_string()
+            })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scope_names_the_session_inside_and_not_outside() {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        let session = registry.create("t".to_string()).await.unwrap();
+        let id = session.id().to_string();
+        assert_eq!(current_session_id(), None);
+        let seen = scope_session(session, async { current_session_id() }).await;
+        assert_eq!(seen, Some(id));
+        assert_eq!(current_session_id(), None);
+    }
 
     #[test]
     fn parse_single_tag_with_label() {

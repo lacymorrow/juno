@@ -1416,8 +1416,13 @@ async fn execute_agent_internal(
             // Whatever was pasted into the composer rides along with the
             // message that started this run.
             single_agent_runner.set_pending_images(images.clone());
-            let result = single_agent_runner.run(contextual_query, cancel_rx).await;
-            result
+            let run = single_agent_runner.run(contextual_query, cancel_rx);
+            match session_handle.as_ref() {
+                Some(handle) => {
+                    crate::agent::tool_logger::scope_session(handle.session().clone(), run).await
+                }
+                None => run.await,
+            }
         }
         AgentMode::Multi => {
             info!("🔧 Setting up MULTI-AGENT mode with orchestrator delegation");
@@ -1712,8 +1717,13 @@ async fn execute_agent_internal(
             // Whatever was pasted into the composer rides along with the
             // message that started this run.
             orchestrator_runner.set_pending_images(images.clone());
-            let result = orchestrator_runner.run(contextual_query, cancel_rx).await;
-            result
+            let run = orchestrator_runner.run(contextual_query, cancel_rx);
+            match session_handle.as_ref() {
+                Some(handle) => {
+                    crate::agent::tool_logger::scope_session(handle.session().clone(), run).await
+                }
+                None => run.await,
+            }
         }
     };
 
