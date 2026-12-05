@@ -90,7 +90,7 @@ tauri-plugin-voice-transcription = { path = "../tauri-plugin-voice-transcription
 # minor on every fresh checkout — it reached 2.12.0 while the JS side stayed at
 # 2.11.0, and `tauri dev` then aborts with "Found version mismatched Tauri
 # packages". Bump this and the package.json entry together, deliberately.
-tauri-plugin-updater = "2.11"
+tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2"
 tauri-plugin-store = "2"
 # Native macOS API bindings - using system commands instead of osascript with admin privileges
