@@ -284,9 +284,8 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
     detect_codex_cli()?;
     let status = cli_status().await;
     if status.is_signed_in() {
-        if let Some(email) = status.email {
-            info!("Codex CLI authenticated as: {}", email);
-        }
+        // Never log the account email: this log is pasted into public issues.
+        info!("Codex CLI sign-in found");
         Ok(())
     } else {
         Err(AgentError::ConfigurationError(
