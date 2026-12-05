@@ -59,6 +59,10 @@ const NOT_A_SETTING: Record<string, string> = {
   "reset-all-settings": "an action, and the agent must not wipe the person's setup",
   "restart-onboarding": "an action",
   "app-updates": "the update status and its button",
+  "auto-update-check": "guardrail (`updates.`): what code Juno installs. Agent-readable only after an owner decision on the protected list",
+  "update-prereleases": "guardrail (`updates.`): the release channel. Same owner decision",
+  "max-tokens": "guardrail (`providers.`): spend per request. Same owner decision",
+  "temperature": "guardrail (`providers.`): provider tuning. Same owner decision",
   "capture-failure": "a status line, not a control",
 };
 
@@ -67,10 +71,6 @@ const NOT_A_SETTING: Record<string, string> = {
  * off this list in the PR that gives it a key.
  */
 const NOT_YET_COVERED: string[] = [
-  "auto-update-check",
-  "update-prereleases",
-  "max-tokens",
-  "temperature",
   "show-juno-in",
   "dictation-dictionary",
   "bar-appearance",
