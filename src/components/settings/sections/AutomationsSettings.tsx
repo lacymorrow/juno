@@ -52,6 +52,8 @@ const emptyForm: AutomationForm = {
 const formatTime = (unixSeconds?: number | null) =>
   unixSeconds ? new Date(unixSeconds * 1000).toLocaleString() : "not yet";
 
+const SKIPPED_PREFIX = "skipped:";
+
 /**
  * Why a missed scheduled run was skipped, as a sentence, or null when the last
  * run was not skipped.
@@ -60,16 +62,21 @@ const formatTime = (unixSeconds?: number | null) =>
  * `last_result` as "submitted", "error: ..." or "skipped: <reason>", and leaves
  * `last_run_at` alone on a skip because nothing ran. This only sentence-cases
  * the reason for the row, so a new reason there needs no change here.
+ *
+ * The backend writes exactly one shape, "skipped: <reason>", so that is the
+ * only one read: an unrelated result that merely starts with the word
+ * ("skippedfoo") is not a skip. The prefix is pinned on the Rust side by a test
+ * on `SKIPPED_RESULT` in `scheduler.rs`; a reword that drops the colon fails
+ * there instead of silently blanking this row.
+ *
+ * The line leads with "Skipped:" because it sits under "last run <older time>"
+ * and would otherwise read as being about that run.
  */
 const skipReason = (lastResult?: string | null): string | null => {
-  if (!lastResult) return null;
-  // Exactly the two shapes the backend writes, so an unrelated result that
-  // merely starts with the word ("skippedfoo") is not read as a skip.
-  if (lastResult !== "skipped" && !lastResult.startsWith("skipped:")) return null;
-  const reason = lastResult.slice("skipped".length).replace(/^:/, "").trim();
+  if (!lastResult?.startsWith(SKIPPED_PREFIX)) return null;
+  const reason = lastResult.slice(SKIPPED_PREFIX.length).trim();
   if (!reason) return "The scheduled run was skipped.";
-  const sentence = reason.charAt(0).toUpperCase() + reason.slice(1);
-  return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+  return `Skipped: ${/[.!?]$/.test(reason) ? reason : `${reason}.`}`;
 };
 
 export default function AutomationsSettings() {
