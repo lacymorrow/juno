@@ -336,6 +336,7 @@ async fn initialize_onboarding_state(app_handle: AppHandle) -> Result<(), String
     // With the provider settled, start watching whether Juno can reach it
     // (and the network at all), for the bar's dot and for submit_query.
     crate::connectivity::start(app_handle.clone());
+    crate::model_host::start(app_handle.clone());
 
     // With the provider settled, keep a booted `claude` process ready for the
     // next new conversation when the CLI is the provider. Spawned, never awaited.
@@ -515,6 +516,10 @@ pub async fn handle_agent_capture_state_transition(
     if bar == CaptureBar::Follows {
         if active {
             crate::commands::ui_commands::handle_agent_started(app_handle).await;
+        } else if app_state.is_agent_executing() {
+            // A capture that ends while a run is going (a spoken follow-up,
+            // cancelled) puts the bar back on that run.
+            crate::commands::ui_commands::handle_dictation_finished(app_handle, None).await;
         } else {
             crate::commands::ui_commands::handle_agent_stopped(app_handle).await;
         }
@@ -571,6 +576,8 @@ pub async fn handle_agent_execution_state_transition(
             Some(steps) => app_state.mark_agent_execution_started_with_steps(id, steps)?,
             None => app_state.mark_agent_execution_started(id)?,
         }
+        let conversation_id = app_state.current_conversation_id.lock().await.clone();
+        app_state.set_executing_conversation_id(conversation_id);
     } else {
         app_state.mark_agent_execution_finished();
     }

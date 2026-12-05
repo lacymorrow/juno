@@ -1,6 +1,6 @@
 [package]
 name = "juno"
-version = "0.8.316"
+version = "0.8.337"
 description = "A Tauri App"
 authors = ["Lacy Morrow <me@lacymorrow.com>"]
 edition = "2021"
@@ -86,11 +86,11 @@ lazy_static = "1.4"
 # Voice transcription plugin
 tauri-plugin-voice-transcription = { path = "../tauri-plugin-voice-transcription" }
 # Pinned to the minor that `bun.lock` ships for `@tauri-apps/plugin-updater`
-# (2.11.x). `Cargo.lock` is gitignored, so a bare "2" re-resolves to the latest
+# (2.14.x). `Cargo.lock` is gitignored, so a bare "2" re-resolves to the latest
 # minor on every fresh checkout — it reached 2.12.0 while the JS side stayed at
 # 2.11.0, and `tauri dev` then aborts with "Found version mismatched Tauri
 # packages". Bump this and the package.json entry together, deliberately.
-tauri-plugin-updater = "2.11"
+tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2"
 tauri-plugin-store = "2"
 # Native macOS API bindings - using system commands instead of osascript with admin privileges
@@ -113,7 +113,7 @@ regex = "1.0"
 tauri-plugin-autostart = "2"
 which = "6.0"
 # Additional dependencies for UI Token Selection
-lru = "0.12"
+lru = "0.16"
 walkdir = "2.4"
 # System-level utilities for shell session management
 libc = "0.2"
@@ -140,11 +140,28 @@ objc2-event-kit = { version = "0.3", default-features = false, features = ["std"
 objc2-contacts = { version = "0.3", default-features = false, features = ["std", "block2", "CNContact", "CNContactStore", "CNContact_Predicates", "CNLabeledValue", "CNPhoneNumber", "CNContactRelation"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger"] }
 # Metal GPU acceleration for Kokoro-82M on Apple Silicon
-any-tts = { version = "0.1", default-features = false, features = ["kokoro", "download", "metal"] }
+# Pinned: the root `[patch.crates-io]` swaps in vendor/any-tts only while its
+# version satisfies this requirement. A looser one lets a 0.1.4 on
+# `cargo update` drop the patch with only a warning (LAC-9110). CI also asserts
+# Cargo.lock's any-tts has no registry source.
+any-tts = { version = "=0.1.3", default-features = false, features = ["kokoro", "download", "metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+# Intel Macs speak on the CPU (their GPUs cannot compile candle's kernels), so
+# candle multiplies matrices with Apple's Accelerate there (LAC-9077). The
+# kokoro and download features are named here, not left to feature unification
+# with the macOS block above: the voice code needs them on this target by
+# itself (LAC-9110).
+any-tts = { version = "=0.1.3", default-features = false, features = ["kokoro", "download", "accelerate"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows' half of `single_instance.rs`. macOS and Linux do not use it: it keys
+# the lock on the bundle identifier, which branch builds share with releases.
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # CPU-only fallback for non-macOS (no Metal framework available)
-any-tts = { version = "0.1", default-features = false, features = ["kokoro", "download"] }
+any-tts = { version = "=0.1.3", default-features = false, features = ["kokoro", "download"] }
 
 [features]
 # this feature is used for production builds or when `devPath` points to the filesystem

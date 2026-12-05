@@ -9,7 +9,10 @@ import { EVENTS, UI, COMMANDS, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -355,13 +358,12 @@ export function HaloBar() {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composerOpen = isInputState(state) && !approval;
   const skill = useSkillAutocomplete({ value: input, onAccept: setInput, enabled: composerOpen });
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(state)) setInput("");
-  }, [bar.inputValue, state]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -424,15 +426,7 @@ export function HaloBar() {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(composerRef));
 
   const idle = isIdleState(state) && !answerShowing && !approval;
   const onRingClick = useCallback(() => {

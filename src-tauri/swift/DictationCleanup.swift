@@ -1,7 +1,7 @@
 // Bridge to Apple's on-device language model (FoundationModels, macOS 26+).
 //
 // Built by build.rs with swiftc into a static library. The app still targets
-// macOS 12.3 and ships universal, so nothing here may be a hard dependency:
+// macOS 14.0 and ships universal, so nothing here may be a hard dependency:
 //   - every FoundationModels use sits behind `#if canImport` and
 //     `@available(macOS 26.0, *)`;
 //   - build.rs links the framework weakly, so dyld skips it where it is absent;

@@ -96,6 +96,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { ElevenLabsOrbBar } from "../../elevenlabs-orb-bar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -401,4 +402,11 @@ describe("ElevenLabsOrbBar", () => {
     expect(motion()).toBe("spin");
     expect(screen.getByTestId("orb-caption")).toHaveTextContent("Juno is using the mouse in Safari");
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<ElevenLabsOrbBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

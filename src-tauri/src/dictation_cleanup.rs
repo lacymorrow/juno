@@ -17,7 +17,7 @@
 //!
 //! The model is reached through a small Swift bridge (`swift/DictationCleanup.swift`,
 //! built by `build.rs`) that links FoundationModels weakly so the app still
-//! launches on macOS 12.3 to 25 and on Intel.
+//! launches on macOS 14.0 to 25 and on Intel.
 
 use crate::settings::manager::SettingsManager;
 use serde::Serialize;

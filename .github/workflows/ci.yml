@@ -113,6 +113,12 @@ jobs:
             exit 1
           }
 
+      # The root [patch.crates-io] swaps in vendor/any-tts only while its
+      # version satisfies every requirement. When it stops, cargo warns and
+      # quietly ships stock any-tts, twice as slow on an Intel Mac (LAC-9110).
+      - name: Check the vendored any-tts is the one in Cargo.lock
+        run: scripts/check-any-tts-patch-applied.sh
+
   # ESLint, vitest, TypeScript typecheck and the Vite bundle. Cheap and fast;
   # catches the most common breakage class in this codebase.
   frontend:
@@ -253,6 +259,16 @@ jobs:
       - name: Test the voice plugin
         run: cargo test --manifest-path tauri-plugin-voice-transcription/Cargo.toml
 
+      # The vendored any-tts is excluded from the workspace, so `cargo test` at
+      # the root never builds its `#[cfg(test)]` code. Its conv, AdaIN and LSTM
+      # rewrites are numerical, and a candle or any-tts bump can break them
+      # without a compile error (LAC-9613, review of #1064). The script runs
+      # them in a copy with an empty `[workspace]`, seeded with the root
+      # Cargo.lock so candle resolves to the version Juno ships. Its own target
+      # dir keeps the feature set (no metal) from evicting the app's cache.
+      - name: Test the vendored any-tts
+        run: WORK_DIR="$RUNNER_TEMP" scripts/test-vendored-any-tts.sh
+
       # A member crate too, so the step above never ran its tests. Filtered to
       # the element listing: the crate's other tests include ones that drive a
       # live desktop.
@@ -270,6 +286,29 @@ jobs:
 
       - name: Test the audio start probe
         run: cargo test -p audio-start-probe
+
+      # The no-unwrap deny (LAC-8449) lives in each crate's root, and clippy
+      # only reads it when it runs on that crate: `--manifest-path src-tauri`
+      # compiles these as dependencies and never lints them. No `-D warnings`
+      # here: these crates carry unrelated clippy debt (sort_by,
+      # type_complexity, module_inception) that would turn this red for
+      # reasons that have nothing to do with unwrap. The `deny` attribute
+      # alone fails the build on an unwrap or expect, which is the gate.
+      - name: Clippy the member crates (no-unwrap deny)
+        run: cargo clippy -p tauri-plugin-voice-transcription -p juno-cua -p computer-use-ai-sdk --all-targets
+
+      # Two more member crates `--manifest-path src-tauri` does not reach.
+      # Element numbering and listing diffs live in the accessibility library
+      # and `juno-cua` serves them too. The library's other tests are not run
+      # here: some expect a desktop session.
+      - name: Test element numbering and listing diffs
+        run: |
+          cargo test -p computer-use-ai-sdk --lib element_snapshots
+          cargo test -p computer-use-ai-sdk --lib ax_elements
+          cargo test -p computer-use-ai-sdk --lib ten_step_task -- --nocapture
+      # juno-cua is clippy-checked by the step above (no `-D warnings`: debt).
+      - name: Test juno-cua
+        run: cargo test -p juno-cua
 
   # The required check. Ruleset 25966443 requires the context
   # "Rust (fmt + clippy + test)", and a job that is skipped never posts a

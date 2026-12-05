@@ -41,6 +41,7 @@ import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { BarFlameBorder } from "@/components/bar/BarFlameBorder";
@@ -1177,8 +1178,10 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setComposerGrowth((prev) => (prev === grown ? prev : grown));
   }, [composer.height]);
 
+  // Rust emptying its copy as the bar shrinks is not the person clearing the
+  // box, so only text it holds is shown.
   useEffect(() => {
-    setLocalInputValue(barState.inputValue);
+    if (barState.inputValue) setLocalInputValue(barState.inputValue);
   }, [barState.inputValue]);
 
   /** The type button: open the input and make sure typing lands in it. */
@@ -1187,13 +1190,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setInputOpen(true);
   }, [activateWindow]);
 
-  /** Escape / empty blur: back to the pill. */
+  /** Escape / empty blur: back to the pill. What was typed stays in the box. */
   const closeInput = useCallback(() => {
     setInputOpen(false);
-    setLocalInputValue("");
   }, []);
 
-  /** The X in the input: drop what was typed and go back to the idle pill. */
+  /** The X in the input: close it and go back to the idle pill. */
   const abandonInput = useCallback(() => {
     closeInput();
     // Without this the input reopens immediately, because an open pane keeps
@@ -1257,8 +1259,13 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   const {
     images: pastedImages,
     onPaste: handlePaste,
+    replace: replacePastedImages,
     clear: clearPastedImages,
   } = usePastedImages();
+  useDraft(localInputValue, setLocalInputValue, {
+    images: pastedImages,
+    replace: replacePastedImages,
+  });
 
   /**
    * The one way a message leaves the bar. Typed follow-ups and the empty
@@ -1515,8 +1522,8 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       void chat.stop();
       return;
     }
-    // Nothing is running. The only thing left to put down is the draft, and
-    // the pane with it, because an open pane keeps the composer up.
+    // Nothing is running. Close the composer, and the pane with it, because
+    // an open pane keeps the composer up. The draft stays.
     abandonInput();
   }, [
     currentUiState,
@@ -1561,7 +1568,9 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     overlayOpen: paneOpen,
     composerOpen: inputOpen,
     popupOpen: false,
-    draftPresent: localInputValue.trim() !== "" || pastedImages.length > 0,
+    draftPresent:
+      (inputOpen || paneOpen) &&
+      (localInputValue.trim() !== "" || pastedImages.length > 0),
     collapse: collapseToIdle,
     report: reportEscape,
     climb: climbLadder,
