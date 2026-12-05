@@ -73,8 +73,11 @@ function compareVersions(a: string, b: string): number {
  * exact-key lookup. That miss is not silent (the `toBeDefined()` below fails)
  * but it fails for the wrong reason, asking for a row that is already there.
  */
-function firstMacOSWithSafari(safari: string): string | undefined {
-	return Object.entries(FIRST_MACOS_WITH_SAFARI).find(
+function firstMacOSWithSafari(
+	safari: string,
+	table: Readonly<Record<string, string>> = FIRST_MACOS_WITH_SAFARI,
+): string | undefined {
+	return Object.entries(table).find(
 		([bundledSafari]) => compareVersions(bundledSafari, safari) === 0,
 	)?.[1];
 }
@@ -103,6 +106,9 @@ function resolvedSafariTargets(target: string | string[] | false | undefined): s
 
 describe("macOS floor guard", () => {
 	it("declares a macOS version whose system WebKit can run the Safari target we build for", async () => {
+		// Load the real Vite config, plugins and mode included, rather than
+		// regexing `vite.config.ts`: a target set by a plugin or a mode is the
+		// case most likely to drift, and a regex would never see it.
 		const config = await resolveConfig({ root: ROOT }, "build");
 		const safariTargets = resolvedSafariTargets(config.build.target);
 
@@ -154,5 +160,15 @@ describe("macOS floor guard", () => {
 			`the Swift deployment target is ${deploymentTarget} but macOS will not launch Juno below ${declared}. ` +
 				"A deployment target above the launch floor hard-links symbols the host may not have.",
 		).toBeLessThanOrEqual(0);
+	});
+
+	// Regression for the exact-key miss: `safari17` resolves to "17", so a
+	// table row spelled "17.0" must still match it, in either direction.
+	it("matches a Safari row numerically, not by its spelling", () => {
+		const table = { "17.0": "14.0", "16.4": "13.3" };
+		expect(firstMacOSWithSafari("17", table)).toBe("14.0");
+		expect(firstMacOSWithSafari("16.4", table)).toBe("13.3");
+		expect(firstMacOSWithSafari("17.0", { "17": "14.0" })).toBe("14.0");
+		expect(firstMacOSWithSafari("18", table)).toBeUndefined();
 	});
 });
