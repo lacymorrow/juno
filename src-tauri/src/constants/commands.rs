@@ -518,6 +518,7 @@ pub mod intro {
 /// What Juno remembers about the person
 pub mod persistent_memory {
     pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const GET_MEMORY_PANE_NOTE: &str = "get_memory_pane_note";
     pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
     pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
 }

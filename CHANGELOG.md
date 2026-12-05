@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.337] - 2026-12-05
+
+### Fixed
+
+- **deps:** clear the critical zip advisory from the lock (LAC-9858) (#1189) (05fe5735)
+
+## [0.8.336] - 2026-12-05
+
+### Fixed
+
+- **logs:** stop logging the signed-in account email on CLI sign-in (LAC-9865) (#1193) (cccc77e6)
+- **single-instance:** chmod failure keeps the lock, 0700 at create, pin socket limit (LAC-9828) (#1195) (8bf0f8ff)
+
+## [0.8.335] - 2026-12-05
+
+### Fixed
+
+- **windows:** a juno:// argument starts the app instead of failing to parse (LAC-9370) (#1102) (b928333f)
+- **ci:** gui-smoke review follow-ups from #995 (LAC-9851) (#1187) (a6c23b19)
+
+## [0.8.334] - 2026-12-05
+
+### Fixed
+
+- **copilot:** status copy without backticks, footer only when signed in (LAC-9759) (#1171) (f66fd074)
+- **chat:** a stale window cannot lower the New-line watermark (LAC-9583) (#1134) (7fe98602)
+- **lifecycle:** single-instance follow-ups from #1083 (LAC-9817) (#1179) (d1a44c56)
+
 ## [0.8.333] - 2026-12-05
 
 ### Added
@@ -2142,7 +2170,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.333...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.337...HEAD
+[0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
+[0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
+[0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
+[0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
 [0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
 [0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
 [0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330

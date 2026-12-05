@@ -827,6 +827,7 @@ export const COMMANDS = {
   INTRO_READY: 'intro_ready',
   INTRO_REPLAY: 'replay_intro',
   PERSISTENT_MEMORY_GET_PERSISTENT_MEMORY: 'get_persistent_memory',
+  PERSISTENT_MEMORY_GET_MEMORY_PANE_NOTE: 'get_memory_pane_note',
   PERSISTENT_MEMORY_DELETE_PERSISTENT_MEMORY: 'delete_persistent_memory',
   PERSISTENT_MEMORY_CLEAR_PERSISTENT_MEMORY: 'clear_persistent_memory',
   SCHEDULER_LIST_SCHEDULED_TASKS: 'list_scheduled_tasks',

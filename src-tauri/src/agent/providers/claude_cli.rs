@@ -814,11 +814,8 @@ fn read_auth_output(exited_ok: bool, stdout: &str, stderr: &str) -> Result<(), A
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if logged_in {
-                let email = json
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                info!("Claude CLI authenticated as: {}", email);
+                // Never log the account email: this log is pasted into public issues.
+                info!("Claude CLI sign-in found");
                 AUTH_VERIFIED.store(true, Ordering::Relaxed);
                 remember_sign_in(SignIn::SignedIn);
                 Ok(())

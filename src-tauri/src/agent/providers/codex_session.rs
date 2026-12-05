@@ -96,7 +96,9 @@ const INSTRUCTIONS_KEY: &str = "spare_developer_instructions";
 // Pure pieces: framing, parsing, the fallback decision. Unit-tested below.
 // ---------------------------------------------------------------------------
 
-/// `-c` overrides that hand Codex Juno's computer tool. The URL is not a
+/// `-c` overrides that hand Codex Juno's computer and settings tools (the same
+/// two the Claude CLI is allowed, `cli_approval::ALLOWED_TOOLS`; without
+/// `settings` Codex cannot act on "stop saying hello", LAC-9891). The URL is not a
 /// secret; the token travels in [`MCP_TOKEN_ENV`].
 pub fn mcp_config_args(url: &str) -> Vec<String> {
     let name = MCP_SERVER_NAME;
@@ -111,7 +113,7 @@ pub fn mcp_config_args(url: &str) -> Vec<String> {
         "-c".to_string(),
         format!("mcp_servers.{name}.default_tools_approval_mode=\"approve\""),
         "-c".to_string(),
-        format!("mcp_servers.{name}.enabled_tools=[\"computer\"]"),
+        format!("mcp_servers.{name}.enabled_tools=[\"computer\",\"settings\"]"),
     ]
 }
 
@@ -1532,7 +1534,7 @@ mod tests {
         assert!(joined.contains(r#"mcp_servers.juno.url="http://127.0.0.1:51234/mcp""#));
         assert!(joined.contains(r#"mcp_servers.juno.bearer_token_env_var="JUNO_MCP_TOKEN""#));
         assert!(joined.contains(r#"mcp_servers.juno.default_tools_approval_mode="approve""#));
-        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer"]"#));
+        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer","settings"]"#));
         assert_eq!(args.iter().filter(|a| *a == "-c").count(), 4);
     }
 
