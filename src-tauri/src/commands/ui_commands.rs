@@ -1991,7 +1991,16 @@ where
     F: FnOnce(String),
 {
     if let Some(id) = conversation.filter(|id| !id.is_empty()) {
-        switch(id).await?;
+        if let Err(e) = switch(id).await {
+            // A deleted conversation can never be retried: spend the saved
+            // message so the card does not say "gone" on every press.
+            if e == crate::commands::conversations::CONVERSATION_GONE {
+                if let Some(retry_id) = retry_id {
+                    finish(retry_id);
+                }
+            }
+            return Err(e);
+        }
     }
     send().await?;
     if let Some(retry_id) = retry_id {
@@ -2374,6 +2383,27 @@ mod dispatch_order_tests {
         .await;
         assert_eq!(result, Err("gone".to_string()));
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_conversation_spends_the_message_and_sends_nothing() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async { Err(crate::commands::conversations::CONVERSATION_GONE.to_string()) },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(crate::commands::conversations::CONVERSATION_GONE.to_string())
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["finish"]);
     }
 
     #[tokio::test]
