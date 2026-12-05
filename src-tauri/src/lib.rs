@@ -75,6 +75,7 @@ pub mod secrets; // API keys and the cloud device key, in the OS credential stor
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
+pub mod tmpdir_guard; // repairs an inherited, deleted TMPDIR (LAC-9916)
 pub mod single_instance; // a second launch brings the running Juno forward
 pub mod startup; // Application startup, initialization, and bootstrapping
 pub mod startup_timing; // [Startup] log lines: milliseconds to each launch milestone
@@ -310,6 +311,8 @@ pub fn exit_code() -> u8 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any thread exists: `set_var` is unsound afterwards.
+    tmpdir_guard::repair();
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();

@@ -400,3 +400,7 @@ It is committed into the PR at `docs/changelog/media/<PR number>/` with descript
 - `src/CLAUDE.md` — Frontend-specific guidance
 - `docs/rules/` — Development rules (13 files)
 - `docs/` — Full documentation tree
+
+## Launching Juno for QA (LAC-9916)
+
+Start it with `open -a /path/to/Juno.app`, not from your own shell. A direct launch inherits the shell's `TMPDIR` (agent runs use `paperclip-run-*`, deleted when the run ends). Juno now resets such a `TMPDIR` at startup, but older builds lose a pending update on quit.
