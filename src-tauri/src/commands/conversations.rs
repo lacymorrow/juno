@@ -8,9 +8,9 @@ use tauri::{AppHandle, State};
 
 use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
+use crate::conversation_search;
 use crate::conversation_seen::{self, Seen};
 use crate::platform::file_panels;
-use crate::conversation_search;
 use crate::state::AppState;
 
 /// Every saved conversation, newest first (metadata only, no message bodies).
