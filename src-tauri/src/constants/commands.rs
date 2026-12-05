@@ -542,6 +542,7 @@ pub mod greeting {
     pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
     pub const SET_FIRST_RUN_INTRO: &str = "set_first_run_intro";
     pub const SET_QUIET_AT_LOGIN: &str = "set_quiet_at_login";
+    pub const SET_NO_VOICE_NOTICE: &str = "set_no_voice_notice";
 }
 
 /// Sound effects

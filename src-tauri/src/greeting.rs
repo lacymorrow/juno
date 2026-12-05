@@ -107,6 +107,19 @@ pub async fn set_quiet_at_login(app: AppHandle, enabled: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Save the "Tell me when Juno has no voice" switch.
+#[tauri::command]
+pub async fn set_no_voice_notice(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = crate::settings::manager::SettingsManager::new(app)
+        .map_err(|e| format!("Failed to initialize settings manager: {e}"))?;
+    manager
+        .update_audio_settings(|audio| audio.no_voice_notice = enabled)
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {e}"))?;
+    info!("[Greeting] No-voice notice set to {enabled}");
+    Ok(())
+}
+
 /// Save the "Say hello at launch" switch. Used by the Settings window and by
 /// the agent's `settings` tool. Turning it back on renders the line right
 /// away so the next launch can play it at once.

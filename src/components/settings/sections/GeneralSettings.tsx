@@ -27,6 +27,7 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
   const [launchGreetingSaving, setLaunchGreetingSaving] = useState(false);
   const [firstRunIntro, setFirstRunIntro] = useState(true);
   const [quietAtLogin, setQuietAtLogin] = useState(true);
+  const [noVoiceNotice, setNoVoiceNotice] = useState(true);
 
   // Load auto-launch status on component mount
   useEffect(() => {
@@ -55,6 +56,7 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             launch_greeting?: boolean;
             first_run_intro?: boolean;
             quiet_at_login?: boolean;
+            no_voice_notice?: boolean;
           }>(
             COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
           );
@@ -66,6 +68,9 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
           }
           if (typeof audio?.quiet_at_login === "boolean") {
             setQuietAtLogin(audio.quiet_at_login);
+          }
+          if (typeof audio?.no_voice_notice === "boolean") {
+            setNoVoiceNotice(audio.no_voice_notice);
           }
         } catch (greetingError) {
           console.error("Failed to load the launch greeting setting:", greetingError);
@@ -282,6 +287,20 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             checked={quietAtLogin}
             onCheckedChange={(on) =>
               saveSpeechSwitch(COMMANDS.GREETING_SET_QUIET_AT_LOGIN, on, quietAtLogin, setQuietAtLogin)
+            }
+          />
+        </SettingsRow>
+        <SettingsRow
+          advanced
+          htmlFor="no-voice-notice"
+          label="Tell me when Juno has no voice"
+          description="A notification, once per run, when no voice is allowed to speak."
+        >
+          <Switch
+            id="no-voice-notice"
+            checked={noVoiceNotice}
+            onCheckedChange={(on) =>
+              saveSpeechSwitch(COMMANDS.GREETING_SET_NO_VOICE_NOTICE, on, noVoiceNotice, setNoVoiceNotice)
             }
           />
         </SettingsRow>

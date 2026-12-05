@@ -361,6 +361,7 @@ setting_keys! {
     AgentMode,
     FirstRunIntro,
     QuietAtLogin,
+    NoVoiceNotice,
     ChatterboxExaggeration,
     ChatterboxHd,
     SupertonicSpeed,
@@ -559,6 +560,18 @@ impl SettingKey {
                     "quiet-at-login",
                     V::Bool,
                     "audio.quiet_at_login",
+                )
+            },
+            K::NoVoiceNotice => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.no_voice_notice",
+                    "Tell me when Juno has no voice",
+                    Pane::General,
+                    "no-voice-notice",
+                    V::Bool,
+                    "audio.no_voice_notice",
                 )
             },
             K::CursorColor => row(

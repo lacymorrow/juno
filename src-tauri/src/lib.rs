@@ -644,6 +644,7 @@ pub fn run() {
             greeting::set_launch_greeting,
             greeting::set_first_run_intro,
             greeting::set_quiet_at_login,
+            greeting::set_no_voice_notice,
             // Sound Commands
             play_error_sound,
             get_sound_enabled,

@@ -339,6 +339,9 @@ pub struct AudioSettings {
     /// after the Mac boots.
     #[serde(default = "defaults::quiet_at_login")]
     pub quiet_at_login: bool,
+    /// Whether Juno posts a notification when no voice can speak.
+    #[serde(default = "defaults::no_voice_notice")]
+    pub no_voice_notice: bool,
     /// Legacy single clipboard knob, kept so older stores migrate cleanly.
     /// Read through [`AudioSettings::dictation_copy_to_clipboard`], which
     /// prefers the explicit `dictation_copy_to_clipboard` field.
@@ -771,6 +774,7 @@ impl Default for AudioSettings {
             launch_greeting: defaults::LAUNCH_GREETING,
             first_run_intro: defaults::FIRST_RUN_INTRO,
             quiet_at_login: defaults::QUIET_AT_LOGIN,
+            no_voice_notice: defaults::NO_VOICE_NOTICE,
             dictation_clipboard_enabled: defaults::DICTATION_CLIPBOARD_ENABLED,
             dictation_insertion_mode: defaults::dictation_insertion_mode(),
             dictation_copy_to_clipboard: Some(defaults::DICTATION_CLIPBOARD_ENABLED),

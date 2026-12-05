@@ -839,6 +839,7 @@ export const COMMANDS = {
   GREETING_SET_LAUNCH_GREETING: 'set_launch_greeting',
   GREETING_SET_FIRST_RUN_INTRO: 'set_first_run_intro',
   GREETING_SET_QUIET_AT_LOGIN: 'set_quiet_at_login',
+  GREETING_SET_NO_VOICE_NOTICE: 'set_no_voice_notice',
   SOUND_GET_SOUND_ENABLED: 'get_sound_enabled',
   SOUND_SET_SOUND_ENABLED: 'set_sound_enabled',
   SOUND_PLAY_ERROR_SOUND: 'play_error_sound',

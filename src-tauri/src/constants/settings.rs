@@ -238,6 +238,13 @@ pub mod defaults {
     /// Stay quiet when Juno opens as a login item, within two minutes of the
     /// Mac booting. On unless the person turns it off.
     pub const QUIET_AT_LOGIN: bool = true;
+    /// Post a notification when no voice is allowed to speak (LAC-8231). On
+    /// unless the person turns it off.
+    pub const NO_VOICE_NOTICE: bool = true;
+
+    pub fn no_voice_notice() -> bool {
+        NO_VOICE_NOTICE
+    }
 
     pub fn quiet_at_login() -> bool {
         QUIET_AT_LOGIN
