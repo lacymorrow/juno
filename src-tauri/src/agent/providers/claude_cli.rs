@@ -2412,6 +2412,13 @@ pub(super) struct PendingTools {
     map: std::collections::HashMap<String, PendingTool>,
     app: Option<tauri::AppHandle>,
     resolved: std::collections::HashSet<String>,
+    /// The person stopped this turn (Escape, Stop), or Juno interrupted it for
+    /// going silent. Set when the `interrupt` goes out, so a `tool_result` the
+    /// CLI sends back for the step it abandoned is recorded as `stopped`
+    /// rather than as a failure (LAC-9720 defect 1): the CLI marks that result
+    /// `is_error`, and a red "Tool Bash failed." row with a failure count is
+    /// not what happened. Rust decides this; the frontend never derives it.
+    interrupted: bool,
     /// Every terminal result this turn sent, in order, as (id, stopped). Lets a
     /// test with no `AppHandle` see what would have gone out.
     #[cfg(test)]
@@ -2424,9 +2431,21 @@ impl PendingTools {
             map: std::collections::HashMap::new(),
             app,
             resolved: std::collections::HashSet::new(),
+            interrupted: false,
             #[cfg(test)]
             terminals: Vec::new(),
         }
+    }
+
+    /// The turn was interrupted. Every result that arrives after this is a step
+    /// Juno stopped, whatever the CLI labels it.
+    pub(super) fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
+    /// Whether this turn has been interrupted.
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
     }
 
     /// Announce a tool call that has no durable step yet (replaces any entry
@@ -2677,24 +2696,32 @@ pub(super) fn clear_finished_tools(
             .as_ref()
             .map(|p| p.label.clone())
             .unwrap_or_else(|| "tool".to_string());
+        // An interrupted turn has no failed steps, only stopped ones. The CLI
+        // answers an `interrupt` by closing the step it abandoned with an
+        // `is_error` result, which read as a real failure and drew a red row
+        // and a failure count for a turn the person had simply stopped
+        // (LAC-9720 defect 1).
+        let stopped = pending_tools.is_interrupted();
         if let Some(PendingTool {
             started: Some(started),
             durable: true,
             ..
         }) = pending.as_ref()
         {
-            if pending_tools.mark_resolved(tool_use_id, false) {
+            if pending_tools.mark_resolved(tool_use_id, stopped) {
                 if let Some(handle) = app_handle {
+                    let succeeded = !stopped
+                        && !block
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                     crate::agent::tool_logger::emit_step_result(
                         handle,
                         tool_use_id,
                         &label,
                         tool_result_output(block),
-                        !block
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        false,
+                        succeeded,
+                        stopped,
                         started.elapsed().as_millis() as u64,
                     );
                 }
@@ -3401,6 +3428,61 @@ mod tests {
             clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
         }
         assert!(pending_tools.is_empty());
+    }
+
+    /// Escape mid-step. The CLI answers the interrupt by closing the running
+    /// Bash step with an `is_error` result, so the step must be recorded
+    /// `stopped`, never `failed`: a red row reading "Tool Bash failed." and a
+    /// header counting "1 failed" is not what happened, it is what the person
+    /// asked to stop (LAC-9720 defect 1, QA on PR #1148).
+    #[test]
+    fn an_interrupted_turn_records_its_step_as_stopped_not_failed() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "t0",
+            "Bash",
+            serde_json::json!({"command": "sleep 30 && echo slow"}),
+        );
+        assert!(!pending_tools.is_interrupted());
+
+        // Escape: the interrupt goes out, then the CLI's error result arrives.
+        pending_tools.mark_interrupted();
+        let interrupted_result = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "is_error": true,
+             "content": "Interrupted by user"}]}});
+        clear_finished_tools(&interrupted_result, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), true)],
+            "an interrupted step owes one terminal result, and it is stopped"
+        );
+    }
+
+    /// The same error result on a turn nobody stopped is still a failure. The
+    /// fix above must not swallow real tool failures.
+    #[test]
+    fn an_error_result_on_a_live_turn_is_still_a_failure() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "t0",
+            "Bash",
+            serde_json::json!({"command": "cat /nope.txt"}),
+        );
+        let failed = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "is_error": true,
+             "content": "cat: /nope.txt: No such file or directory"}]}});
+        clear_finished_tools(&failed, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), false)],
+            "a real failure is not stopped"
+        );
     }
 
     /// A request must never end a turn without a result. The CLI process dies

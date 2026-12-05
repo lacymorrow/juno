@@ -1397,6 +1397,15 @@ impl TurnRenderer {
         }
     }
 
+    /// The turn is being interrupted (Escape, Stop, or a turn that went
+    /// silent). Mutes the renderer and tells the pending steps, so the
+    /// `tool_result` the CLI sends back for the step it abandoned is recorded
+    /// as stopped rather than failed (LAC-9720 defect 1).
+    fn mute_for_interrupt(&mut self) {
+        self.muted = true;
+        self.pending_tools.mark_interrupted();
+    }
+
     /// Name the model this turn runs on, so its `result` frame can be priced.
     fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
@@ -1745,7 +1754,7 @@ async fn run_own_turn(
                 } => {
                     info!("[CliSession] Cancelled Claude's own turn; interrupting it");
                     send_interrupt(session);
-                    turn.renderer.muted = true;
+                    turn.renderer.mute_for_interrupt();
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
                 }
@@ -1774,7 +1783,7 @@ async fn run_own_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                turn.renderer.muted = true;
+                turn.renderer.mute_for_interrupt();
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
             }
         }
@@ -1917,9 +1926,9 @@ async fn stream_turn(
                 _ = until_set(&mut cancel_rx) => {
                     info!("[CliSession] Cancelled; interrupting the turn (process stays alive)");
                     send_interrupt(session);
-                    renderer.muted = true;
+                    renderer.mute_for_interrupt();
                     if let Some(turn) = own.as_mut() {
-                        turn.renderer.muted = true;
+                        turn.renderer.mute_for_interrupt();
                     }
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
@@ -1986,7 +1995,7 @@ async fn stream_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                renderer.muted = true;
+                renderer.mute_for_interrupt();
                 timed_out = true;
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                 continue;

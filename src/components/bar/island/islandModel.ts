@@ -1,4 +1,5 @@
 import { UI } from "@/lib/constants.generated";
+import { turnActivityFields } from "@/lib/stepActivity";
 import type { ChatMessage } from "@/types/chat";
 import type { Size, SteadySpec } from "@/lib/steadyFrame";
 import { screenInsets, type MonitorRect } from "@/lib/snapWells";
@@ -590,9 +591,9 @@ export function composerPlaceholder(input: PlaceholderInput): Words {
       return { text: "Sending…", tone: "dim" };
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      if (input.runningTool) return { text: `${input.runningTool}…`, tone: "dim" };
+      if (input.runningTool) return { text: input.runningTool, tone: "plain" };
       // Beside an answer the box invites the next message: it is queued.
-      return { text: input.answerShown ? "Type your next message" : "Working…", tone: "dim" };
+      return { text: input.answerShown ? "Type your next message" : "Thinking…", tone: "dim" };
     case UI.BAR_STATES_SPEAKING:
       return input.answerShown
         ? { text: "Follow up", tone: "dim" }
@@ -603,7 +604,7 @@ export function composerPlaceholder(input: PlaceholderInput): Words {
     case UI.BAR_STATES_STOPPING:
       return { text: "Stopping…", tone: "dim" };
     default:
-      if (input.working) return { text: "Working…", tone: "dim" };
+      if (input.working) return { text: "Thinking…", tone: "dim" };
       return { text: input.answerShown ? "Follow up" : "Ask Juno", tone: "dim" };
   }
 }
@@ -796,7 +797,7 @@ export function wordsFor(input: WordsInput): Words | null {
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
       if (input.runningTool) return { text: input.runningTool, tone: "plain" };
-      return { text: input.question || "Working", tone: "dim" };
+      return { text: input.question || "Thinking…", tone: "dim" };
     case UI.BAR_STATES_FINISHING:
     case UI.BAR_STATES_SUCCESS:
       return { text: "Done", tone: "plain" };
@@ -822,6 +823,13 @@ export interface Turn {
   approval: ChatMessage | null;
   /** A tool running right now, described for the placeholder. */
   runningTool: string | null;
+  /** When the running step's request arrived, for its clock. */
+  startedAt: number | null;
+  /** "Thought for Ns", between the thinking and the first step. */
+  lastThought: string | null;
+  /** A step that failed with nothing started after it. */
+  failedTool: string | null;
+  failedAt: number | null;
 }
 
 /**
@@ -839,7 +847,6 @@ export function latestTurn(messages: ChatMessage[]): Turn {
   const question = start >= 0 ? messages[start].content : "";
   let answer: ChatMessage | null = null;
   let approval: ChatMessage | null = null;
-  let runningTool: string | null = null;
   for (let i = start + 1; i < messages.length; i += 1) {
     const m = messages[i];
     if (m.role === "assistant" && !m.notice) {
@@ -848,14 +855,10 @@ export function latestTurn(messages: ChatMessage[]): Turn {
     } else if (m.role === "tool_call_request") {
       if (m.approval_state === "pending") {
         approval = m;
-      } else if (m.success === undefined && m.approval_state !== "denied") {
-        runningTool = m.content || m.tool_name || null;
-      } else {
-        runningTool = null;
       }
     }
   }
-  return { question, answer, approval, runningTool };
+  return { question, answer, approval, ...turnActivityFields(messages, start) };
 }
 
 /** A stable identity for an answer, so a new one can be told from growth of the old. */
