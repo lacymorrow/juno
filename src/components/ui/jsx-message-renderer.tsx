@@ -3,6 +3,7 @@ import {
   QueryButton,
   OpenButton,
   CopyButton,
+  CliSetupButton,
 } from "@/components/ui/agent-actions";
 import {
   AnimatedCard,
@@ -273,6 +274,7 @@ const registry = {
   QueryButton,
   OpenButton,
   CopyButton,
+  CliSetupButton,
 } as Record<string, React.ComponentType<any>>;
 
 /** Registry entries that are icons: drawn small and quiet, whatever the agent asks. */

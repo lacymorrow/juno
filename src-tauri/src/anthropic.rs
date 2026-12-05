@@ -204,6 +204,28 @@ impl QueryOutcome {
     }
 }
 
+/// The setup card for a `CliSetup` error, or `None` for any other error, an id
+/// this build does not know, or a headless caller (scripts read the error
+/// itself, never a button). The one decision, called by both brain init and the
+/// run-time arm, so a missing tool and a signed-out one reach the person the
+/// same way and deleting either call site reddens a test.
+fn cli_setup_card(
+    error: &AgentError,
+    query: &str,
+    conversation: Option<&str>,
+    headless: bool,
+) -> Option<crate::agent::local_intents::Reply> {
+    if headless {
+        return None;
+    }
+    match error {
+        AgentError::CliSetup { tool, problem, .. } => {
+            crate::agent::providers::cli_setup::refusal_card(tool, problem, query, conversation)
+        }
+        _ => None,
+    }
+}
+
 // --- Helper Functions ---
 
 /// Does this text contain a component-style tag the frontend should render?
@@ -1316,6 +1338,51 @@ async fn execute_agent_internal(
             let brain = match brain_result {
                 Ok(brain) => brain,
                 Err(e) => {
+                    // The AI tool is missing: the brain cannot even be built.
+                    // That is the same fixable setup problem the run-time arm
+                    // answers with a card, so it gets the card too, never the
+                    // raw "not found" text (LAC-9860).
+                    {
+                        if let AgentError::CliSetup { message, .. } = &e {
+                            warn!("Brain init refused, the CLI needs setup: {}", message);
+                            let conversation =
+                                crate::agent::providers::cli_setup::conversation_of_turn(
+                                    &app_handle,
+                                )
+                                .await;
+                            if let Some(reply) = cli_setup_card(
+                                &e,
+                                &query,
+                                conversation.as_deref(),
+                                crate::cli::headless::is_headless_mode(),
+                            ) {
+                                let spoken = reply.spoken.clone();
+                                crate::agent::local_intents::emit_reply_message(
+                                    &app_handle,
+                                    reply,
+                                    crate::constants::ui::agent_status::FINISHED,
+                                );
+                                let coordinator =
+                                    crate::commands::escape_key_coordinator::get_escape_key_coordinator();
+                                let _ = coordinator
+                                    .unregister_escape_user(&app_handle, "agent_execution")
+                                    .await;
+                                // Deliberate split: the chat reply is FINISHED (a
+                                // card, nothing to alarm on) while the session
+                                // is Failed (the run did no work). The roster
+                                // notification gets the words the person heard.
+                                finish_session_terminal_state(
+                                    session_handle.as_ref(),
+                                    &app_handle,
+                                    &state,
+                                    crate::agents::AgentSessionStatus::Failed,
+                                    &spoken,
+                                )
+                                .await;
+                                return Ok(QueryOutcome::Failed(spoken));
+                            }
+                        }
+                    }
                     let err_msg = format!("Failed to initialize single agent brain: {}", e);
                     error!("{}", err_msg);
 
@@ -1860,6 +1927,35 @@ async fn execute_agent_internal(
                 // Headless callers (the CLI, scripts) read the error itself.
                 _ if crate::cli::headless::is_headless_mode() => {
                     ("Failed".to_string(), format!("Agent error: {}", e))
+                }
+                // The AI tool is missing or signed out: a button fixes it, so
+                // the person gets that, never a command to type (LAC-9324).
+                AgentError::CliSetup { message, .. } => {
+                    warn!("Agent run refused, the CLI needs setup: {}", message);
+                    // The conversation that owns this turn, which is not always
+                    // the one on screen by the time the card is pressed.
+                    let conversation =
+                        crate::agent::providers::cli_setup::conversation_of_turn(&app_handle).await;
+                    match cli_setup_card(
+                        e,
+                        &query,
+                        conversation.as_deref(),
+                        crate::cli::headless::is_headless_mode(),
+                    ) {
+                        Some(reply) => {
+                            let spoken = reply.spoken.clone();
+                            crate::agent::local_intents::emit_reply_message(
+                                &app_handle,
+                                reply,
+                                crate::constants::ui::agent_status::FINISHED,
+                            );
+                            (
+                                crate::constants::ui::agent_status::FINISHED.to_string(),
+                                spoken,
+                            )
+                        }
+                        None => ("Failed".to_string(), FAILED_REPLY.to_string()),
+                    }
                 }
                 _ if crate::connectivity::signed_out() => {
                     // Not a failure either: the person isn't signed in, which
@@ -2669,5 +2765,55 @@ mod approval_answer_tests {
             approval_answer(&state, "send it", false).await,
             PendingAnswer::Answered
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_setup_card_tests {
+    use super::{cli_setup_card, AgentError};
+
+    fn setup(tool: &str, problem: &str) -> AgentError {
+        AgentError::CliSetup {
+            tool: tool.to_string(),
+            problem: problem.to_string(),
+            message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+                .to_string(),
+        }
+    }
+
+    /// LAC-9860: a missing tool at brain init answers with the card, never the
+    /// raw "Failed to initialize" text.
+    #[test]
+    fn a_missing_tool_at_brain_init_is_a_card() {
+        for tool in ["claude", "codex"] {
+            let reply = cli_setup_card(
+                &setup(tool, "missing"),
+                "What is two plus two?",
+                None,
+                false,
+            )
+            .expect("a card");
+            assert!(reply.display.contains("<CliSetupButton"), "{tool}");
+            assert!(!reply.display.contains("Failed to initialize"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn other_errors_get_no_card() {
+        assert!(cli_setup_card(
+            &AgentError::ConfigurationError("x".into()),
+            "q",
+            None,
+            false
+        )
+        .is_none());
+        assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
+    }
+
+    /// Scripts read the error, never a button.
+    #[test]
+    fn headless_gets_no_card() {
+        assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
+        assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
     }
 }
