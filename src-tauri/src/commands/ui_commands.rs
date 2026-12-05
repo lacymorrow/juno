@@ -1929,23 +1929,64 @@ pub async fn dispatch_query(
     // conversation while another is on screen names its own; with none, the
     // message goes to the conversation on screen as before (LAC-9837).
     conversation: Option<String>,
-    // A CLI setup card's saved message. Spent only once the send is accepted,
-    // so a failed switch leaves it for the next press (LAC-9849).
-    retry: Option<String>,
+    // The id of a CLI setup card's saved message. Spent only once the send is
+    // accepted, so a failed switch leaves it for the next press (LAC-9849).
+    retry_id: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    use tauri::Manager;
+    dispatch_in_order(
+        conversation,
+        retry_id,
+        |id| {
+            let app_handle = app_handle.clone();
+            async move {
+                // Never fall through on failure: sending A's message into B is
+                // the bug this parameter exists to prevent.
+                let state = app_handle
+                    .try_state::<crate::state::AppState>()
+                    .ok_or("Juno is not ready yet")?;
+                crate::commands::conversations::ensure_live(&app_handle, &state, id).await
+            }
+        },
+        || send_accepted_query(query, images, &app_handle),
+        |retry_id| crate::agent::providers::cli_setup::finish_retry(&retry_id),
+    )
+    .await
+}
+
+/// The order `dispatch_query` guarantees: switch, then send, then spend the
+/// saved message. A failure stops the chain, so a refused switch sends nothing
+/// and a refused send keeps the message for the next press.
+async fn dispatch_in_order<S, SFut, M, MFut, F>(
+    conversation: Option<String>,
+    retry_id: Option<String>,
+    switch: S,
+    send: M,
+    finish: F,
+) -> Result<(), String>
+where
+    S: FnOnce(String) -> SFut,
+    SFut: std::future::Future<Output = Result<(), String>>,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), String>>,
+    F: FnOnce(String),
+{
     if let Some(id) = conversation.filter(|id| !id.is_empty()) {
-        use tauri::Manager;
-        // Never fall through on failure: sending A's message into B is the
-        // bug this parameter exists to prevent.
-        let state = app_handle
-            .try_state::<crate::state::AppState>()
-            .ok_or("Juno is not ready yet")?;
-        crate::commands::conversations::ensure_live(&app_handle, &state, id).await?;
+        if let Err(e) = switch(id).await {
+            // A deleted conversation can never be retried: spend the saved
+            // message so the card does not say "gone" on every press.
+            if e == crate::commands::conversations::CONVERSATION_GONE {
+                if let Some(retry_id) = retry_id {
+                    finish(retry_id);
+                }
+            }
+            return Err(e);
+        }
     }
-    send_accepted_query(query, images, &app_handle).await?;
-    if let Some(retry) = retry {
-        crate::agent::providers::cli_setup::finish_retry(&retry);
+    send().await?;
+    if let Some(retry_id) = retry_id {
+        finish(retry_id);
     }
     Ok(())
 }
@@ -2273,5 +2314,93 @@ mod tests {
             folder.fold(-0.5, true, 1.0, t0 + Duration::from_millis(60)),
             Some(0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_order_tests {
+    use super::dispatch_in_order;
+    use std::sync::Mutex;
+
+    fn log() -> Mutex<Vec<&'static str>> {
+        Mutex::new(Vec::new())
+    }
+
+    #[tokio::test]
+    async fn switch_then_send_then_finish() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async {
+                calls.lock().unwrap().push("switch");
+                Ok(())
+            },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(*calls.lock().unwrap(), vec!["switch", "send", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_switch_sends_nothing_and_keeps_the_message() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async { Err("gone".to_string()) },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Err("gone".to_string()));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_conversation_spends_the_message_and_sends_nothing() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async { Err(crate::commands::conversations::CONVERSATION_GONE.to_string()) },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(crate::commands::conversations::CONVERSATION_GONE.to_string())
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_keeps_the_message() {
+        let calls = log();
+        let result = dispatch_in_order(
+            None,
+            Some("r".into()),
+            |_| async {
+                calls.lock().unwrap().push("switch");
+                Ok(())
+            },
+            || async { Err("no".to_string()) },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Err("no".to_string()));
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
