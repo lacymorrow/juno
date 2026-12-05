@@ -8,8 +8,10 @@
 //!    there to click. The app is asked to scroll it into view once (one attempt,
 //!    so a bad target cannot drag the person's view around), the frame is
 //!    re-read until it stops moving, and the click goes where the element
-//!    shows. An element bigger than its scroll area is clicked on the part
-//!    that is visible; scrolling cannot make all of it fit.
+//!    shows. A scroll area's sticky header is taken off the top of what counts
+//!    as in view, or a row is scrolled to rest underneath it and the click
+//!    lands on the header. An element bigger than its scroll area is clicked on
+//!    the part that is visible; scrolling cannot make all of it fit.
 //! 2. **Is something on top of it?** The app is asked what is topmost at the
 //!    click point: the centre, then each quadrant. A sheet, popover or modal
 //!    window of the same app covering every point blocks the click. Another
@@ -48,6 +50,60 @@ pub fn visible_part(frame: Frame, viewport: Frame) -> Option<Frame> {
         right - left,
         bottom - top,
     ))
+}
+
+/// The band a scroll area's sticky header occupies: the union of the header
+/// element's own frame and its children's frames.
+///
+/// The children are not an embellishment. AppKit does not report the band on
+/// the header itself: Finder's file list answers `AXHeader` with an `AXGroup`
+/// whose frame is `(419,213 744x0)` — **zero height** — while its column
+/// buttons are 28 points tall at the same origin (measured against Finder,
+/// 2026-12-05, LAC-9304). Reading the group's own frame alone yields a
+/// zero-point correction, which is no correction at all.
+///
+/// `None` when nothing readable has height, which is the answer for a list
+/// with no header: then there is no band to take off.
+pub fn header_band(own: Option<Frame>, children: &[Frame]) -> Option<Frame> {
+    let band = own
+        .into_iter()
+        .chain(children.iter().copied())
+        .reduce(|a, b| {
+            let left = a.0.min(b.0);
+            let top = a.1.min(b.1);
+            let right = (a.0 + a.2).max(b.0 + b.2);
+            let bottom = (a.1 + a.3).max(b.1 + b.3);
+            (left, top, right - left, bottom - top)
+        })?;
+    let readable =
+        band.0.is_finite() && band.1.is_finite() && band.2.is_finite() && band.3.is_finite();
+    // A band with no height is no band: that is the zero-height header group on
+    // its own, and taking nothing off the top is the right answer for it.
+    (readable && band.3 > TOLERANCE).then_some(band)
+}
+
+/// A scroll area's viewport: its frame, with a sticky header taken off the top.
+///
+/// The area's frame includes its sticky header, so an element scrolled "into
+/// view" against the bare frame comes to rest *under* the header while
+/// `clickable_rect` still calls it visible. Live, that put the click on
+/// Finder's Name column header and re-sorted the person's window instead of
+/// reaching the row it had just scrolled to (measured 2026-12-05, LAC-9304).
+/// This module's own comments had recorded that as an accepted limit; Finder,
+/// the archetypal long list, is where accepting it stops being tenable.
+///
+/// Only a band that starts at or above the area's top is taken off. A header
+/// is sticky by definition, so one beginning lower down is something else, and
+/// clipping on it would hide content that genuinely shows.
+pub fn viewport_below_header(area: Frame, header: Option<Frame>) -> Frame {
+    let Some(band) = header else { return area };
+    let band_bottom = band.1 + band.3;
+    let area_bottom = area.1 + area.3;
+    if band.1 > area.1 + TOLERANCE || band_bottom <= area.1 + TOLERANCE {
+        return area;
+    }
+    let top = band_bottom.min(area_bottom);
+    (area.0, top, area.2, (area_bottom - top).max(0.0))
 }
 
 fn fully_inside(frame: Frame, viewport: Frame) -> bool {
@@ -398,10 +454,13 @@ mod macos_impl {
 
     /// The nearest scroll area around the element, if any.
     ///
-    /// Known limits, both accepted: only the nearest area counts, so an element
-    /// clipped by an outer area (a web view inside a pane) reads as visible; and
-    /// the area's frame includes its scroll bars and any sticky header, so an
-    /// element under one reads as visible.
+    /// Known limits: only the nearest area counts, so an element clipped by an
+    /// outer area (a web view inside a pane) reads as visible; and the area's
+    /// frame includes its scroll bars, so an element under one reads as
+    /// visible. A **sticky header** used to be on this list and is not any
+    /// more: `viewport_of` takes it off the top, because accepting it meant
+    /// scrolling a row to rest underneath the header and clicking the header
+    /// (LAC-9304).
     fn scroll_area_of(element: &AXUIElement) -> Option<AXUIElement> {
         let mut current = parent_of(element)?;
         for _ in 0..MAX_CHAIN {
@@ -428,15 +487,63 @@ mod macos_impl {
         Some(bar)
     }
 
+    /// The element's children, each with the short messaging timeout set on it:
+    /// a timeout belongs to one element object, so a hung app cannot hold this
+    /// thread through a read of a child it handed back.
+    fn children_of(element: &AXUIElement) -> Vec<AXUIElement> {
+        element
+            .attribute(&AXAttribute::children())
+            .map(|children| {
+                children
+                    .iter()
+                    .map(|child| {
+                        let child = (*child).clone();
+                        let _ = child.set_messaging_timeout(1.0);
+                        child
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The element an area's content reports as its header, if any.
+    fn header_of(element: &AXUIElement) -> Option<AXUIElement> {
+        let attr = AXAttribute::<CFType>::new(&CFString::new("AXHeader"));
+        let header = element.attribute(&attr).ok()?.downcast::<AXUIElement>()?;
+        let _ = header.set_messaging_timeout(1.0);
+        Some(header)
+    }
+
+    /// The band `area`'s sticky header occupies, if it has one.
+    ///
+    /// The area itself is asked first and then each child, because `AXHeader`
+    /// is answered by the *content* element rather than by the scroll area:
+    /// Finder's file list exposes it on the `AXOutline` inside the area, and
+    /// the area answers with nothing. The same window's sidebar outline also
+    /// answers with nothing, so a list without a header has no band taken off
+    /// it (both measured 2026-12-05, LAC-9304).
+    fn header_band_of(area: &AXUIElement) -> Option<Frame> {
+        std::iter::once(area.clone())
+            .chain(children_of(area))
+            .find_map(|node| {
+                let header = header_of(&node)?;
+                let kids: Vec<Frame> = children_of(&header).iter().filter_map(frame_of).collect();
+                header_band(frame_of(&header), &kids)
+            })
+    }
+
+    /// Where the area actually shows content: its frame less any sticky header.
+    /// This, not the bare frame, is the viewport every visibility and scroll
+    /// decision is made against.
+    fn viewport_of(area: &AXUIElement) -> Option<Frame> {
+        Some(viewport_below_header(frame_of(area)?, header_band_of(area)))
+    }
+
     /// The height of what the area scrolls: its tallest child that is not a
     /// scroll bar. The bars are skipped because a vertical one is as tall as the
     /// area, which would read as "nothing to scroll".
     fn content_height(area: &AXUIElement) -> Option<f64> {
-        let children: Vec<AXUIElement> = area
-            .attribute(&AXAttribute::children())
-            .map(|children| children.iter().map(|child| (*child).clone()).collect())
-            .unwrap_or_default();
-        children
+        children_of(area)
             .iter()
             .filter(|child| string_attr(child, "AXRole").as_deref() != Some("AXScrollBar"))
             .filter_map(frame_of)
@@ -595,7 +702,7 @@ mod macos_impl {
             return PointerTarget::Gone;
         };
         let area = scroll_area_of(element);
-        let viewport = area.as_ref().and_then(frame_of);
+        let viewport = area.as_ref().and_then(viewport_of);
         // True only when the element actually moved: the scroll can be refused,
         // or reported done and leave everything where it was.
         let mut scrolled = false;
@@ -619,7 +726,7 @@ mod macos_impl {
         }
         // The scroll area itself may have moved with the layout; read it fresh.
         let viewport = if scrolled {
-            scroll_area_of(element).as_ref().and_then(frame_of)
+            scroll_area_of(element).as_ref().and_then(viewport_of)
         } else {
             viewport
         };
@@ -1163,5 +1270,106 @@ mod tests {
         let next = scroll_bar_value(row, LIST, 0.0, RANGE).expect("a bar value");
         let part = visible_part(shifted(row, 0.0, next), LIST).expect("some of it shows");
         assert!(part.3 > LIST.3 * 0.9, "only {}pt of it shows", part.3);
+    }
+
+    // ── A sticky header over the top of the list ─────────────────────────────
+    //
+    // Finder's /usr/bin window in list view, read off the live app on
+    // 2026-12-05 (LAC-9304). The scroll area's frame starts at the same y as
+    // the column header buttons, so the header sits inside it.
+
+    /// The file list's `AXScrollArea`.
+    const FINDER_LIST: Frame = (419.0, 213.0, 761.0, 348.0);
+    /// What the outline answers `AXHeader` with: a group with **no height**.
+    const FINDER_HEADER_GROUP: Frame = (419.0, 213.0, 744.0, 0.0);
+    /// Its column buttons, which are where the 28 points of height live.
+    const FINDER_HEADER_COLUMNS: [Frame; 3] = [
+        (429.0, 213.0, 325.0, 28.0),
+        (754.0, 213.0, 181.0, 28.0),
+        (935.0, 213.0, 97.0, 28.0),
+    ];
+
+    fn finder_header() -> Option<Frame> {
+        header_band(Some(FINDER_HEADER_GROUP), &FINDER_HEADER_COLUMNS)
+    }
+
+    #[test]
+    fn a_zero_height_header_group_still_yields_the_band_its_columns_occupy() {
+        // The group contributes its width and nothing else; the columns give
+        // the 28 points that have to come off the top of the viewport.
+        assert_eq!(finder_header(), Some((419.0, 213.0, 744.0, 28.0)));
+    }
+
+    #[test]
+    fn a_header_group_with_no_columns_is_no_band_at_all() {
+        assert_eq!(header_band(Some(FINDER_HEADER_GROUP), &[]), None);
+        assert_eq!(header_band(None, &[]), None);
+    }
+
+    #[test]
+    fn the_viewport_of_a_list_starts_below_its_sticky_header() {
+        assert_eq!(
+            viewport_below_header(FINDER_LIST, finder_header()),
+            (419.0, 241.0, 761.0, 320.0)
+        );
+    }
+
+    #[test]
+    fn a_list_without_a_header_is_its_own_viewport() {
+        // The same window's sidebar: an outline whose `AXHeader` is nothing.
+        assert_eq!(viewport_below_header(FINDER_LIST, None), FINDER_LIST);
+    }
+
+    #[test]
+    fn a_band_that_does_not_reach_the_top_is_not_a_sticky_header() {
+        // Something 28pt tall in the middle of the list is content, not a
+        // header, and clipping the viewport on it would hide rows that show.
+        let middle = (419.0, 300.0, 613.0, 28.0);
+        assert_eq!(
+            viewport_below_header(FINDER_LIST, Some(middle)),
+            FINDER_LIST
+        );
+    }
+
+    #[test]
+    fn a_row_scrolled_up_into_a_list_comes_to_rest_below_its_sticky_header() {
+        // `auval`, the row the live check clicked: above the fold at y=-117.
+        let row = (418.0, -117.0, 746.0, 20.0);
+
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        let rest = row.1 - scroll_delta(row, viewport);
+        assert_eq!(rest, 245.0, "the row should rest just below the header");
+        let header_bottom = FINDER_HEADER_COLUMNS[0].1 + FINDER_HEADER_COLUMNS[0].3;
+        assert!(rest >= header_bottom, "{rest} is still under the header");
+
+        // Why the correction is needed: scrolled against the area's bare
+        // frame, the row rests at 217 — inside the 213..241 header band. The
+        // live check clicked (484,226) there and re-sorted the person's window
+        // instead of reaching the row.
+        let uncorrected = row.1 - scroll_delta(row, FINDER_LIST);
+        assert_eq!(uncorrected, 217.0);
+        assert!(uncorrected < header_bottom);
+    }
+
+    #[test]
+    fn a_row_resting_under_a_sticky_header_is_not_clickable() {
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        let under_header = (418.0, 217.0, 746.0, 20.0);
+        // Refused, rather than clicked at a point the header owns.
+        assert_eq!(clickable_rect(under_header, Some(viewport)), None);
+        // And it reads as needing a scroll, so it is brought out from under.
+        assert!(needs_scroll(under_header, viewport));
+    }
+
+    #[test]
+    fn a_row_half_under_a_sticky_header_is_clicked_on_the_part_that_shows() {
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        let straddling = (418.0, 231.0, 746.0, 20.0);
+        let rect = clickable_rect(straddling, Some(viewport)).expect("the lower half shows");
+        assert_eq!(rect, (419.0, 241.0, 745.0, 10.0));
+        // Every probe point is below the header, so none of them hits it.
+        for (_, y) in probe_points(rect) {
+            assert!(y >= 241.0, "probe point at {y} is under the header");
+        }
     }
 }
