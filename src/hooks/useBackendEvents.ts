@@ -313,7 +313,27 @@ export function useBackendEvents({
 						tool_args: payload.tool_args,
 						content: payload.content || `Using tool: ${payload.tool_name}`,
 						timestamp: currentTime,
+						requested_at: currentTime,
+						...(payload.title && { title: payload.title }),
+						...(payload.tool_use_id && { tool_use_id: payload.tool_use_id }),
 					};
+					// A second request with the same id is a re-send (the title got
+					// final): update the row in place, never append a twin.
+					const existing = payload.tool_use_id
+						? prev.findIndex(
+								(msg) =>
+									msg.role === "tool_call_request" &&
+									msg.tool_use_id === payload.tool_use_id
+							)
+						: -1;
+					if (existing !== -1) {
+						const merged = [...prev];
+						const fresh = { ...newMessage } as Partial<ChatMessage>;
+						delete fresh.timestamp;
+						delete fresh.requested_at;
+						merged[existing] = { ...merged[existing], ...fresh };
+						return merged;
+					}
 				} else if (type === "tool_call_result" && payload.tool_name) {
 					// Consume the AX audit buffer for computer use tool results
 					const axAudit = payload.tool_name === "computer" ? lastAxAudit.current : null;
@@ -327,6 +347,10 @@ export function useBackendEvents({
 								? `Tool ${payload.tool_name} executed successfully.`
 								: `Tool ${payload.tool_name} failed.`),
 						screenshot_base64: payload.screenshot_base64,
+						...(payload.execution_time_ms !== undefined && {
+							duration_ms: payload.execution_time_ms,
+						}),
+						...(payload.stopped && { stopped: true }),
 						...(axAudit && {
 							ax_grounded: axAudit.ax_grounded,
 							ax_role: axAudit.ax_role,
@@ -340,13 +364,28 @@ export function useBackendEvents({
 					// adding a second row. One tool call is one thing that happened;
 					// showing the request and the result as separate messages doubled
 					// the height of every computer-use turn for no added information.
-					const pendingIndex = findLastIndex(
-						prev,
-						(msg) =>
-							msg.role === "tool_call_request" &&
-							msg.tool_name === payload.tool_name &&
-							msg.success === undefined
-					);
+					// By id when the backend sent one (a batch of the same tool
+					// would otherwise fold results into the wrong rows), else by
+					// the older heuristic: the last open request of that tool.
+					const byId = payload.tool_use_id
+						? prev.findIndex(
+								(msg) =>
+									msg.role === "tool_call_request" &&
+									msg.tool_use_id === payload.tool_use_id
+							)
+						: -1;
+					const pendingIndex =
+						byId !== -1
+							? byId
+							: payload.tool_use_id
+								? -1
+								: findLastIndex(
+										prev,
+										(msg) =>
+											msg.role === "tool_call_request" &&
+											msg.tool_name === payload.tool_name &&
+											msg.success === undefined
+									);
 
 					if (pendingIndex !== -1) {
 						const merged = [...prev];
@@ -361,6 +400,7 @@ export function useBackendEvents({
 						tool_name: payload.tool_name,
 						content: resultFields.result_content,
 						timestamp: currentTime,
+						...(payload.tool_use_id && { tool_use_id: payload.tool_use_id }),
 						...resultFields,
 					};
 				} else if (type === "generic_content" && payload.content) {

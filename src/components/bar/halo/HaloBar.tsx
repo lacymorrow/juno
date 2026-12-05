@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -251,6 +252,7 @@ export function HaloBar() {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const { visible, spoken } = answerText(turn.answer);
   const text = visible || spoken;
@@ -459,7 +461,7 @@ export function HaloBar() {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     answerShowing,
     approvalPending: !!approval,

@@ -55,7 +55,7 @@ describe("dotTone while Juno is still loading at launch", () => {
   it("says so in the tooltip, only at rest", () => {
     expect(dotLabel(UI.BAR_STATES_DEFAULT, connected, { loading: true })).toBe("Getting ready");
     expect(dotLabel(UI.BAR_STATES_DEFAULT, offline, { loading: true })).toBe("Network unavailable");
-    expect(dotLabel(UI.BAR_STATES_LOADING, connected, { loading: true })).toBe("Working");
+    expect(dotLabel(UI.BAR_STATES_LOADING, connected, { loading: true })).toBe("Thinking…");
   });
 
   it("is system blue, the one accent", () => {
@@ -87,7 +87,7 @@ describe("dotLabel", () => {
     expect(dotLabel(UI.BAR_STATES_LOADING, unreachable)).toBe("Can't reach Claude");
     expect(dotLabel(UI.BAR_STATES_LISTENING, offline)).toBe("Listening");
     expect(dotLabel(UI.BAR_STATES_DICTATING, connected)).toBe("Dictating");
-    expect(dotLabel(UI.BAR_STATES_LOADING, connected)).toBe("Working");
+    expect(dotLabel(UI.BAR_STATES_LOADING, connected)).toBe("Thinking…");
     expect(dotLabel(UI.BAR_STATES_DEFAULT, connected, { voicePaused: true })).toBe(
       "Connected to Claude, wake phrase paused",
     );
