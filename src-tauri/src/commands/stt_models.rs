@@ -610,10 +610,6 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// What to say when something asks for a model this Mac's catalog does not
-/// list. The row is absent from every pane, so nothing a person can tap
-/// reaches this; it still never names the hardware, because naming a thing
-/// the person cannot change only teaches them a word and a worry.
 /// Whether `def` can run on a Mac of this architecture. The one answer every
 /// path that downloads, loads or records a model asks, so an Intel Mac never
 /// fetches, loads or saves a model only Apple Silicon can run, even when the
@@ -622,6 +618,10 @@ pub fn runs_on(arch: &str, def: &ModelDef) -> bool {
     !def.arm64_only || is_arm64(arch)
 }
 
+/// What to say when something asks for a model this Mac's catalog does not
+/// list. The row is absent from every pane, so nothing a person can tap
+/// reaches this; it still never names the hardware, because naming a thing
+/// the person cannot change only teaches them a word and a worry.
 fn not_in_catalog_message(def: &ModelDef) -> String {
     format!("{} is not available on this Mac.", def.name)
 }
