@@ -1,5 +1,5 @@
 # Use Node.js LTS version for stability
-FROM node:22-alpine
+FROM node:20-alpine
 
 # Set NODE_ENV
 ENV NODE_ENV=production
