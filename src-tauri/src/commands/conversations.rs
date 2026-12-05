@@ -64,6 +64,20 @@ pub async fn load_conversation(
     load_into_live(&app_handle, &state, id).await
 }
 
+/// Make `id` the conversation on screen, unless it already is. For a message
+/// that must land in a particular conversation (LAC-9837): the caller sends
+/// only if this returns `Ok`.
+pub(crate) async fn ensure_live(
+    app_handle: &AppHandle,
+    state: &AppState,
+    id: String,
+) -> Result<(), String> {
+    if *state.current_conversation_id.lock().await == id {
+        return Ok(());
+    }
+    load_into_live(app_handle, state, id).await
+}
+
 /// Whether `id` is the conversation whose turn is running right now.
 fn owns_running_turn(executing: bool, owner: Option<&str>, id: &str) -> bool {
     executing && owner.is_none_or(|owner| owner == id)

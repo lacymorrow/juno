@@ -1925,8 +1925,20 @@ pub async fn dispatch_query(
     query: String,
     // Pictures pasted into the composer, as base64 data URLs.
     images: Option<Vec<String>>,
+    // The conversation the message belongs to. A card pressed in one
+    // conversation while another is on screen names its own; with none, the
+    // message goes to the conversation on screen as before (LAC-9837).
+    conversation: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    if let Some(id) = conversation.filter(|id| !id.is_empty()) {
+        use tauri::Manager;
+        if let Some(state) = app_handle.try_state::<crate::state::AppState>() {
+            // Never fall through on failure: sending A's message into B is the
+            // bug this parameter exists to prevent.
+            crate::commands::conversations::ensure_live(&app_handle, &state, id).await?;
+        }
+    }
     // An image on its own is a perfectly good message: "what is this?".
     let has_images = images.as_ref().is_some_and(|i| !i.is_empty());
     if query.trim().is_empty() && !has_images {

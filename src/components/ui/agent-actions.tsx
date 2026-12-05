@@ -26,8 +26,9 @@ import { Children, cloneElement, isValidElement, useState, useCallback, useEffec
  * submitting state, and the promise resolves once the query is accepted
  * rather than after the entire agent run.
  */
-export async function dispatchQuery(query: string): Promise<void> {
-  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, { query });
+export async function dispatchQuery(query: string, conversation?: string | null): Promise<void> {
+  // `conversation` is only sent when a card names one, so the plain call stays `{ query }`.
+  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, conversation ? { query, conversation } : { query });
 }
 
 /**
@@ -219,7 +220,7 @@ interface CliSetupButtonProps extends ButtonCommonProps {
 }
 
 type CliSetupOutcome =
-  | { ready: { retry: string | null } }
+  | { ready: { retry: string | null; conversation: string | null } }
   | "still_signed_out"
   | "install_failed"
   | "busy";
@@ -243,7 +244,7 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
       });
       if (typeof outcome === "object" && "ready" in outcome) {
         setStatus("idle");
-        if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry);
+        if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry, outcome.ready.conversation);
         return;
       }
       setHint(
