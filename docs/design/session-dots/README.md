@@ -14,7 +14,10 @@ One dot per session in the island. One cursor per session on screen.
 
 ## Colors
 
-Session colors, in start order (from `constants/ui.rs` `agent_cursor_colors`):
+Session colors, in start order. The five hexes are the macOS system colors in
+`constants/ui.rs` `agent_cursor_colors`; the order below is this design's, not that
+module's `ALL` order (which is the Settings swatch row). See "How a session gets its
+color" below before implementing the table, because the code's answer differs.
 
 | Session | Hex |
 |---|---|
@@ -28,6 +31,36 @@ Session colors, in start order (from `constants/ui.rs` `agent_cursor_colors`):
 - Text on black: current `#FFFFFF`, done steps `#A9A9AF`, next step `#8E8E93`, secondary `#C7C7CC`.
 - Idle dot with no sessions: `#8E8E93`.
 - The same color is used for a session's dot, cursor, tag and chat header.
+
+### How a session gets its color
+
+Verified against `origin/main` on 2026-12-05. The code already assigns session colors, and
+its answer differs from the table above, so the table is a change to the roster, not a
+description of it.
+
+- The live roster is `agent_session_colors` (`SLOT_0`..`SLOT_7`, read by `agents/session.rs`).
+  Its palette is a different one: `#10B981` emerald, `#F59E0B` amber, `#F43F5E` rose,
+  `#8B5CF6` violet. None of the five above.
+- `agent_cursor_colors` is **not** a roster. It is the single color the person picks in
+  Settings, Appearance, worn by the primary cursor. Its `ALL` is the swatch row's order.
+- `cursor_overlay.rs` `cursor_color()` is the live contract, pinned by two tests
+  (`the_primary_cursor_wears_the_chosen_color`, `parallel_sessions_keep_their_roster_color`):
+  the primary cursor wears the **Settings** color, a parallel session keeps its **roster**
+  color. So session 1 is not fixed at `#0A84FF`; that is only the default.
+
+The rule that makes the table above true without regressing the Settings choice:
+
+1. Session 1 keeps wearing the color chosen in Settings (default `#0A84FF`, as drawn).
+2. Sessions 2 and up take the next color from the table, **skipping the one session 1 is
+   wearing**. On a default install that is orange, green, pink, purple, exactly as drawn.
+3. The skip is required. Once the roster and the Settings picker offer the same five colors,
+   a person who chooses orange collides with session 2 and breaks one color per session.
+   Today they cannot collide, because the two palettes are disjoint.
+
+Both tests above are written against the slot values by name, not against literal hexes, so
+changing the roster palette does not break them. `src/lib/constants.generated.ts` is
+generated from the Rust constants: regenerate it, never hand-edit it. Past 5 sessions is
+undecided; the launch cap is 3.
 
 ## Island, idle shape
 
