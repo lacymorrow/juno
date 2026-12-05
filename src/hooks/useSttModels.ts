@@ -176,16 +176,26 @@ export function useSttModels() {
 		reload();
 	});
 
+	/**
+	 * Start a download. `activate` asks for the model to become the active one
+	 * the moment it lands, which is what the one button on a suggested row
+	 * promises ("Download and use"). The plain Download button sends `false`,
+	 * as it did before this parameter existed, and that is not a vote against
+	 * activating: `download_activates` is `requested || id == recommended_id`,
+	 * so Rust still promotes the Recommended row on its own.
+	 */
 	const download = useCallback(
-		async (modelId: string) => {
+		async (modelId: string, activate = false): Promise<boolean> => {
 			setDownloadError(null);
 			setActionError(null);
 			try {
-				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate: false });
+				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
+				return true;
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
 				setDownloadError({ modelId, error: DOWNLOAD_DID_NOT_START, cancelled: false });
+				return false;
 			}
 		},
 		[reload],
@@ -199,15 +209,19 @@ export function useSttModels() {
 		}
 	}, []);
 
+	/** Returns whether the switch happened, so a caller can tell. The error
+	 * itself stays in `actionError`, which is what the rows render. */
 	const use = useCallback(
-		async (modelId: string) => {
+		async (modelId: string): Promise<boolean> => {
 			setActionError(null);
 			try {
 				await invoke(COMMANDS.STT_MODELS_USE, { modelId });
 				setLastChange(null);
 				await reload();
+				return true;
 			} catch (error) {
 				setActionError({ modelId, error: String(error) });
+				return false;
 			}
 		},
 		[reload],

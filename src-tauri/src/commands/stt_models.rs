@@ -193,6 +193,30 @@ const ACCURATE: Tier = Tier {
     recommended: false,
 };
 
+/// The tier keys, in list order.
+///
+/// **One list.** These are the `Tier::key` values, and they are also the only
+/// option strings `models.dictation_model` accepts in the settings registry,
+/// and so the only ones a `juno://settings/models?suggest=` link can name. A
+/// `static` rather than a `const` so `&TIER_KEYS` is plainly `'static` and
+/// needs no promotion.
+///
+/// A tier, not a model id, is what travels: `tier_for` resolves a tier to a
+/// different concrete model per architecture, so one link works on Intel and
+/// on Apple Silicon. `tier_keys_are_the_tiers_tier_for_returns` pins the list
+/// against `tier_for` on both architectures, so it cannot drift from it.
+pub static TIER_KEYS: [&str; 3] = [FAST.key, BALANCED.key, ACCURATE.key];
+
+/// The model a tier key names on this architecture, if the catalog has one.
+/// Derived from [`tier_for`] rather than from a second table, so the two
+/// directions cannot disagree.
+pub fn model_for_tier(arch: &str, tier_key: &str) -> Option<&'static str> {
+    catalog_for_arch(arch)
+        .into_iter()
+        .find(|m| tier_for(arch, m.id).is_some_and(|t| t.key == tier_key))
+        .map(|m| m.id)
+}
+
 pub fn is_arm64(arch: &str) -> bool {
     arch == "aarch64" || arch == "arm64"
 }
@@ -2320,6 +2344,55 @@ mod tests {
 
     fn ids(arch: &str) -> Vec<&'static str> {
         catalog_for_arch(arch).into_iter().map(|m| m.id).collect()
+    }
+
+    /// `TIER_KEYS` is the settings registry's option list for
+    /// `models.dictation_model`, and so the set of things a
+    /// `juno://settings/models?suggest=` link can name. It has to stay exactly
+    /// the tiers `tier_for` hands out, on both architectures: a key here that
+    /// `tier_for` never returns is a link that silently does nothing, and a
+    /// tier missing from here is a row no link can reach.
+    #[test]
+    fn tier_keys_are_the_tiers_tier_for_returns() {
+        for arch in ["aarch64", "x86_64"] {
+            let mut reachable: Vec<&str> = CATALOG
+                .iter()
+                .filter(|m| !m.arm64_only || is_arm64(arch))
+                .filter_map(|m| tier_for(arch, m.id))
+                .map(|tier| tier.key)
+                .collect();
+            reachable.sort_unstable();
+            reachable.dedup();
+            let mut declared: Vec<&str> = TIER_KEYS.to_vec();
+            declared.sort_unstable();
+            assert_eq!(reachable, declared, "on {arch}");
+        }
+        // Order is the list order people see, not alphabetical.
+        assert_eq!(TIER_KEYS, ["fast", "balanced", "accurate"]);
+    }
+
+    /// The inverse of `tier_for`, and the reason a link names a tier: the same
+    /// three keys resolve to different models on the two architectures.
+    #[test]
+    fn a_tier_resolves_to_this_macs_model() {
+        assert_eq!(model_for_tier("aarch64", "balanced"), Some(PARAKEET_ID));
+        assert_eq!(
+            model_for_tier("x86_64", "balanced"),
+            Some("large-v3-turbo"),
+            "Intel has no Parakeet row, so Balanced is a different model"
+        );
+        for arch in ["aarch64", "x86_64"] {
+            assert_eq!(model_for_tier(arch, "fast"), Some(BUNDLED_ID));
+            assert_eq!(model_for_tier(arch, "accurate"), Some("large-v3"));
+            // Not a tier, and a model id is not one either.
+            assert_eq!(model_for_tier(arch, "speedy"), None);
+            assert_eq!(model_for_tier(arch, PARAKEET_ID), None);
+            // Round trip: every tier resolves to a model that fills it.
+            for key in TIER_KEYS {
+                let id = model_for_tier(arch, key).expect("a tier names a model");
+                assert_eq!(tier_for(arch, id).map(|t| t.key), Some(key), "{arch} {key}");
+            }
+        }
     }
 
     #[test]

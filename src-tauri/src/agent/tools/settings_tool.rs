@@ -48,6 +48,12 @@ pub struct Navigation {
     pub row: Option<&'static str>,
     /// Re-read every setting from Rust before drawing: the agent changed one.
     pub reload: bool,
+    /// One option to **offer** on `row`, from a `juno://settings/<pane>?suggest=`
+    /// link. Display state only: the window draws a single button for it and
+    /// the write runs through the window's own path when it is pressed. Always
+    /// a string borrowed from the setting's registry allowlist, never from the
+    /// URL. `None` on every other navigation.
+    pub suggest: Option<&'static str>,
 }
 
 /// A navigation asked for while the window did not exist. The window takes it
@@ -240,6 +246,7 @@ async fn set(app: &AppHandle, key: SettingKey, raw: &Value) -> Result<Value, Str
                 pane: row_visible.then_some(spec.pane.id()),
                 row: row_visible.then_some(spec.row),
                 reload: true,
+                suggest: None,
             },
         );
     }
@@ -279,6 +286,7 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
             pane: pane.map(registry::Pane::id),
             row: None,
             reload: false,
+            suggest: None,
         },
     )
     .await?;
@@ -305,6 +313,7 @@ pub(crate) async fn show_pane(
             pane: Some(pane.id()),
             row,
             reload: false,
+            suggest: None,
         },
     )
     .await
@@ -333,6 +342,30 @@ pub async fn follow_name(app: &AppHandle, name: &str) -> Result<Value, String> {
 /// Open the window on a setting's pane, scroll to its row and flash it. The one
 /// path for the tool's `highlight` and for `juno://settings?highlight=` links.
 pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String> {
+    point_at(app, key, None).await
+}
+
+/// The same, with one of the setting's own options **offered**: the row gets a
+/// single button for it and nothing changes until the person presses it. The
+/// one path for `juno://settings/<pane>?suggest=` links.
+///
+/// `option` is a string from that setting's [`registry::suggestible_option`]
+/// allowlist, which is the only way to obtain one, so an option a link merely
+/// asked for cannot reach here. Writing is not this function's job and it does
+/// none: the button the window draws runs the window's own write path.
+pub async fn suggest(
+    app: &AppHandle,
+    key: SettingKey,
+    option: &'static str,
+) -> Result<Value, String> {
+    point_at(app, key, Some(option)).await
+}
+
+async fn point_at(
+    app: &AppHandle,
+    key: SettingKey,
+    offer: Option<&'static str>,
+) -> Result<Value, String> {
     let spec = key.spec();
     // A beta-only row is not on screen without beta features: open its pane.
     if !offered(&spec, beta_on(app)) {
@@ -351,16 +384,24 @@ pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String
             pane: Some(spec.pane.id()),
             row: Some(spec.row),
             reload: false,
+            suggest: offer,
         },
     )
     .await?;
-    Ok(json!({
+    let mut result = json!({
         "highlighted": spec.label,
         "pane": spec.pane.name(),
         "link": crate::deep_link::settings_link(Some(spec.pane), Some(key)),
         "protected": spec.protected,
         "turned_on_advanced_settings": turned_on_advanced,
-    }))
+    });
+    if let Some(option) = offer {
+        // Said plainly, because "offered" and "changed" are the whole
+        // distinction this feature rests on.
+        result["offered"] = json!(option);
+        result["changed"] = json!(false);
+    }
+    Ok(result)
 }
 
 /// The sidebar switch's own write path, which also tells an open window.
@@ -521,6 +562,19 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
                     .await?
                     .smooth_mouse_movement
             )
+        }
+        K::DictationModel => {
+            use crate::commands::stt_models as stt;
+            // The status call is the one source of truth for which model the
+            // engine is really running; the pane reads the same thing.
+            let status = stt::get_stt_models_status(app.clone()).await?;
+            let current = stt::tier_for(&status.arch, &status.active_id)
+                .map(|tier| json!(tier.key))
+                // An Advanced row outside the three tiers has no tier to
+                // name, so name the model. `set` still only takes a tier.
+                .unwrap_or_else(|| json!(status.active_id));
+            let choices: Vec<Value> = stt::TIER_KEYS.iter().map(|key| json!(key)).collect();
+            return Ok((current, Some(json!(choices))));
         }
         K::PermissionMode => json!(manager(app)?.get_agent_settings().await?.permission_mode),
         K::AskBeforeSend => json!(crate::agent::providers::cli_approval::is_enabled(app)),
@@ -743,6 +797,46 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
                 app.clone(),
             )
             .await?;
+        }
+        K::DictationModel => {
+            use crate::commands::stt_models as stt;
+            // A tier, resolved to this Mac's model for it. The tier is what
+            // the registry declares and what a link can name, because the
+            // model behind a tier differs between Intel and Apple Silicon.
+            let tier = want_text(change)?;
+            let arch = stt::current_arch();
+            let model_id = stt::model_for_tier(&arch, tier)
+                .ok_or_else(|| format!("There is no {tier} dictation model on this Mac."))?;
+            // The pane's own path. It refuses a model that is not downloaded
+            // yet rather than starting a download of hundreds of megabytes
+            // that nobody asked for.
+            if let Err(e) = stt::use_stt_model(model_id.to_string(), app.clone()).await {
+                // Name the next step, but only for the one refusal it answers.
+                // An unreadable file or an engine fault is not something a
+                // link helps with, and telling the agent to send one would be
+                // a wrong next step rather than no next step. Which case this
+                // is comes from the catalog, never from the error text, which
+                // `detect-string-error-patterns.sh` exists to keep out.
+                let not_on_disk = stt::get_stt_models_status(app.clone())
+                    .await
+                    .ok()
+                    .and_then(|status| status.models.into_iter().find(|m| m.id == model_id))
+                    .is_some_and(|m| !m.downloaded);
+                // The link comes from `suggest_link`, the inverse of the
+                // `?suggest=` parser, rather than a `format!` here: a URL
+                // written by hand is one the parser can drift away from, and
+                // it returns `None` for anything the allowlist would refuse
+                // to read back, so an unofferable option names no link.
+                let offer = crate::deep_link::suggest_link(K::DictationModel, tier);
+                return Err(match (not_on_disk, offer) {
+                    (true, Some(link)) => format!(
+                        "{e} I cannot start a download. To offer it instead, send the \
+                         person {link} - that opens Settings with one button and \
+                         changes nothing until they press it."
+                    ),
+                    _ => e,
+                });
+            }
         }
         K::AccountConnectors => {
             let provider = manager(app)?.get_provider_settings().await?.active_provider;
@@ -973,6 +1067,7 @@ mod tests {
                 pane: Some("voice"),
                 row: Some("juno-voice"),
                 reload: false,
+                suggest: None,
             });
         }
         assert!(take_pending_navigation().is_some());
