@@ -138,15 +138,29 @@ fn put(
 
 /// The pictures that fit under the cap, in order.
 fn fitting(images: &[String]) -> Vec<String> {
+    kept_indexes(images)
+        .into_iter()
+        .map(|index| images[index].clone())
+        .collect()
+}
+
+/// Positions of the pictures that fit under the cap.
+fn kept_indexes(images: &[String]) -> Vec<usize> {
     let mut bytes = 0;
     let mut kept = Vec::new();
-    for url in images {
+    for (index, url) in images.iter().enumerate() {
         if bytes + url.len() <= MAX_IMAGE_BYTES {
             bytes += url.len();
-            kept.push(url.clone());
+            kept.push(index);
         }
     }
     kept
+}
+
+/// Positions of the pictures [`fitting`] leaves out.
+fn left_out_indexes(images: &[String]) -> Vec<usize> {
+    let kept = kept_indexes(images);
+    (0..images.len()).filter(|i| !kept.contains(i)).collect()
 }
 
 /// The new chat's draft was typed in this conversation.
@@ -255,7 +269,7 @@ fn store_draft(
     id: &str,
     text: &str,
     images: Option<&[String]>,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     let _guard = lock();
     let saved = is_saved(app, id);
     let slot = slot_for(id, saved);
@@ -264,8 +278,12 @@ fn store_draft(
         move_new_draft(app, &mut entries, id)?;
     }
     let fitted = images.map(fitting);
-    if images.map(<[String]>::len) != fitted.as_ref().map(Vec::len) {
-        log::warn!("[Drafts] some pictures are too large to keep; the rest is saved");
+    let left_out = images.map(left_out_indexes).unwrap_or_default();
+    if !left_out.is_empty() {
+        log::warn!(
+            "[Drafts] {} picture(s) too large to keep; the rest is saved",
+            left_out.len()
+        );
     }
     let kept = fitted.as_ref().map(|list| !list.is_empty());
     let had_images: Vec<String> = entries
@@ -287,7 +305,8 @@ fn store_draft(
         }
         write(app, IMAGES_FILE, &pictures)?;
     }
-    write(app, DRAFTS_FILE, &entries)
+    write(app, DRAFTS_FILE, &entries)?;
+    Ok(left_out)
 }
 
 /// A conversation was written to history for the first time.
@@ -330,6 +349,7 @@ pub async fn get_draft(app: AppHandle, state: State<'_, AppState>) -> Result<Dra
 }
 
 /// A message box changed. Empty text and no pictures removes the draft.
+/// Returns the positions of the pictures too big to keep, so the box can say so.
 ///
 /// Synchronous on purpose: these run one at a time on the main thread in the
 /// order they were sent, so an older keystroke can never overwrite a newer one
@@ -341,8 +361,8 @@ pub fn save_draft(
     conversation_id: String,
     text: String,
     images: Option<Vec<String>>,
-) -> Result<(), String> {
-    store_draft(&app, &conversation_id, &text, images.as_deref())?;
+) -> Result<Vec<usize>, String> {
+    let left_out = store_draft(&app, &conversation_id, &text, images.as_deref())?;
     // Other windows may be showing the same conversation's box.
     app.emit(
         events::messages::DRAFT_CHANGED,
@@ -353,7 +373,8 @@ pub fn save_draft(
             source: Some(window.label().to_string()),
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(left_out)
 }
 
 #[cfg(test)]
@@ -431,6 +452,17 @@ mod tests {
         );
         assert_eq!(fitting(std::slice::from_ref(&huge)), vec![huge.clone()]);
         assert!(fitting(&[format!("{huge}b")]).is_empty());
+    }
+
+    #[test]
+    fn the_pictures_left_out_are_named_by_position() {
+        let small = "a".to_string();
+        let huge = "b".repeat(MAX_IMAGE_BYTES);
+        assert_eq!(
+            left_out_indexes(&[small.clone(), huge.clone(), small.clone(), huge]),
+            vec![1, 3]
+        );
+        assert!(left_out_indexes(&[small]).is_empty());
     }
 
     #[test]
