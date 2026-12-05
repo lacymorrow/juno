@@ -491,6 +491,23 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
         }
         K::PlaySounds => json!(manager(app)?.get_audio_settings().await?.sound_enabled),
         K::LaunchGreeting => json!(manager(app)?.get_audio_settings().await?.launch_greeting),
+        K::FollowCursorDisplay => json!(
+            manager(app)?
+                .get_floating_bar_settings()
+                .await?
+                .follow_cursor_display
+        ),
+        K::ShowNotifications => json!(manager(app)?.get_notifications_enabled().await?),
+        K::DontSpeak => {
+            let list = crate::tts::voices::get_juno_voices(app.clone(), app_state(app)?).await?;
+            json!(list.silent)
+        }
+        K::DictationCleanup => json!(manager(app)?.get_audio_settings().await?.dictation_cleanup),
+        K::CompanionMode => json!(manager(app)?.get_agent_settings().await?.companion_mode),
+        K::SmartRouting => {
+            json!(crate::agent::router::get_smart_routing_enabled(app.clone()).await?)
+        }
+        K::DebugMode => json!(crate::commands::core::get_debug_mode(app_state(app)?).await?),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }
@@ -695,6 +712,44 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         }
         K::LaunchGreeting => {
             crate::greeting::set_launch_greeting(app.clone(), want_bool(change)?).await?;
+        }
+        K::FollowCursorDisplay => {
+            // Read-modify-write, as the window does: the command takes the whole object.
+            let mut bar = manager(app)?.get_floating_bar_settings().await?;
+            bar.follow_cursor_display = want_bool(change)?;
+            crate::commands::settings::set_floating_bar_settings(app.clone(), bar).await?;
+        }
+        K::ShowNotifications => {
+            crate::commands::notifications::set_notifications_enabled(
+                app.clone(),
+                want_bool(change)?,
+            )
+            .await?;
+        }
+        K::DontSpeak => {
+            crate::tts::voices::set_juno_silent(want_bool(change)?, app.clone(), app_state(app)?)
+                .await?;
+        }
+        K::DictationCleanup => {
+            crate::commands::dictation::set_dictation_cleanup_enabled(
+                app.clone(),
+                want_bool(change)?,
+            )
+            .await?;
+        }
+        K::CompanionMode => {
+            let on = want_bool(change)?;
+            manager(app)?
+                .update_agent_settings(|agent| agent.companion_mode = on)
+                .await?;
+        }
+        K::SmartRouting => {
+            crate::agent::router::set_smart_routing_enabled(app.clone(), want_bool(change)?)
+                .await?;
+        }
+        K::DebugMode => {
+            crate::commands::core::set_debug_mode(want_bool(change)?, app.clone(), app_state(app)?)
+                .await?;
         }
         K::BetaFeatures => {
             // Saves, and announces `beta-features-changed` so an open window follows.

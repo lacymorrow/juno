@@ -348,6 +348,13 @@ setting_keys! {
     ToolCategories,
     McpServers,
     BetaFeatures,
+    FollowCursorDisplay,
+    ShowNotifications,
+    DontSpeak,
+    DictationCleanup,
+    CompanionMode,
+    SmartRouting,
+    DebugMode,
     // Protected from here down.
     PermissionMode,
     AskBeforeSend,
@@ -622,6 +629,77 @@ impl SettingKey {
                 "mcp-json-config",
                 V::McpServerChange,
                 "tools.mcp_servers",
+            ),
+            K::FollowCursorDisplay => row(
+                self,
+                "general.follow_cursor_display",
+                "Follow me across displays",
+                Pane::General,
+                "follow-cursor-display",
+                V::Bool,
+                "floating_bar.follow_cursor_display",
+            ),
+            K::ShowNotifications => row(
+                self,
+                "general.show_notifications",
+                "Show notifications",
+                Pane::General,
+                "show-notifications",
+                V::Bool,
+                "notifications_enabled",
+            ),
+            K::DontSpeak => row(
+                self,
+                "audio.dont_speak",
+                "Don't speak",
+                Pane::Audio,
+                "dont-speak",
+                V::Bool,
+                "audio.provider",
+            ),
+            // Beta in the window (`DictationCleanupRow`), so beta here.
+            K::DictationCleanup => SettingSpec {
+                beta_only: true,
+                ..row(
+                    self,
+                    "audio.dictation_cleanup",
+                    "Clean up dictation",
+                    Pane::Audio,
+                    "dictation-cleanup",
+                    V::Bool,
+                    "audio.dictation_cleanup",
+                )
+            },
+            K::CompanionMode => row(
+                self,
+                "tools.companion_mode",
+                "Companion mode",
+                Pane::Tools,
+                "companion-mode",
+                V::Bool,
+                "agent.companion_mode",
+            ),
+            // Beta in the window, and shown only while beta features are on.
+            K::SmartRouting => SettingSpec {
+                beta_only: true,
+                ..row(
+                    self,
+                    "advanced.smart_routing",
+                    "Smart routing",
+                    Pane::Advanced,
+                    "smart-routing",
+                    V::Bool,
+                    "smart_routing_enabled",
+                )
+            },
+            K::DebugMode => row(
+                self,
+                "advanced.debug_mode",
+                "Debug mode",
+                Pane::Advanced,
+                "debug-mode",
+                V::Bool,
+                "debug_mode",
             ),
 
             // Protected: the agent may show these and never change them.
@@ -1327,11 +1405,17 @@ mod tests {
     }
 
     #[test]
-    fn speaking_speed_is_beta_only_and_nothing_else_is() {
+    fn only_the_beta_rows_are_beta_only() {
+        // The window hides each of these unless Beta features is on.
+        let beta = [
+            SettingKey::SpeakingSpeed,
+            SettingKey::DictationCleanup,
+            SettingKey::SmartRouting,
+        ];
         for key in SettingKey::ALL {
             assert_eq!(
                 key.spec().beta_only,
-                *key == SettingKey::SpeakingSpeed,
+                beta.contains(key),
                 "{}",
                 key.spec().id
             );
@@ -1375,6 +1459,8 @@ mod tests {
             include_str!("../../../src/components/settings/sections/ToolsSettings.tsx"),
             include_str!("../../../src/components/settings/sections/NetworkSettings.tsx"),
             include_str!("../../../src/components/settings/sections/TriggersSettings.tsx"),
+            include_str!("../../../src/components/settings/sections/DictationCleanupRow.tsx"),
+            include_str!("../../../src/components/settings/NotificationsGroup.tsx"),
         ]
         .join("\n");
         for spec in all_specs() {
