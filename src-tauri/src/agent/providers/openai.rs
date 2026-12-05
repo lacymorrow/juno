@@ -697,6 +697,8 @@ mod tests {
             tool_call_id: Some(call_id.to_string()),
             name: Some(name.to_string()),
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 
@@ -716,6 +718,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 
