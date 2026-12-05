@@ -81,7 +81,8 @@ Keeps today's `IDLE_SHAPE` (56 x 16, radius 8).
 | Session waiting | Same dot, no pulse |
 | Cursor docked | Filled dot |
 | Cursor out on screen | Hollow dot: 1 px ring in the session color, no fill |
-| Needs you | Dot stops pulsing and stretches into a tag: session color fill, black "!" badge, black text "You" |
+| Needs you | Dot stops pulsing and stretches into a tag: session color fill, a black round
+  badge with the "!" in the session color, black text "You" |
 
 - Dots sit in the order sessions started, 4 px apart, centered.
 - Up to 3 dots at launch. Past 5, the island grows wider. Dots never shrink below 6 px.
@@ -111,7 +112,8 @@ Build the step list on the activity block from PR #1190, keyed by session.
 - Arrow in the session color with a white 1 px outline.
 - Name tag to the lower right: black pill, 26 px tall, radius 13. Inside: 8 px dot in the session color, session name semibold, current step in `#C7C7CC`. Example: "Figma export  Clicking Export".
 - The session name comes from the task, never from the color.
-- Needs you: the tag turns solid in the session color with a black "!" badge and black text, for example "Stripe needs you: sign in". The cursor parks where the person has to act.
+- Needs you: the tag turns solid in the session color, with a black round badge
+  carrying the "!" in the session color, and black text, for example "Stripe needs you: sign in". The cursor parks where the person has to act.
 
 ## Docking
 
