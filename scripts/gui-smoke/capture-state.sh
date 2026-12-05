@@ -63,8 +63,8 @@ echo "state=$STATE pid=$PID win=$WIN"
 ok=0
 for try in $(seq 1 15); do
   sleep 2
-  screencapture -x -o -l "$WIN" "$PNG" || { echo "FAIL: screencapture exited non-zero"; exit 1; }
-  if swift "$HERE/check-png.swift" "$PNG"; then ok=1; break; fi
+  # A capture can fail while the window is still being composited; retry like an unpainted one.
+  if screencapture -x -o -l "$WIN" "$PNG" && swift "$HERE/check-png.swift" "$PNG"; then ok=1; break; fi
   echo "try $try: not painted yet"
 done
 [ "$ok" = 1 ] || { echo "FAIL: $STATE never produced a painted window"; exit 1; }

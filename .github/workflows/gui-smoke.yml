@@ -51,6 +51,7 @@ jobs:
           done
           exit $rc
       - name: Negative control (each mutant must fail with its own message)
+        if: always()
         run: |
           # A swift crash also exits non-zero, so a bare "it failed" proves nothing.
           # Every mutant must print the exact rejection text, and a good image must pass.
