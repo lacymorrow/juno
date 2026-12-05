@@ -336,6 +336,7 @@ setting_keys! {
     OutputDevice,
     PlaySounds,
     OpenAtLogin,
+    LaunchGreeting,
     CursorColor,
     AgentShortcut,
     DictationShortcut,
@@ -383,6 +384,13 @@ impl SettingKey {
             SettingKey::InputDevice => &["mic", "input"],
             SettingKey::OutputDevice => &["output", "speakers"],
             SettingKey::PlaySounds => &["sounds"],
+            SettingKey::LaunchGreeting => &[
+                "greeting",
+                "welcome back",
+                "startup greeting",
+                "launch greeting",
+                "say hello",
+            ],
             _ => &[],
         }
     }
@@ -503,6 +511,15 @@ impl SettingKey {
                 "auto-launch",
                 V::Bool,
                 "autostart_enabled",
+            ),
+            K::LaunchGreeting => row(
+                self,
+                "general.launch_greeting",
+                "Say hello at launch",
+                Pane::General,
+                "launch-greeting",
+                V::Bool,
+                "audio.launch_greeting",
             ),
             K::CursorColor => row(
                 self,
