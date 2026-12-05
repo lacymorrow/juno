@@ -104,9 +104,11 @@ pub(crate) fn check_credential(
 ) -> Result<(), AgentError> {
     // Copilot's credential is a GitHub sign-in found at request time (see
     // `copilot::session`), which explains itself when it is missing.
+    // Local has no credential at all: whether the person's server answers is
+    // found out when it is asked, and Settings says so beforehand.
     if matches!(
         provider,
-        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot
+        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot | Provider::Local
     ) || crate::demo::is_demo_build()
     {
         return Ok(());
@@ -123,7 +125,7 @@ fn ensure_can_run(provider: &Provider) -> Result<(), AgentError> {
         Provider::Anthropic => Some("ANTHROPIC_API_KEY"),
         Provider::OpenAI | Provider::Rig => Some("OPENAI_API_KEY"),
         Provider::Gemini => Some("GEMINI_API_KEY"),
-        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot => None,
+        Provider::ClaudeCli | Provider::CodexCli | Provider::Copilot | Provider::Local => None,
     };
     check_credential(
         provider,
@@ -301,6 +303,7 @@ impl BrainFactory {
             providers.push(Provider::CodexCli);
         }
         providers.push(Provider::Copilot);
+        providers.push(Provider::Local);
         // One filesystem probe for the whole listing.
         let cli_installed = crate::agent::providers::claude_cli::is_claude_cli_available();
         let env_set = |name: &str| env::var(name).is_ok_and(|v| !v.is_empty());
@@ -343,6 +346,10 @@ impl BrainFactory {
                         use crate::agent::providers::codex_cli::{last_known_auth_mode, AuthMode};
                         codex_installed && !matches!(last_known_auth_mode(), AuthMode::SignedOut)
                     }
+                    // Always selectable: this is the provider whose endpoint
+                    // is set in Settings once it is chosen. Whether the server
+                    // answers is shown there, not by greying the row out.
+                    Provider::Local => true,
                     Provider::Copilot => {
                         // Synchronous, so it reads the last check rather than
                         // asking GitHub. Only a confirmed "no" greys it out;
@@ -494,6 +501,11 @@ impl BrainFactory {
                 AnthropicBrain::for_copilot(&provider_config)
                     .map(|b| Box::new(b) as Box<dyn AgentBrain + Send + Sync>)
             }
+            Provider::Local => {
+                info!("Initializing Local model brain (your own endpoint, no API key)...");
+                OpenAIBrain::from_local_config(&provider_config)
+                    .map(|b| Box::new(b) as Box<dyn AgentBrain + Send + Sync>)
+            }
         }
     }
 
@@ -592,6 +604,11 @@ impl BrainFactory {
             Provider::Copilot => {
                 info!("Initializing GitHub Copilot brain with custom system prompt...");
                 AnthropicBrain::for_copilot(&provider_config)
+                    .map(|b| Box::new(b) as Box<dyn AgentBrain + Send + Sync>)
+            }
+            Provider::Local => {
+                info!("Initializing Local model brain with custom system prompt...");
+                OpenAIBrain::from_local_config(&provider_config)
                     .map(|b| Box::new(b) as Box<dyn AgentBrain + Send + Sync>)
             }
         }

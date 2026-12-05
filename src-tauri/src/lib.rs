@@ -565,6 +565,8 @@ pub fn run() {
             update_provider_temperature,
             update_provider_system_prompt,
             update_provider_load_account_mcp,
+            update_provider_endpoint,
+            get_local_model_status,
             get_agent_mode,
             set_agent_mode,
             // Agent Trigger Mode Commands

@@ -128,24 +128,31 @@ pub(crate) async fn set_active_provider(
         .find(|p| p.id == provider_id)
         .ok_or_else(|| format!("Provider '{}' not found", provider_id))?;
 
-    // Check if current model is valid for new provider
-    if let Some(provider_settings) = config.get_provider_settings(&provider_id) {
-        if let Some(current_model) = &provider_settings.model {
-            let model_valid = new_provider
-                .model_info
-                .iter()
-                .any(|m| m.id == *current_model)
-                || new_provider.models.contains(current_model);
+    // Local's models are whatever the person's server lists, so the catalog
+    // has nothing to validate against. `get_local_model_status` keeps the
+    // saved model honest instead.
+    if provider_id != crate::agent::providers::Provider::Local.id() {
+        // Check if current model is valid for new provider
+        if let Some(provider_settings) = config.get_provider_settings(&provider_id) {
+            if let Some(current_model) = &provider_settings.model {
+                let model_valid = new_provider
+                    .model_info
+                    .iter()
+                    .any(|m| m.id == *current_model)
+                    || new_provider.models.contains(current_model);
 
-            if !model_valid {
-                // Reset to default model for this provider - use centralized update
-                if let Some(provider) = config.providers.iter_mut().find(|p| p.id == provider_id) {
-                    provider.model = Some(new_provider.default_model.clone());
+                if !model_valid {
+                    // Reset to default model for this provider - use centralized update
+                    if let Some(provider) =
+                        config.providers.iter_mut().find(|p| p.id == provider_id)
+                    {
+                        provider.model = Some(new_provider.default_model.clone());
+                    }
+                    info!(
+                        "Reset model to default '{}' for provider '{}'",
+                        new_provider.default_model, provider_id
+                    );
                 }
-                info!(
-                    "Reset model to default '{}' for provider '{}'",
-                    new_provider.default_model, provider_id
-                );
             }
         }
     }
@@ -178,6 +185,10 @@ pub(crate) async fn validate_provider_model(
         .iter()
         .find(|p| p.id == provider_id)
         .ok_or_else(|| format!("Provider '{}' not found", provider_id))?;
+
+    if provider_id == crate::agent::providers::Provider::Local.id() {
+        return Ok(!model_id.trim().is_empty());
+    }
 
     let is_valid =
         provider.model_info.iter().any(|m| m.id == model_id) || provider.models.contains(&model_id);
@@ -379,6 +390,112 @@ pub(crate) async fn update_provider_model(
 
     info!("Updated model for provider: {} to {}", provider_id, model);
     Ok(())
+}
+
+/// Save where the Local model provider is served. Accepts the address however
+/// the person typed it and keeps the normal form, which it returns so the field
+/// can show what was kept.
+#[tauri::command]
+pub(crate) async fn update_provider_endpoint(
+    app_handle: tauri::AppHandle,
+    provider_id: String,
+    endpoint: String,
+) -> Result<String, String> {
+    if provider_id != crate::agent::providers::Provider::Local.id() {
+        return Err(format!("Provider '{}' has no endpoint", provider_id));
+    }
+    let normalized = crate::agent::providers::local::normalize_endpoint(&endpoint);
+
+    let settings_manager = SettingsManager::new(app_handle).map_err(|e| {
+        format_error(
+            templates::FAILED_TO_INITIALIZE,
+            components::SETTINGS_MANAGER,
+            e,
+        )
+    })?;
+    let mut config = ProviderConfig::load_from_centralized_settings(&settings_manager)
+        .await
+        .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
+    let provider = config
+        .providers
+        .iter_mut()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("Provider '{}' not found", provider_id))?;
+    provider.endpoint = Some(normalized.clone());
+    config
+        .save_to_centralized_settings(&settings_manager)
+        .await
+        .map_err(|e| format_error(templates::FAILED_TO_SAVE, "endpoint", e))?;
+
+    crate::agent::providers::local::remember_endpoint(&normalized);
+    info!("Updated endpoint for provider {}", provider_id);
+    Ok(normalized)
+}
+
+/// Ask the saved Local endpoint which models it serves, and say whether it is
+/// there. Also repairs the saved model: when it is not served any more, or
+/// none was chosen, the first listed one is saved in its place.
+#[tauri::command]
+pub(crate) async fn get_local_model_status(
+    app_handle: tauri::AppHandle,
+) -> Result<crate::agent::providers::local::Status, String> {
+    use crate::agent::providers::local;
+
+    let settings_manager = SettingsManager::new(app_handle).map_err(|e| {
+        format_error(
+            templates::FAILED_TO_INITIALIZE,
+            components::SETTINGS_MANAGER,
+            e,
+        )
+    })?;
+    let config = ProviderConfig::load_from_centralized_settings(&settings_manager)
+        .await
+        .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
+    let local_id = crate::agent::providers::Provider::Local.id();
+    let entry = config
+        .get_provider_settings(local_id)
+        .ok_or_else(|| format!("Provider '{}' not found", local_id))?;
+    let endpoint = local::normalize_endpoint(entry.endpoint.as_deref().unwrap_or_default());
+    let saved_model = entry.model.clone();
+
+    let listing = local::list_models(&endpoint, local::api_key_from_env().as_deref()).await;
+    let status = local::Status::from_listing(endpoint, saved_model.as_deref(), listing);
+    local::record(&status);
+
+    // The same unreachable state every provider shows, when this is the one
+    // in use.
+    if config.active_provider == local_id {
+        if status.state == local::State::Unreachable {
+            crate::connectivity::record_provider_failure();
+        } else {
+            crate::connectivity::record_provider_answer();
+        }
+    }
+
+    if status.state == local::State::Ready && saved_model.as_deref() != Some(status.model.as_str())
+    {
+        // The probe above can take seconds, and the person may have changed the
+        // endpoint, the active provider or another setting meanwhile. Saving the
+        // snapshot taken before it would undo that. So read again now, write
+        // only the model, and only if the entry is still the one that was
+        // probed (same endpoint, same saved model).
+        let mut fresh = ProviderConfig::load_from_centralized_settings(&settings_manager)
+            .await
+            .map_err(|e| format_error(templates::FAILED_TO_LOAD, actions::PROVIDER_SETTINGS, e))?;
+        if let Some(entry) = fresh.providers.iter_mut().find(|p| p.id == local_id) {
+            let current_endpoint =
+                local::normalize_endpoint(entry.endpoint.as_deref().unwrap_or_default());
+            let still_probed = current_endpoint == status.endpoint && entry.model == saved_model;
+            if still_probed {
+                entry.model = Some(status.model.clone());
+                fresh
+                    .save_to_centralized_settings(&settings_manager)
+                    .await
+                    .map_err(|e| format_error(templates::FAILED_TO_SAVE, "model", e))?;
+            }
+        }
+    }
+    Ok(status)
 }
 
 /// Update max tokens for a provider

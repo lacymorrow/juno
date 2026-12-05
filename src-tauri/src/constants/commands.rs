@@ -91,6 +91,8 @@ pub mod providers {
     pub const UPDATE_PROVIDER_TEMPERATURE: &str = "update_provider_temperature";
     pub const UPDATE_PROVIDER_SYSTEM_PROMPT: &str = "update_provider_system_prompt";
     pub const UPDATE_PROVIDER_LOAD_ACCOUNT_MCP: &str = "update_provider_load_account_mcp";
+    pub const UPDATE_PROVIDER_ENDPOINT: &str = "update_provider_endpoint";
+    pub const GET_LOCAL_MODEL_STATUS: &str = "get_local_model_status";
     pub const GET_PROVIDER_SETTINGS: &str = "get_provider_settings";
     pub const CHECK_API_KEYS_AVAILABLE: &str = "check_api_keys_available";
     pub const GET_COPILOT_STATUS: &str = "get_copilot_status";

@@ -321,6 +321,7 @@ async fn claude_cli_turn_writes_a_zero_cost_row() {
         // nothing to do with what a turn costs, and loading them makes the
         // prompt bigger and the test slower.
         load_account_mcp: false,
+        endpoint: None,
     };
     let brain = ClaudeCliBrain::from_config(&config)
         .expect("the claude binary is installed — see the module docs");

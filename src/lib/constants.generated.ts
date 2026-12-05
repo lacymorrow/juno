@@ -589,6 +589,8 @@ export const COMMANDS = {
   PROVIDERS_UPDATE_PROVIDER_TEMPERATURE: 'update_provider_temperature',
   PROVIDERS_UPDATE_PROVIDER_SYSTEM_PROMPT: 'update_provider_system_prompt',
   PROVIDERS_UPDATE_PROVIDER_LOAD_ACCOUNT_MCP: 'update_provider_load_account_mcp',
+  PROVIDERS_UPDATE_PROVIDER_ENDPOINT: 'update_provider_endpoint',
+  PROVIDERS_GET_LOCAL_MODEL_STATUS: 'get_local_model_status',
   PROVIDERS_GET_PROVIDER_SETTINGS: 'get_provider_settings',
   PROVIDERS_CHECK_API_KEYS_AVAILABLE: 'check_api_keys_available',
   PROVIDERS_GET_COPILOT_STATUS: 'get_copilot_status',

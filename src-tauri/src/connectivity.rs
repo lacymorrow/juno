@@ -40,6 +40,7 @@ pub enum Answerer {
     Gemini,
     Codex,
     Copilot,
+    Local,
 }
 
 impl Answerer {
@@ -50,6 +51,7 @@ impl Answerer {
             Provider::Gemini => Self::Gemini,
             Provider::CodexCli => Self::Codex,
             Provider::Copilot => Self::Copilot,
+            Provider::Local => Self::Local,
         }
     }
 
@@ -60,19 +62,23 @@ impl Answerer {
             Self::Gemini => "Gemini",
             Self::Codex => "Codex",
             Self::Copilot => "GitHub Copilot",
+            Self::Local => "your local model",
         }
     }
 
-    /// The host a reachability probe connects to.
-    fn host(self) -> &'static str {
-        match self {
+    /// The host and port a reachability probe connects to.
+    fn probe_target(self) -> (String, u16) {
+        let host = match self {
             Self::Claude => "api.anthropic.com",
             Self::OpenAi | Self::Codex => "api.openai.com",
             Self::Gemini => "generativelanguage.googleapis.com",
             // Business and enterprise plans are served from a sibling host,
             // but they share this one's network path.
             Self::Copilot => "api.githubcopilot.com",
-        }
+            // The person's own server, wherever Settings points.
+            Self::Local => return crate::agent::providers::local::probe_target(),
+        };
+        (host.to_string(), 443)
     }
 }
 
@@ -218,6 +224,9 @@ pub const LOST_MID_TURN_OFFLINE_REPLY: &str =
 
 pub fn provider_down_reply(answerer: Answerer) -> String {
     let name = answerer.name();
+    if answerer == Answerer::Local {
+        return "I can't reach your local model right now. Check that the server is running and that the address in Settings is right.".to_string();
+    }
     format!(
         "I can't reach {name} right now, so I can't answer that. Your internet is working, so it's likely on {name}'s end. Try again in a minute."
     )
@@ -371,7 +380,7 @@ pub async fn check_before_query() -> Option<Blocked> {
         Blocked::ProviderUnreachable(answerer) => {
             let probe = tokio::time::timeout(
                 PROBE_TIMEOUT,
-                tokio::net::TcpStream::connect((answerer.host(), 443)),
+                tokio::net::TcpStream::connect(answerer.probe_target()),
             )
             .await;
             if matches!(probe, Ok(Ok(_))) {
@@ -406,6 +415,18 @@ async fn refresh_provider(app: &AppHandle) {
         Provider::CodexCli => crate::agent::providers::codex_cli::is_codex_cli_available(),
         Provider::Copilot => {
             crate::agent::providers::copilot::last_known_sign_in() != SignIn::SignedOut
+        }
+        // Nothing to sign in to. Whether the server answers is the
+        // reachability question, not the credential one.
+        Provider::Local => {
+            let saved = config
+                .get_provider_settings(Provider::Local.id())
+                .and_then(|p| p.endpoint.clone())
+                .unwrap_or_default();
+            crate::agent::providers::local::remember_endpoint(
+                &crate::agent::providers::local::normalize_endpoint(&saved),
+            );
+            true
         }
         _ => crate::agent::providers::startup_default::active_has_credential(&config),
     };

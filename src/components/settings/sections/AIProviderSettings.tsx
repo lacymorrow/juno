@@ -10,6 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS } from "@/lib/constants.generated";
 import AssistantModelPicker from "./AssistantModelPicker";
 import CopilotStatusPanel from "./CopilotStatusPanel";
+import LocalModelPanel from "./LocalModelPanel";
 import { useCopilotStatus } from "@/hooks/useCopilotStatus";
 
 /** What a demo build carries, from the backend. */
@@ -124,7 +125,9 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                   ? "Nothing to enter. Juno talks to Codex on this Mac."
                   : settings.activeProvider === "copilot"
                     ? "Nothing to enter. Juno uses the GitHub sign-in already on this Mac."
-                    : "Changes save when you leave a field."
+                    : settings.activeProvider === "local"
+                      ? "No key needed. Chats go to the server above."
+                      : "Changes save when you leave a field."
           }
         >
           <SettingsRow
@@ -176,6 +179,14 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                     )}
                   </p>
                 </div>
+              ) : settings.activeProvider === "local" ? (
+                <LocalModelPanel
+                  onModelChange={(model) =>
+                    settings.setFormData((prev) =>
+                      prev.model === model ? prev : { ...prev, model }
+                    )
+                  }
+                />
               ) : settings.activeProvider === "copilot" ? (
                 <CopilotStatusPanel
                   status={copilot.status}
