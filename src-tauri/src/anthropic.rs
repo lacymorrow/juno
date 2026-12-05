@@ -204,14 +204,20 @@ impl QueryOutcome {
     }
 }
 
-/// The setup card for a `CliSetup` error, or `None` for any other error or an
-/// id this build does not know. Shared by brain init and the run-time arm, so
-/// a missing tool and a signed-out one reach the person the same way.
+/// The setup card for a `CliSetup` error, or `None` for any other error, an id
+/// this build does not know, or a headless caller (scripts read the error
+/// itself, never a button). The one decision, called by both brain init and the
+/// run-time arm, so a missing tool and a signed-out one reach the person the
+/// same way and deleting either call site reddens a test.
 fn cli_setup_card(
     error: &AgentError,
     query: &str,
     conversation: Option<&str>,
+    headless: bool,
 ) -> Option<crate::agent::local_intents::Reply> {
+    if headless {
+        return None;
+    }
     match error {
         AgentError::CliSetup { tool, problem, .. } => {
             crate::agent::providers::cli_setup::refusal_card(tool, problem, query, conversation)
@@ -1336,7 +1342,7 @@ async fn execute_agent_internal(
                     // That is the same fixable setup problem the run-time arm
                     // answers with a card, so it gets the card too, never the
                     // raw "not found" text (LAC-9860).
-                    if !crate::cli::headless::is_headless_mode() {
+                    {
                         if let AgentError::CliSetup { message, .. } = &e {
                             warn!("Brain init refused, the CLI needs setup: {}", message);
                             let conversation =
@@ -1344,8 +1350,12 @@ async fn execute_agent_internal(
                                     &app_handle,
                                 )
                                 .await;
-                            if let Some(reply) = cli_setup_card(&e, &query, conversation.as_deref())
-                            {
+                            if let Some(reply) = cli_setup_card(
+                                &e,
+                                &query,
+                                conversation.as_deref(),
+                                crate::cli::headless::is_headless_mode(),
+                            ) {
                                 let spoken = reply.spoken.clone();
                                 crate::agent::local_intents::emit_reply_message(
                                     &app_handle,
@@ -1357,12 +1367,16 @@ async fn execute_agent_internal(
                                 let _ = coordinator
                                     .unregister_escape_user(&app_handle, "agent_execution")
                                     .await;
+                                // Deliberate split: the chat reply is FINISHED (a
+                                // card, nothing to alarm on) while the session
+                                // is Failed (the run did no work). The roster
+                                // notification gets the words the person heard.
                                 finish_session_terminal_state(
                                     session_handle.as_ref(),
                                     &app_handle,
                                     &state,
                                     crate::agents::AgentSessionStatus::Failed,
-                                    message,
+                                    &spoken,
                                 )
                                 .await;
                                 return Ok(QueryOutcome::Failed(spoken));
@@ -1916,21 +1930,17 @@ async fn execute_agent_internal(
                 }
                 // The AI tool is missing or signed out: a button fixes it, so
                 // the person gets that, never a command to type (LAC-9324).
-                AgentError::CliSetup {
-                    tool,
-                    problem,
-                    message,
-                } => {
+                AgentError::CliSetup { message, .. } => {
                     warn!("Agent run refused, the CLI needs setup: {}", message);
                     // The conversation that owns this turn, which is not always
                     // the one on screen by the time the card is pressed.
                     let conversation =
                         crate::agent::providers::cli_setup::conversation_of_turn(&app_handle).await;
-                    match crate::agent::providers::cli_setup::refusal_card(
-                        tool,
-                        problem,
+                    match cli_setup_card(
+                        e,
                         &query,
                         conversation.as_deref(),
+                        crate::cli::headless::is_headless_mode(),
                     ) {
                         Some(reply) => {
                             let spoken = reply.spoken.clone();
@@ -2776,8 +2786,13 @@ mod cli_setup_card_tests {
     #[test]
     fn a_missing_tool_at_brain_init_is_a_card() {
         for tool in ["claude", "codex"] {
-            let reply = cli_setup_card(&setup(tool, "missing"), "What is two plus two?", None)
-                .expect("a card");
+            let reply = cli_setup_card(
+                &setup(tool, "missing"),
+                "What is two plus two?",
+                None,
+                false,
+            )
+            .expect("a card");
             assert!(reply.display.contains("<CliSetupButton"), "{tool}");
             assert!(!reply.display.contains("Failed to initialize"), "{tool}");
         }
@@ -2785,7 +2800,20 @@ mod cli_setup_card_tests {
 
     #[test]
     fn other_errors_get_no_card() {
-        assert!(cli_setup_card(&AgentError::ConfigurationError("x".into()), "q", None).is_none());
-        assert!(cli_setup_card(&setup("nope", "missing"), "q", None).is_none());
+        assert!(cli_setup_card(
+            &AgentError::ConfigurationError("x".into()),
+            "q",
+            None,
+            false
+        )
+        .is_none());
+        assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
+    }
+
+    /// Scripts read the error, never a button.
+    #[test]
+    fn headless_gets_no_card() {
+        assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
+        assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
     }
 }

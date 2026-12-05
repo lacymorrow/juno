@@ -786,13 +786,23 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
 /// other (LAC-9860).
 fn read_auth_output(exited_ok: bool, stdout: &str, stderr: &str) -> Result<(), AgentError> {
     if !exited_ok {
-        let answered = serde_json::from_str::<Value>(stdout)
+        // Only a definite `loggedIn: false` is the signed-out answer. A non-zero
+        // exit that claims `loggedIn: true` contradicts itself, so it stays a
+        // failed check.
+        let signed_out = serde_json::from_str::<Value>(stdout)
             .ok()
-            .is_some_and(|json| json.get("loggedIn").and_then(Value::as_bool).is_some());
-        if !answered {
+            .and_then(|json| json.get("loggedIn").and_then(Value::as_bool))
+            == Some(false);
+        if !signed_out {
+            let tail: String = stderr.trim().chars().take(200).collect();
+            let tail = if tail.is_empty() {
+                "the command exited with an error and printed nothing".to_string()
+            } else {
+                tail
+            };
             return Err(AgentError::ConfigurationError(format!(
                 "Claude CLI auth check failed: {}",
-                stderr.chars().take(200).collect::<String>()
+                tail
             )));
         }
     }
@@ -4548,5 +4558,28 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
             matches!(err, AgentError::ConfigurationError(_)),
             "got {err:?}"
         );
+    }
+
+    /// A non-zero exit that says `loggedIn:true` contradicts itself: failed check.
+    #[test]
+    fn non_zero_exit_with_logged_in_true_is_a_failed_check() {
+        let err =
+            read_auth_output(false, "{\"loggedIn\":true}\n", "boom").expect_err("contradiction");
+        assert!(
+            matches!(&err, AgentError::ConfigurationError(m) if m.contains("boom")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn failed_check_with_empty_stderr_still_says_something() {
+        let err = read_auth_output(false, "", "  \n").expect_err("no answer");
+        match err {
+            AgentError::ConfigurationError(m) => {
+                assert!(!m.trim_end().ends_with(':'), "empty tail: {m:?}");
+                assert!(m.contains("printed nothing"), "{m:?}");
+            }
+            other => panic!("got {other:?}"),
+        }
     }
 }
