@@ -3,7 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import { COMMANDS } from "@/lib/constants.generated";
 import type { ChatMessage } from "@/types/chat";
 
-/** Characters in the newest message: how a reply "kept growing" is told. */
+/**
+ * Characters in the newest message: how a reply "kept growing" is told.
+ * Non-string content (a tool call or approval card) counts as 0 on purpose: a
+ * tail that changes state while you are away is not a "kept growing" reply.
+ */
 const tailChars = (conversation: ChatMessage[]): number => {
   const last = conversation[conversation.length - 1];
   return typeof last?.content === "string" ? last.content.length : 0;

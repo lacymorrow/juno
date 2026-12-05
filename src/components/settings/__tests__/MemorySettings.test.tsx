@@ -13,10 +13,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 const GET = COMMANDS.PERSISTENT_MEMORY_GET_PERSISTENT_MEMORY;
 const DELETE = COMMANDS.PERSISTENT_MEMORY_DELETE_PERSISTENT_MEMORY;
 const CLEAR = COMMANDS.PERSISTENT_MEMORY_CLEAR_PERSISTENT_MEMORY;
+const NOTE = COMMANDS.PERSISTENT_MEMORY_GET_MEMORY_PANE_NOTE;
+
+let paneNote: string | null = null;
 
 let stored: { id: string; content: string }[] = [];
 
 beforeEach(() => {
+  paneNote = null;
   stored = [
     { id: "a", content: "Prefers short answers" },
     { id: "b", content: "Uses bun, not npm" },
@@ -24,6 +28,7 @@ beforeEach(() => {
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === GET) return [...stored];
+    if (command === NOTE) return paneNote;
     if (command === DELETE) {
       stored = stored.filter((l) => l.id !== (args as { id: string }).id);
     }
@@ -38,7 +43,36 @@ describe("MemorySettings", () => {
     render(<MemorySettings />);
 
     expect(await screen.findByText("Nothing remembered yet")).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Say "Remember that I use bun, not npm" and it shows up here.',
+      ),
+    ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Clear all…" })).toBeNull();
+  });
+
+  it("promises Juno only adds when asked, and says the lines go to the model", async () => {
+    render(<MemorySettings />);
+
+    const footer = await screen.findByText(/Juno only adds to this list/);
+    expect(footer.textContent).toContain(
+      "These lines are sent to your AI model with your requests.",
+    );
+    expect(footer.textContent).toContain(
+      "A deleted line is left out of new conversations.",
+    );
+    expect(footer.textContent).not.toContain("Claude Code");
+  });
+
+  it("shows the Claude Code line only when the backend sends it", async () => {
+    paneNote = "Claude Code also keeps its own notes. They aren't listed here.";
+    render(<MemorySettings />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Claude Code also keeps its own notes/),
+      ).toBeTruthy(),
+    );
   });
 
   it("deletes one line and keeps the rest", async () => {

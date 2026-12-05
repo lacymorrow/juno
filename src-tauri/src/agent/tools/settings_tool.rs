@@ -109,6 +109,22 @@ pub fn definition() -> ToolDefinition {
     }
 }
 
+/// Offer the settings tool to the API providers (Anthropic, OpenAI, Gemini,
+/// Copilot). The CLI providers get it through `juno_mcp`; without this the
+/// API paths never saw it, so "stop saying hello" could not work there
+/// (LAC-9893). Same definition, same `run`, same guardrails.
+pub async fn register_settings_tool(
+    provider: &crate::agent::implementations::tool_provider::LocalToolProvider,
+    app_handle: AppHandle,
+) {
+    let executor = move |input: Value| {
+        let handle = app_handle.clone();
+        async move { run(&handle, input).await }
+    };
+    provider.register_async_tool(definition(), executor).await;
+    info!("Registered settings tool");
+}
+
 /// Run one call. An `Err` is a message for the model to read and act on.
 pub async fn run(app: &AppHandle, input: Value) -> Result<Value, String> {
     let action = input
@@ -1020,5 +1036,17 @@ mod tests {
         for key in SettingKey::ALL.iter().filter(|k| k.spec().protected) {
             assert!(registry::authorize_set(*key, &json!(true)).is_err());
         }
+    }
+
+    /// The API providers must be offered the tool: the factory that builds
+    /// every provider's tool set has to register it (LAC-9893).
+    #[test]
+    fn factory_registers_the_settings_tool_for_api_providers() {
+        let factory = include_str!("../providers/factory.rs");
+        assert!(
+            factory.contains("settings_tool::register_settings_tool("),
+            "providers/factory.rs must register the settings tool"
+        );
+        assert_eq!(definition().name, tool_names::SETTINGS);
     }
 }
