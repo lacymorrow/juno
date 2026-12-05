@@ -61,6 +61,9 @@ pub struct ProviderInfo {
     /// Installed, but signed out — the one unavailability the person fixes in
     /// a terminal rather than by pasting a key. Only ever true for the CLI.
     pub needs_sign_in: bool,
+    /// Why signing in or adding a key would not help, in one sentence with
+    /// what to do. Only Copilot sets it, for a plan with no usable model.
+    pub unavailable_reason: Option<String>,
     /// A key of this provider's own is saved. The key itself never leaves
     /// the backend; Settings shows this instead.
     pub has_saved_key: bool,
@@ -376,6 +379,13 @@ impl BrainFactory {
                     is_default: provider == current_provider,
                     computer_use_supported: provider.supports_computer_use(),
                     needs_sign_in,
+                    unavailable_reason: match provider {
+                        Provider::Copilot => {
+                            crate::agent::providers::copilot::last_known_unavailable_reason()
+                                .map(str::to_string)
+                        }
+                        _ => None,
+                    },
                     has_saved_key: crate::secrets::is_saved(&crate::secrets::Secret::Provider(
                         provider,
                     )),
@@ -701,6 +711,10 @@ impl BrainFactory {
 
         // Register scheduled automation tools for user-facing recurring tasks (per-provider instance)
         crate::agent::tools::schedule_tools::register_schedule_tools(provider, app_handle.clone())
+            .await;
+
+        // Register Juno's own settings tool (LAC-9893): API providers never saw it
+        crate::agent::tools::settings_tool::register_settings_tool(provider, app_handle.clone())
             .await;
 
         // Register Reminders, Calendar and Contacts tools (per-provider instance)

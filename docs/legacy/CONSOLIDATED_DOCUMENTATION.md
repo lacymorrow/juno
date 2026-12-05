@@ -52,7 +52,7 @@ Juno AI Computer Use Agent is a **production-ready** Tauri v2 desktop applicatio
 
 ### Prerequisites
 
-- macOS 12.0+ (Monterey or later)
+- macOS 14.0+ (Sonoma or later)
 - Node.js 18+ and Bun
 - Rust 1.70+ with Cargo
 - Tauri CLI v2
@@ -753,7 +753,7 @@ debug/agent_request_YYYYMMDD_HHMMSS_mmm.json
 
 #### System Requirements
 
-- **macOS**: 12.0+ (Monterey or later)
+- **macOS**: 14.0+ (Sonoma or later)
 - **Memory**: 4GB RAM minimum, 8GB recommended
 - **Storage**: 1GB available space
 - **Network**: Internet connection for AI API access

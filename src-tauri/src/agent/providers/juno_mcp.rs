@@ -189,8 +189,8 @@ pub fn hook_auth_header(endpoint: &Endpoint) -> String {
 ///
 /// `header_file` holds [`hook_auth_header`] and nothing else, and is the
 /// caller's to write at mode 0600; no secret appears here. `curl` has read
-/// headers from a file since 7.55, and macOS 12.3, the oldest Juno runs on,
-/// ships 7.79.
+/// headers from a file since 7.55 (2017), so every macOS at or above Juno's
+/// floor ships a `curl` well past it.
 ///
 /// `curl` by absolute path: the hook runs through the person's shell, and a
 /// `curl` shadowed on their `PATH` would turn the screen off silently.

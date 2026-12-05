@@ -34,6 +34,11 @@ grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
 grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
 # Panics (with backtrace), and runs that ended without quitting (crash_marker.rs)
 grep -A40 '\[Crash\]' ~/Library/Logs/Juno/juno-$(date +%F).log
+# Panic text is logged as written: the first 500 characters of the message,
+# unredacted. So no payloads in `panic!`/`assert!` messages, and a slicing error
+# quotes the string. `running.json` holds the text until the next launch, which
+# logs it again. `.github/ISSUE_TEMPLATE/bug_report.yml` asks people to paste
+# logs into a public issue.
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev
@@ -286,7 +291,7 @@ format!("{}...", content.chars().take(50).collect::<String>());
 ```
 
 ### Rust: Escape Key Management
-Register escape key ONLY during agent execution (`submit_query`, the single entry point; `submit_orchestrated_query` and the other thirteen orchestrator commands were removed with the ungated executor behind them). Always unregister on **every** exit path — including early returns, errors, and cancellation. The stop key is *observed* with a passive NSEvent monitor (`platform/stop_key_monitor.rs`) that never consumes the key — never register a bare Escape as an exclusive global hotkey (LAC-3746).
+Register escape key ONLY during agent execution. The run registers it in `execute_agent_internal`, which every entry point reaches (`submit_query`, `submit_person_message` and queued messages all go through `run_turn`); `submit_orchestrated_query` and the other thirteen orchestrator commands were removed with the ungated executor behind them. Always unregister on **every** exit path — including early returns, errors, and cancellation. The stop key is *observed* with a passive NSEvent monitor (`platform/stop_key_monitor.rs`) that never consumes the key — never register a bare Escape as an exclusive global hotkey (LAC-3746).
 
 ### Rust: Deadlock Prevention
 Never hold an async mutex while calling a function that acquires another (or the same) mutex. Use check-init-recheck for lazy initialization:

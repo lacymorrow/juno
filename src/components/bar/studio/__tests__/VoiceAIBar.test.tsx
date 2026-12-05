@@ -83,6 +83,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { VoiceAIBar } from "../../voice-ai-bar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -453,4 +454,11 @@ describe("VoiceAIBar (Studio)", () => {
     expect(screen.getByTestId("studio-line")).toHaveTextContent("Juno is using the mouse in Mail");
     expect(wave().getAttribute("data-mode")).toBe("flat");
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<VoiceAIBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

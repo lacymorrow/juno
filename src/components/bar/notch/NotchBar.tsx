@@ -18,7 +18,10 @@ import { cn } from "@/lib/utils";
 import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -319,6 +322,8 @@ export function NotchBar() {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const lineInputRef = useRef<HTMLInputElement>(null);
   const followUpRef = useRef<HTMLInputElement>(null);
@@ -328,11 +333,6 @@ export function NotchBar() {
     onAccept: setInput,
     enabled: lineOpen || cardOpen,
   });
-  // Rust clears its copy when it shrinks; follow it. It is never followed
-  // while typing, so a slow echo cannot clobber a fast typist.
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -403,15 +403,7 @@ export function NotchBar() {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(lineInputRef) || isOnScreen(followUpRef));
 
   const idle = isIdleState(bar.barState) && !cardOpen;
   const onIslandClick = useCallback(() => {

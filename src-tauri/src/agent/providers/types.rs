@@ -271,13 +271,9 @@ impl ComputerUse {
 /// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
 /// so it is not itself the legacy list.
 ///
-/// `Legacy` models stay callable and stay **visible**: nothing filters on this
-/// field. The Settings picker had a filter that read the same advanced toggle
-/// that gated the group it lived in, so its first clause was always true and it
-/// hid nothing; it is deleted (LAC-8407). The chat picker (`ChatInput`) never
-/// had one, so every model the backend reports is offered to everyone. Whether
-/// it should filter is an open product question (LAC-8418). Treat this field as
-/// the provider's label and a badge input, not as a visibility rule.
+/// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
+/// except the selected one (LAC-9116). The Settings picker, mounted only while
+/// advanced settings are on, lists every model the backend reports (LAC-8407).
 ///
 /// Toolset GA is a *separate* axis: see `ModelDefinition::toolset_ga`. #580
 /// conflated the two, which is how a model Anthropic had already moved to
@@ -413,8 +409,8 @@ pub struct ModelInfo {
     pub category: ModelCategory,
     pub supports_computer_use: bool,
     pub is_recommended: bool,
-    /// True when the provider lists the model as legacy. Nothing hides these:
-    /// both pickers list every model the backend reports. See `Availability`.
+    /// True when the provider lists the model as legacy. The chat picker hides
+    /// these unless selected; the Settings picker lists them. See `Availability`.
     pub is_legacy: bool,
 }
 
@@ -901,14 +897,15 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_SOL_5_6,
                         name: "GPT-5.6 Sol",
-                        // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                        // above 272K input tokens the whole request bills at 2x input
-                        // and 1.5x output; cache writes are 1.25x the input rate.
-                        // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                        // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                        // and /api/docs/pricing, standard tier, after the promo ended
+                        // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                        // request bills at 2x input and 1.5x output; cache writes are
+                        // 1.25x the input rate for the default 30-minute lifetime.
                         price: Price::per_mtok_tiered(
-                            4.0, 20.0, 0.40, 5.0,     // short context
+                            5.0, 30.0, 0.50, 6.25,    // short context
                             272_000, // threshold, prompt tokens
-                            8.0, 30.0, 0.80, 10.0, // long context
+                            10.0, 45.0, 1.00, 12.50, // long context
                         ),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
@@ -941,14 +938,15 @@ impl Provider {
                 const MODELS: &[ModelDefinition] = &[ModelDefinition {
                     id: model_ids::OPENAI_SOL_5_6,
                     name: "GPT-5.6 Sol via Rig",
-                    // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                    // above 272K input tokens the whole request bills at 2x input
-                    // and 1.5x output; cache writes are 1.25x the input rate.
-                    // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                    // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                    // and /api/docs/pricing, standard tier, after the promo ended
+                    // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                    // request bills at 2x input and 1.5x output; cache writes are
+                    // 1.25x the input rate for the default 30-minute lifetime.
                     price: Price::per_mtok_tiered(
-                        4.0, 20.0, 0.40, 5.0,     // short context
+                        5.0, 30.0, 0.50, 6.25,    // short context
                         272_000, // threshold, prompt tokens
-                        8.0, 30.0, 0.80, 10.0, // long context
+                        10.0, 45.0, 1.00, 12.50, // long context
                     ),
                     computer_use: ComputerUse::FunctionTools,
                     availability: Availability::Current,

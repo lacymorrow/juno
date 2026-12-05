@@ -321,8 +321,10 @@ async fn handle_agent_mode_result(
                     return;
                 }
 
+                // A spoken message is the person's own words.
                 let transformed_payload = serde_json::json!({
-                    "query": text_value
+                    "query": text_value,
+                    "origin": "person"
                 });
 
                 // Use a different event for agent mode to avoid confusion with dictation mode
