@@ -54,6 +54,9 @@ pub async fn restart_to_update(app_handle: AppHandle) -> Result<(), String> {
     if !installed {
         return Err("There is no downloaded update to install.".to_string());
     }
+    // A launch landing before the exit must wait, not be accepted (LAC-9538).
+    // After the early return above, so a failed install leaves the flag unset.
+    crate::single_instance::quitting();
     app_handle.request_restart();
     Ok(())
 }

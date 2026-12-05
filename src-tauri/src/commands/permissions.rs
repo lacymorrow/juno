@@ -737,6 +737,8 @@ pub async fn restart_app_after_permissions(app: AppHandle) -> Result<(), String>
     // `request_restart`, not `restart()`: it always delivers `RunEvent::Exit`,
     // so exit cleanup and `crash_marker::clean_exit` run. The command resolves
     // just before the app exits.
+    // Mark the quit first so a launch landing before the exit waits (LAC-9538).
+    crate::single_instance::quitting();
     app.request_restart();
     Ok(())
 }
