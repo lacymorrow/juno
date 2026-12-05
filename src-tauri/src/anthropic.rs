@@ -226,6 +226,23 @@ fn cli_setup_card(
     }
 }
 
+/// The text the unfocused-session notification carries for a finished run.
+/// A `CliSetup` refusal says what the card says, never the "install it from
+/// <URL>" error text; every other outcome is unchanged. A card-less refusal
+/// (an id this build does not know) gets the plain failure line, the same text
+/// the run-time arm returns; a headless caller reads the error itself.
+fn run_outcome_text(result: &Result<String, AgentError>, query: &str, headless: bool) -> String {
+    match result {
+        Ok(message) => message.clone(),
+        Err(e @ AgentError::CliSetup { .. }) => match cli_setup_card(e, query, None, headless) {
+            Some(reply) => reply.spoken,
+            None if headless => e.to_string(),
+            None => FAILED_REPLY.to_string(),
+        },
+        Err(e) => e.to_string(),
+    }
+}
+
 // --- Helper Functions ---
 
 /// Does this text contain a component-style tag the frontend should render?
@@ -1774,10 +1791,11 @@ async fn execute_agent_internal(
             Err(AgentError::Terminated) => AgentSessionStatus::Cancelled,
             Err(_) => AgentSessionStatus::Failed,
         };
-        let outcome_message = match &agent_result {
-            Ok(message) => message.clone(),
-            Err(e) => e.to_string(),
-        };
+        let outcome_message = run_outcome_text(
+            &agent_result,
+            &query,
+            crate::cli::headless::is_headless_mode(),
+        );
         finish_session_terminal_state(
             session_handle.as_ref(),
             &app_handle,
@@ -1954,6 +1972,9 @@ async fn execute_agent_internal(
                                 spoken,
                             )
                         }
+                        // Headless never reaches this arm (the arm above returns
+                        // the raw error), so no card means an id this build
+                        // does not know.
                         None => ("Failed".to_string(), FAILED_REPLY.to_string()),
                     }
                 }
@@ -2770,7 +2791,7 @@ mod approval_answer_tests {
 
 #[cfg(test)]
 mod cli_setup_card_tests {
-    use super::{cli_setup_card, AgentError};
+    use super::{cli_setup_card, run_outcome_text, AgentError, FAILED_REPLY};
 
     fn setup(tool: &str, problem: &str) -> AgentError {
         AgentError::CliSetup {
@@ -2808,6 +2829,24 @@ mod cli_setup_card_tests {
         )
         .is_none());
         assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
+    }
+
+    /// LAC-9866: the notification says what the card says, not the install URL.
+    #[test]
+    fn notification_text_is_the_spoken_card_text() {
+        let e: Result<String, AgentError> = Err(setup("claude", "missing"));
+        let text = run_outcome_text(&e, "q", false);
+        assert!(!text.contains("https://"), "{text}");
+        assert!(!text.is_empty());
+        let other: Result<String, AgentError> = Err(AgentError::ConfigurationError("x".into()));
+        assert_eq!(
+            run_outcome_text(&other, "q", false),
+            AgentError::ConfigurationError("x".into()).to_string()
+        );
+        // No card: a person gets the plain line, a script the error itself.
+        let unknown: Result<String, AgentError> = Err(setup("nope", "missing"));
+        assert_eq!(run_outcome_text(&unknown, "q", false), FAILED_REPLY);
+        assert!(run_outcome_text(&unknown, "q", true).contains("Install it from"));
     }
 
     /// Scripts read the error, never a button.
