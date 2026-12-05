@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.335] - 2026-12-05
+
+### Fixed
+
+- **windows:** a juno:// argument starts the app instead of failing to parse (LAC-9370) (#1102) (b928333f)
+- **ci:** gui-smoke review follow-ups from #995 (LAC-9851) (#1187) (a6c23b19)
+
 ## [0.8.334] - 2026-12-05
 
 ### Fixed
@@ -2150,7 +2157,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.334...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.335...HEAD
+[0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
 [0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
 [0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
 [0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
