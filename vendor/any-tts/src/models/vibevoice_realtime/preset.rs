@@ -35,8 +35,20 @@ impl VoicePreset {
                 asset.display_name(),
             ))
         })?;
-        let root_prefix = archive
+        // JUNO PATCH (LAC-9911): zip 9 file_names() yields Result; a bad entry
+        // name fails the load instead of being skipped.
+        let entry_names = archive
             .file_names()
+            .map(|name| name.map(|n| n.into_owned()))
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|error| {
+                TtsError::ModelError(format!(
+                    "Invalid entry name in VibeVoice Realtime voice preset {}: {error}",
+                    asset.display_name(),
+                ))
+            })?;
+        let root_prefix = entry_names
+            .iter()
             .find_map(|name| name.strip_suffix("data.pkl").map(str::to_string))
             .ok_or_else(|| {
                 TtsError::ModelError(format!(

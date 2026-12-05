@@ -1569,10 +1569,22 @@ fn load_voice_tensor(
             ))
         })?;
 
-    let data_pkl = archive
+    // JUNO PATCH (LAC-9911): zip 9 file_names() yields Result; a bad entry
+    // name fails the load instead of being skipped.
+    let entry_names = archive
         .file_names()
+        .map(|name| name.map(|n| n.into_owned()))
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|err| {
+            TtsError::WeightLoadError(format!(
+                "Invalid entry name in Voxtral voice embedding '{}': {}",
+                asset.display_name(),
+                err
+            ))
+        })?;
+    let data_pkl = entry_names
+        .into_iter()
         .find(|name| name.ends_with("data.pkl"))
-        .map(str::to_string)
         .ok_or_else(|| {
             TtsError::WeightLoadError(format!(
                 "Voice embedding file '{}' is missing data.pkl",
