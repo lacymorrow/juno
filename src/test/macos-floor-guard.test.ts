@@ -22,6 +22,11 @@
  * LAC-9424: the declared floor was 12.3, whose WebKit is 15.4, while the
  * shipped code needed 16.4. Nothing noticed for the life of the project,
  * because nothing compared the two numbers. This test is that comparison.
+ *
+ * LAC-9438: `build.target` only downlevels syntax. It polyfills no runtime
+ * APIs, so a dependency calling a newer one is invisible to it. That is a
+ * second, separate floor, asserted on its own from `RUNTIME_API_FLOORS`. A
+ * third axis is the floor Juno *publishes* to the updater, asserted last.
  */
 import fs from "fs";
 import path from "path";
@@ -40,6 +45,10 @@ const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
  * Verified 2026-12-01 (LAC-9424):
  *   - macOS 13.3 shipped Safari 16.4; macOS 13.2.1 shipped Safari 16.3.
  *
+ * Added 2026-12-01 (LAC-9438):
+ *   - macOS 14.0 is the first macOS to bundle Safari 17.0. Safari 17 was also
+ *     offered for Ventura and Monterey, which does not count (see below).
+ *
  * Safari 16.4 was separately installable on macOS 11 and 12, but that does not
  * lower this floor: on an older macOS a newer Safari can stage a WebKit only
  * Safari loads, leaving WKWebView on the system one. The OS version is the
@@ -47,7 +56,37 @@ const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
  */
 const FIRST_MACOS_WITH_SAFARI: Readonly<Record<string, string>> = {
 	"16.4": "13.3",
+	"17.0": "14.0",
 };
+
+interface RuntimeApiFloor {
+	/** Package and the version the call site was read in. */
+	dependency: string;
+	/** Where the call is, and how the app reaches it. */
+	callSite: string;
+	api: string;
+	/** First Safari with that API. Needs a row in FIRST_MACOS_WITH_SAFARI. */
+	safari: string;
+}
+
+/**
+ * Runtime APIs our dependencies are known to call unguarded.
+ *
+ * Maintained by hand: nothing at build time knows the lowest Safari a
+ * dependency tree needs at runtime, so this lists what somebody has actually
+ * found and is not proof that nothing newer is called. Add a row when you find
+ * one. Delete a row only after confirming its call is gone from the bundle or
+ * is now guarded; a floor that is too low for it ships a broken app.
+ */
+const RUNTIME_API_FLOORS: readonly RuntimeApiFloor[] = [
+	{
+		dependency: "@braintree/sanitize-url@7.1.2",
+		callSite:
+			"dist/index.js:15, via mermaid via @streamdown/mermaid, loaded by ai-elements/message.tsx and reasoning.tsx",
+		api: "URL.canParse",
+		safari: "17.0",
+	},
+];
 
 /** [major, minor, patch] from a dotted version, missing parts read as 0. */
 function parts(version: string): [number, number, number] {
@@ -135,9 +174,68 @@ describe("macOS floor guard", () => {
 		const declared = declaredMinimumSystemVersion();
 		expect(
 			compareVersions(declared, requiredMacOS!),
-			`minimumSystemVersion is ${declared}, but safari${requiredSafari} first shipped in macOS ${requiredMacOS}. ` +
+			`BUILD SYNTAX floor violated: minimumSystemVersion is ${declared}, but safari${requiredSafari} first shipped in macOS ${requiredMacOS}. ` +
 				"Juno would launch on a host whose WKWebView cannot parse its own bundle.",
 		).toBeGreaterThanOrEqual(0);
+	});
+
+	it("declares a macOS version whose system WebKit has the runtime APIs our dependencies call", () => {
+		// An empty table would compare nothing and pass.
+		expect(
+			RUNTIME_API_FLOORS.length,
+			"RUNTIME API floor unknown: RUNTIME_API_FLOORS is empty, so nothing bounds the runtime APIs we assume",
+		).toBeGreaterThan(0);
+
+		const declared = declaredMinimumSystemVersion();
+
+		// Every row is checked, so there is no "highest row" to get wrong and an
+		// unmapped one cannot hide behind a mapped one.
+		for (const { dependency, callSite, api, safari } of RUNTIME_API_FLOORS) {
+			const requiredMacOS = firstMacOSWithSafari(safari);
+			const source = `${api} (Safari ${safari}), called by ${dependency} at ${callSite}`;
+
+			expect(
+				requiredMacOS,
+				`RUNTIME API floor unknown: ${source}, and FIRST_MACOS_WITH_SAFARI has no verified row for ${safari}. ` +
+					"Find the first macOS release that bundled that Safari and add the row.",
+			).toBeDefined();
+
+			expect(
+				compareVersions(declared, requiredMacOS!),
+				`RUNTIME API floor violated: minimumSystemVersion is ${declared}, but ${source} needs macOS ${requiredMacOS}. ` +
+					"Juno would launch and then throw on that call.",
+			).toBeGreaterThanOrEqual(0);
+		}
+	});
+
+	it("publishes the floor it declares: one source, stamped from the built Info.plist", () => {
+		// The floor a user is judged against is five hops past tauri.conf.json:
+		// bundler -> built Info.plist -> stamp-macos-floor.sh -> latest.json ->
+		// updater.rs. This test cannot run those hops, so it pins the ways the
+		// chain silently stops being faithful to tauri.conf.json.
+		const declared = declaredMinimumSystemVersion();
+
+		// 1. A hand-written LSMinimumSystemVersion in the source plist can beat
+		//    the one tauri.conf.json declares, so the app and the published
+		//    floor would disagree while this guard stayed green.
+		expect(
+			read("src-tauri/Info.plist").includes("LSMinimumSystemVersion"),
+			`PUBLISHED floor diverges: src-tauri/Info.plist sets LSMinimumSystemVersion, a second source next to tauri.conf.json (${declared}). ` +
+				"Remove it, or the published latest.json floor can disagree with the declared one.",
+		).toBe(false);
+
+		// 2. The release must stamp latest.json from the built plist, which is
+		//    what macOS enforces, and not from a literal.
+		expect(
+			/scripts\/stamp-macos-floor\.sh\s+\S*\.app\/Contents\/Info\.plist/.test(
+				read(".github/workflows/release-tauri.yml"),
+			),
+			"PUBLISHED floor unstamped: release-tauri.yml no longer runs stamp-macos-floor.sh on the built .app/Contents/Info.plist, so latest.json would carry no floor",
+		).toBe(true);
+		expect(
+			read("scripts/stamp-macos-floor.sh").includes("Print :LSMinimumSystemVersion"),
+			"PUBLISHED floor wrong source: stamp-macos-floor.sh no longer reads LSMinimumSystemVersion from the built plist",
+		).toBe(true);
 	});
 
 	it("keeps the Swift deployment target at or below the version macOS will launch us on", () => {
