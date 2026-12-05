@@ -221,6 +221,52 @@ pub mod defaults {
     pub fn dictation_cleanup() -> bool {
         DICTATION_CLEANUP
     }
+    /// Juno says hello on every launch, as she always has. Turning it off is
+    /// the person's choice, so an install that never made one keeps the greeting.
+    pub const LAUNCH_GREETING: bool = true;
+
+    pub fn launch_greeting() -> bool {
+        LAUNCH_GREETING
+    }
+    /// Juno introduces herself once, when onboarding finishes. On unless the
+    /// person turns it off.
+    pub const FIRST_RUN_INTRO: bool = true;
+
+    pub fn first_run_intro() -> bool {
+        FIRST_RUN_INTRO
+    }
+    /// Stay quiet when Juno opens as a login item, within two minutes of the
+    /// Mac booting. On unless the person turns it off.
+    pub const QUIET_AT_LOGIN: bool = true;
+    /// Post a notification when no voice is allowed to speak (LAC-8231). On
+    /// unless the person turns it off.
+    pub const NO_VOICE_NOTICE: bool = true;
+    /// Play the short sound when Juno starts listening. On unless turned off; "Play sounds" still mutes everything.
+    pub const LISTENING_CUE: bool = true;
+
+    pub fn listening_cue() -> bool {
+        LISTENING_CUE
+    }
+    /// Play the falling sound when you let go and she is working. On unless turned off; "Play sounds" still mutes everything.
+    pub const GOT_IT_CUE: bool = true;
+
+    pub fn got_it_cue() -> bool {
+        GOT_IT_CUE
+    }
+    /// Play the sound when something you asked for did not happen. On unless turned off; "Play sounds" still mutes everything.
+    pub const FAILED_CUE: bool = true;
+
+    pub fn failed_cue() -> bool {
+        FAILED_CUE
+    }
+
+    pub fn no_voice_notice() -> bool {
+        NO_VOICE_NOTICE
+    }
+
+    pub fn quiet_at_login() -> bool {
+        QUIET_AT_LOGIN
+    }
     /// The personal dictionary starts with the one word every speech model
     /// misspells in this app: its name. The person adds their own.
     pub fn dictation_dictionary() -> Vec<String> {

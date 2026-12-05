@@ -537,10 +537,19 @@ pub mod shortcuts {
     pub const VALIDATE_KEYBOARD_SHORTCUT: &str = "validate_keyboard_shortcut";
 }
 
+/// Launch greeting
+pub mod greeting {
+    pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
+    pub const SET_FIRST_RUN_INTRO: &str = "set_first_run_intro";
+    pub const SET_QUIET_AT_LOGIN: &str = "set_quiet_at_login";
+    pub const SET_NO_VOICE_NOTICE: &str = "set_no_voice_notice";
+}
+
 /// Sound effects
 pub mod sound {
     pub const GET_SOUND_ENABLED: &str = "get_sound_enabled";
     pub const SET_SOUND_ENABLED: &str = "set_sound_enabled";
+    pub const SET_CUE_ENABLED: &str = "set_cue_enabled";
     pub const PLAY_ERROR_SOUND: &str = "play_error_sound";
 }
 

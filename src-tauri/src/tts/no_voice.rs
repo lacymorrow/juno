@@ -115,15 +115,33 @@ pub fn report_silence() {
         return;
     }
     warn!("[TTS] {NO_VOICE_TITLE}: {NO_VOICE_BODY}");
-    // The body names System Settings > Accessibility > Read & Speak, so the
-    // click goes there. Naming a place without being able to take someone
-    // there is what LAC-8588 closed.
-    notifications::notify_action(
-        app,
-        NO_VOICE_TITLE,
-        NO_VOICE_BODY,
-        notifications::ClickAction::OpenReadAndSpeak,
-    );
+    // "Tell me when Juno has no voice" is read here, after the latch, so an
+    // off switch costs the run its one notice and nothing else. An unreadable
+    // store counts as on: the notice is the only signal that she is mute.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let on = match crate::settings::manager::SettingsManager::new(app.clone()) {
+            Ok(manager) => manager
+                .get_audio_settings()
+                .await
+                .map(|audio| audio.no_voice_notice)
+                .unwrap_or(true),
+            Err(_) => true,
+        };
+        if !on {
+            debug!("[TTS] No-voice notice is switched off; staying quiet");
+            return;
+        }
+        // The body names System Settings > Accessibility > Read & Speak, so the
+        // click goes there. Naming a place without being able to take someone
+        // there is what LAC-8588 closed.
+        notifications::notify_action(
+            &app,
+            NO_VOICE_TITLE,
+            NO_VOICE_BODY,
+            notifications::ClickAction::OpenReadAndSpeak,
+        );
+    });
 }
 
 #[cfg(test)]

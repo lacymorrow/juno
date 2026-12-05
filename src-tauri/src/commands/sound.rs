@@ -166,6 +166,63 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
     final_path
 }
 
+/// The per-cue switches, read from memory like the master one so a cue costs
+/// no store read. Loaded at launch and on reset by [`apply_cue_switches`].
+static LISTENING_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GOT_IT_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static FAILED_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn cue_switch(cue: Cue) -> &'static std::sync::atomic::AtomicBool {
+    match cue {
+        Cue::Listening(_) => &LISTENING_CUE_ON,
+        Cue::GotIt(_) => &GOT_IT_CUE_ON,
+        Cue::Failed => &FAILED_CUE_ON,
+    }
+}
+
+/// Load the saved per-cue switches into memory.
+pub fn apply_cue_switches(audio: &crate::settings::AudioSettings) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LISTENING_CUE_ON.store(audio.listening_cue, Relaxed);
+    GOT_IT_CUE_ON.store(audio.got_it_cue, Relaxed);
+    FAILED_CUE_ON.store(audio.failed_cue, Relaxed);
+}
+
+/// Save one per-cue switch (`listening`, `got_it` or `failed`) and apply it.
+/// Used by the Settings window and the agent's `settings` tool.
+#[tauri::command]
+pub async fn set_cue_enabled(
+    app_handle: AppHandle,
+    cue: String,
+    enabled: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let manager = crate::settings::manager::SettingsManager::new(app_handle)
+        .map_err(|e| format!("Failed to initialize settings manager: {}", e))?;
+    let which = cue.clone();
+    manager
+        .update_audio_settings(move |audio| match which.as_str() {
+            "listening" => audio.listening_cue = enabled,
+            "got_it" => audio.got_it_cue = enabled,
+            "failed" => audio.failed_cue = enabled,
+            _ => {}
+        })
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {}", e))?;
+    match cue.as_str() {
+        "listening" => LISTENING_CUE_ON.store(enabled, Relaxed),
+        "got_it" => GOT_IT_CUE_ON.store(enabled, Relaxed),
+        "failed" => FAILED_CUE_ON.store(enabled, Relaxed),
+        other => {
+            return Err(format!(
+                "Unknown cue '{other}'; use listening, got_it or failed."
+            ))
+        }
+    }
+    info!("Cue {} set to {}", cue, enabled);
+    Ok(())
+}
+
 /// Play a cue now.
 ///
 /// Returns at once, so the gesture that triggered it is never held up. On
@@ -180,7 +237,7 @@ pub fn play_cue(app: &AppHandle, cue: Cue) {
         .try_state::<crate::state::AppState>()
         .and_then(|s| s.get_sound_enabled().ok())
         .unwrap_or(true);
-    if !enabled {
+    if !enabled || !cue_switch(cue).load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 
