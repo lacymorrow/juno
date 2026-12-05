@@ -47,10 +47,13 @@ trap cleanup EXIT
 WIN=""
 for _ in $(seq 1 40); do
   # The launched pid can exit after the re-exec while the app lives on under a new
-  # one, so liveness is "any process matches the binary", not kill -0 on $PID.
+  # one, so alive = $PID still exists OR any process matches the binary. $PID alone
+  # covers the instant between fork and exec, before pgrep can match. A dead $PID is
+  # never passed on: its number could be recycled.
   LIVE=$(app_pids | tr '\n' ' ')
-  [ -n "$LIVE" ] || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
-  PIDS="$PID $LIVE"
+  PIDS="$LIVE"
+  if kill -0 "$PID" 2>/dev/null; then PIDS="$PID $LIVE"; fi
+  [ -n "${PIDS// /}" ] || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
   # shellcheck disable=SC2086
   WIN=$(swift "$HERE/find-window.swift" $PIDS 2>/dev/null || true)
   [ -n "$WIN" ] && break

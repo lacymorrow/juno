@@ -41,6 +41,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/app"
           [ -n "$TAG" ] || TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 --json tagName --jq '[.[].tagName | select(test("^v[0-9]"))][0]')
+          [ -n "$TAG" ] || { echo "FAIL: no release tag found"; exit 1; }
           echo "Launching $TAG"
           {
             echo "### GUI smoke"
@@ -65,12 +66,7 @@ jobs:
           exit $rc
       - name: Distinct states (two states with identical pixels fail)
         run: |
-          # LAC-9826: a state that captured another state's window passes the
-          # per-image check, so compare the images themselves.
-          cd "$RUNNER_TEMP/shots"
-          dups=$(shasum -a 256 signedin.png signedout.png notinstalled.png | sort | awk 'prev==$1{print $2} {prev=$1}')
-          if [ -n "$dups" ]; then echo "FAIL: identical pixels captured for different states: $dups"; exit 1; fi
-          echo "all three states captured distinct images"
+          scripts/gui-smoke/distinct-states.sh "$RUNNER_TEMP/shots" signedin signedout notinstalled
       - name: Negative control (each mutant must fail with its own message)
         if: always()
         run: |
@@ -89,6 +85,16 @@ jobs:
           out=$(swift $C/check-png.swift "$T/garbage.png" 2>&1) && { echo "garbage was ACCEPTED"; exit 1; }
           case "$out" in *"unreadable png"*) echo "garbage rejected";; *) echo "garbage failed for the wrong reason: $out"; exit 1;; esac
           swift $C/make-png.swift "$T/good.png" 800 600 30 0.5
+          # distinct-states.sh: all three identical must name all three; a missing image must fail.
+          D="$T/distinct"; mkdir -p "$D"; swift $C/make-png.swift "$D/other.png" 800 600 20 0.5
+          for n in a b c; do cp "$T/good.png" "$D/$n.png"; done
+          out=$($C/distinct-states.sh "$D" a b c 2>&1) && { echo "identical states were ACCEPTED"; exit 1; }
+          for n in a.png b.png c.png; do case "$out" in *"$n"*) ;; *) echo "duplicate message dropped $n: $out"; exit 1;; esac; done
+          out=$($C/distinct-states.sh "$D" a other missing 2>&1) && { echo "missing image was ACCEPTED"; exit 1; }
+          cp "$T/good.png" "$D/missing.png"; rm "$D/c.png"; cp "$D/other.png" "$D/c.png"
+          $C/distinct-states.sh "$D" a other c >/dev/null 2>&1 && { echo "other==c should fail"; exit 1; }
+          rm "$D/c.png"; swift $C/make-png.swift "$D/c.png" 800 600 25 0.5
+          $C/distinct-states.sh "$D" a other c || { echo "distinct images rejected"; exit 1; }
           swift $C/check-png.swift "$T/good.png" | tee /dev/stderr | grep -q '^OK$' || { echo "good image rejected"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
