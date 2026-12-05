@@ -301,7 +301,10 @@ fn store_in(
         move_new_draft(back, &mut entries, id)?;
     }
     let fitted = images.map(fitting);
-    let skipped = images.map_or(0, <[String]>::len) - fitted.as_ref().map_or(0, Vec::len);
+    // `fitting` only filters, so this cannot go below zero.
+    let skipped = images
+        .map_or(0, <[String]>::len)
+        .saturating_sub(fitted.as_ref().map_or(0, Vec::len));
     if skipped > 0 {
         log::warn!("[Drafts] {skipped} picture(s) too large to keep; the rest is saved");
     }
@@ -634,7 +637,10 @@ mod tests {
             ..Mem::default()
         };
         let huge = "b".repeat(MAX_IMAGE_BYTES + 1);
-        assert_eq!(store_in(&mem, "a", "", Some(&[huge.clone()])), Ok(1));
+        assert_eq!(
+            store_in(&mem, "a", "", Some(std::slice::from_ref(&huge))),
+            Ok(1)
+        );
         assert!(mem.entries().is_empty());
         assert_eq!(store_in(&mem, "a", "t", Some(&[pic(1), huge])), Ok(1));
         assert_eq!(mem.images()["a"], vec![pic(1)]);
