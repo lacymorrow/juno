@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.333] - 2026-12-05
+
+### Added
+
+- **lifecycle:** a second launch brings the running Juno forward (LAC-9318) (#1083) (6b683e29)
+- **history:** persist success and stopped on tool-step results (LAC-9667) (#1153) (5da1c39d)
+
+### Fixed
+
+- **ci:** main red, Message fixtures in openai.rs miss success/stopped (LAC-9823) (#1181) (ce6a6808)
+- **macos:** declare the macOS floor the app actually runs on (LAC-9424) (#1100) (f4a46c43)
+- **permissions:** tell a locked screen apart from a missing permission (LAC-9311) (#1158) (74feaea9)
+- **providers:** relay computer-tool screenshots to OpenAI-compatible models (LAC-9782) (#1175) (a3e9f467)
+- **chat:** juno:// links in a reply are pressable again (LAC-9802) (#1177) (68c3754b)
+- **copilot:** don't offer a plan with no model Juno can call (LAC-9241) (#1076) (6c56c1bd)
+- **island:** one vertical scrollbar on a wide table, and a test pinning the CSS to Streamdown's markup (LAC-9075) (#1170) (06e1f725)
+
 ## [0.8.331] - 2026-12-04
 
 ### Added
@@ -2125,7 +2142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.331...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.333...HEAD
+[0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
 [0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
 [0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
 [0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
