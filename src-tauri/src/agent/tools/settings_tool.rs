@@ -508,6 +508,21 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
             json!(crate::agent::router::get_smart_routing_enabled(app.clone()).await?)
         }
         K::DebugMode => json!(crate::commands::core::get_debug_mode(app_state(app)?).await?),
+        K::DictationClipboard => json!(
+            crate::commands::dictation::get_dictation_clipboard_enabled(
+                app.clone(),
+                app_state(app)?
+            )
+            .await?
+        ),
+        K::DictationInsertionMode => json!(
+            crate::commands::dictation::get_dictation_insertion_mode(app.clone(), app_state(app)?)
+                .await?
+        ),
+        K::LivePartialTranscription => {
+            json!(crate::commands::stt::get_live_partial_transcription(app.clone()).await?)
+        }
+        K::AgentMode => json!(crate::commands::providers::get_agent_mode(app.clone()).await?),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }
@@ -749,6 +764,30 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         }
         K::DebugMode => {
             crate::commands::core::set_debug_mode(want_bool(change)?, app.clone(), app_state(app)?)
+                .await?;
+        }
+        K::DictationClipboard => {
+            crate::commands::dictation::set_dictation_clipboard_enabled(
+                app.clone(),
+                want_bool(change)?,
+                app_state(app)?,
+            )
+            .await?;
+        }
+        K::DictationInsertionMode => {
+            crate::commands::dictation::set_dictation_insertion_mode(
+                app.clone(),
+                want_text(change)?.to_string(),
+                app_state(app)?,
+            )
+            .await?;
+        }
+        K::LivePartialTranscription => {
+            crate::commands::stt::set_live_partial_transcription(want_bool(change)?, app.clone())
+                .await?;
+        }
+        K::AgentMode => {
+            crate::commands::providers::set_agent_mode(app.clone(), want_text(change)?.to_string())
                 .await?;
         }
         K::BetaFeatures => {

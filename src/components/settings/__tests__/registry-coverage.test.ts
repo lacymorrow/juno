@@ -67,7 +67,6 @@ const NOT_A_SETTING: Record<string, string> = {
  * off this list in the PR that gives it a key.
  */
 const NOT_YET_COVERED: string[] = [
-  "agent-mode",
   "auto-update-check",
   "update-prereleases",
   "max-tokens",
@@ -81,9 +80,6 @@ const NOT_YET_COVERED: string[] = [
   "supertonic-server-url",
   "supertonic-speed",
   "voice-engine",
-  "dictation-insertion-mode",
-  "dictation-clipboard",
-  "live-partial-transcription",
 ];
 
 describe("every Settings-window row is reachable by the settings tool", () => {

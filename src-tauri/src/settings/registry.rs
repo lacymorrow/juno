@@ -355,6 +355,10 @@ setting_keys! {
     CompanionMode,
     SmartRouting,
     DebugMode,
+    DictationClipboard,
+    DictationInsertionMode,
+    LivePartialTranscription,
+    AgentMode,
     // Protected from here down.
     PermissionMode,
     AskBeforeSend,
@@ -700,6 +704,51 @@ impl SettingKey {
                 "debug-mode",
                 V::Bool,
                 "debug_mode",
+            ),
+            K::DictationClipboard => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.dictation_clipboard",
+                    "Keep a copy on the clipboard",
+                    Pane::Audio,
+                    "dictation-clipboard",
+                    V::Bool,
+                    "audio.dictation_clipboard_enabled",
+                )
+            },
+            K::DictationInsertionMode => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.dictation_insertion_mode",
+                    "How the words get typed",
+                    Pane::Audio,
+                    "dictation-insertion-mode",
+                    V::Choice(&["paste", "clipboard_free"]),
+                    "audio.dictation_insertion_mode",
+                )
+            },
+            K::LivePartialTranscription => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.live_partial_transcription",
+                    "Show words as I speak",
+                    Pane::Audio,
+                    "live-partial-transcription",
+                    V::Bool,
+                    "voice_transcription.live_partial_transcription",
+                )
+            },
+            K::AgentMode => row(
+                self,
+                "advanced.agent_mode",
+                "Agent mode",
+                Pane::Advanced,
+                "agent-mode",
+                V::Choice(&["single", "multi"]),
+                "agent.agent_mode",
             ),
 
             // Protected: the agent may show these and never change them.
@@ -1461,6 +1510,7 @@ mod tests {
             include_str!("../../../src/components/settings/sections/TriggersSettings.tsx"),
             include_str!("../../../src/components/settings/sections/DictationCleanupRow.tsx"),
             include_str!("../../../src/components/settings/NotificationsGroup.tsx"),
+            include_str!("../../../src/components/settings/AgentModeGroup.tsx"),
         ]
         .join("\n");
         for spec in all_specs() {
