@@ -303,6 +303,16 @@ fn partial_event(gate: &PartialGate, text: &str, provisional: bool) -> Option<se
     if !gate.is_open() {
         return None;
     }
+    // Live text is a preview of what is about to be typed, so the thinking
+    // sounds go here too (see [`crate::fillers`]). A partial that shows "um"
+    // and a final that does not reads as Juno changing its mind.
+    let text = crate::fillers::strip_fillers(text);
+    // Someone who has so far said only "um" has said nothing to show. An
+    // empty partial is no partial, which is what `None` already means here,
+    // rather than a flash of empty text in the bar.
+    if text.is_empty() {
+        return None;
+    }
     Some(serde_json::json!({ "text": text, "provisional": provisional }))
 }
 
@@ -1746,6 +1756,21 @@ mod tests {
         assert!(partial_event(&gate, "hello", true).is_none());
     }
 
+    /// A live partial shows what is about to be typed, and what is about to
+    /// be typed has no thinking sounds in it.
+    #[test]
+    fn a_live_partial_has_the_thinking_sounds_taken_out() {
+        let gate = PartialGate::default();
+        gate.set(true);
+        let event = partial_event(&gate, "um, so I think", true).expect("a partial is built");
+        assert_eq!(event["text"], "so I think");
+        // A word with meaning is not a thinking sound, here as anywhere.
+        let kept = partial_event(&gate, "so I think", true).expect("a partial is built");
+        assert_eq!(kept["text"], "so I think");
+        // Nothing said yet but a thinking sound is nothing to show.
+        assert!(partial_event(&gate, "um", true).is_none());
+    }
+
     #[test]
     fn the_gate_is_read_live_through_a_clone_held_by_the_audio_thread() {
         let mut controller = VoiceController::new_uninitialized("m.bin", "x".into());
@@ -2273,7 +2298,7 @@ mod tests {
         // chunk or two already in flight when the release was seen could be
         // here: 160 to 320 samples. The bar is 100 ms, well clear of that
         // leak and with room for a loaded machine to miss a few wakeups; the
-        // literal "the word ends 150 ms after the release" case is pinned
+        // literal "the word ends after the release" case is pinned
         // without a scheduler in `the_tail_ends_on_its_deadline_...`.
         //
         // If this ever flakes, widen the upper bound; do not lower the lower
@@ -2306,12 +2331,15 @@ mod tests {
                 resample_for_final,
             );
 
-            // The last word lands 150 ms after the release, inside the tail.
+            // The last word lands 50 ms after the release, inside the tail.
+            // That leaves 200 ms of slack before the deadline, so a loaded
+            // runner that wakes this thread late still delivers it in time
+            // (150 ms left only 100 ms and flaked, LAC-9579).
             let late = thread::Builder::new()
                 .name("juno-test-late-word".into())
                 .spawn(move || {
                     if talking {
-                        thread::sleep(Duration::from_millis(150));
+                        thread::sleep(Duration::from_millis(50));
                         let _ = tx.send(vec![LAST_WORD; 160]);
                     }
                     // Held until the tail is over, so a `Disconnected` cannot

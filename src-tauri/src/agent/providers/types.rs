@@ -93,7 +93,6 @@ pub mod model_ids {
     pub const GEMINI_3_5_FLASH: &str = "gemini-3.5-flash";
     pub const GEMINI_3_5_FLASH_LITE: &str = "gemini-3.5-flash-lite";
     pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
-    pub const GEMINI_2_5_COMPUTER_USE_PREVIEW: &str = "gemini-2.5-computer-use-preview-10-2025";
 }
 
 /// USD per million tokens, by token category.
@@ -272,13 +271,9 @@ impl ComputerUse {
 /// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
 /// so it is not itself the legacy list.
 ///
-/// `Legacy` models stay callable and stay **visible**: nothing filters on this
-/// field. The Settings picker had a filter that read the same advanced toggle
-/// that gated the group it lived in, so its first clause was always true and it
-/// hid nothing; it is deleted (LAC-8407). The chat picker (`ChatInput`) never
-/// had one, so every model the backend reports is offered to everyone. Whether
-/// it should filter is an open product question (LAC-8418). Treat this field as
-/// the provider's label and a badge input, not as a visibility rule.
+/// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
+/// except the selected one (LAC-9116). The Settings picker, mounted only while
+/// advanced settings are on, lists every model the backend reports (LAC-8407).
 ///
 /// Toolset GA is a *separate* axis: see `ModelDefinition::toolset_ga`. #580
 /// conflated the two, which is how a model Anthropic had already moved to
@@ -414,8 +409,8 @@ pub struct ModelInfo {
     pub category: ModelCategory,
     pub supports_computer_use: bool,
     pub is_recommended: bool,
-    /// True when the provider lists the model as legacy. Nothing hides these:
-    /// both pickers list every model the backend reports. See `Availability`.
+    /// True when the provider lists the model as legacy. The chat picker hides
+    /// these unless selected; the Settings picker lists them. See `Availability`.
     pub is_legacy: bool,
 }
 
@@ -902,14 +897,15 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_SOL_5_6,
                         name: "GPT-5.6 Sol",
-                        // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                        // above 272K input tokens the whole request bills at 2x input
-                        // and 1.5x output; cache writes are 1.25x the input rate.
-                        // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                        // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                        // and /api/docs/pricing, standard tier, after the promo ended
+                        // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                        // request bills at 2x input and 1.5x output; cache writes are
+                        // 1.25x the input rate for the default 30-minute lifetime.
                         price: Price::per_mtok_tiered(
-                            4.0, 20.0, 0.40, 5.0,     // short context
+                            5.0, 30.0, 0.50, 6.25,    // short context
                             272_000, // threshold, prompt tokens
-                            8.0, 30.0, 0.80, 10.0, // long context
+                            10.0, 45.0, 1.00, 12.50, // long context
                         ),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
@@ -942,14 +938,15 @@ impl Provider {
                 const MODELS: &[ModelDefinition] = &[ModelDefinition {
                     id: model_ids::OPENAI_SOL_5_6,
                     name: "GPT-5.6 Sol via Rig",
-                    // Verified 2026-11-16 against developers.openai.com/api/docs/models/gpt-5.6-sol:
-                    // above 272K input tokens the whole request bills at 2x input
-                    // and 1.5x output; cache writes are 1.25x the input rate.
-                    // $4/$20 is promotional through 2026-11-30 (LAC-8411).
+                    // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                    // and /api/docs/pricing, standard tier, after the promo ended
+                    // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                    // request bills at 2x input and 1.5x output; cache writes are
+                    // 1.25x the input rate for the default 30-minute lifetime.
                     price: Price::per_mtok_tiered(
-                        4.0, 20.0, 0.40, 5.0,     // short context
+                        5.0, 30.0, 0.50, 6.25,    // short context
                         272_000, // threshold, prompt tokens
-                        8.0, 30.0, 0.80, 10.0, // long context
+                        10.0, 45.0, 1.00, 12.50, // long context
                     ),
                     computer_use: ComputerUse::FunctionTools,
                     availability: Availability::Current,
@@ -1022,20 +1019,6 @@ impl Provider {
                         price: Price::per_mtok(0.50, 3.0, 0.05, 0.0),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
-                        server_side_fallback: false,
-                        is_recommended: false,
-                        router_role: None,
-                    },
-                    // Google labels this one "Legacy Preview".
-                    ModelDefinition {
-                        id: model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
-                        name: "Gemini 2.5 Computer Use (Legacy Preview)",
-                        price: Price::Unpublished,
-                        computer_use: ComputerUse::FunctionTools,
-                        availability: Availability::Legacy,
                         toolset_ga: false,
                         image_tier: ImageTier::Standard,
                         adaptive_thinking: false,
@@ -1343,7 +1326,7 @@ impl Provider {
                     Provider::Anthropic => model_ids::CLAUDE_OPUS_5_5,
                     Provider::OpenAI => model_ids::OPENAI_SOL_5_6,
                     Provider::Rig => model_ids::OPENAI_SOL_5_6,
-                    Provider::Gemini => model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
+                    Provider::Gemini => model_ids::GEMINI_3_8_FLASH,
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
                     Provider::Copilot => "claude-opus-5.5",
@@ -1406,6 +1389,17 @@ impl Provider {
             .find(|def| def.router_role == Some(role))
     }
 }
+
+/// Gemini ids Google has shut down (aistudio deprecations page, read
+/// 2026-12-01, LAC-9556). Nothing Juno ships may name one: not a catalog row,
+/// not a default, not the image tool. Add an id here the day Google lists a
+/// shutdown date for it.
+pub const RETIRED_GEMINI_IDS: &[&str] = &[
+    "gemini-3.1-flash-image-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image-preview",
+    "gemini-2.5-computer-use-preview-10-2025",
+];
 
 #[cfg(test)]
 mod tests {
@@ -2775,14 +2769,28 @@ mod tests {
                 provider.id()
             );
         }
+    }
 
-        // Google labels the 2.5 preview legacy, so it is advanced-only.
-        let gemini_25 = Provider::Gemini
+    /// LAC-9556: a catalog row or default that names a shut-down Gemini id
+    /// fails every call the user makes with it.
+    #[test]
+    fn gemini_catalog_and_default_name_no_retired_id() {
+        for def in Provider::Gemini.model_definitions() {
+            assert!(
+                !RETIRED_GEMINI_IDS.contains(&def.id),
+                "{} is shut down by Google; remove it from the Gemini catalog",
+                def.id
+            );
+        }
+        let default = Provider::Gemini.default_model();
+        assert!(
+            !RETIRED_GEMINI_IDS.contains(&default),
+            "{default} is retired"
+        );
+        assert!(Provider::Gemini
             .model_definitions()
             .iter()
-            .find(|def| def.id == model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW)
-            .expect("legacy Gemini preview still selectable");
-        assert_eq!(gemini_25.availability, Availability::Legacy);
+            .any(|d| d.id == default));
     }
 
     /// Haiku 4.5 drives the computer through the oldest tool version Juno

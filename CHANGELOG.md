@@ -7,6 +7,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.331] - 2026-12-04
+
+### Added
+
+- **dictation:** drop thinking sounds, and stop the dictionary eating real words (LAC-9301) (#1109) (f2abf106)
+
+## [0.8.330] - 2026-12-04
+
+### Fixed
+
+- **computer:** one-prefix element ids, full:true hint on changes (LAC-9708) (#1160) (e431e8f5)
+
+## [0.8.329] - 2026-12-04
+
+### Added
+
+- **computer:** keep element ids stable and send only what changed (LAC-9306) (#1114) (43d645b5)
+- **chat:** type your next message while Juno is working (LAC-9319) (#1080) (6ae25bed)
+
+## [0.8.328] - 2026-12-03
+
+### Fixed
+
+- **scheduler:** record a failed automation run as failed (LAC-9465) (#1116) (ae81101c)
+
+## [0.8.326] - 2026-12-03
+
+### Added
+
+- **settings:** see and delete what Juno remembers (LAC-9327) (#1094) (f40e6852)
+- **onboarding:** finish screen names the CLI plan in one line (LAC-7686) (#972) (49c63a7c)
+- **chat:** hide legacy models from the chat input's model picker (LAC-9116) (#1067) (f986b0ef)
+
+### Fixed
+
+- **settings:** hide Providers pane until Advanced is on (#1016) (31c230c4)
+- **image:** ImageCard shows the picture, and edits upload at 1K (LAC-4204) (#1048) (82e6673b)
+- **island:** show a table or list answer with buttons in full (LAC-9069) (#1052) (514767b9)
+- **settings:** say when a missed automation run was skipped (LAC-9384) (#1093) (23c702e7)
+- **dictation:** move a Mac Juno left on Fast back up to Balanced (LAC-9296) (#1107) (0f3b9370)
+- **agent:** follow-ups from LAC-9644 review (LAC-9658) (#1151) (dface69d)
+
+## [0.8.324] - 2026-12-03
+
+### Fixed
+
+- **menu:** open menu views without the chat window (LAC-9188) (ef59aa45)
+
+## [0.8.323] - 2026-12-02
+
+### Added
+
+- **agent:** every tool call is a durable step with a title, id and duration (LAC-9644) (#1145) (6ee98ada)
+
+## [0.8.322] - 2026-12-02
+
+### Fixed
+
+- **bar:** the bar survives display changes, wells land right on the first drag, and a click away no longer cancels dictation (#1143) (29b12eb8)
+
+## [0.8.320] - 2026-12-02
+
+### Fixed
+
+- **tts:** name the speaker opened and fail over when one disappears (LAC-9186) (#1070) (970039a1)
+- **scheduler:** walk the first pass of the DST fall-back hour (LAC-9449) (#1138) (d26620ad)
+
+## [0.8.319] - 2026-12-02
+
+### Fixed
+
+- **cli:** print a headless result once, logs to stderr, exit 1 on failure (LAC-9443) (#1132) (7b5f5813)
+- **chat:** give the model the imported chat (LAC-9187) (#1071) (c6c54ed5)
+- **restart:** always reach RunEvent::Exit, pin release strip, document panic text (LAC-9417) (#1140) (ceb8908e)
+
+## [0.8.318] - 2026-12-02
+
+### Fixed
+
+- **voice:** speak faster than real time on Intel Macs and stop waiting between sentences (LAC-9077) (#1064) (4827a6cd)
+- **cost:** move gpt-5.6-sol to its standard rate after the promo ended (LAC-8441) (#1115) (489b07fe)
+
+## [0.8.317] - 2026-12-02
+
+### Added
+
+- **computer-use:** tell the model why a browser's tab list is short (LAC-9308) (#1126) (3207b7bf)
+- **computer-use:** list only the active tab of a long browser tab strip (LAC-9308) (#1113) (87a21c5d)
+- **logging:** record panics and runs that ended without quitting (LAC-9316) (#1091) (99c326f2)
+
+### Fixed
+
+- **settings:** undo the provider switch when the model fails to save, surface errors (LAC-8469) (#1037) (b37607d0)
+- **gemini:** swap retired image and computer-use ids (LAC-9556) (#1127) (87c4d6f4)
+- **onboarding:** setup key check reads billing refusals and keeps Anthropic keys from OpenAI (LAC-9512) (#1121) (80de227a)
+- **cli:** exit quietly when the headless CLI's reader goes away (LAC-9441) (#1106) (2c633b7f)
+- **updater:** hold builds this Mac's macOS is too old to open (LAC-9436) (#1120) (7ea2f460)
+- **voice:** stop dictation ending a sentence at every pause (LAC-6492) (#1047) (a41e3833)
+- **probe:** say why the microphone did not answer instead of blaming permission (LAC-9434) (#1111) (33252766)
+- **anthropic:** explain the data-retention 400 on Covered Models (LAC-8398) (#1023) (264f1bd1)
+- **dictation:** keep capturing for 250 ms after the key comes up (LAC-9298) (#1108) (9a197f2d)
+- **scheduler:** stop the DST fall-back preview stepping backwards (LAC-9440) (#1105) (60c869c1)
+- **providers:** make Gemini tool calls and plain answers work (LAC-9426) (#1101) (ceea8e71)
+- **scheduler:** keep the skip note when a finite schedule ends (LAC-9385) (#1092) (47f75058)
+- **providers:** send attached pictures to Gemini and Codex (LAC-9343) (#1099) (4751bc25)
+- **cost:** bill OpenAI cache writes at the write rate (LAC-9275) (#1096) (4368b6ea)
+- **logs:** let a bare RUST_LOG level override the info default (LAC-9337) (#1097) (90ccb522)
+- **onboarding:** drop the lookbehind from the pasted-key patterns (LAC-9399) (#1098) (a062c325)
+- **logs:** keep content and token shapes out of the forwarded log (LAC-9348) (#1086) (e9583feb)
+
 ## [0.8.316] - 2026-12-01
 
 ### Fixed
@@ -2015,7 +2125,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.316...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.331...HEAD
+[0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
+[0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
+[0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
+[0.8.328]: https://github.com/lacymorrow/juno/compare/cua-v0.8.327...v0.8.328
+[0.8.326]: https://github.com/lacymorrow/juno/compare/cua-v0.8.325...v0.8.326
+[0.8.324]: https://github.com/lacymorrow/juno/compare/cua-v0.8.323...v0.8.324
+[0.8.323]: https://github.com/lacymorrow/juno/compare/cua-v0.8.322...v0.8.323
+[0.8.322]: https://github.com/lacymorrow/juno/compare/cua-v0.8.321...v0.8.322
+[0.8.320]: https://github.com/lacymorrow/juno/compare/cua-v0.8.319...v0.8.320
+[0.8.319]: https://github.com/lacymorrow/juno/compare/cua-v0.8.318...v0.8.319
+[0.8.318]: https://github.com/lacymorrow/juno/compare/cua-v0.8.317...v0.8.318
+[0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
 [0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
 [0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313
 [0.8.312]: https://github.com/lacymorrow/juno/compare/cua-v0.8.311...v0.8.312

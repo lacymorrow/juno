@@ -22,7 +22,8 @@ import {
 import { Check } from "lucide-react";
 import { SettingsSectionProps } from "../types";
 import { SettingsGroup, SettingsRow } from "../ui";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS } from "@/lib/constants.generated";
 
@@ -78,9 +79,9 @@ export default function AssistantModelPicker({
   // short-circuited on `showAdvanced` every time it ran and hid nothing, in
   // every build that ever shipped (LAC-8407). Do not re-add it here: a filter
   // keyed on the toggle that decides whether this component exists at all can
-  // never fire. The surface where that rule would bite is the chat input's
+  // never fire. The surface where that rule does bite is the chat input's
   // model selector (components/chat/ChatInput.tsx), which every person sees and
-  // which filters nothing today.
+  // which hides legacy models other than the selected one.
   //
   // A provider that reports no models drops out rather than rendering an empty
   // group.
@@ -107,32 +108,54 @@ export default function AssistantModelPicker({
       ? "Loading..."
       : "Select model";
 
+  // Newest pick wins: a slower earlier pick that resolves late must not write
+  // its model over a later one (LAC-8469).
+  const latestPick = useRef(0);
+
   const handleModelSelect = useCallback(
     async (providerId: string, modelId: string) => {
       setModelSelectorOpen(false);
+      const pick = ++latestPick.current;
+      const previousProvider = settings.activeProvider;
+      const switching = providerId !== previousProvider;
+      let switched = false;
       try {
-        // If switching providers, change the active provider first
-        if (providerId !== settings.activeProvider) {
-          await settings.handleActiveProviderChange(providerId);
-        }
-
-        // Validate and set the model
+        // Validate before touching anything, so a rejected model never
+        // leaves the provider half switched.
         const isValid = await invoke<boolean>(
           COMMANDS.PROVIDERS_VALIDATE_PROVIDER_MODEL,
           { providerId, modelId }
         );
-        if (!isValid) return;
+        if (pick !== latestPick.current) return;
+        if (!isValid) {
+          toast.error("That model isn't available for this provider.");
+          return;
+        }
+
+        if (switching) {
+          await settings.handleActiveProviderChange(providerId);
+          switched = true;
+          if (pick !== latestPick.current) return;
+        }
 
         await invoke(COMMANDS.PROVIDERS_UPDATE_PROVIDER_MODEL, {
           providerId,
           model: modelId,
         });
+        if (pick !== latestPick.current) return;
 
         // Only show the new model once Rust has it. Setting it before the
         // persist left the picker showing a model that failed to save (LAC-8423).
         settings.setFormData((prev) => ({ ...prev, model: modelId }));
       } catch (error) {
         console.error("AssistantModelPicker: Failed to change model:", error);
+        toast.error("Couldn't save the model. Nothing was changed.");
+        // The provider switch already landed in Rust. Switch back, which also
+        // reloads the old provider's model from the backend, so the picker
+        // and Rust agree again.
+        if (switched && pick === latestPick.current && previousProvider) {
+          await settings.handleActiveProviderChange(previousProvider);
+        }
       }
     },
     [settings]
@@ -162,7 +185,9 @@ export default function AssistantModelPicker({
           onValueChange={settings.handleActiveProviderChange}
         >
           <SelectTrigger id="ai-provider" className="w-[220px]">
-            <SelectValue placeholder="Select AI provider" />
+            {/* The name alone: the row's badge and reason do not fit here, and
+                the panel below says what is wrong with the active one. */}
+            <SelectValue placeholder="Select AI provider">{currentProvider?.name}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {settings.providers.map((provider) => (
@@ -172,7 +197,7 @@ export default function AssistantModelPicker({
                 disabled={!provider.is_available}
                 className={!provider.is_available ? "opacity-50" : undefined}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span>{provider.name}</span>
                   {!provider.is_available && (
                     <Badge
@@ -189,6 +214,11 @@ export default function AssistantModelPicker({
                     <Badge variant="secondary" className="text-xs text-muted-foreground">
                       Chat only
                     </Badge>
+                  )}
+                  {provider.unavailable_reason && (
+                    <span className="max-w-[280px] basis-full whitespace-normal text-xs text-muted-foreground">
+                      {provider.unavailable_reason}
+                    </span>
                   )}
                 </div>
               </SelectItem>

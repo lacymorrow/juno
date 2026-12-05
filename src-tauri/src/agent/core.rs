@@ -105,6 +105,16 @@ pub struct Message {
     /// only works if the picture is still in the conversation two turns later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// Whether the tool call this result answers succeeded (LAC-9667).
+    ///
+    /// Written on `Role::Tool` rows only. **Absent means unknown**, never
+    /// `true`: rows stored before this field existed load with `None` and the
+    /// page draws them neutral (LAC-9645). Nothing backfills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+    /// The step was stopped (Escape, cancellation) rather than failing on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
 }
 
 impl Message {
@@ -117,6 +127,8 @@ impl Message {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 

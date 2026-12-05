@@ -528,6 +528,14 @@ pub async fn insert_dictation_text(app_handle: &AppHandle, text: &str) -> Result
     let prepared = crate::dictation_cleanup::prepare(app_handle, text).await;
     let text = prepared.as_str();
 
+    // A dictation that was only "um" has nothing left once the sounds are out.
+    // Pasting that would replace a selection with nothing, and the copy toggle
+    // would empty the clipboard.
+    if nothing_to_type(text) {
+        info!("[Dictation] Nothing left to type after the transcript was prepared");
+        return Ok(());
+    }
+
     let started = std::time::Instant::now();
     let attempt = if plan.clipboard_free {
         let owned = text.to_string();
@@ -636,6 +644,11 @@ pub async fn insert_dictation_text(app_handle: &AppHandle, text: &str) -> Result
     Ok(())
 }
 
+/// Whether a prepared transcript holds nothing worth inserting.
+fn nothing_to_type(prepared: &str) -> bool {
+    prepared.trim().is_empty()
+}
+
 /// What the Dictation settings need to draw the cleanup toggle: whether it is
 /// on, whether Apple's on-device model can run it, and why not when it cannot.
 #[tauri::command]
@@ -732,6 +745,15 @@ mod tests {
 
     fn ms(n: u64) -> Option<std::time::Duration> {
         Some(std::time::Duration::from_millis(n))
+    }
+
+    #[test]
+    fn a_dictation_of_only_thinking_sounds_types_nothing() {
+        for heard in ["Um.", "uh, um", "Hmm..."] {
+            let prepared = tauri_plugin_voice_transcription::prepare_transcript(heard, &[]);
+            assert!(nothing_to_type(&prepared), "{heard:?} -> {prepared:?}");
+        }
+        assert!(!nothing_to_type("Yes."));
     }
 
     fn dictating() -> EscapeLayers {

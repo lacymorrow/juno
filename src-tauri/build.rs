@@ -94,13 +94,13 @@ fn emit_build_identity() {
 /// Compile `swift/DictationCleanup.swift`, the bridge to Apple's on-device
 /// language model, into a static library and link it.
 ///
-/// Juno targets macOS 12.3 and ships a universal binary, while the
+/// Juno targets macOS 14.0 and ships a universal binary, while the
 /// FoundationModels framework exists only in the macOS 26 SDK and runs only on
 /// Apple Silicon. So the framework is never a hard dependency:
 ///
 /// - the Swift source guards every use with `canImport` and `@available`;
 /// - the framework is linked WEAKLY (`-weak_framework`), so dyld leaves it
-///   unresolved on macOS 12 to 25 and the app still launches;
+///   unresolved on macOS 14 to 25 and the app still launches;
 /// - the Swift autolink entry for the framework is turned off, because an
 ///   autolinked framework is a strong one;
 /// - when the build is for Intel, or the SDK has no FoundationModels, or the
@@ -149,7 +149,7 @@ fn build_foundation_models_bridge() {
     let want_fm = arch == "arm64" && sdk_has_fm;
 
     let lib = format!("{out_dir}/libjunofm.a");
-    let target = format!("{arch}-apple-macos12.3");
+    let target = format!("{arch}-apple-macos14.0");
     let compile = |no_fm: bool| -> bool {
         let mut cmd = std::process::Command::new("xcrun");
         cmd.args(["swiftc", "-parse-as-library", "-O", "-swift-version", "5"])

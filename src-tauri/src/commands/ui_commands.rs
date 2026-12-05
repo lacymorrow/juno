@@ -569,6 +569,23 @@ impl UIManager {
         self.last_submission_time = Some(now);
         self.last_submission_query = Some(query.clone());
 
+        // Juno is working: this message will wait its turn, so the bar keeps
+        // showing the run that is going rather than a new one starting.
+        let waits = self
+            .app_handle
+            .try_state::<crate::state::AppState>()
+            .is_some_and(|state| state.message_queue.is_busy());
+        if waits {
+            self.input_value.clear();
+            return self
+                .app_handle
+                .emit(
+                    events::agent::QUERY_READY,
+                    serde_json::json!({ "query": query }),
+                )
+                .map_err(|e| format!("Failed to submit query: {}", e));
+        }
+
         // Set immediate submitting state for UI feedback
         self.last_submitted_value = query.clone();
         self.current_error = None;
@@ -669,10 +686,7 @@ impl UIManager {
             query
         );
 
-        if query.trim().is_empty() {
-            return Ok(());
-        }
-
+        // An empty query is a picture sent on its own: it starts a run too.
         if self.bar_state == BarState::Submitting && self.last_submitted_value == query {
             return Ok(());
         }
@@ -1553,16 +1567,6 @@ pub async fn ui_handle_interaction(
                     // Handle initialization specially - just acknowledge receipt
                     debug!("Initialized bar component: {}", element_id);
                     Ok(())
-                }
-                ui::interaction_types::ENTER => {
-                    // Handle enter key - submit current input if any
-                    debug!("Enter key pressed on bar component: {}", element_id);
-                    if manager.input_value.trim().is_empty() {
-                        Ok(())
-                    } else {
-                        let input_value = manager.input_value.clone();
-                        manager.handle_bar_submit(input_value).await
-                    }
                 }
                 _ => {
                     warn!(

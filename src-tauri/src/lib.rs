@@ -43,6 +43,7 @@ pub mod commands;
 pub mod connectivity; // Can Juno answer right now: network and provider health, for the dot and submit_query
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
+pub mod conversation_seen; // Which messages arrived while you were away: the "New" line
 pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
 pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
@@ -51,6 +52,7 @@ pub mod deep_link; // juno:// links: navigation only, never a change
 pub mod demo; // Golden demo builds that carry their own Anthropic key
 pub mod dictation_cleanup; // On-device grammar pass for dictation (Apple FoundationModels)
 pub mod dictation_monitor; // Module for intelligent dictation input handling
+pub mod drafts; // Half-typed messages, kept per conversation
 pub mod error_handling; // Error handling, recovery mechanisms, and graceful degradation
 pub mod events; // Event handling system for shortcuts and voice transcription
 pub mod export; // A response as a document: copy, share sheet, Save as Markdown/HTML
@@ -61,6 +63,8 @@ pub mod input_control; // Background operation and consent for taking the physic
 pub mod integration; // Application integration patterns, component coordination, and event listeners
 pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
+pub mod message_queue; // Messages sent while Juno works, waiting their turn
+pub mod model_host; // Can Juno fetch a model from Hugging Face on this network: one answer for every download
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
@@ -71,6 +75,7 @@ pub mod secrets; // API keys and the cloud device key, in the OS credential stor
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
+pub mod single_instance; // a second launch brings the running Juno forward
 pub mod startup; // Application startup, initialization, and bootstrapping
 pub mod startup_timing; // [Startup] log lines: milliseconds to each launch milestone
 pub mod startup_windows; // Which windows are built at launch, in what order, and the rest after
@@ -298,11 +303,23 @@ pub fn install_crypto_provider() {
 /// not a reason to refuse to quit.
 const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();
+    startup::init_logging();
+    let context = get_tauri_context();
+    // Only one Juno runs. A second launch hands itself over and stops here,
+    // before it touches the Keychain, the hotkeys or the microphone.
+    if !single_instance::preflight(&context.config().identifier) {
+        return;
+    }
     // Every saved key, read out of the credential store once, here on the main
     // thread before any async work, so no request ever waits on the Keychain.
     secrets::load();
@@ -320,7 +337,30 @@ pub fn run() {
     crash_marker::start(env!("CARGO_PKG_VERSION"));
 
     // --- Tauri Application Builder ---
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows' half of `single_instance`. First, so a second launch exits before
+    // the other plugins set up.
+    //
+    // The plugin keeps its mutex in managed state (`MutexHandle`), not in the
+    // resource table, so `cleanup_before_exit` does not release it. A restart
+    // from off the main thread (both Juno restart commands) goes through
+    // `RunEvent::Exit`, where the plugin's own `on_event` releases it before
+    // Tauri starts the new process. A restart on the main thread releases
+    // nothing, and is safe only because the old process exits right after
+    // spawning the new one. The release also comes before Juno's exit cleanup,
+    // so Windows has no `single_instance::quitting()` guard.
+    #[cfg(windows)]
+    let builder = if single_instance::BuildKind::current() == single_instance::BuildKind::Release {
+        builder.plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
+            single_instance::receive(single_instance::Launch {
+                parent_pid: 0,
+                args,
+            });
+        }))
+    } else {
+        builder
+    };
+    let builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -358,6 +398,12 @@ pub fn run() {
             get_starters,
             check_server_status,
             submit_query,
+            commands::message_queue::get_message_queue,
+            commands::message_queue::remove_queued_message,
+            commands::message_queue::edit_queued_message,
+            commands::message_queue::move_queued_message_up,
+            commands::message_queue::send_queued_message_now,
+            commands::message_queue::take_returned_draft,
             anthropic::clear_conversation_history, // Add conversation history clearing
             commands::test_system_context,         // Test system context gathering
             // The fourteen orchestrator commands that used to sit here are gone.
@@ -511,6 +557,8 @@ pub fn run() {
             crate::demo::get_demo_info,
             crate::build_info::get_build_info,
             crate::connectivity::get_connectivity,
+            crate::model_host::recheck_model_host,
+            crate::model_host::get_model_host_status,
             crate::readiness::get_startup_readiness,
             update_provider_model,
             update_provider_max_tokens,
@@ -656,10 +704,14 @@ pub fn run() {
             validate_keyboard_shortcut,
             commands::conversations::list_conversations,
             commands::conversations::get_current_conversation_id,
+            commands::conversations::conversation_seen_commit,
+            commands::conversations::conversation_unseen_since,
             commands::conversations::load_conversation,
             commands::conversations::open_claude_turn_conversation,
             commands::conversations::new_conversation,
             commands::conversations::delete_conversation,
+            drafts::get_draft,
+            drafts::save_draft,
             commands::escape_key_coordinator::set_bar_pane_open,
             commands::escape_key_coordinator::get_escape_key_coordinator_status,
             commands::escape_key_coordinator::force_unregister_escape_key,
@@ -759,8 +811,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            platform::file_panels::load_chat_import,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,
@@ -844,6 +894,7 @@ pub fn run() {
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,
@@ -972,6 +1023,9 @@ pub fn run() {
             if let Err(e) = startup_windows::create_bar(&app_handle) {
                 tracing::error!("Could not build the floating bar: {}", e);
             }
+            // There is a window to bring forward now: take any launch that
+            // arrived while this one was starting.
+            single_instance::open(&app_handle);
 
             // Juno's speaking level goes to every window from here on.
             tts::speech_level::bind(app_handle.clone());
@@ -1214,6 +1268,7 @@ pub fn run() {
                 let follow_app = app.handle().clone();
                 crate::platform::cursor_follow::start(follow_app.clone());
                 crate::platform::app_activation::watch(&follow_app);
+                crate::platform::session_lock::watch(&follow_app);
                 tauri::async_runtime::spawn(async move {
                     if let Ok(mgr) = crate::settings::manager::SettingsManager::new(follow_app) {
                         let enabled = mgr
@@ -1262,24 +1317,17 @@ pub fn run() {
     });
 
     // Build the app, then run with event callback for dock click (RunEvent::Reopen) support
-    match builder.build(get_tauri_context()) {
+    match builder.build(context) {
         Ok(app) => {
             // Run with callback to handle macOS dock icon click and window lifecycle events
             app.run(|app_handle, event| {
                 match event {
                     tauri::RunEvent::Reopen { .. } => {
-                        // macOS: the Dock icon climbs the same ladder as the
-                        // tray icon, one rung per click. From hidden, Juno
-                        // comes back as the bar's text input.
+                        // macOS: a Dock click.
                         let app = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            let surface = window_management::active_chat_surface(&app);
-                            window_management::climb_chat_ladder(&app, surface).await;
+                            window_management::answer_reopen(&app).await;
                         });
-                        // In menu-bar-only mode this click is usually someone
-                        // hunting for an app they cannot see. Count it, and
-                        // say where Juno went.
-                        commands::dock_icon::handle_reopen(app_handle);
                     }
                     // The red X on the chat window means "put it away", not
                     // "destroy it". Destroying loses its React state and its
@@ -1360,8 +1408,17 @@ pub fn run() {
                     // `kill_on_drop` covers a drop on a live runtime, not the app
                     // being torn down around the children (their conversations
                     // survive via their session ids on disk).
+                    // The quit has begun, well before `Exit`. A launch that
+                    // arrives in between must wait for this process rather
+                    // than be accepted by a copy that is about to go (LAC-9538).
+                    // Nothing in Juno calls `prevent_exit`, so this is final.
+                    tauri::RunEvent::ExitRequested { .. } => {
+                        single_instance::quitting();
+                    }
                     tauri::RunEvent::Exit => {
                         crash_marker::breadcrumb("quitting");
+                        // Again, for an exit that skipped `ExitRequested`.
+                        single_instance::quitting();
                         // Bounded, like the cleanup below it and for the same
                         // reason: this runs on the main thread inside AppKit's
                         // terminate, so an await here that is never woken (the

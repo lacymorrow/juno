@@ -52,7 +52,7 @@ jobs:
       # `rust-toolchain.toml` and auto-installs that toolchain with only the
       # *host* target, so `dtolnay/rust-toolchain@stable` would add
       # x86_64-apple-darwin to a toolchain cargo never invokes and the build
-      # fails with `can't find crate for core`. The `rust` job in `ci.yml` gets
+      # fails with `can't find crate for core`. The `rust-macos` job in `ci.yml` gets
       # away with @stable because it only ever needs the host target. Same
       # reasoning, same two steps, as release-tauri.yml and build-branch.yml.
       - name: Read pinned Rust toolchain
