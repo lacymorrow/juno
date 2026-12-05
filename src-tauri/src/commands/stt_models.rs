@@ -1329,8 +1329,7 @@ async fn download_from_any_host(
     let Some(files) = mirror else {
         return outcome;
     };
-    if outcome != Err(FetchError::HostUnavailable)
-        || cancel.load(Ordering::SeqCst)
+    if !mirror_may_help(&outcome, cancel.load(Ordering::SeqCst))
         || !crate::model_mirror::answers().await
     {
         return outcome;
@@ -1338,6 +1337,13 @@ async fn download_from_any_host(
     info!("[SttModels] Downloading {} from Juno's own copy", def.id);
     let files = mirror_plan(files);
     run_download(app, def, state, cancel, activate_when_done, files).await
+}
+
+/// Whether Juno's own copy is worth trying after this Hugging Face outcome.
+/// Only for a network that blocks Hugging Face: any other failure would fail
+/// the same way from the copy, and a cancel means stop.
+fn mirror_may_help(outcome: &Result<(), FetchError>, cancelled: bool) -> bool {
+    !cancelled && *outcome == Err(FetchError::HostUnavailable)
 }
 
 async fn run_download(
@@ -2631,6 +2637,25 @@ mod tests {
         assert!(plan.iter().all(|f| f.url.contains("/resolve/7df2cab7")));
         assert_eq!(expected_total_bytes(PARAKEET_CTC_ID), 612_689_838);
         assert_eq!(ctc.size_mb, 612);
+    }
+
+    #[test]
+    fn the_copy_is_tried_only_when_this_network_blocks_hugging_face() {
+        use crate::model_host::HostStatus;
+        // A refusal before the download and a block found by it both count.
+        assert!(mirror_may_help(
+            &Err(FetchError::for_host(HostStatus::Blocked)),
+            false
+        ));
+        assert!(mirror_may_help(&Err(FetchError::HostUnavailable), false));
+        assert!(!mirror_may_help(&Err(FetchError::HostUnavailable), true));
+        assert!(!mirror_may_help(&Ok(()), false));
+        assert!(!mirror_may_help(
+            &Err(FetchError::for_host(HostStatus::Offline)),
+            false
+        ));
+        assert!(!mirror_may_help(&Err(FetchError::NoSpace), false));
+        assert!(!mirror_may_help(&Err(FetchError::Cancelled), false));
     }
 
     #[test]

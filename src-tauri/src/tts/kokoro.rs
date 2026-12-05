@@ -388,20 +388,43 @@ fn kokoro_can_arrive() -> bool {
 /// Face.
 static MIRROR_FETCHING: AtomicBool = AtomicBool::new(false);
 
+/// One mirror fetch at a time: they share a partial directory, and a second
+/// one would delete the first one's files when it finished.
+static MIRROR_FETCH: StdMutex<()> = StdMutex::new(());
+
+/// Clears `MIRROR_FETCHING` however the fetch ends, a panic included.
+struct Fetching;
+
+impl Fetching {
+    fn start() -> Self {
+        MIRROR_FETCHING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        MIRROR_FETCHING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Fetch the voice from Juno's own copy. Blocking: every caller of
 /// `load_kokoro` is on a blocking thread.
+///
+/// Not cancellable, on purpose: it resumes where it stopped, so quitting
+/// midway costs nothing, and switching voice should not throw away a download
+/// the person will want the moment they switch back.
 fn fetch_from_mirror() -> Result<(), String> {
     use crate::commands::model_download::FetchError;
+    let _one_at_a_time = MIRROR_FETCH.lock().unwrap_or_else(|p| p.into_inner());
     let dir = crate::tts::voices::kokoro_model_dir().ok_or("No home directory for the voice")?;
     let fetched = tauri::async_runtime::block_on(async {
         if !crate::model_mirror::answers().await {
             return Err(FetchError::HostUnavailable);
         }
         info!("[Kokoro] Downloading the voice from Juno's own copy (about 327 MB)");
-        MIRROR_FETCHING.store(true, Ordering::SeqCst);
-        let fetched = crate::model_mirror::fetch_into(crate::model_mirror::KOKORO, &dir).await;
-        MIRROR_FETCHING.store(false, Ordering::SeqCst);
-        fetched
+        let _fetching = Fetching::start();
+        crate::model_mirror::fetch_into(crate::model_mirror::KOKORO, &dir).await
     });
     fetched.map_err(|e| {
         warn!("[Kokoro] Could not fetch the voice: {}", e.detail());
