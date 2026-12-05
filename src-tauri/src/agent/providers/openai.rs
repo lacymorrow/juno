@@ -467,15 +467,21 @@ impl OpenAIBrain {
                     converted_messages.push(converted);
                 }
                 Err(e) => {
+                    // Nothing reaches this today, and the way to re-check
+                    // that is the single `?` in `convert_message_to_openai`:
+                    // `serde_json::to_string` on a tool call's `input`, which
+                    // is a `serde_json::Value` and so always serialises. A
+                    // second `?` there would make this arm live again.
                     log::warn!("Error converting message to OpenAI format: {}", e);
                 }
             }
 
-            // Flush at the end of the tool block, never inside it: every `tool`
-            // reply to one assistant turn has to stay contiguous, so a `user`
-            // turn wedged between two of them is rejected by stricter servers.
-            // A dropped conversion must not strand a pending image either, which
-            // is why this runs whether or not the message above converted.
+            // Flush at the end of the tool block, never inside it, so a `user`
+            // turn never lands between two `tool` replies to one assistant turn.
+            // The Chat Completions reference does not state that as a rule -- it
+            // describes `tool_call_id` only as "Tool call that this message is
+            // responding to" -- but replies directly after their call is the one
+            // ordering the docs ever show, and keeping to it costs nothing here.
             let tool_block_continues = messages
                 .get(index + 1)
                 .is_some_and(|next| next.role == Role::Tool);
@@ -811,9 +817,9 @@ mod tests {
         );
     }
 
-    /// Every `tool` reply to one assistant turn has to stay contiguous, so two
-    /// screenshots flush as one relay turn *after* the block, never between the
-    /// replies.
+    /// Two screenshots in one tool block flush as a single relay turn *after*
+    /// the block, never between the replies, so the `tool` replies to one
+    /// assistant turn stay next to the turn that called them.
     #[test]
     fn two_screenshots_in_one_tool_block_flush_once_after_it() {
         let messages = vec![
