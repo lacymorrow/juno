@@ -405,7 +405,7 @@ mod macos_impl {
     use core_foundation_sys::base::CFEqual;
     use core_graphics::geometry::{CGPoint, CGSize};
     use std::os::raw::c_void;
-    use tracing::debug;
+    use tracing::{debug, warn};
 
     /// The most ancestors read for one chain.
     const MAX_CHAIN: usize = 60;
@@ -765,8 +765,14 @@ mod macos_impl {
                 );
             }
         }
+        // Warn, not debug: this is the single case where the cover check is
+        // silently inert, so a click lands with nothing known about what is on
+        // top of it. It is what a wedged app looks like from here, and the
+        // click still proceeds deliberately (refusing on a failed read would
+        // stop clicks that work today). Both reviews of #1157 asked for it to
+        // be findable in the log rather than only at debug level.
         if hit_tests_failed > 0 && hit_tests_failed == points_tried {
-            debug!(
+            warn!(
                 "[AX] every hit test of this element failed ({hit_tests_failed} points); \
                  clicking it without knowing what is on top"
             );
