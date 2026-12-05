@@ -10,7 +10,9 @@
 //! The frontend only renders the button and calls [`cli_setup_run`]. Written
 //! fresh for Juno; no code is ported, so no third-party notice applies.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -27,11 +29,40 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The official installer for the Claude CLI: the script Anthropic publishes.
-const CLAUDE_INSTALL_SCRIPT: &str = "curl -fsSL https://claude.ai/install.sh | bash";
+const CLAUDE_INSTALL_SCRIPT: &str =
+    "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash";
 
-/// The message to send again once the tool is ready. One slot: only the
-/// newest refused message is worth repeating.
-static PENDING_RETRY: Mutex<Option<String>> = Mutex::new(None);
+/// Refused messages the button can send again, each under the id its card
+/// carries. A card sends only its own message, never another conversation's,
+/// and a button with no id or an unknown one (model-written text, a card from
+/// before a relaunch) sends nothing. Oldest are dropped past the cap.
+const MAX_PENDING_RETRIES: usize = 8;
+static PENDING_RETRIES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+
+/// One setup per tool at a time: two cards or two windows must not start two
+/// installs or two browser sign-ins.
+static CLAUDE_BUSY: AtomicBool = AtomicBool::new(false);
+static CODEX_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct BusyGuard(&'static AtomicBool);
+
+impl BusyGuard {
+    fn acquire(tool: CliTool) -> Option<Self> {
+        let flag = match tool {
+            CliTool::Claude => &CLAUDE_BUSY,
+            CliTool::Codex => &CODEX_BUSY,
+        };
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| BusyGuard(flag))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliTool {
@@ -104,14 +135,18 @@ pub fn problem_line(tool: CliTool, problem: CliProblem) -> String {
 /// The reply for a refused turn: the line, and the one button that fixes it.
 /// Remembers `query` so the button can send it again.
 pub fn setup_reply(tool: CliTool, problem: CliProblem, query: &str) -> Reply {
-    if let Ok(mut slot) = PENDING_RETRY.lock() {
-        *slot = Some(query.to_string());
+    let retry_id = uuid::Uuid::new_v4().to_string();
+    if let Ok(mut retries) = PENDING_RETRIES.lock() {
+        retries.push_back((retry_id.clone(), query.to_string()));
+        while retries.len() > MAX_PENDING_RETRIES {
+            retries.pop_front();
+        }
     }
-    build_reply(tool, problem)
+    build_reply(tool, problem, &retry_id)
 }
 
-/// The reply alone, with no side effect on the retry slot.
-fn build_reply(tool: CliTool, problem: CliProblem) -> Reply {
+/// The reply alone, with no side effect on the retry list.
+fn build_reply(tool: CliTool, problem: CliProblem, retry_id: &str) -> Reply {
     let line = problem_line(tool, problem);
     let label = match problem {
         CliProblem::SignedOut => "Sign in",
@@ -119,7 +154,7 @@ fn build_reply(tool: CliTool, problem: CliProblem) -> Reply {
     };
     Reply::card(
         format!(
-            "{line}\n\n<CliSetupButton tool=\"{}\" problem=\"{}\" label=\"{label}\" primary />",
+            "{line}\n\n<CliSetupButton tool=\"{}\" problem=\"{}\" label=\"{label}\" retry=\"{retry_id}\" primary />",
             tool.id(),
             problem.id()
         ),
@@ -127,8 +162,11 @@ fn build_reply(tool: CliTool, problem: CliProblem) -> Reply {
     )
 }
 
-fn take_pending_retry() -> Option<String> {
-    PENDING_RETRY.lock().ok().and_then(|mut slot| slot.take())
+fn take_pending_retry(retry_id: Option<&str>) -> Option<String> {
+    let retry_id = retry_id?;
+    let mut retries = PENDING_RETRIES.lock().ok()?;
+    let at = retries.iter().position(|(id, _)| id == retry_id)?;
+    retries.remove(at).map(|(_, query)| query)
 }
 
 /// What happened, for the button to show.
@@ -141,6 +179,8 @@ pub enum SetupOutcome {
     StillSignedOut,
     /// The install did not finish.
     InstallFailed,
+    /// Another press is already setting this tool up.
+    Busy,
 }
 
 async fn is_installed(tool: CliTool) -> bool {
@@ -239,7 +279,10 @@ async fn sign_in(tool: CliTool) -> bool {
 
 /// Install if needed, then sign in if needed, then say whether the tool is
 /// ready. Reads state from the tool at each step.
-pub async fn run_setup(tool: CliTool) -> SetupOutcome {
+pub async fn run_setup(tool: CliTool, retry_id: Option<&str>) -> SetupOutcome {
+    let Some(_busy) = BusyGuard::acquire(tool) else {
+        return SetupOutcome::Busy;
+    };
     if !is_installed(tool).await {
         info!("[CliSetup] Installing {}", tool.id());
         if !install(tool).await || !is_installed(tool).await {
@@ -254,15 +297,19 @@ pub async fn run_setup(tool: CliTool) -> SetupOutcome {
         }
     }
     SetupOutcome::Ready {
-        retry: take_pending_retry(),
+        retry: take_pending_retry(retry_id),
     }
 }
 
 /// Run the button's action. `tool` is `claude` or `codex`.
 #[tauri::command]
-pub async fn cli_setup_run(app: tauri::AppHandle, tool: String) -> Result<SetupOutcome, String> {
+pub async fn cli_setup_run(
+    app: tauri::AppHandle,
+    tool: String,
+    retry: Option<String>,
+) -> Result<SetupOutcome, String> {
     let tool = CliTool::from_id(&tool).ok_or_else(|| "Unknown tool".to_string())?;
-    let outcome = run_setup(tool).await;
+    let outcome = run_setup(tool, retry.as_deref()).await;
     if matches!(outcome, SetupOutcome::Ready { .. }) {
         // Settings, the warm spare and the default-provider rule all listen.
         if let Err(e) = app.emit(
@@ -294,7 +341,7 @@ mod tests {
     fn the_reply_has_one_button_and_no_command_or_api_words() {
         for tool in [CliTool::Claude, CliTool::Codex] {
             for problem in [CliProblem::Missing, CliProblem::SignedOut] {
-                let reply = build_reply(tool, problem);
+                let reply = build_reply(tool, problem, "r1");
                 assert_eq!(reply.display.matches("<CliSetupButton").count(), 1);
                 assert!(reply.display.contains("primary"));
                 let lower = reply.spoken.to_lowercase();
@@ -306,16 +353,55 @@ mod tests {
     }
 
     #[test]
-    fn the_refused_message_is_kept_once_for_the_retry() {
-        let _ = setup_reply(
-            CliTool::Claude,
-            CliProblem::SignedOut,
-            "what is on my screen",
-        );
+    fn each_card_sends_only_its_own_message_once() {
+        let id_of = |reply: &Reply| {
+            let after = reply.display.split("retry=\"").nth(1).unwrap_or_default();
+            after.split('"').next().unwrap_or_default().to_string()
+        };
+        let a = setup_reply(CliTool::Claude, CliProblem::SignedOut, "first message");
+        let b = setup_reply(CliTool::Codex, CliProblem::SignedOut, "second message");
+        let (a_id, b_id) = (id_of(&a), id_of(&b));
+        assert_ne!(a_id, b_id);
         assert_eq!(
-            take_pending_retry().as_deref(),
-            Some("what is on my screen")
+            take_pending_retry(Some(&a_id)).as_deref(),
+            Some("first message")
         );
-        assert_eq!(take_pending_retry(), None);
+        assert_eq!(take_pending_retry(Some(&a_id)), None);
+        assert_eq!(
+            take_pending_retry(Some(&b_id)).as_deref(),
+            Some("second message")
+        );
+    }
+
+    #[test]
+    fn a_button_without_a_known_id_sends_nothing() {
+        let _ = setup_reply(CliTool::Claude, CliProblem::SignedOut, "kept");
+        assert_eq!(take_pending_retry(None), None);
+        assert_eq!(take_pending_retry(Some("made-up-by-the-model")), None);
+    }
+
+    #[test]
+    fn only_one_setup_runs_per_tool() {
+        let first = BusyGuard::acquire(CliTool::Codex);
+        assert!(first.is_some());
+        assert!(BusyGuard::acquire(CliTool::Codex).is_none());
+        assert!(BusyGuard::acquire(CliTool::Claude).is_some());
+        drop(first);
+        assert!(BusyGuard::acquire(CliTool::Codex).is_some());
+    }
+
+    #[test]
+    fn outcomes_serialize_the_way_the_button_reads_them() {
+        let ready = serde_json::to_string(&SetupOutcome::Ready {
+            retry: Some("hi".to_string()),
+        });
+        assert_eq!(ready.as_deref().ok(), Some(r#"{"ready":{"retry":"hi"}}"#));
+        for (outcome, text) in [
+            (SetupOutcome::StillSignedOut, "\"still_signed_out\""),
+            (SetupOutcome::InstallFailed, "\"install_failed\""),
+            (SetupOutcome::Busy, "\"busy\""),
+        ] {
+            assert_eq!(serde_json::to_string(&outcome).as_deref().ok(), Some(text));
+        }
     }
 }

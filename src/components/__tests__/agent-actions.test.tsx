@@ -103,14 +103,14 @@ describe("CliSetupButton", () => {
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen" } } : undefined,
     );
-    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" primary />);
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" retry="r-1" primary />);
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() =>
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
         query: "what is on my screen",
       }),
     );
-    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude" });
+    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: "r-1" });
   });
 
   it("says to try again when sign in did not finish, and sends nothing", async () => {
@@ -118,6 +118,14 @@ describe("CliSetupButton", () => {
     render(<CliSetupButton tool="codex" problem="signed_out" label="Sign in" />);
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText(/try again/i)).toBeTruthy();
+    expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", expect.anything());
+  });
+
+  it("says the install did not finish, and sends nothing", async () => {
+    mockedInvoke.mockResolvedValue("install_failed");
+    render(<CliSetupButton tool="codex" problem="missing" label="Install" primary />);
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    expect(await screen.findByText(/didn't install/i)).toBeTruthy();
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", expect.anything());
   });
 });
