@@ -359,6 +359,9 @@ setting_keys! {
     DictationInsertionMode,
     LivePartialTranscription,
     AgentMode,
+    ChatterboxExaggeration,
+    ChatterboxHd,
+    SupertonicSpeed,
     // Protected from here down.
     PermissionMode,
     AskBeforeSend,
@@ -750,6 +753,42 @@ impl SettingKey {
                 V::Choice(&["single", "multi"]),
                 "agent.agent_mode",
             ),
+            K::ChatterboxExaggeration => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.chatterbox_emotion",
+                    "Chatterbox emotion",
+                    Pane::Audio,
+                    "chatterbox-exaggeration",
+                    V::Number { min: 0.0, max: 2.0 },
+                    "audio.chatterbox_exaggeration",
+                )
+            },
+            K::ChatterboxHd => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.chatterbox_higher_quality",
+                    "Chatterbox higher quality",
+                    Pane::Audio,
+                    "chatterbox-hd",
+                    V::Bool,
+                    "audio.chatterbox_use_hd",
+                )
+            },
+            K::SupertonicSpeed => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.supertonic_speed",
+                    "Supertonic speed",
+                    Pane::Audio,
+                    "supertonic-speed",
+                    V::Number { min: 0.5, max: 2.0 },
+                    "audio.supertonic_speed",
+                )
+            },
 
             // Protected: the agent may show these and never change them.
             K::PermissionMode => SettingSpec {
@@ -1511,6 +1550,7 @@ mod tests {
             include_str!("../../../src/components/settings/sections/DictationCleanupRow.tsx"),
             include_str!("../../../src/components/settings/NotificationsGroup.tsx"),
             include_str!("../../../src/components/settings/AgentModeGroup.tsx"),
+            include_str!("../../../src/components/settings/sections/TtsEngineGroup.tsx"),
         ]
         .join("\n");
         for spec in all_specs() {

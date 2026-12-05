@@ -21,9 +21,13 @@ const registry = readFileSync(
   "utf8",
 );
 
-/** Every anchor the registry declares, i.e. every string literal in it. */
+/**
+ * Every anchor the registry declares: the string right after the `Pane::X`
+ * argument of each `row(...)` call. Not every literal in the file, so an
+ * unrelated kebab-case string cannot vouch for a row.
+ */
 const registered = new Set(
-  [...registry.matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]),
+  [...registry.matchAll(/Pane::\w+,\s*"([a-z0-9-]+)"/g)].map((m) => m[1]),
 );
 
 function tsxFiles(dir: string): string[] {
@@ -59,11 +63,22 @@ const NOT_A_SETTING: Record<string, string> = {
   "reset-all-settings": "an action, and the agent must not wipe the person's setup",
   "restart-onboarding": "an action",
   "app-updates": "the update status and its button",
-  "auto-update-check": "guardrail (`updates.`): what code Juno installs. Agent-readable only after an owner decision on the protected list",
-  "update-prereleases": "guardrail (`updates.`): the release channel. Same owner decision",
-  "max-tokens": "guardrail (`providers.`): spend per request. Same owner decision",
-  "temperature": "guardrail (`providers.`): provider tuning. Same owner decision",
   "capture-failure": "a status line, not a control",
+  "chatterbox-ref-audio": "points speech at a network URL; not the agent's to set",
+  "supertonic-server-url": "points speech at a network host; not the agent's to set",
+};
+
+/**
+ * Rows that hold a value but sit behind a guardrail prefix (\`updates.\`,
+ * \`providers.\`), so the agent may not set them. Whether it may at least read
+ * them is the owner's call on the protected list (LAC-9874). Policed like the
+ * ratchet: when a row gets a key it must leave this list.
+ */
+const AWAITING_OWNER_DECISION: Record<string, string> = {
+  "auto-update-check": "updates.: what code Juno installs",
+  "update-prereleases": "updates.: the release channel",
+  "max-tokens": "providers.: spend per request",
+  "temperature": "providers.: provider tuning",
 };
 
 /**
@@ -74,11 +89,6 @@ const NOT_YET_COVERED: string[] = [
   "show-juno-in",
   "dictation-dictionary",
   "bar-appearance",
-  "chatterbox-ref-audio",
-  "chatterbox-exaggeration",
-  "chatterbox-hd",
-  "supertonic-server-url",
-  "supertonic-speed",
   "voice-engine",
 ];
 
@@ -96,6 +106,7 @@ describe("every Settings-window row is reachable by the settings tool", () => {
         ([anchor]) =>
           !registered.has(anchor) &&
           !(anchor in NOT_A_SETTING) &&
+          !(anchor in AWAITING_OWNER_DECISION) &&
           !NOT_YET_COVERED.includes(anchor),
       )
       .map(([anchor, file]) => `${anchor} (${file})`);
@@ -114,5 +125,9 @@ describe("every Settings-window row is reachable by the settings tool", () => {
       (anchor) => registered.has(anchor) || !rows.has(anchor),
     );
     expect(staleReasons, "Remove these from NOT_A_SETTING").toEqual([]);
+    const staleAwaiting = Object.keys(AWAITING_OWNER_DECISION).filter(
+      (anchor) => registered.has(anchor) || !rows.has(anchor),
+    );
+    expect(staleAwaiting, "Remove these from AWAITING_OWNER_DECISION").toEqual([]);
   });
 });

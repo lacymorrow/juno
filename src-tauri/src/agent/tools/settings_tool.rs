@@ -523,6 +523,14 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
             json!(crate::commands::stt::get_live_partial_transcription(app.clone()).await?)
         }
         K::AgentMode => json!(crate::commands::providers::get_agent_mode(app.clone()).await?),
+        K::ChatterboxExaggeration => json!(
+            manager(app)?
+                .get_audio_settings()
+                .await?
+                .chatterbox_exaggeration
+        ),
+        K::ChatterboxHd => json!(manager(app)?.get_audio_settings().await?.chatterbox_use_hd),
+        K::SupertonicSpeed => json!(manager(app)?.get_audio_settings().await?.supertonic_speed),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }
@@ -789,6 +797,39 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         K::AgentMode => {
             crate::commands::providers::set_agent_mode(app.clone(), want_text(change)?.to_string())
                 .await?;
+        }
+        // The window saves the whole Chatterbox / Supertonic group at once, so
+        // read it, change the one field, and send it back. The reference-audio
+        // and server URLs are passed through untouched: they point speech at a
+        // network host and are not the agent's to set.
+        K::ChatterboxExaggeration | K::ChatterboxHd => {
+            let audio = manager(app)?.get_audio_settings().await?;
+            let mut exaggeration = audio.chatterbox_exaggeration;
+            let mut use_hd = audio.chatterbox_use_hd;
+            if key == K::ChatterboxExaggeration {
+                exaggeration = want_number(change)? as f32;
+            } else {
+                use_hd = want_bool(change)?;
+            }
+            crate::tts::set_chatterbox_settings_command(
+                audio.chatterbox_reference_audio_url,
+                exaggeration,
+                use_hd,
+                app.clone(),
+                app_state(app)?,
+            )
+            .await?;
+        }
+        K::SupertonicSpeed => {
+            let audio = manager(app)?.get_audio_settings().await?;
+            crate::tts::set_supertonic_settings_command(
+                audio.supertonic_server_url,
+                None,
+                want_number(change)?,
+                app.clone(),
+                app_state(app)?,
+            )
+            .await?;
         }
         K::BetaFeatures => {
             // Saves, and announces `beta-features-changed` so an open window follows.
