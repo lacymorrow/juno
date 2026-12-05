@@ -640,10 +640,15 @@ pub fn run() {
             commands::frontend_log::frontend_log,
             commands::dock_icon::set_dock_icon_visible,
 
+            greeting::set_launch_greeting,
+            greeting::set_first_run_intro,
+            greeting::set_quiet_at_login,
+            greeting::set_no_voice_notice,
             // Sound Commands
             play_error_sound,
             get_sound_enabled,
             set_sound_enabled,
+            set_cue_enabled,
             // Tool Configuration Commands
             get_tool_configurations,
             get_tool_config,

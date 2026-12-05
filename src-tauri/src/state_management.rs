@@ -225,6 +225,7 @@ async fn initialize_audio_state(app_handle: AppHandle) -> Result<(), String> {
         match manager.get_audio_settings().await {
             Ok(audio) => {
                 let _ = app_state.set_sound_enabled(audio.sound_enabled);
+                crate::commands::sound::apply_cue_switches(&audio);
             }
             Err(e) => warn!("Could not read the sound switch at startup: {}", e),
         }

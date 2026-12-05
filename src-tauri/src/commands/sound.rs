@@ -175,16 +175,75 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
     final_path
 }
 
+/// The per-cue switches, read from memory like the master one so a cue costs
+/// no store read. Loaded at launch and on reset by [`apply_cue_switches`].
+static LISTENING_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GOT_IT_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static FAILED_CUE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn cue_switch(cue: Cue) -> &'static std::sync::atomic::AtomicBool {
+    match cue {
+        Cue::Listening(_) => &LISTENING_CUE_ON,
+        Cue::GotIt(_) => &GOT_IT_CUE_ON,
+        Cue::Failed => &FAILED_CUE_ON,
+    }
+}
+
+/// Load the saved per-cue switches into memory.
+pub fn apply_cue_switches(audio: &crate::settings::AudioSettings) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LISTENING_CUE_ON.store(audio.listening_cue, Relaxed);
+    GOT_IT_CUE_ON.store(audio.got_it_cue, Relaxed);
+    FAILED_CUE_ON.store(audio.failed_cue, Relaxed);
+}
+
+/// Save one per-cue switch (`listening`, `got_it` or `failed`) and apply it.
+/// Used by the Settings window and the agent's `settings` tool.
+#[tauri::command]
+pub async fn set_cue_enabled(
+    app_handle: AppHandle,
+    cue: String,
+    enabled: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let manager = crate::settings::manager::SettingsManager::new(app_handle)
+        .map_err(|e| format!("Failed to initialize settings manager: {}", e))?;
+    let which = cue.clone();
+    manager
+        .update_audio_settings(move |audio| match which.as_str() {
+            "listening" => audio.listening_cue = enabled,
+            "got_it" => audio.got_it_cue = enabled,
+            "failed" => audio.failed_cue = enabled,
+            _ => {}
+        })
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {}", e))?;
+    match cue.as_str() {
+        "listening" => LISTENING_CUE_ON.store(enabled, Relaxed),
+        "got_it" => GOT_IT_CUE_ON.store(enabled, Relaxed),
+        "failed" => FAILED_CUE_ON.store(enabled, Relaxed),
+        other => {
+            return Err(format!(
+                "Unknown cue '{other}'; use listening, got_it or failed."
+            ))
+        }
+    }
+    info!("Cue {} set to {}", cue, enabled);
+    Ok(())
+}
+
 /// The skip reason logged when a cue's clip cannot be found on disk.
 const CLIP_NOT_FOUND: &str = "clip not found";
 
 /// Why a cue is not played, or `None` when it is. The one place the decision
 /// is made, so the log line and the behavior cannot disagree.
-fn skip_reason(sounds_enabled: bool) -> Option<&'static str> {
-    if sounds_enabled {
-        None
-    } else {
+fn skip_reason(sounds_enabled: bool, cue_enabled: bool) -> Option<&'static str> {
+    if !sounds_enabled {
         Some("sounds off")
+    } else if !cue_enabled {
+        Some("cue disabled")
+    } else {
+        None
     }
 }
 
@@ -214,7 +273,10 @@ pub fn play_cue(app: &AppHandle, cue: Cue) {
         .try_state::<crate::state::AppState>()
         .and_then(|s| s.get_sound_enabled().ok())
         .unwrap_or(true);
-    if let Some(reason) = skip_reason(enabled) {
+    if let Some(reason) = skip_reason(
+        enabled,
+        cue_switch(cue).load(std::sync::atomic::Ordering::Relaxed),
+    ) {
         info!("{}", decision_line(cue, Some(reason)));
         return;
     }
@@ -497,13 +559,16 @@ mod tests {
 
     #[test]
     fn a_cue_skipped_because_sounds_are_off_says_so() {
-        let reason = skip_reason(false);
+        let reason = skip_reason(false, true);
         assert_eq!(reason, Some("sounds off"));
         assert_eq!(
             decision_line(Cue::Listening(VoiceTarget::Agent), reason),
             "Cue listening skipped (sounds off)"
         );
-        assert_eq!(skip_reason(true), None);
+        assert_eq!(skip_reason(true, true), None);
+        assert_eq!(skip_reason(true, false), Some("cue disabled"));
+        // The master switch is named first when both are off.
+        assert_eq!(skip_reason(false, false), Some("sounds off"));
         assert_eq!(decision_line(Cue::Failed, None), "Cue failed played");
         assert_eq!(
             decision_line(Cue::GotIt(VoiceTarget::Dictation), None),

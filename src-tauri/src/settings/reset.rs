@@ -182,6 +182,7 @@ pub async fn refresh_running_app(app: &AppHandle, before: &Before) {
     if let Some(state) = app.try_state::<crate::state::AppState>() {
         // The cues read the mute switch from memory.
         let _ = state.set_sound_enabled(all.audio.sound_enabled);
+        crate::commands::sound::apply_cue_switches(&all.audio);
 
         if let Err(e) =
             crate::agent::tools::tool_config::load_tool_config_from_centralized_settings(

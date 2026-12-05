@@ -336,6 +336,7 @@ setting_keys! {
     OutputDevice,
     PlaySounds,
     OpenAtLogin,
+    LaunchGreeting,
     CursorColor,
     AgentShortcut,
     DictationShortcut,
@@ -347,6 +348,26 @@ setting_keys! {
     ToolCategories,
     McpServers,
     BetaFeatures,
+    FollowCursorDisplay,
+    ShowNotifications,
+    DontSpeak,
+    DictationCleanup,
+    CompanionMode,
+    SmartRouting,
+    DebugMode,
+    DictationClipboard,
+    DictationInsertionMode,
+    LivePartialTranscription,
+    AgentMode,
+    FirstRunIntro,
+    QuietAtLogin,
+    NoVoiceNotice,
+    ListeningCue,
+    GotItCue,
+    FailedCue,
+    ChatterboxExaggeration,
+    ChatterboxHd,
+    SupertonicSpeed,
     // Protected from here down.
     PermissionMode,
     AskBeforeSend,
@@ -383,6 +404,13 @@ impl SettingKey {
             SettingKey::InputDevice => &["mic", "input"],
             SettingKey::OutputDevice => &["output", "speakers"],
             SettingKey::PlaySounds => &["sounds"],
+            SettingKey::LaunchGreeting => &[
+                "greeting",
+                "welcome back",
+                "startup greeting",
+                "launch greeting",
+                "say hello",
+            ],
             _ => &[],
         }
     }
@@ -504,6 +532,87 @@ impl SettingKey {
                 V::Bool,
                 "autostart_enabled",
             ),
+            K::LaunchGreeting => row(
+                self,
+                "general.launch_greeting",
+                "Say hello at launch",
+                Pane::General,
+                "launch-greeting",
+                V::Bool,
+                "audio.launch_greeting",
+            ),
+            K::FirstRunIntro => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.first_run_intro",
+                    "Introduce Juno after setup",
+                    Pane::General,
+                    "first-run-intro",
+                    V::Bool,
+                    "audio.first_run_intro",
+                )
+            },
+            K::QuietAtLogin => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.quiet_at_login",
+                    "Stay quiet at login",
+                    Pane::General,
+                    "quiet-at-login",
+                    V::Bool,
+                    "audio.quiet_at_login",
+                )
+            },
+            K::NoVoiceNotice => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.no_voice_notice",
+                    "Tell me when Juno has no voice",
+                    Pane::General,
+                    "no-voice-notice",
+                    V::Bool,
+                    "audio.no_voice_notice",
+                )
+            },
+            K::ListeningCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.listening_cue",
+                    "Listening sound",
+                    Pane::General,
+                    "listening-cue",
+                    V::Bool,
+                    "audio.listening_cue",
+                )
+            },
+            K::GotItCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.got_it_cue",
+                    "Got-it sound",
+                    Pane::General,
+                    "got-it-cue",
+                    V::Bool,
+                    "audio.got_it_cue",
+                )
+            },
+            K::FailedCue => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "advanced.failed_cue",
+                    "Failed sound",
+                    Pane::General,
+                    "failed-cue",
+                    V::Bool,
+                    "audio.failed_cue",
+                )
+            },
             K::CursorColor => row(
                 self,
                 "general.cursor_color",
@@ -606,6 +715,158 @@ impl SettingKey {
                 V::McpServerChange,
                 "tools.mcp_servers",
             ),
+            K::FollowCursorDisplay => row(
+                self,
+                "general.follow_cursor_display",
+                "Follow me across displays",
+                Pane::General,
+                "follow-cursor-display",
+                V::Bool,
+                "floating_bar.follow_cursor_display",
+            ),
+            K::ShowNotifications => row(
+                self,
+                "general.show_notifications",
+                "Show notifications",
+                Pane::General,
+                "show-notifications",
+                V::Bool,
+                "notifications_enabled",
+            ),
+            K::DontSpeak => row(
+                self,
+                "audio.dont_speak",
+                "Don't speak",
+                Pane::Audio,
+                "dont-speak",
+                V::Bool,
+                "audio.provider",
+            ),
+            // Beta in the window (`DictationCleanupRow`), so beta here.
+            K::DictationCleanup => SettingSpec {
+                beta_only: true,
+                ..row(
+                    self,
+                    "audio.dictation_cleanup",
+                    "Clean up dictation",
+                    Pane::Audio,
+                    "dictation-cleanup",
+                    V::Bool,
+                    "audio.dictation_cleanup",
+                )
+            },
+            K::CompanionMode => row(
+                self,
+                "tools.companion_mode",
+                "Companion mode",
+                Pane::Tools,
+                "companion-mode",
+                V::Bool,
+                "agent.companion_mode",
+            ),
+            // Beta in the window, and shown only while beta features are on.
+            K::SmartRouting => SettingSpec {
+                beta_only: true,
+                ..row(
+                    self,
+                    "advanced.smart_routing",
+                    "Smart routing",
+                    Pane::Advanced,
+                    "smart-routing",
+                    V::Bool,
+                    "smart_routing_enabled",
+                )
+            },
+            K::DebugMode => row(
+                self,
+                "advanced.debug_mode",
+                "Debug mode",
+                Pane::Advanced,
+                "debug-mode",
+                V::Bool,
+                "debug_mode",
+            ),
+            K::DictationClipboard => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.dictation_clipboard",
+                    "Keep a copy on the clipboard",
+                    Pane::Audio,
+                    "dictation-clipboard",
+                    V::Bool,
+                    "audio.dictation_clipboard_enabled",
+                )
+            },
+            K::DictationInsertionMode => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.dictation_insertion_mode",
+                    "How the words get typed",
+                    Pane::Audio,
+                    "dictation-insertion-mode",
+                    V::Choice(&["paste", "clipboard_free"]),
+                    "audio.dictation_insertion_mode",
+                )
+            },
+            K::LivePartialTranscription => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.live_partial_transcription",
+                    "Show words as I speak",
+                    Pane::Audio,
+                    "live-partial-transcription",
+                    V::Bool,
+                    "voice_transcription.live_partial_transcription",
+                )
+            },
+            K::AgentMode => row(
+                self,
+                "advanced.agent_mode",
+                "Agent mode",
+                Pane::Advanced,
+                "agent-mode",
+                V::Choice(&["single", "multi"]),
+                "agent.agent_mode",
+            ),
+            K::ChatterboxExaggeration => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.chatterbox_emotion",
+                    "Chatterbox emotion",
+                    Pane::Audio,
+                    "chatterbox-exaggeration",
+                    V::Number { min: 0.0, max: 2.0 },
+                    "audio.chatterbox_exaggeration",
+                )
+            },
+            K::ChatterboxHd => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.chatterbox_higher_quality",
+                    "Chatterbox higher quality",
+                    Pane::Audio,
+                    "chatterbox-hd",
+                    V::Bool,
+                    "audio.chatterbox_use_hd",
+                )
+            },
+            K::SupertonicSpeed => SettingSpec {
+                advanced: true,
+                ..row(
+                    self,
+                    "audio.supertonic_speed",
+                    "Supertonic speed",
+                    Pane::Audio,
+                    "supertonic-speed",
+                    V::Number { min: 0.5, max: 2.0 },
+                    "audio.supertonic_speed",
+                )
+            },
 
             // Protected: the agent may show these and never change them.
             K::PermissionMode => SettingSpec {
@@ -1310,11 +1571,17 @@ mod tests {
     }
 
     #[test]
-    fn speaking_speed_is_beta_only_and_nothing_else_is() {
+    fn only_the_beta_rows_are_beta_only() {
+        // The window hides each of these unless Beta features is on.
+        let beta = [
+            SettingKey::SpeakingSpeed,
+            SettingKey::DictationCleanup,
+            SettingKey::SmartRouting,
+        ];
         for key in SettingKey::ALL {
             assert_eq!(
                 key.spec().beta_only,
-                *key == SettingKey::SpeakingSpeed,
+                beta.contains(key),
                 "{}",
                 key.spec().id
             );
@@ -1358,6 +1625,10 @@ mod tests {
             include_str!("../../../src/components/settings/sections/ToolsSettings.tsx"),
             include_str!("../../../src/components/settings/sections/NetworkSettings.tsx"),
             include_str!("../../../src/components/settings/sections/TriggersSettings.tsx"),
+            include_str!("../../../src/components/settings/sections/DictationCleanupRow.tsx"),
+            include_str!("../../../src/components/settings/NotificationsGroup.tsx"),
+            include_str!("../../../src/components/settings/AgentModeGroup.tsx"),
+            include_str!("../../../src/components/settings/sections/TtsEngineGroup.tsx"),
         ]
         .join("\n");
         for spec in all_specs() {
