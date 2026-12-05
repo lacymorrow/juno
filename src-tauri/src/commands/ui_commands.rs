@@ -1939,12 +1939,41 @@ pub async fn dispatch_query(
     query: String,
     // Pictures pasted into the composer, as base64 data URLs.
     images: Option<Vec<String>>,
+    // The conversation the message belongs to. A card pressed in one
+    // conversation while another is on screen names its own; with none, the
+    // message goes to the conversation on screen as before (LAC-9837).
+    conversation: Option<String>,
+    // A CLI setup card's saved message. Spent only once the send is accepted,
+    // so a failed switch leaves it for the next press (LAC-9849).
+    retry: Option<String>,
     // Who is sending: `"person"` from the composer, nothing from a rendered
     // component. Only the person's own message may write to Juno's memory.
     origin: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    if let Some(id) = conversation.filter(|id| !id.is_empty()) {
+        use tauri::Manager;
+        // Never fall through on failure: sending A's message into B is the
+        // bug this parameter exists to prevent.
+        let state = app_handle
+            .try_state::<crate::state::AppState>()
+            .ok_or("Juno is not ready yet")?;
+        crate::commands::conversations::ensure_live(&app_handle, &state, id).await?;
+    }
     let origin = QueryOrigin::from_payload(origin.as_deref());
+    send_accepted_query(query, images, origin, &app_handle).await?;
+    if let Some(retry) = retry {
+        crate::agent::providers::cli_setup::finish_retry(&retry);
+    }
+    Ok(())
+}
+
+async fn send_accepted_query(
+    query: String,
+    images: Option<Vec<String>>,
+    origin: QueryOrigin,
+    app_handle: &tauri::AppHandle,
+) -> Result<(), String> {
     // An image on its own is a perfectly good message: "what is this?".
     let has_images = images.as_ref().is_some_and(|i| !i.is_empty());
     if query.trim().is_empty() && !has_images {
