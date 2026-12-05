@@ -15,6 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { shapeOf } from "@/lib/logShape";
 import { COMMANDS } from "@/lib/constants.generated";
 import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
 
@@ -29,13 +30,13 @@ import { Children, cloneElement, isValidElement, useState, useCallback, useEffec
 export async function dispatchQuery(
   query: string,
   conversation?: string | null,
-  retry?: string | null,
+  retryId?: string | null,
 ): Promise<void> {
-  // `conversation` and `retry` are only sent when a card names them, so the plain call stays `{ query }`.
+  // `conversation` and `retryId` are only sent when a card names them, so the plain call stays `{ query }`.
   await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
     query,
     ...(conversation ? { conversation } : {}),
-    ...(retry ? { retry } : {}),
+    ...(retryId ? { retryId } : {}),
   });
 }
 
@@ -255,9 +256,16 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
         if (outcome.ready.retry) {
           try {
             await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
-          } catch {
+          } catch (err) {
             // The backend kept the message; the same card can send it again.
-            setHint("Couldn't send your message. Try again.");
+            // Length only: the error text can quote the message.
+            console.warn("CliSetupButton: send failed", shapeOf(err));
+            // Matches `CONVERSATION_GONE` in conversations.rs.
+            setHint(
+              err === "conversation_gone"
+                ? "That conversation is gone."
+                : "Couldn't send your message. Try again.",
+            );
             setStatus("retry");
           }
         }
@@ -271,7 +279,8 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
             : "Not signed in yet. Try again.",
       );
       setStatus("retry");
-    } catch {
+    } catch (err) {
+      console.warn("CliSetupButton: setup failed", shapeOf(err));
       setHint("That didn't finish. Try again.");
       setStatus("retry");
     }

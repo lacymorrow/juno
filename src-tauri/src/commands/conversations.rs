@@ -64,6 +64,10 @@ pub async fn load_conversation(
     load_into_live(&app_handle, &state, id).await
 }
 
+/// The error `ensure_live` returns for a conversation that was deleted. The
+/// setup card matches it to say so; keep it in step with `agent-actions.tsx`.
+pub(crate) const CONVERSATION_GONE: &str = "conversation_gone";
+
 /// Make `id` the conversation on screen, unless it already is. For a message
 /// that must land in a particular conversation (LAC-9837): the caller sends
 /// only if this returns `Ok`.
@@ -73,8 +77,16 @@ pub(crate) async fn ensure_live(
     id: String,
 ) -> Result<(), String> {
     let current = state.current_conversation_id.lock().await.clone();
-    ensure_live_with(&current, &id, || {
-        load_into_live(app_handle, state, id.clone())
+    ensure_live_with(&current, &id, || async {
+        // A deleted conversation reads back as an empty one, which would
+        // blank the chat on screen. Refuse it by name instead (LAC-9854).
+        if !conversation_history::list(app_handle)
+            .iter()
+            .any(|m| m.id == id)
+        {
+            return Err(CONVERSATION_GONE.to_string());
+        }
+        load_into_live(app_handle, state, id.clone()).await
     })
     .await
 }

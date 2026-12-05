@@ -109,7 +109,7 @@ describe("CliSetupButton", () => {
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
         query: "what is on my screen",
         conversation: "conv-a",
-        retry: "r-1",
+        retryId: "r-1",
       }),
     );
     expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: "r-1" });
@@ -131,12 +131,12 @@ describe("CliSetupButton", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Sign in A" }));
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retry: "r-a" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retryId: "r-a" }),
     );
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", { query: "from a" });
     fireEvent.click(screen.getByRole("button", { name: "Sign in B" }));
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retry: "r-b" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retryId: "r-b" }),
     );
   });
 
@@ -158,8 +158,22 @@ describe("CliSetupButton", () => {
     expect(mockedInvoke).toHaveBeenLastCalledWith("dispatch_query", {
       query: "keep me",
       conversation: "conv-a",
-      retry: "r-1",
+      retryId: "r-1",
     });
+  });
+
+  it("says so when the card's conversation was deleted, and logs the shape not the text (LAC-9854)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cli_setup_run") return { ready: { retry: "secret words", conversation: "conv-a" } };
+      if (cmd === "dispatch_query") throw "conversation_gone";
+      return undefined;
+    });
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" retry="r-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("That conversation is gone.")).toBeTruthy();
+    expect(warn).toHaveBeenCalledWith("CliSetupButton: send failed", "string(17)");
+    warn.mockRestore();
   });
 
   it("says to try again when sign in did not finish, and sends nothing", async () => {
