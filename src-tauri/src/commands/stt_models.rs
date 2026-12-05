@@ -586,6 +586,14 @@ fn unix_now() -> u64 {
 /// list. The row is absent from every pane, so nothing a person can tap
 /// reaches this; it still never names the hardware, because naming a thing
 /// the person cannot change only teaches them a word and a worry.
+/// Whether `def` can run on a Mac of this architecture. The one answer every
+/// path that downloads, loads or records a model asks, so an Intel Mac never
+/// fetches, loads or saves a model only Apple Silicon can run, even when the
+/// files are already on disk (restored from an Apple Silicon backup).
+pub fn runs_on(arch: &str, def: &ModelDef) -> bool {
+    !def.arm64_only || is_arm64(arch)
+}
+
 fn not_in_catalog_message(def: &ModelDef) -> String {
     format!("{} is not available on this Mac.", def.name)
 }
@@ -1138,7 +1146,7 @@ pub fn start_download(
 ) -> Result<(), String> {
     let activate_when_done = activate.is_some();
     let def = find_def(model_id).ok_or_else(|| format!("Unknown dictation model: {}", model_id))?;
-    if def.arm64_only && !is_arm64(&current_arch()) {
+    if !runs_on(&current_arch(), def) {
         return Err(not_in_catalog_message(def));
     }
     if is_downloaded(app, def) {
@@ -1627,6 +1635,9 @@ fn apply_engine_to_controllers(app: &AppHandle, engine: Arc<dyn TranscriptionEng
 /// and hand it to the controllers. Errors name the model and the reason.
 async fn switch_engine_to(app: &AppHandle, model_id: &str) -> Result<(), String> {
     let def = find_def(model_id).ok_or_else(|| format!("Unknown dictation model: {}", model_id))?;
+    if !runs_on(&current_arch(), def) {
+        return Err(not_in_catalog_message(def));
+    }
     let engine = match def.engine {
         Engine::Whisper => {
             let path = whisper_path_on_disk(app, def)
@@ -2348,7 +2359,9 @@ async fn honour_saved_model(app: &AppHandle) {
     if id == running {
         return;
     }
-    if !find_def(id).is_some_and(|d| is_downloaded(app, d)) {
+    // A saved model this Mac cannot run counts as gone: the setting moves to
+    // what really runs instead of naming Parakeet on an Intel Mac forever.
+    if !find_def(id).is_some_and(|d| runs_on(&current_arch(), d) && is_downloaded(app, d)) {
         // The saved model is gone: deleted outside the app, or an install that
         // never had it. The setting has to name the model that is really
         // running, or Settings shows one model while dictation uses another —
@@ -2406,6 +2419,29 @@ async fn honour_saved_model(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_intel_mac_never_downloads_loads_or_keeps_parakeet() {
+        let tdt = find_def(PARAKEET_ID).expect("Parakeet is in the catalog");
+        let ctc = find_def(PARAKEET_CTC_ID).expect("Parakeet CTC is in the catalog");
+        for def in [tdt, ctc] {
+            assert!(!runs_on("x86_64", def), "{}", def.id);
+            assert!(runs_on("aarch64", def), "{}", def.id);
+            assert!(!catalog_for_arch("x86_64").iter().any(|m| m.id == def.id));
+        }
+        // Nothing Juno picks by itself on Intel is a model Intel cannot run.
+        assert!(runs_on(
+            "x86_64",
+            find_def(recommended_id("x86_64")).expect("recommended")
+        ));
+        assert_eq!(
+            best_available_id("x86_64", &[PARAKEET_ID, BUNDLED_ID]),
+            Some(BUNDLED_ID)
+        );
+        for def in CATALOG.iter().filter(|d| !d.arm64_only) {
+            assert!(runs_on("x86_64", def), "{}", def.id);
+        }
+    }
 
     fn ids(arch: &str) -> Vec<&'static str> {
         catalog_for_arch(arch).into_iter().map(|m| m.id).collect()
