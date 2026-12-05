@@ -443,7 +443,7 @@ impl KokoroModel {
 
         // Find the .pkl file and the data directory prefix
         let pkl_name = {
-            let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+            let names: Vec<String> = zip.file_names().filter_map(|s| s.ok().map(|n| n.into_owned())) // JUNO PATCH (LAC-9858): zip 9 file_names() yields Result.collect();
             names
                 .into_iter()
                 .find(|n| n.ends_with("data.pkl"))
@@ -816,7 +816,7 @@ impl KokoroModel {
         })?;
         let zip_file_names = zip
             .file_names()
-            .map(|name| name.to_string())
+            .filter_map(|name| name.ok().map(|n| n.into_owned())) // JUNO PATCH (LAC-9858): zip 9
             .collect::<Vec<_>>();
 
         let mut tensor_infos = Vec::new();
