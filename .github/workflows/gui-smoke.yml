@@ -1,19 +1,26 @@
-# SPIKE (LAC-8043): can a GitHub-hosted macOS runner capture a real Juno window?
-# Screen Recording TCC may blank the capture. This runs the capture against a
-# published release and reports whether window content is actually there.
-name: GUI smoke spike
+# Real-build GUI smoke (LAC-8043). Launches a PUBLISHED Juno release on a hosted
+# macOS runner under a throwaway HOME, captures window-scoped PNGs per state, and
+# FAILS on a missing window or a blank/near-uniform image, so evidence cannot
+# silently degrade to an empty screenshot. Runs only on demand: dispatch it, or
+# add the `gui-smoke` label to a PR. It never builds, and never runs on every PR,
+# because macOS runners are the scarce queue that gates releases.
+name: GUI smoke
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published Juno release tag
+        description: Published Juno release tag to launch
         default: v0.8.281
   pull_request:
-    paths: [scripts/gui-smoke/**, .github/workflows/gui-smoke-spike.yml]
+    types: [labeled]
 permissions:
   contents: read
+concurrency:
+  group: gui-smoke-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  spike:
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'gui-smoke'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -48,5 +55,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gui-smoke-spike
+          name: gui-smoke-shots
           path: ${{ runner.temp }}/shots
