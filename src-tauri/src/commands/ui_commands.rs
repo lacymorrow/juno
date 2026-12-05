@@ -1,3 +1,4 @@
+use crate::agent::local_intents::QueryOrigin;
 use crate::constants::{events, timeouts, ui};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -544,8 +545,15 @@ impl UIManager {
         Ok(())
     }
 
-    pub async fn handle_bar_submit(&mut self, query: String) -> Result<(), String> {
-        debug!("UI Manager: Handling submit with query: '{}'", query);
+    pub async fn handle_bar_submit(
+        &mut self,
+        query: String,
+        origin: crate::agent::local_intents::QueryOrigin,
+    ) -> Result<(), String> {
+        debug!(
+            "UI Manager: Handling submit ({} chars)",
+            query.chars().count()
+        );
 
         if query.trim().is_empty() {
             return Ok(());
@@ -558,8 +566,8 @@ impl UIManager {
         {
             if last_query == &query && now.duration_since(*last_time).as_millis() < 1000 {
                 warn!(
-                    "Duplicate submission detected within 1 second, ignoring: '{}'",
-                    query
+                    "Duplicate submission detected within 1 second, ignoring ({} chars)",
+                    query.chars().count()
                 );
                 return Ok(());
             }
@@ -579,10 +587,7 @@ impl UIManager {
             self.input_value.clear();
             return self
                 .app_handle
-                .emit(
-                    events::agent::QUERY_READY,
-                    serde_json::json!({ "query": query }),
-                )
+                .emit(events::agent::QUERY_READY, query_payload(&query, origin))
                 .map_err(|e| format!("Failed to submit query: {}", e));
         }
 
@@ -596,7 +601,7 @@ impl UIManager {
         self.show_agent_view(BarState::Submitting).await;
 
         // Emit unified agent query submission event
-        let query_payload = serde_json::json!({ "query": query });
+        let query_payload = query_payload(&query, origin);
         if let Err(e) = self
             .app_handle
             .emit(events::agent::QUERY_READY, query_payload)
@@ -943,8 +948,8 @@ impl UIManager {
 
     pub async fn handle_dictation_finished(&mut self, query: Option<String>) -> Result<(), String> {
         debug!(
-            "UI Manager: Handling dictation finished with query: {:?}",
-            query
+            "UI Manager: Handling dictation finished ({} chars)",
+            query.as_ref().map_or(0, |q| q.chars().count())
         );
 
         // Recording has stopped; the state update below carries a flat level.
@@ -953,7 +958,8 @@ impl UIManager {
         if let Some(query_text) = query {
             if !query_text.trim().is_empty() {
                 // Submit the dictated query
-                self.handle_bar_submit(query_text).await?;
+                self.handle_bar_submit(query_text, QueryOrigin::Person)
+                    .await?;
             } else {
                 // Empty result, return to appropriate state
                 if self.is_dictation_mode {
@@ -1532,7 +1538,9 @@ pub async fn ui_handle_interaction(
                 ui::interaction_types::SUBMIT => {
                     if let Some(data) = &interaction.data {
                         if let Some(value) = data.get("value").and_then(|v| v.as_str()) {
-                            manager.handle_bar_submit(value.to_string()).await
+                            manager
+                                .handle_bar_submit(value.to_string(), QueryOrigin::Person)
+                                .await
                         } else {
                             Err("Submit interaction missing value".to_string())
                         }
@@ -1567,16 +1575,6 @@ pub async fn ui_handle_interaction(
                     // Handle initialization specially - just acknowledge receipt
                     debug!("Initialized bar component: {}", element_id);
                     Ok(())
-                }
-                ui::interaction_types::ENTER => {
-                    // Handle enter key - submit current input if any
-                    debug!("Enter key pressed on bar component: {}", element_id);
-                    if manager.input_value.trim().is_empty() {
-                        Ok(())
-                    } else {
-                        let input_value = manager.input_value.clone();
-                        manager.handle_bar_submit(input_value).await
-                    }
                 }
                 _ => {
                     warn!(
@@ -1885,12 +1883,12 @@ pub async fn handle_always_listening_change(_app_handle: &AppHandle, is_active: 
     }
 }
 
-pub async fn handle_query_submitted(_app_handle: &AppHandle, query: String) {
-    if let Some(manager) = get_ui_manager().await {
-        let mut manager = manager.lock().await;
-        if let Err(e) = manager.handle_bar_submit(query).await {
-            error!("Failed to handle query submitted: {}", e);
-        }
+/// The `agent-query-ready` payload. The origin rides along so the listener
+/// knows whether the person wrote this message.
+fn query_payload(query: &str, origin: QueryOrigin) -> serde_json::Value {
+    match origin {
+        QueryOrigin::Person => serde_json::json!({ "query": query, "origin": "person" }),
+        QueryOrigin::Other => serde_json::json!({ "query": query }),
     }
 }
 
@@ -1930,13 +1928,23 @@ pub async fn handle_query_accepted(_app_handle: &AppHandle, query: String) {
 /// window and executes the agent. Resolves as soon as the query is accepted,
 /// not when the run finishes. Without a UI manager the event is emitted
 /// directly so the query is never dropped.
+///
+/// Trust boundary: `origin` is asserted by the caller. The webview is Juno's
+/// own bundled UI, so a `"person"` claim is trusted the way every other
+/// `invoke()` from it is; there is no stronger signal available to a command.
+/// What bounds the damage is that the only thing `person` unlocks is a
+/// length-capped line in Memory that the person can see and delete.
 #[tauri::command]
 pub async fn dispatch_query(
     query: String,
     // Pictures pasted into the composer, as base64 data URLs.
     images: Option<Vec<String>>,
+    // Who is sending: `"person"` from the composer, nothing from a rendered
+    // component. Only the person's own message may write to Juno's memory.
+    origin: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let origin = QueryOrigin::from_payload(origin.as_deref());
     // An image on its own is a perfectly good message: "what is this?".
     let has_images = images.as_ref().is_some_and(|i| !i.is_empty());
     if query.trim().is_empty() && !has_images {
@@ -1949,14 +1957,15 @@ pub async fn dispatch_query(
     if !has_images {
         if let Some(manager) = get_ui_manager().await {
             let mut manager = manager.lock().await;
-            return manager.handle_bar_submit(query).await;
+            return manager.handle_bar_submit(query, origin).await;
         }
     }
     app_handle
-        .emit(
-            events::agent::QUERY_READY,
-            serde_json::json!({ "query": query, "images": images }),
-        )
+        .emit(events::agent::QUERY_READY, {
+            let mut payload = query_payload(&query, origin);
+            payload["images"] = serde_json::json!(images);
+            payload
+        })
         .map_err(|e| format!("Failed to dispatch query: {}", e))
 }
 

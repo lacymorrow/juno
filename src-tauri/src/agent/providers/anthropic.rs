@@ -660,7 +660,8 @@ impl AnthropicBrain {
     /// Nothing is checked here: the token is found and validated on the first
     /// request (see [`super::copilot::session`]), so creating the brain never
     /// fails for want of a sign-in and the error, when there is one, says how
-    /// to sign in.
+    /// to sign in. The model is settled then too (see
+    /// [`Self::on_copilot_plan`]).
     pub fn for_copilot(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
         let ported = config
             .model
@@ -722,6 +723,18 @@ impl AnthropicBrain {
             }
             Endpoint::Anthropic { .. } => Ok(None),
         }
+    }
+
+    /// The Copilot credential for a turn, and this brain set to a model the
+    /// plan can call (a plan can have the picked one off and others on).
+    ///
+    /// In that order: the sign-in check is what reads the plan's model list,
+    /// and the model decides the shape of the whole request.
+    async fn on_copilot_plan(&self) -> Result<(Self, Option<super::copilot::Session>), AgentError> {
+        let session = self.copilot_session(false).await?;
+        let mut brain = self.clone();
+        brain.model = super::copilot::model_for(&self.model);
+        Ok((brain, session))
     }
 
     /// Send one Messages request, retrying what is worth retrying.
@@ -2283,6 +2296,52 @@ impl AgentBrain for AnthropicBrain {
         // ends a turn mid-answer instead of after it.
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
+        if !matches!(self.endpoint, Endpoint::Copilot { .. }) {
+            return self
+                .run_turn(
+                    messages,
+                    available_tools,
+                    app_handle,
+                    message_id,
+                    cancel_rx,
+                    None,
+                )
+                .await;
+        }
+        // Escape also ends a slow sign-in lookup (`gh`, then GitHub);
+        // dropping the future kills the `gh` child.
+        let (brain, session) = match cancel_rx.clone() {
+            Some(mut rx) => tokio::select! {
+                planned = self.on_copilot_plan() => planned?,
+                _ = until_cancelled(&mut rx) => return Err(AgentError::Terminated),
+            },
+            None => self.on_copilot_plan().await?,
+        };
+        brain
+            .run_turn(
+                messages,
+                available_tools,
+                app_handle,
+                message_id,
+                cancel_rx,
+                session,
+            )
+            .await
+    }
+}
+
+impl AnthropicBrain {
+    /// One turn with the model this brain names. `session` is the Copilot
+    /// credential already looked up for it, `None` on the Claude API.
+    async fn run_turn(
+        &self,
+        messages: &[Message],
+        available_tools: &[ToolDefinition],
+        app_handle: Option<tauri::AppHandle>,
+        message_id: Option<String>,
+        cancel_rx: Option<crate::state::CancelReceiver>,
+        session: Option<super::copilot::Session>,
+    ) -> Result<AgentAction, AgentError> {
         // --- 1. Prepare API Request ---
         let mut api_messages = Vec::new();
 
@@ -2404,12 +2463,11 @@ impl AgentBrain for AnthropicBrain {
                                         source: Some(ApiImageSource {
                                             source_type: "base64".to_string(),
                                             // Screenshots are JPEG; zoom crops are PNG.
-                                            media_type: if base64_data.starts_with("iVBOR") {
-                                                "image/png"
-                                            } else {
-                                                "image/jpeg"
-                                            }
-                                            .to_string(),
+                                            media_type:
+                                                crate::agent::tools::anthropic_computer_use::screenshot_media_type(
+                                                    base64_data,
+                                                )
+                                                .to_string(),
                                             data: base64_data.to_string(),
                                         }),
                                         text: None,
@@ -2433,12 +2491,7 @@ impl AgentBrain for AnthropicBrain {
                                     ApiToolResultContent::Blocks(blocks)
                                 } else {
                                     // Computer tool result without screenshot (e.g., click, type)
-                                    let text = json_value
-                                        .get("output")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Action completed")
-                                        .to_string();
-                                    ApiToolResultContent::Text(text)
+                                    ApiToolResultContent::Text(computer_result_text(&json_value))
                                 }
                             }
                             // Extract stdout for command results
@@ -2769,10 +2822,16 @@ impl AgentBrain for AnthropicBrain {
         // record is written.
         let request_started = std::time::Instant::now();
         let initiator = super::copilot::initiator(ends_with_tool_result(&request_payload.messages));
-        // The sign-in lookup happens inside `send`, so Escape also ends a slow
-        // one (`gh`, then GitHub); dropping the future kills the `gh` child.
+        // The turn's credential was looked up before the payload was built;
+        // only a 401 asks again, inside `send` where Escape ends it too.
         let send = self.send_messages_request(&request_payload, initiator, |after_401| {
-            self.copilot_session(after_401)
+            let looked_up = session.clone().filter(|_| !after_401);
+            async move {
+                match looked_up {
+                    Some(session) => Ok(Some(session)),
+                    None => self.copilot_session(after_401).await,
+                }
+            }
         });
         // Escape while the request is in flight (or between retries) ends the
         // turn here; dropping the future drops the connection.
@@ -3061,6 +3120,24 @@ impl StreamingAgentBrain for AnthropicBrain {
     }
 }
 
+/// What the model reads for a computer-tool result that carries no picture.
+///
+/// A result that is only a sentence (`output`) is that sentence. Anything else
+/// goes as it is: an element listing, what an action changed, the control it
+/// pressed, why it was refused. Replacing those with a fixed "Action
+/// completed" left the model unable to read a listing or learn of a failure.
+fn computer_result_text(result: &serde_json::Value) -> String {
+    let only_a_sentence = result.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "output" | "success"))
+    });
+    match result.get("output").and_then(|v| v.as_str()) {
+        Some(output) if only_a_sentence => output.to_string(),
+        _ => result.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod computer_toolset_request_tests {
     use super::*;
@@ -3289,6 +3366,27 @@ mod computer_toolset_request_tests {
     }
 
     // --- tool_result echo ---
+
+    #[test]
+    fn a_computer_result_without_a_picture_reaches_the_model() {
+        use serde_json::json;
+        for result in [
+            json!({ "window": { "id": 1 }, "elements": [{ "id": "e1", "role": "button" }] }),
+            json!({ "success": true, "window_changes": { "changes": "No change" } }),
+            json!({ "is_error": true, "error": "e3 is no longer listed" }),
+            json!({ "success": true, "output": "Typed", "pressed": { "role": "button" } }),
+        ] {
+            let text = super::computer_result_text(&result);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).ok(),
+                Some(result)
+            );
+        }
+        assert_eq!(
+            super::computer_result_text(&json!({ "success": true, "output": "X: 4, Y: 2" })),
+            "X: 4, Y: 2"
+        );
+    }
 
     #[test]
     fn tool_result_omits_toolset_name_on_the_legacy_path() {

@@ -132,9 +132,14 @@ function App() {
         await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
           query,
           images: hasImages ? images : null,
+          // The composer is the person's own message; components send none.
+          origin: "person",
         });
       } catch (error) {
         console.error("❌ Failed to submit query:", error);
+        // The words go back in the box (and so stay saved), unless the person
+        // has started on something else.
+        conversation.setQuery((current) => current || text);
         // The reason goes to the console; the person gets one plain line.
         conversation.addSystemMessage("That didn't go through. Try again.");
         playError();

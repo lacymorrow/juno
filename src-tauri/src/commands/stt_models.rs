@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{debug, error, info, warn};
@@ -84,6 +84,10 @@ pub struct ModelDef {
     /// ggml filename for Whisper models; the model directory's name under
     /// `<app data>/models/` for Parakeet (`ParakeetVariant::dir_leaf`).
     pub filename: &'static str,
+    /// Shown to the person, and the floor a Whisper download must clear to
+    /// count as a model file rather than a block page (`min_bytes_for`).
+    /// There is no second place to keep in step: the floor is derived from
+    /// this, so correcting a size corrects the floor with it.
     pub size_mb: u32,
     pub bundled: bool,
     /// Parakeet only builds on Apple Silicon (parakeet-rs / ort). Mirrors
@@ -477,8 +481,12 @@ pub enum SelfHeal {
     Stay(StayReason),
     /// Recommended is already on disk: switch to it.
     Activate(&'static str),
-    /// Fetch Recommended, then switch when it lands.
-    Download(&'static str),
+    /// Recommended is not on disk. Juno does **not** fetch it: a 661 MB
+    /// download nobody asked for is not Juno's to start (Lacy, 2026-12-01: on
+    /// a work Mac the host is sometimes blocked and an unprompted fetch alerts
+    /// and retries forever). The row's own Download button is the ask, and it
+    /// activates on landing, so the person's one press finishes the job.
+    Offer(&'static str),
 }
 
 /// Whether to move dictation up to this Mac's Recommended row, and how.
@@ -534,7 +542,7 @@ pub fn self_heal_decision(
     if !network_up {
         return SelfHeal::Stay(StayReason::Offline);
     }
-    SelfHeal::Download(target)
+    SelfHeal::Offer(target)
 }
 
 /// What a row calls itself: its tier's outcome name, or the model's own name
@@ -645,6 +653,12 @@ pub struct SttModelsStatus {
     /// below this Mac's Recommended row for more than a day, else `None`.
     /// Rust decides the wording and the threshold; the UI prints it verbatim.
     pub quality_notice: Option<String>,
+    /// Whether model weights can be fetched from Hugging Face on this
+    /// network. The pane prints a line for it and decides nothing.
+    pub network: crate::model_host::HostStatus,
+    /// The line that goes with `network`, or `None` when there is nothing to
+    /// say. Rust owns the wording here too.
+    pub network_note: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +931,22 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
 
     let quality_notice = run_quality_clock(app, &arch, &active_id, &settings).await;
 
+    // Opening Models is someone asking what they can get, so this is a fair
+    // moment to settle the question if it has never been asked. The answer is
+    // read, never waited for: this call is what draws the pane, and a pane
+    // that spends six seconds blank on a blocked network is the symptom this
+    // ticket is about wearing a different hat. The probe arrives as
+    // `model-host-changed` and the pane redraws then. `ensure` probes only
+    // when nothing is known, so leaving Models open costs one probe and not
+    // one per redraw.
+    let network = crate::model_host::status();
+    if network == crate::model_host::HostStatus::Unknown
+        && on_disk.len() != catalog_for_arch(&arch).len()
+    {
+        // Something here is still downloadable, so the question is live.
+        crate::model_host::ensure_in_background();
+    }
+
     Ok(SttModelsStatus {
         arch,
         models,
@@ -924,6 +954,8 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
         download,
         offer_recommended,
         quality_notice,
+        network,
+        network_note: network.note().map(str::to_string),
     })
 }
 
@@ -997,6 +1029,16 @@ struct FetchFile {
     /// Exact size when the manifest knows it; the server's Content-Length
     /// otherwise.
     expected_bytes: Option<u64>,
+    /// Smallest honest size, when only an approximate one is known.
+    min_bytes: Option<u64>,
+}
+
+/// The smallest a model file could honestly be, for the files the catalog
+/// sizes only approximately. Half the advertised size: far enough below any
+/// real variation to never fire on a genuine download, far enough above an
+/// interception page (a few kilobytes) to always fire on one.
+fn min_bytes_for(def: &ModelDef) -> Option<u64> {
+    (def.size_mb > 0).then(|| u64::from(def.size_mb) * 1024 * 1024 / 2)
 }
 
 fn fetch_plan(def: &ModelDef) -> Vec<FetchFile> {
@@ -1005,6 +1047,7 @@ fn fetch_plan(def: &ModelDef) -> Vec<FetchFile> {
             url: format!("{}/{}", WHISPER_BASE_URL, def.filename),
             name: def.filename.to_string(),
             expected_bytes: None,
+            min_bytes: min_bytes_for(def),
         }],
         Engine::Parakeet => {
             let variant = parakeet_variant(def);
@@ -1014,7 +1057,9 @@ fn fetch_plan(def: &ModelDef) -> Vec<FetchFile> {
                 .map(|f| FetchFile {
                     url: variant.file_url(f),
                     name: f.name.to_string(),
+                    // Pinned exactly by the manifest, so a floor adds nothing.
                     expected_bytes: Some(f.bytes),
+                    min_bytes: None,
                 })
                 .collect()
         }
@@ -1133,19 +1178,45 @@ pub fn start_download(
                 ""
             }
         );
-        let outcome = match run_download(&app, def, &state, &cancel, activate_when_done).await {
-            Ok(()) => Ok(()),
-            Err(_) if cancel.load(Ordering::SeqCst) => {
-                info!("[SttModels] Download of {} cancelled", model_id);
-                Err(FetchError::Cancelled)
-            }
-            Err(e) => {
-                error!(
-                    "[SttModels] Download of {} failed: {}",
-                    model_id,
-                    e.detail()
-                );
-                Err(e)
+        // Pressing Download is the person asking, so a stale "no" is never
+        // allowed to stand: it is re-checked before it refuses anything, and
+        // a network that has since been fixed works from this button alone.
+        // A known-good or not-yet-asked network is not probed at all, because
+        // the download about to start is the better probe and the person is
+        // not made to wait for a worse one.
+        let known = crate::model_host::status();
+        let host = if known.may_fetch() {
+            known
+        } else {
+            crate::model_host::recheck().await
+        };
+        let outcome = if !host.may_fetch() {
+            info!("[SttModels] Not downloading {}: {:?}", model_id, host);
+            // Which refusal this is matters to the person reading it: a
+            // machine with no route is not a machine behind a proxy. See
+            // `FetchError::for_host`.
+            Err(FetchError::for_host(host))
+        } else {
+            match run_download(&app, def, &state, &cancel, activate_when_done).await {
+                Ok(()) => Ok(()),
+                Err(_) if cancel.load(Ordering::SeqCst) => {
+                    info!("[SttModels] Download of {} cancelled", model_id);
+                    Err(FetchError::Cancelled)
+                }
+                Err(e) => {
+                    error!(
+                        "[SttModels] Download of {} failed: {}",
+                        model_id,
+                        e.detail()
+                    );
+                    // The download is the most faithful probe there is, so what
+                    // it ran into settles the question for every other model
+                    // fetch, Kokoro's voice included.
+                    if matches!(e, FetchError::Network(_) | FetchError::HostUnavailable) {
+                        crate::model_host::recheck_in_background();
+                    }
+                    Err(e)
+                }
             }
         };
 
@@ -1363,6 +1434,7 @@ async fn fetch_all(
             url: &file.url,
             path: &path,
             expected_bytes: file.expected_bytes,
+            min_bytes: file.min_bytes,
             validator_path: &validator_path,
         };
         let unsized_file = file.expected_bytes.is_none();
@@ -1911,17 +1983,7 @@ async fn clear_stale_parakeet_dir(app: &AppHandle) {
     }
 }
 
-/// How many downloads the self-heal may start per run of the app.
-///
-/// A heal that cannot finish must not keep trying: a model whose download
-/// fails for a reason the network cannot explain (no disk space, a 404 on a
-/// moved file) would otherwise restart on every connectivity blip and every
-/// end of dictation, forever, and none of it is anything the person asked
-/// for. Three is enough to ride out a flaky connection and few enough to be
-/// over with.
-const MAX_HEAL_DOWNLOADS: usize = 3;
-
-static HEAL_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+static OFFER_LOGGED: AtomicBool = AtomicBool::new(false);
 static HEAL_PASSES: Coalesced = Coalesced::new();
 static HEAL_WATCHING: AtomicBool = AtomicBool::new(false);
 
@@ -1996,8 +2058,10 @@ fn dictation_in_progress(app: &AppHandle) -> bool {
 }
 
 /// Move dictation up to this Mac's Recommended row when Juno is the reason it
-/// is below it. No question, no toast, no dialog: the decision is
-/// [`self_heal_decision`] and the only trace is a log line.
+/// is below it, **if the model is already on disk**. No question, no toast, no
+/// dialog: the decision is [`self_heal_decision`] and the only trace is a log
+/// line. It never downloads: a missing Recommended model is offered on its row
+/// in Settings > Models and fetched only when the person presses Download.
 ///
 /// Called at launch once the engine has settled, and again on the events
 /// [`watch_for_heal_opportunities`] watches. Safe to call repeatedly: it is a
@@ -2087,35 +2151,16 @@ async fn heal_pass(app: &AppHandle) {
             );
             info!("[SttModels] {}", move_line(&arch, &active_id, target));
         }
-        SelfHeal::Download(target) => {
-            if HEAL_DOWNLOADS.load(Ordering::SeqCst) >= MAX_HEAL_DOWNLOADS {
-                // Not "have not stuck": an attempt is spent when a fetch is
-                // queued, so this counts fetches started, whatever became of
-                // them. Three is the point at which Juno stops trying by
-                // itself for the rest of the run.
+        SelfHeal::Offer(target) => {
+            // Logged once per run, not per trigger: this pass runs on every
+            // end of dictation. Nothing is fetched and nothing is retried, so
+            // a blocked host costs nothing.
+            if !OFFER_LOGGED.swap(true, Ordering::SeqCst) {
                 info!(
-                    "[SttModels] {} fetches of {} started this run; leaving dictation alone until relaunch",
-                    MAX_HEAL_DOWNLOADS, target
+                    "[SttModels] Dictation is on {}; {} is one Download press away in Settings > Models",
+                    row_name(&arch, &active_id),
+                    row_name(&arch, target)
                 );
-                return;
-            }
-            // `Heal`: Juno started this, so finishing it must not record a
-            // choice the person never made, and must not overrule one they
-            // make while it runs. The switch happens in
-            // `activate_after_download`, which logs the move.
-            match start_download(app, target, Some(Choice::Heal)) {
-                Ok(()) => {
-                    // Counted only once it is really queued. A refusal because
-                    // the person is downloading something else is not an
-                    // attempt, and must not spend one of the three.
-                    HEAL_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
-                    info!(
-                        "[SttModels] Dictation is on {}; fetching {} to move it up",
-                        row_name(&arch, &active_id),
-                        row_name(&arch, target)
-                    );
-                }
-                Err(e) => info!("[SttModels] Not fetching {} yet: {}", target, e),
             }
         }
     }
@@ -2765,6 +2810,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_unpinned_file_carries_a_floor_a_block_page_cannot_clear() {
+        // Whisper files are sized only approximately by the catalog, so the
+        // exact-size check that protects Parakeet cannot run on them. The
+        // floor is what stops an interception page landing as the model.
+        for def in CATALOG.iter().filter(|d| d.engine == Engine::Whisper) {
+            let plan = fetch_plan(def);
+            for file in &plan {
+                assert!(
+                    file.expected_bytes.is_some() || file.min_bytes.is_some(),
+                    "{} has neither an exact size nor a floor",
+                    def.id
+                );
+            }
+            let floor = min_bytes_for(def).unwrap_or(0);
+            // Comfortably above any block page, comfortably below the model.
+            assert!(floor > 1024 * 1024, "{} floor is {} bytes", def.id, floor);
+            assert!(floor < u64::from(def.size_mb) * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn parakeet_files_are_pinned_exactly_and_need_no_floor() {
+        for def in CATALOG.iter().filter(|d| d.engine == Engine::Parakeet) {
+            for file in fetch_plan(def) {
+                assert!(file.expected_bytes.is_some(), "{}", def.id);
+                assert_eq!(file.min_bytes, None, "{}", def.id);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Self-heal (LAC-9296)
     // -----------------------------------------------------------------------
@@ -2778,7 +2854,7 @@ mod tests {
 
     #[test]
     fn a_mac_dropped_onto_fast_by_juno_heals_itself() {
-        assert_eq!(lacys_mac(), SelfHeal::Download(PARAKEET_ID));
+        assert_eq!(lacys_mac(), SelfHeal::Offer(PARAKEET_ID));
     }
 
     #[test]
@@ -2818,7 +2894,7 @@ mod tests {
         // mode `should_offer_recommended` was widened for.
         assert_eq!(
             self_heal_decision("x86_64", BUNDLED_ID, Some(false), false, true),
-            SelfHeal::Download("large-v3-turbo")
+            SelfHeal::Offer("large-v3-turbo")
         );
         assert_eq!(
             self_heal_decision("x86_64", BUNDLED_ID, Some(false), true, true),
@@ -2848,6 +2924,28 @@ mod tests {
         assert_eq!(
             self_heal_decision("x86_64", PARAKEET_ID, Some(false), false, true),
             SelfHeal::Stay(StayReason::AtOrAboveRecommended)
+        );
+    }
+
+    #[test]
+    fn the_heal_never_starts_a_download() {
+        // Lacy, 2026-12-01: an unprompted 661 MB fetch alerts on a work Mac
+        // whose host is blocked, and retries forever. Source scan, with a
+        // tripwire so a rename cannot blind it.
+        let src = include_str!("stt_models.rs");
+        let start = src.find("async fn heal_pass(").expect("heal_pass exists");
+        let end = src[start..]
+            .find("struct Coalesced")
+            .map(|n| start + n)
+            .expect("Coalesced follows heal_pass");
+        let body = &src[start..end];
+        assert!(
+            body.contains("SelfHeal::Offer"),
+            "scan window lost the Offer arm"
+        );
+        assert!(
+            !body.contains("start_download("),
+            "heal_pass must not start a download"
         );
     }
 
@@ -2901,6 +2999,7 @@ mod tests {
 
     #[tokio::test]
     async fn triggers_during_a_pass_cause_exactly_one_more() {
+        use std::sync::atomic::AtomicUsize;
         let passes = AtomicUsize::new(0);
         let gate = Coalesced::new();
         let (passes_ref, gate_ref) = (&passes, &gate);
@@ -2974,7 +3073,7 @@ mod tests {
                 false,
                 true
             ),
-            SelfHeal::Download(PARAKEET_ID)
+            SelfHeal::Offer(PARAKEET_ID)
         );
 
         // And an explicit pick written afterwards wins, which is what makes
@@ -3044,7 +3143,7 @@ mod tests {
         // chosen" and it heals. Launch one fetches.
         assert_eq!(
             self_heal_decision("aarch64", BUNDLED_ID, None, false, true),
-            SelfHeal::Download(PARAKEET_ID)
+            SelfHeal::Offer(PARAKEET_ID)
         );
         // Launch two, or the moment it lands, moves dictation.
         assert_eq!(
@@ -3232,7 +3331,7 @@ mod tests {
         // Launch one: fetch. Launch two, with it on disk: switch. After that
         // the active model is Recommended and the decision is Stay forever,
         // so nothing here can loop or re-download.
-        assert_eq!(lacys_mac(), SelfHeal::Download(PARAKEET_ID));
+        assert_eq!(lacys_mac(), SelfHeal::Offer(PARAKEET_ID));
         assert_eq!(
             self_heal_decision("aarch64", BUNDLED_ID, Some(false), true, true),
             SelfHeal::Activate(PARAKEET_ID)

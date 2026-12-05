@@ -185,7 +185,9 @@ export default function AssistantModelPicker({
           onValueChange={settings.handleActiveProviderChange}
         >
           <SelectTrigger id="ai-provider" className="w-[220px]">
-            <SelectValue placeholder="Select AI provider" />
+            {/* The name alone: the row's badge and reason do not fit here, and
+                the panel below says what is wrong with the active one. */}
+            <SelectValue placeholder="Select AI provider">{currentProvider?.name}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {settings.providers.map((provider) => (
@@ -195,7 +197,7 @@ export default function AssistantModelPicker({
                 disabled={!provider.is_available}
                 className={!provider.is_available ? "opacity-50" : undefined}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span>{provider.name}</span>
                   {!provider.is_available && (
                     <Badge
@@ -212,6 +214,11 @@ export default function AssistantModelPicker({
                     <Badge variant="secondary" className="text-xs text-muted-foreground">
                       Chat only
                     </Badge>
+                  )}
+                  {provider.unavailable_reason && (
+                    <span className="max-w-[280px] basis-full whitespace-normal text-xs text-muted-foreground">
+                      {provider.unavailable_reason}
+                    </span>
                   )}
                 </div>
               </SelectItem>

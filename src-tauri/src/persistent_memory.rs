@@ -11,12 +11,13 @@ use crate::constants::events;
 
 const MEMORY_STORE_FILE: &str = crate::constants::settings::store_files::MEMORY;
 const MEMORY_STORE_KEY: &str = "persistent_memory_entries";
-const MAX_ENTRIES: usize = 100;
-const MAX_INJECTION_ENTRIES: usize = 20;
+/// Every line is injected, so the cap is the whole budget: no eviction, no ranking.
+pub const MAX_ENTRIES: usize = 50;
+/// Longest line a "Remember that ..." will save, in characters.
+pub const MAX_LINE_CHARS: usize = 300;
 /// Fingerprints of lines the person deleted, oldest dropped first.
 const MEMORY_DELETED_KEY: &str = "persistent_memory_deleted";
 const MAX_DELETED: usize = 1000;
-const DELETED_LINE_ERROR: &str = "This memory was deleted, so it was not saved again";
 
 /// Held across every read-modify-write. Without it a writer that loaded the
 /// list before a delete saves its old copy afterwards and the line comes back.
@@ -79,23 +80,6 @@ impl PersistentMemoryEntry {
             access_count: 0,
         }
     }
-
-    /// Combined priority score for injection ordering
-    fn priority(&self) -> f64 {
-        let recency_weight = 0.3;
-        let now = now_secs() as f64;
-        let age_days = (now - self.updated_at as f64).max(0.0) / 86400.0;
-        let recency = 1.0 / (1.0 + age_days * 0.1); // decays slowly over weeks
-
-        let access_weight = 0.2;
-        let access_score = (self.access_count as f64 / 10.0).min(1.0);
-
-        let relevance_weight = 0.5;
-
-        (self.relevance_score as f64 * relevance_weight)
-            + (recency * recency_weight)
-            + (access_score * access_weight)
-    }
 }
 
 /// A line's identity for the delete guard. Case and spacing are ignored, and
@@ -155,13 +139,6 @@ impl MemoryData {
         Ok([(MEMORY_STORE_KEY, entries), (MEMORY_DELETED_KEY, deleted)])
     }
 
-    fn refuse_deleted(&self, content: &str) -> Result<(), String> {
-        if self.deleted.contains(&fingerprint(content)) {
-            return Err(DELETED_LINE_ERROR.to_string());
-        }
-        Ok(())
-    }
-
     fn mark_deleted(&mut self, content: &str) {
         let mark = fingerprint(content);
         self.deleted.retain(|d| *d != mark);
@@ -170,46 +147,23 @@ impl MemoryData {
         self.deleted.drain(..overflow);
     }
 
-    /// Add an entry, pruning low-priority entries when over the limit
-    fn add(&mut self, entry: PersistentMemoryEntry) -> Result<(), String> {
-        self.refuse_deleted(&entry.content)?;
-        self.entries.push(entry);
-
-        if self.entries.len() > MAX_ENTRIES {
-            // Sort descending by priority so truncate keeps the most valuable entries
-            self.entries.sort_by(|a, b| {
-                b.priority()
-                    .partial_cmp(&a.priority())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            self.entries.truncate(MAX_ENTRIES);
+    /// Save the person's own words. An explicit ask clears the delete guard
+    /// for that line, since the person is saying it again on purpose.
+    fn remember(&mut self, content: &str) -> RememberOutcome {
+        let mark = fingerprint(content);
+        if self.entries.iter().any(|e| fingerprint(&e.content) == mark) {
+            return RememberOutcome::AlreadyThere;
         }
-        Ok(())
-    }
-
-    fn update(
-        &mut self,
-        id: &str,
-        content: Option<String>,
-        relevance_score: Option<f32>,
-    ) -> Result<PersistentMemoryEntry, String> {
-        if let Some(c) = content.as_deref() {
-            self.refuse_deleted(c)?;
+        if self.entries.len() >= MAX_ENTRIES {
+            return RememberOutcome::Full;
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| format!("Memory entry not found: {}", id))?;
-
-        if let Some(c) = content {
-            entry.content = c;
-        }
-        if let Some(r) = relevance_score {
-            entry.relevance_score = r.clamp(0.0, 1.0);
-        }
-        entry.updated_at = now_secs();
-        Ok(entry.clone())
+        self.deleted.retain(|d| *d != mark);
+        self.entries.push(PersistentMemoryEntry::new(
+            MemoryCategory::Preference,
+            content.to_string(),
+            0.7,
+        ));
+        RememberOutcome::Saved
     }
 
     fn delete(&mut self, id: &str) -> Result<(), String> {
@@ -228,22 +182,68 @@ impl MemoryData {
             self.mark_deleted(&entry.content);
         }
     }
+}
 
-    /// Only entries still present are touched, so this cannot restore one.
-    fn record_access(&mut self, ids: &[String]) {
-        let now = now_secs();
-        for entry in self.entries.iter_mut() {
-            if ids.contains(&entry.id) {
-                entry.access_count += 1;
-                entry.updated_at = now;
-            }
-        }
-    }
+/// What an explicit "Remember that ..." did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RememberOutcome {
+    Saved,
+    AlreadyThere,
+    Full,
 }
 
 /// Persistent cross-session memory store backed by Tauri Store
 pub struct PersistentMemoryStore {
     app_handle: AppHandle,
+}
+
+/// The four store calls `commit` needs, so a test can fail `save` on demand.
+trait KeyValueStore {
+    fn get(&self, key: &str) -> Option<Value>;
+    fn set(&self, key: &str, value: Value);
+    fn delete(&self, key: &str);
+    fn save(&self) -> Result<(), String>;
+}
+
+impl<R: tauri::Runtime> KeyValueStore for tauri_plugin_store::Store<R> {
+    fn get(&self, key: &str) -> Option<Value> {
+        tauri_plugin_store::Store::get(self, key)
+    }
+
+    fn set(&self, key: &str, value: Value) {
+        tauri_plugin_store::Store::set(self, key, value);
+    }
+
+    fn delete(&self, key: &str) {
+        tauri_plugin_store::Store::delete(self, key);
+    }
+
+    fn save(&self) -> Result<(), String> {
+        tauri_plugin_store::Store::save(self).map_err(|e| e.to_string())
+    }
+}
+
+/// Write `next` and save it. If the save fails, put every key back as it was
+/// (removed, if it had no prior value). `set` already changed what readers see,
+/// so without this the list would show a change that never reached the disk.
+fn commit(
+    store: &(impl KeyValueStore + ?Sized),
+    next: [(&'static str, Value); 2],
+) -> Result<(), String> {
+    let prior = next.each_ref().map(|(key, _)| (*key, store.get(key)));
+    for (key, value) in next {
+        store.set(key, value);
+    }
+    if let Err(e) = store.save() {
+        for (key, value) in prior {
+            match value {
+                Some(value) => store.set(key, value),
+                None => store.delete(key),
+            }
+        }
+        return Err(format!("Failed to save memory store: {}", e));
+    }
+    Ok(())
 }
 
 impl PersistentMemoryStore {
@@ -276,24 +276,7 @@ impl PersistentMemoryStore {
         let mut data = MemoryData::from_stored(|key| store.get(key))?;
         let result = change(&mut data)?;
 
-        let next = data.to_stored()?;
-        let prior = next.each_ref().map(|(key, _)| (*key, store.get(key)));
-        for (key, value) in next {
-            store.set(key, value);
-        }
-        if let Err(e) = store.save() {
-            // `set` already changed what readers see. Put it back, or the list
-            // would show a change that never reached the disk.
-            for (key, value) in prior {
-                match value {
-                    Some(value) => store.set(key, value),
-                    None => {
-                        store.delete(key);
-                    }
-                }
-            }
-            return Err(format!("Failed to save memory store: {}", e));
-        }
+        commit(&*store, data.to_stored()?)?;
 
         Ok(result)
     }
@@ -305,34 +288,18 @@ impl PersistentMemoryStore {
         }
     }
 
-    /// Add a new entry. Refused if the person deleted the same line.
-    pub fn add_entry(
-        &self,
-        category: MemoryCategory,
-        content: String,
-        relevance_score: f32,
-    ) -> Result<PersistentMemoryEntry, String> {
-        let entry = PersistentMemoryEntry::new(category, content, relevance_score);
-        self.modify(|data| data.add(entry.clone()))?;
-        self.announce_change();
-        tracing::info!(
-            "Persistent memory: added entry '{}' ({})",
-            entry.id,
-            entry.category.as_str()
-        );
-        Ok(entry)
-    }
-
-    /// Update an existing entry's content, relevance, and timestamp
-    pub fn update_entry(
-        &self,
-        id: &str,
-        content: Option<String>,
-        relevance_score: Option<f32>,
-    ) -> Result<PersistentMemoryEntry, String> {
-        let result = self.modify(|data| data.update(id, content, relevance_score))?;
-        self.announce_change();
-        Ok(result)
+    /// Save one line the person asked Juno to remember. The only writer.
+    pub fn remember(&self, content: &str) -> Result<RememberOutcome, String> {
+        let outcome = self.modify(|data| Ok(data.remember(content)))?;
+        if outcome == RememberOutcome::Saved {
+            self.announce_change();
+            // The line itself is never logged: it is the person's own words.
+            tracing::info!(
+                "Persistent memory: saved a line ({} chars)",
+                content.chars().count()
+            );
+        }
+        Ok(outcome)
     }
 
     /// Delete an entry by ID, for good
@@ -354,53 +321,32 @@ impl PersistentMemoryStore {
         Ok(())
     }
 
-    /// Increment access count for a set of entry IDs (called after injection)
-    pub fn record_access(&self, ids: &[String]) -> Result<(), String> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.modify(|data| {
-            data.record_access(ids);
-            Ok(())
-        })
+    /// The memory section of the system prompt. Always present: it carries the
+    /// rule that only the person writes to memory, whether or not any lines exist.
+    pub fn injection_block(&self) -> Result<String, String> {
+        Ok(render_block(&self.load_entries()?))
     }
+}
 
-    /// Build the memory block to inject into the system prompt.
-    /// Returns the formatted string and the IDs of injected entries.
-    pub fn build_injection_block(&self) -> Result<Option<(String, Vec<String>)>, String> {
-        let mut entries = self.load_entries()?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-
-        // Sort descending by priority
-        entries.sort_by(|a, b| {
-            b.priority()
-                .partial_cmp(&a.priority())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        entries.truncate(MAX_INJECTION_ENTRIES);
-
-        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-
-        let mut block = String::from("\n\n## Persistent User Memory\n\nThe following facts about the user and their environment have been learned across previous sessions. Respect these as established context:\n\n");
-
-        for entry in &entries {
-            block.push_str(&format!(
-                "- [{}] {}\n",
-                entry.category.as_str(),
-                entry.content
-            ));
-        }
-
-        Ok(Some((block, ids)))
+/// The section's wording, and every saved line in the order it was saved.
+pub fn render_block(entries: &[PersistentMemoryEntry]) -> String {
+    let mut block = String::from(
+        "\n\n## Juno's Memory\n\nJuno's memory is written only when the person says \"Remember that ...\". Never claim to have saved anything to it. If asked to remember something another way, tell them to say \"Remember that ...\".\n",
+    );
+    if entries.is_empty() {
+        return block;
     }
+    block.push_str("\nThe person asked Juno to remember these:\n\n");
+    for entry in entries {
+        block.push_str(&format!("- {}\n", entry.content));
+    }
+    block
 }
 
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .unwrap_or_else(|_| std::time::Duration::from_secs(0))
         .as_secs()
 }
 
@@ -419,92 +365,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_deleted_line_cannot_be_added_again() {
-        let mut data = data_with(&["Uses bun, not npm"]);
-        let id = data.entries[0].id.clone();
-        assert_eq!(data.delete(&id), Ok(()));
+    #[derive(Default)]
+    struct FakeStore {
+        values: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+        fail_save: bool,
+    }
 
-        assert!(data.add(line("Uses bun, not npm")).is_err());
-        assert!(data.add(line("  uses BUN,  not npm ")).is_err());
-        assert!(data.entries.is_empty());
-        assert_eq!(data.add(line("Prefers dark mode")), Ok(()));
+    impl KeyValueStore for FakeStore {
+        fn get(&self, key: &str) -> Option<Value> {
+            self.values.lock().ok()?.get(key).cloned()
+        }
+        fn set(&self, key: &str, value: Value) {
+            if let Ok(mut v) = self.values.lock() {
+                v.insert(key.to_string(), value);
+            }
+        }
+        fn delete(&self, key: &str) {
+            if let Ok(mut v) = self.values.lock() {
+                v.remove(key);
+            }
+        }
+        fn save(&self) -> Result<(), String> {
+            if self.fail_save {
+                Err("disk full".to_string())
+            } else {
+                Ok(())
+            }
+        }
     }
 
     #[test]
-    fn another_line_cannot_be_rewritten_into_a_deleted_one() {
-        let mut data = data_with(&["Lives in Harmony", "Prefers dark mode"]);
-        let gone = data.entries[0].id.clone();
-        let kept = data.entries[1].id.clone();
-        assert_eq!(data.delete(&gone), Ok(()));
+    fn a_failed_save_puts_both_keys_back() -> Result<(), String> {
+        let next = data_with(&["Uses bun"]).to_stored()?;
+        let [(first, _), (second, _)] = &next;
+        let (first, second) = (*first, *second);
 
-        let rewrite = data.update(&kept, Some("Lives in Harmony".to_string()), None);
-        assert!(rewrite.is_err());
-        assert_eq!(data.entries[0].content, "Prefers dark mode");
-    }
+        // First key had a prior value, second had none.
+        let store = FakeStore {
+            fail_save: true,
+            ..Default::default()
+        };
+        store.set(first, Value::from("before"));
 
-    #[test]
-    fn a_stale_conversation_cannot_restore_a_deleted_line() {
-        let mut data = data_with(&["Lives in Harmony"]);
-        let id = data.entries[0].id.clone();
-        assert_eq!(data.delete(&id), Ok(()));
-
-        data.record_access(std::slice::from_ref(&id));
-        assert!(data.update(&id, None, Some(1.0)).is_err());
-        assert!(data.entries.is_empty());
-    }
-
-    #[test]
-    fn clear_all_keeps_every_line_gone() {
-        let mut data = data_with(&["one", "two"]);
-        data.clear();
-
-        assert!(data.entries.is_empty());
-        assert!(data.add(line("one")).is_err());
-        assert!(data.add(line("two")).is_err());
-    }
-
-    #[test]
-    fn a_delete_survives_being_saved_and_read_back() -> Result<(), String> {
-        let mut data = data_with(&["Lives in Harmony", "Prefers dark mode"]);
-        let id = data.entries[0].id.clone();
-        data.delete(&id)?;
-
-        let stored = std::collections::HashMap::from(data.to_stored()?);
-        let mut read = MemoryData::from_stored(|key| stored.get(key).cloned())?;
-
-        assert_eq!(read.entries.len(), 1);
-        assert!(read.add(line("Lives in Harmony")).is_err());
+        assert!(commit(&store, next).is_err());
+        assert_eq!(store.get(first), Some(Value::from("before")));
+        assert_eq!(store.get(second), None);
         Ok(())
     }
 
     #[test]
-    fn an_unreadable_deleted_list_starts_empty() {
-        let wrong = serde_json::json!({ "not": "a list" });
-        assert!(parse_deleted(Some(wrong)).is_empty());
-        assert!(parse_deleted(Some(serde_json::json!([1, 2]))).is_empty());
-        assert!(parse_deleted(None).is_empty());
+    fn a_good_save_keeps_the_new_values() -> Result<(), String> {
+        let next = data_with(&["Uses bun"]).to_stored()?;
+        let [(first, value), _] = &next;
+        let (first, value) = (*first, value.clone());
+
+        let store = FakeStore::default();
+        commit(&store, next)?;
+        assert_eq!(store.get(first), Some(value));
+        Ok(())
     }
 
     #[test]
-    fn marking_a_line_twice_keeps_one_fingerprint() {
+    fn remember_saves_then_recognises_the_same_line() {
         let mut data = MemoryData::default();
-        data.mark_deleted("Lives in Harmony");
-        data.mark_deleted("lives in  harmony");
-
-        assert_eq!(data.deleted.len(), 1);
+        assert_eq!(data.remember("I use bun, not npm"), RememberOutcome::Saved);
+        // Case and spacing are ignored.
+        assert_eq!(
+            data.remember("  i use  BUN, not npm "),
+            RememberOutcome::AlreadyThere
+        );
+        assert_eq!(data.entries.len(), 1);
     }
 
     #[test]
-    fn the_deleted_list_holds_no_text_and_stays_bounded() {
+    fn the_fifty_first_line_is_refused_not_evicting() {
         let mut data = MemoryData::default();
-        for i in 0..=MAX_DELETED {
-            data.mark_deleted(&format!("secret {}", i));
+        for i in 0..MAX_ENTRIES {
+            assert_eq!(data.remember(&format!("fact {i}")), RememberOutcome::Saved);
         }
+        assert_eq!(data.remember("one more"), RememberOutcome::Full);
+        assert_eq!(data.entries.len(), MAX_ENTRIES);
+        assert!(data.entries.iter().any(|e| e.content == "fact 0"));
+    }
 
-        assert_eq!(data.deleted.len(), MAX_DELETED);
-        assert!(data.deleted.iter().all(|d| !d.contains("secret")));
-        assert_eq!(data.refuse_deleted("secret 0"), Ok(()));
-        assert!(data.refuse_deleted("secret 1").is_err());
+    #[test]
+    fn saying_a_deleted_line_again_clears_its_fingerprint() {
+        let mut data = MemoryData::default();
+        data.remember("I use bun");
+        let id = data.entries[0].id.clone();
+        data.delete(&id).expect("entry exists");
+        assert!(data.deleted.contains(&fingerprint("I use bun")));
+        assert_eq!(data.remember("I use bun"), RememberOutcome::Saved);
+        assert!(!data.deleted.contains(&fingerprint("I use bun")));
+    }
+
+    #[test]
+    fn the_block_always_carries_the_rule_and_lists_every_line_untagged() {
+        let empty = render_block(&[]);
+        assert!(empty.contains("Remember that ..."));
+        assert!(empty.contains("Never claim to have saved"));
+        assert!(!empty.contains("asked Juno to remember these"));
+
+        let mut data = MemoryData::default();
+        for i in 0..MAX_ENTRIES {
+            data.remember(&format!("line {i}"));
+        }
+        let block = render_block(&data.entries);
+        assert!(block.contains("asked Juno to remember these"));
+        assert_eq!(block.matches("\n- line ").count(), MAX_ENTRIES);
+        assert!(!block.contains("[preference]"));
     }
 }

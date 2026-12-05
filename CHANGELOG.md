@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.337] - 2026-12-05
+
+### Fixed
+
+- **deps:** clear the critical zip advisory from the lock (LAC-9858) (#1189) (05fe5735)
+
+## [0.8.336] - 2026-12-05
+
+### Fixed
+
+- **logs:** stop logging the signed-in account email on CLI sign-in (LAC-9865) (#1193) (cccc77e6)
+- **single-instance:** chmod failure keeps the lock, 0700 at create, pin socket limit (LAC-9828) (#1195) (8bf0f8ff)
+
+## [0.8.335] - 2026-12-05
+
+### Fixed
+
+- **windows:** a juno:// argument starts the app instead of failing to parse (LAC-9370) (#1102) (b928333f)
+- **ci:** gui-smoke review follow-ups from #995 (LAC-9851) (#1187) (a6c23b19)
+
+## [0.8.334] - 2026-12-05
+
+### Fixed
+
+- **copilot:** status copy without backticks, footer only when signed in (LAC-9759) (#1171) (f66fd074)
+- **chat:** a stale window cannot lower the New-line watermark (LAC-9583) (#1134) (7fe98602)
+- **lifecycle:** single-instance follow-ups from #1083 (LAC-9817) (#1179) (d1a44c56)
+
+## [0.8.333] - 2026-12-05
+
+### Added
+
+- **lifecycle:** a second launch brings the running Juno forward (LAC-9318) (#1083) (6b683e29)
+- **history:** persist success and stopped on tool-step results (LAC-9667) (#1153) (5da1c39d)
+
+### Fixed
+
+- **ci:** main red, Message fixtures in openai.rs miss success/stopped (LAC-9823) (#1181) (ce6a6808)
+- **macos:** declare the macOS floor the app actually runs on (LAC-9424) (#1100) (f4a46c43)
+- **permissions:** tell a locked screen apart from a missing permission (LAC-9311) (#1158) (74feaea9)
+- **providers:** relay computer-tool screenshots to OpenAI-compatible models (LAC-9782) (#1175) (a3e9f467)
+- **chat:** juno:// links in a reply are pressable again (LAC-9802) (#1177) (68c3754b)
+- **copilot:** don't offer a plan with no model Juno can call (LAC-9241) (#1076) (6c56c1bd)
+- **island:** one vertical scrollbar on a wide table, and a test pinning the CSS to Streamdown's markup (LAC-9075) (#1170) (06e1f725)
+
+## [0.8.331] - 2026-12-04
+
+### Added
+
+- **dictation:** drop thinking sounds, and stop the dictionary eating real words (LAC-9301) (#1109) (f2abf106)
+
+## [0.8.330] - 2026-12-04
+
+### Fixed
+
+- **computer:** one-prefix element ids, full:true hint on changes (LAC-9708) (#1160) (e431e8f5)
+
+## [0.8.329] - 2026-12-04
+
+### Added
+
+- **computer:** keep element ids stable and send only what changed (LAC-9306) (#1114) (43d645b5)
+- **chat:** type your next message while Juno is working (LAC-9319) (#1080) (6ae25bed)
+
 ## [0.8.328] - 2026-12-03
 
 ### Fixed
@@ -2106,7 +2170,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.328...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.337...HEAD
+[0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
+[0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
+[0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
+[0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
+[0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
+[0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
+[0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
+[0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
 [0.8.328]: https://github.com/lacymorrow/juno/compare/cua-v0.8.327...v0.8.328
 [0.8.326]: https://github.com/lacymorrow/juno/compare/cua-v0.8.325...v0.8.326
 [0.8.324]: https://github.com/lacymorrow/juno/compare/cua-v0.8.323...v0.8.324
