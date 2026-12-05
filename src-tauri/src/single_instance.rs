@@ -18,6 +18,18 @@
 //!
 //! A launch that arrives before the bar window exists is held until [`open`].
 //!
+//! The listener answers "ok" before [`open`] has run, so the second launch has
+//! already exited when it does. If startup then dies before the bar window
+//! exists, that launch is lost: the person sees nothing happen and opens Juno
+//! again. The alternative, answering only after the window exists, would hold a
+//! second launch open for the whole of startup and break the quit handshake, so
+//! the small loss is the accepted trade.
+//!
+//! The socket takes whatever arrives on it as a command (`deep_link::handle_url`),
+//! so the app data dir is set to 0700 and only its owner can reach it. The socket
+//! path must also fit `sun_path` (104 bytes on macOS, 108 on Linux); a longer one
+//! cannot be bound and is logged by length, with single instance off.
+//!
 //! Everything fails open: if the lock cannot be taken for any reason other than
 //! another copy holding it, Juno starts as before.
 
@@ -273,7 +285,7 @@ mod unix {
         let Some(dir) = dirs::data_dir().map(|d| d.join(identifier)) else {
             return true;
         };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = ensure_private_dir(&dir) {
             warn!("[SingleInstance] No place for the lock ({e}); starting anyway");
             return true;
         }
@@ -291,13 +303,38 @@ mod unix {
                         }
                         // A lock nobody answers for would stall every later
                         // launch for the whole budget, so let it go.
-                        Err(e) => warn!("[SingleInstance] Cannot hear later launches: {e}"),
+                        Err(e) => warn!(
+                            "[SingleInstance] Cannot hear later launches on a {}-byte socket path \
+                             (limit {}): {e}",
+                            socket.as_os_str().len(),
+                            SOCKET_PATH_LIMIT
+                        ),
                     }
                 }
                 true
             }
             Claim::HandedOff => false,
         }
+    }
+
+    /// Bytes a socket path may use, counting the terminating NUL: `sun_path` is
+    /// 104 on macOS, 108 on Linux.
+    #[cfg(target_os = "macos")]
+    pub(super) const SOCKET_PATH_LIMIT: usize = 103;
+    #[cfg(not(target_os = "macos"))]
+    pub(super) const SOCKET_PATH_LIMIT: usize = 107;
+
+    /// Whether `bind` can take this path.
+    pub(super) fn socket_path_fits(socket: &Path) -> bool {
+        socket.as_os_str().len() <= SOCKET_PATH_LIMIT
+    }
+
+    /// Create the app data dir, and make it the owner's alone. `create_dir_all`
+    /// follows the umask, and whoever can reach the socket can send Juno links.
+    pub(super) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
 
     /// A launch of the app itself. Command-line use (`juno query ...`,
@@ -552,6 +589,38 @@ mod tests {
         assert!(inbox.open(7).is_empty());
     }
 
+    /// `quitting()` is never undone, which is only sound while nothing can
+    /// cancel an exit. If code starts calling `prevent_exit`, it must reset the
+    /// marker too, and this test is where that is noticed.
+    #[test]
+    fn nothing_prevents_an_exit() {
+        fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+            let needle = concat!("prevent", "_exit(");
+            for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    for (n, line) in text.lines().enumerate() {
+                        if line.contains(needle) && !line.trim_start().starts_with("//") {
+                            hits.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut hits,
+        );
+        assert!(
+            hits.is_empty(),
+            "single_instance::quitting() is never undone: {hits:?}"
+        );
+    }
+
     #[cfg(unix)]
     mod over_the_socket {
         use std::path::PathBuf;
@@ -560,7 +629,10 @@ mod tests {
 
         use std::sync::atomic::AtomicBool;
 
-        use super::super::unix::{claim, is_app_launch, listen, mark_quitting, Claim};
+        use super::super::unix::{
+            claim, ensure_private_dir, is_app_launch, listen, mark_quitting, socket_path_fits,
+            Claim,
+        };
         use super::*;
 
         /// A flag no test sets, so the ones that do not care stay unaffected.
@@ -678,6 +750,62 @@ mod tests {
                 Claim::Run(None)
             ));
             assert!(received.try_recv().is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `is_app_launch` and the startup CLI handler (`handle_cli_processing`)
+        /// each read the command line. One table, both readers: a flag one treats
+        /// as headless or legacy must not be an app launch to the other.
+        #[test]
+        fn is_app_launch_agrees_with_the_cli_handler() {
+            use clap::Parser;
+            let table: &[(&[&str], bool)] = &[
+                (&["juno"], true),
+                (&["juno", "agent", "status"], false),
+                (&["juno", "--help"], false),
+                (&["juno", "--headless"], false),
+                (&["juno", "--check-accessibility"], false),
+                (&["juno", "--test-focused-element-ns"], false),
+                (&["juno", "--tts-text", "hi"], false),
+                (&["juno", "--tts-provider", "say"], false),
+                (&["juno", "--no-such-flag"], false),
+            ];
+            for (args, expected) in table {
+                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                assert_eq!(is_app_launch(&args), *expected, "is_app_launch {args:?}");
+                // What `handle_cli_processing` does with the same line: it
+                // continues to the GUI only when neither branch claims it.
+                let handler_runs_gui = crate::cli::Cli::try_parse_from(&args)
+                    .is_ok_and(|cli| !cli.is_headless() && !cli.has_legacy_flags());
+                assert_eq!(handler_runs_gui, *expected, "handler {args:?}");
+            }
+        }
+
+        #[test]
+        fn the_data_dir_is_private() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = scratch("mode").join("app");
+            ensure_private_dir(&dir).expect("create");
+            let mode = |p: &std::path::Path| {
+                std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+            };
+            assert_eq!(mode(&dir), 0o700);
+            // An existing, looser dir is tightened.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            ensure_private_dir(&dir).expect("again");
+            assert_eq!(mode(&dir), 0o700);
+            let _ = std::fs::remove_dir_all(dir.parent().expect("parent"));
+        }
+
+        #[test]
+        fn a_socket_path_over_sun_path_is_caught_and_cannot_bind() {
+            let dir = scratch("long");
+            let long = dir.join("x".repeat(120)).join("release.sock");
+            assert!(!socket_path_fits(&long));
+            assert!(socket_path_fits(&dir.join("release.sock")));
+            // The real limit and ours agree: a path over it fails to bind.
+            std::fs::create_dir_all(long.parent().expect("parent")).ok();
+            assert!(listen(&long, &NEVER, |_| {}).is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
 
