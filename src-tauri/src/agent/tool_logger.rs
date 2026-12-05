@@ -20,7 +20,10 @@ pub async fn scope_session<F: std::future::Future>(
     session: Arc<crate::agents::AgentSession>,
     fut: F,
 ) -> F::Output {
-    EVENT_SESSION.scope(session, fut).await
+    let out = EVENT_SESSION.scope(session.clone(), fut).await;
+    // However the run ended, no step is still "current".
+    session.set_current_action_sync(None);
+    out
 }
 
 fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
@@ -47,6 +50,16 @@ fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
         AgentEventPayload::ToolCallResult(_) => Some(None),
         _ => None,
     }
+}
+
+/// An event with its owning session beside it, serialized in one pass (a
+/// result can carry a multi-megabyte screenshot, so no intermediate tree).
+#[derive(Serialize)]
+struct TaggedEvent<'a> {
+    #[serde(flatten)]
+    event: &'a AgentEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 /// Add `session_id` to an event or pending payload when a session owns it.
@@ -611,11 +624,11 @@ fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
             sanitize_event_for_logging(&event)
         ),
     }
-    let emitted = match serde_json::to_value(&event) {
-        Ok(value) => app_handle.emit(events::agent::EVENT, tag_session(value, session_id)),
-        Err(_) => app_handle.emit(events::agent::EVENT, event),
+    let tagged = TaggedEvent {
+        event: &event,
+        session_id: session_id.as_deref(),
     };
-    if let Err(e) = emitted {
+    if let Err(e) = app_handle.emit(events::agent::EVENT, tagged) {
         warn!("Failed to emit agent-event: {}", e);
     }
 }
@@ -1857,12 +1870,20 @@ mod tests {
             event_type: "tool_call_request".to_string(),
             payload: request("Reading a.rs", "Read"),
         };
-        let value = serde_json::to_value(&event).unwrap();
-        let tagged = tag_session(value.clone(), Some("s-1".to_string()));
+        let tagged = serde_json::to_value(TaggedEvent {
+            event: &event,
+            session_id: Some("s-1"),
+        })
+        .unwrap();
         assert_eq!(tagged["session_id"], "s-1");
         assert_eq!(tagged["type"], "tool_call_request");
         // No session, no field: the payload is left as it was.
-        assert!(tag_session(value, None).get("session_id").is_none());
+        let bare = serde_json::to_value(TaggedEvent {
+            event: &event,
+            session_id: None,
+        })
+        .unwrap();
+        assert!(bare.get("session_id").is_none());
     }
 
     #[test]
