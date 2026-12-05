@@ -32,12 +32,22 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const CLAUDE_INSTALL_SCRIPT: &str =
     "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash";
 
+/// A refused message the button can send again, and the conversation it was
+/// refused in. The conversation travels with it because the card can be pressed
+/// while another conversation is on screen (LAC-9837).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRetry {
+    pub query: String,
+    /// `None` only when the refusal could not tell (headless, no app state).
+    pub conversation: Option<String>,
+}
+
 /// Refused messages the button can send again, each under the id its card
-/// carries. A card sends only its own message, never another conversation's,
-/// and a button with no id or an unknown one (model-written text, a card from
-/// before a relaunch) sends nothing. Oldest are dropped past the cap.
+/// carries. A card sends only its own message, to its own conversation, and a
+/// button with no id or an unknown one (model-written text, a card from before
+/// a relaunch) sends nothing. Oldest are dropped past the cap.
 const MAX_PENDING_RETRIES: usize = 8;
-static PENDING_RETRIES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+static PENDING_RETRIES: Mutex<VecDeque<(String, PendingRetry)>> = Mutex::new(VecDeque::new());
 
 /// One setup per tool at a time: two cards or two windows must not start two
 /// installs or two browser sign-ins.
@@ -133,11 +143,23 @@ pub fn problem_line(tool: CliTool, problem: CliProblem) -> String {
 }
 
 /// The reply for a refused turn: the line, and the one button that fixes it.
-/// Remembers `query` so the button can send it again.
-pub fn setup_reply(tool: CliTool, problem: CliProblem, query: &str) -> Reply {
+/// Remembers `query` and the `conversation` it was refused in, so the button
+/// can send it again to that conversation.
+pub fn setup_reply(
+    tool: CliTool,
+    problem: CliProblem,
+    query: &str,
+    conversation: Option<&str>,
+) -> Reply {
     let retry_id = uuid::Uuid::new_v4().to_string();
     if let Ok(mut retries) = PENDING_RETRIES.lock() {
-        retries.push_back((retry_id.clone(), query.to_string()));
+        retries.push_back((
+            retry_id.clone(),
+            PendingRetry {
+                query: query.to_string(),
+                conversation: conversation.map(str::to_string),
+            },
+        ));
         while retries.len() > MAX_PENDING_RETRIES {
             retries.pop_front();
         }
@@ -162,29 +184,70 @@ fn build_reply(tool: CliTool, problem: CliProblem, retry_id: &str) -> Reply {
     )
 }
 
-fn take_pending_retry(retry_id: Option<&str>) -> Option<String> {
+fn peek_pending_retry(retry_id: Option<&str>) -> Option<PendingRetry> {
+    let retry_id = retry_id?;
+    let retries = PENDING_RETRIES.lock().ok()?;
+    retries
+        .iter()
+        .find(|(id, _)| id == retry_id)
+        .map(|(_, retry)| retry.clone())
+}
+
+/// Spend a retry once its message has been accepted for sending.
+pub fn finish_retry(retry_id: &str) {
+    let _ = take_pending_retry(Some(retry_id));
+}
+
+fn take_pending_retry(retry_id: Option<&str>) -> Option<PendingRetry> {
     let retry_id = retry_id?;
     let mut retries = PENDING_RETRIES.lock().ok()?;
     let at = retries.iter().position(|(id, _)| id == retry_id)?;
-    retries.remove(at).map(|(_, query)| query)
+    retries.remove(at).map(|(_, retry)| retry)
 }
 
 /// The reply for a `CliSetup` refusal, from the ids the error carries. `None`
 /// for an id this build does not know: the caller answers with its generic
 /// failure instead of a card that cannot work. Headless runs never get here;
 /// the caller prints the error itself before asking.
-pub fn refusal_card(tool_id: &str, problem_id: &str, query: &str) -> Option<Reply> {
+pub fn refusal_card(
+    tool_id: &str,
+    problem_id: &str,
+    query: &str,
+    conversation: Option<&str>,
+) -> Option<Reply> {
     let tool = CliTool::from_id(tool_id)?;
     let problem = CliProblem::from_id(problem_id)?;
-    Some(setup_reply(tool, problem, query))
+    Some(setup_reply(tool, problem, query, conversation))
+}
+
+/// The conversation whose turn was just refused: the one that owns the running
+/// turn, else the one on screen. An empty id is no conversation.
+pub async fn conversation_of_turn(app: &tauri::AppHandle) -> Option<String> {
+    use tauri::Manager;
+    let state = app.try_state::<crate::state::AppState>()?;
+    let owner = state.executing_conversation_id();
+    let current = state.current_conversation_id.lock().await.clone();
+    choose_conversation(owner, current)
+}
+
+/// The decision: the running turn's owner wins over what is on screen, and an
+/// empty id on either side means "none", never a conversation named "".
+fn choose_conversation(owner: Option<String>, on_screen: String) -> Option<String> {
+    owner
+        .filter(|id| !id.is_empty())
+        .or(Some(on_screen).filter(|id| !id.is_empty()))
 }
 
 /// What happened, for the button to show.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupOutcome {
-    /// Installed and signed in. `retry` is the message to send again.
-    Ready { retry: Option<String> },
+    /// Installed and signed in. `retry` is the message to send again, and
+    /// `conversation` the one it belongs to.
+    Ready {
+        retry: Option<String>,
+        conversation: Option<String>,
+    },
     /// The tool is installed but still not signed in (browser closed, timeout).
     StillSignedOut,
     /// The install did not finish.
@@ -355,8 +418,13 @@ pub async fn run_setup(tool: CliTool, retry_id: Option<&str>) -> SetupOutcome {
             return SetupOutcome::StillSignedOut;
         }
     }
+    // Peek, never take: the message is spent only when `dispatch_query`
+    // accepts it (`finish_retry`). If the switch to its conversation fails,
+    // the card can be pressed again and the message is still here.
+    let pending = peek_pending_retry(retry_id);
     SetupOutcome::Ready {
-        retry: take_pending_retry(retry_id),
+        retry: pending.as_ref().map(|p| p.query.clone()),
+        conversation: pending.and_then(|p| p.conversation),
     }
 }
 
@@ -417,24 +485,108 @@ mod tests {
             let after = reply.display.split("retry=\"").nth(1).unwrap_or_default();
             after.split('"').next().unwrap_or_default().to_string()
         };
-        let a = setup_reply(CliTool::Claude, CliProblem::SignedOut, "first message");
-        let b = setup_reply(CliTool::Codex, CliProblem::SignedOut, "second message");
+        let a = setup_reply(
+            CliTool::Claude,
+            CliProblem::SignedOut,
+            "first message",
+            Some("conv-a"),
+        );
+        let b = setup_reply(
+            CliTool::Codex,
+            CliProblem::SignedOut,
+            "second message",
+            Some("conv-b"),
+        );
         let (a_id, b_id) = (id_of(&a), id_of(&b));
         assert_ne!(a_id, b_id);
+        let first = take_pending_retry(Some(&a_id));
         assert_eq!(
-            take_pending_retry(Some(&a_id)).as_deref(),
+            first.as_ref().map(|r| r.query.as_str()),
             Some("first message")
         );
         assert_eq!(take_pending_retry(Some(&a_id)), None);
+        let second = take_pending_retry(Some(&b_id));
         assert_eq!(
-            take_pending_retry(Some(&b_id)).as_deref(),
+            second.as_ref().map(|r| r.query.as_str()),
             Some("second message")
+        );
+    }
+
+    /// LAC-9837: each card carries the conversation it was refused in, so
+    /// pressing A's card after B's still answers to A. A mutant that stores one
+    /// shared conversation (or drops the field) fails the asserts below.
+    #[test]
+    fn each_card_sends_to_the_conversation_it_was_refused_in() {
+        let id_of = |reply: &Reply| {
+            let after = reply.display.split("retry=\"").nth(1).unwrap_or_default();
+            after.split('"').next().unwrap_or_default().to_string()
+        };
+        let a = setup_reply(
+            CliTool::Claude,
+            CliProblem::SignedOut,
+            "from a",
+            Some("conv-a"),
+        );
+        let b = setup_reply(
+            CliTool::Claude,
+            CliProblem::SignedOut,
+            "from b",
+            Some("conv-b"),
+        );
+        let (a_id, b_id) = (id_of(&a), id_of(&b));
+        let for_a = take_pending_retry(Some(&a_id));
+        assert_eq!(
+            for_a,
+            Some(PendingRetry {
+                query: "from a".to_string(),
+                conversation: Some("conv-a".to_string()),
+            })
+        );
+        let for_b = take_pending_retry(Some(&b_id));
+        assert_eq!(
+            for_b.and_then(|r| r.conversation).as_deref(),
+            Some("conv-b")
+        );
+    }
+
+    /// LAC-9849: setup finishing must not spend the message. Only
+    /// `finish_retry` does, after the send is accepted.
+    #[test]
+    fn setup_leaves_the_message_until_the_send_is_accepted() {
+        let reply = setup_reply(CliTool::Claude, CliProblem::SignedOut, "keep me", Some("c"));
+        let after = reply.display.split("retry=\"").nth(1).unwrap_or_default();
+        let id = after.split('"').next().unwrap_or_default().to_string();
+        assert!(peek_pending_retry(Some(&id)).is_some());
+        assert!(peek_pending_retry(Some(&id)).is_some());
+        finish_retry(&id);
+        assert_eq!(peek_pending_retry(Some(&id)), None);
+    }
+
+    #[test]
+    fn the_running_turns_owner_wins_and_empty_ids_are_none() {
+        let s = |v: &str| v.to_string();
+        assert_eq!(choose_conversation(Some(s("a")), s("b")), Some(s("a")));
+        assert_eq!(choose_conversation(None, s("b")), Some(s("b")));
+        assert_eq!(choose_conversation(Some(s("")), s("b")), Some(s("b")));
+        assert_eq!(choose_conversation(None, s("")), None);
+        assert_eq!(choose_conversation(Some(s("")), s("")), None);
+    }
+
+    #[test]
+    fn the_outcome_hands_the_conversation_to_the_button() {
+        let ready = SetupOutcome::Ready {
+            retry: Some("hi".to_string()),
+            conversation: Some("conv-a".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_string(&ready).as_deref().ok(),
+            Some(r#"{"ready":{"retry":"hi","conversation":"conv-a"}}"#)
         );
     }
 
     #[test]
     fn a_button_without_a_known_id_sends_nothing() {
-        let _ = setup_reply(CliTool::Claude, CliProblem::SignedOut, "kept");
+        let _ = setup_reply(CliTool::Claude, CliProblem::SignedOut, "kept", None);
         assert_eq!(take_pending_retry(None), None);
         assert_eq!(take_pending_retry(Some("made-up-by-the-model")), None);
     }
@@ -453,8 +605,12 @@ mod tests {
     fn outcomes_serialize_the_way_the_button_reads_them() {
         let ready = serde_json::to_string(&SetupOutcome::Ready {
             retry: Some("hi".to_string()),
+            conversation: None,
         });
-        assert_eq!(ready.as_deref().ok(), Some(r#"{"ready":{"retry":"hi"}}"#));
+        assert_eq!(
+            ready.as_deref().ok(),
+            Some(r#"{"ready":{"retry":"hi","conversation":null}}"#)
+        );
         for (outcome, text) in [
             (SetupOutcome::StillSignedOut, "\"still_signed_out\""),
             (SetupOutcome::InstallFailed, "\"install_failed\""),
@@ -513,12 +669,12 @@ mod tests {
 
     #[test]
     fn a_known_refusal_becomes_a_card_and_an_unknown_one_does_not() {
-        let card = refusal_card("claude", "signed_out", "hello");
+        let card = refusal_card("claude", "signed_out", "hello", None);
         assert!(card
             .as_ref()
             .is_some_and(|r| r.display.contains("<CliSetupButton")));
-        assert!(refusal_card("codex", "missing", "hello").is_some());
-        assert!(refusal_card("gemini", "missing", "hello").is_none());
-        assert!(refusal_card("claude", "on_fire", "hello").is_none());
+        assert!(refusal_card("codex", "missing", "hello", None).is_some());
+        assert!(refusal_card("gemini", "missing", "hello", None).is_none());
+        assert!(refusal_card("claude", "on_fire", "hello", None).is_none());
     }
 }

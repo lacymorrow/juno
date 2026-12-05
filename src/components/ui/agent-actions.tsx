@@ -26,8 +26,17 @@ import { Children, cloneElement, isValidElement, useState, useCallback, useEffec
  * submitting state, and the promise resolves once the query is accepted
  * rather than after the entire agent run.
  */
-export async function dispatchQuery(query: string): Promise<void> {
-  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, { query });
+export async function dispatchQuery(
+  query: string,
+  conversation?: string | null,
+  retry?: string | null,
+): Promise<void> {
+  // `conversation` and `retry` are only sent when a card names them, so the plain call stays `{ query }`.
+  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
+    query,
+    ...(conversation ? { conversation } : {}),
+    ...(retry ? { retry } : {}),
+  });
 }
 
 /**
@@ -219,7 +228,7 @@ interface CliSetupButtonProps extends ButtonCommonProps {
 }
 
 type CliSetupOutcome =
-  | { ready: { retry: string | null } }
+  | { ready: { retry: string | null; conversation: string | null } }
   | "still_signed_out"
   | "install_failed"
   | "busy";
@@ -243,7 +252,15 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
       });
       if (typeof outcome === "object" && "ready" in outcome) {
         setStatus("idle");
-        if (outcome.ready.retry) await dispatchQuery(outcome.ready.retry);
+        if (outcome.ready.retry) {
+          try {
+            await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
+          } catch {
+            // The backend kept the message; the same card can send it again.
+            setHint("Couldn't send your message. Try again.");
+            setStatus("retry");
+          }
+        }
         return;
       }
       setHint(

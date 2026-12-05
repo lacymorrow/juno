@@ -1869,7 +1869,16 @@ async fn execute_agent_internal(
                     message,
                 } => {
                     warn!("Agent run refused, the CLI needs setup: {}", message);
-                    match crate::agent::providers::cli_setup::refusal_card(tool, problem, &query) {
+                    // The conversation that owns this turn, which is not always
+                    // the one on screen by the time the card is pressed.
+                    let conversation =
+                        crate::agent::providers::cli_setup::conversation_of_turn(&app_handle).await;
+                    match crate::agent::providers::cli_setup::refusal_card(
+                        tool,
+                        problem,
+                        &query,
+                        conversation.as_deref(),
+                    ) {
                         Some(reply) => {
                             let spoken = reply.spoken.clone();
                             crate::agent::local_intents::emit_reply_message(
