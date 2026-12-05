@@ -107,6 +107,11 @@ pub fn setup_reply(tool: CliTool, problem: CliProblem, query: &str) -> Reply {
     if let Ok(mut slot) = PENDING_RETRY.lock() {
         *slot = Some(query.to_string());
     }
+    build_reply(tool, problem)
+}
+
+/// The reply alone, with no side effect on the retry slot.
+fn build_reply(tool: CliTool, problem: CliProblem) -> Reply {
     let line = problem_line(tool, problem);
     let label = match problem {
         CliProblem::SignedOut => "Sign in",
@@ -289,7 +294,7 @@ mod tests {
     fn the_reply_has_one_button_and_no_command_or_api_words() {
         for tool in [CliTool::Claude, CliTool::Codex] {
             for problem in [CliProblem::Missing, CliProblem::SignedOut] {
-                let reply = setup_reply(tool, problem, "hello");
+                let reply = build_reply(tool, problem);
                 assert_eq!(reply.display.matches("<CliSetupButton").count(), 1);
                 assert!(reply.display.contains("primary"));
                 let lower = reply.spoken.to_lowercase();
