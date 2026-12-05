@@ -175,6 +175,9 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
     final_path
 }
 
+/// The skip reason logged when a cue's clip cannot be found on disk.
+const CLIP_NOT_FOUND: &str = "clip not found";
+
 /// Why a cue is not played, or `None` when it is. The one place the decision
 /// is made, so the log line and the behavior cannot disagree.
 fn skip_reason(sounds_enabled: bool) -> Option<&'static str> {
@@ -187,8 +190,8 @@ fn skip_reason(sounds_enabled: bool) -> Option<&'static str> {
 
 /// The log line for one cue decision: `Cue got_it played` or
 /// `Cue got_it skipped (sounds off)`.
-fn decision_line(cue: Cue, skipped: Option<&str>) -> String {
-    match skipped {
+fn decision_line(cue: Cue, reason: Option<&str>) -> String {
+    match reason {
         None => format!("Cue {} played", cue.log_name()),
         Some(reason) => format!("Cue {} skipped ({})", cue.log_name(), reason),
     }
@@ -204,7 +207,8 @@ fn decision_line(cue: Cue, skipped: Option<&str>) -> String {
 pub fn play_cue(app: &AppHandle, cue: Cue) {
     // Every decision leaves one INFO line, so a cue setting can be checked
     // from the log instead of from audio-device activity (LAC-9894).
-    // Respect the user's sound toggle — a cheap in-memory read. Default to
+    //
+    // Respect the user's sound toggle: a cheap in-memory read. Default to
     // playing if state is somehow unavailable.
     let enabled = app
         .try_state::<crate::state::AppState>()
@@ -214,13 +218,14 @@ pub fn play_cue(app: &AppHandle, cue: Cue) {
         info!("{}", decision_line(cue, Some(reason)));
         return;
     }
-    info!("{}", decision_line(cue, None));
 
     let file_path = cue.file_path();
     let Some(path) = resolve_sound_path(app, &file_path) else {
         error!("[Cue] Sound file not found: {}", file_path);
+        info!("{}", decision_line(cue, Some(CLIP_NOT_FOUND)));
         return;
     };
+    info!("{}", decision_line(cue, None));
 
     #[cfg(target_os = "macos")]
     {
@@ -503,6 +508,14 @@ mod tests {
         assert_eq!(
             decision_line(Cue::GotIt(VoiceTarget::Dictation), None),
             "Cue got_it played"
+        );
+    }
+
+    #[test]
+    fn a_cue_whose_clip_is_missing_is_not_logged_as_played() {
+        assert_eq!(
+            decision_line(Cue::Failed, Some(CLIP_NOT_FOUND)),
+            "Cue failed skipped (clip not found)"
         );
     }
 
