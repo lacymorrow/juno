@@ -251,7 +251,14 @@ export default function AutomationsSettings() {
                     {automation.last_result?.startsWith("error") && (
                       <Badge variant="destructive">Last run failed</Badge>
                     )}
-                    {skipped && <Badge variant="secondary">Run skipped</Badge>}
+                    {skipped && (
+                      <Badge
+                        variant="outline"
+                        className="border-amber-600/40 bg-amber-500/15 text-amber-800 dark:border-amber-400/40 dark:bg-amber-400/15 dark:text-amber-300"
+                      >
+                        Run skipped
+                      </Badge>
+                    )}
                   </span>
                 }
                 description={
