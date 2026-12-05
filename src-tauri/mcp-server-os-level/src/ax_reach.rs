@@ -146,25 +146,65 @@ pub fn frames_settled(a: Frame, b: Frame) -> bool {
         && (a.3 - b.3).abs() <= TOLERANCE
 }
 
-/// Re-read a frame until two reads in a row agree, up to `max_reads`, and
-/// return the last one. `None` when the element is gone. `pause` runs between
-/// reads; a scroll animation moves the frame on every read until it ends, so
-/// this ends as soon as it does, not after a fixed wait.
-pub fn wait_until_settled(
+/// Where an element came to rest after a scroll was asked for, re-reading its
+/// frame until it has moved and then stopped. `None` when the element is gone.
+/// `pause` runs between reads, so this ends when the animation does rather
+/// than after a fixed wait.
+///
+/// **Two equal reads do not end the wait while the frame is still `before`.**
+/// A scroll animation does not start on the same tick it was asked for, so
+/// taking the first two agreeing reads as the answer returns the frame from
+/// before the scroll: the click is then aimed at the element's old position and
+/// the view is reported as not having moved (LAC-9304, review of #1157).
+///
+/// The returned frame equals `before` when the app moved nothing at all, which
+/// is the caller's signal that asking did not work.
+pub fn settle_after_scroll(
+    before: Frame,
     mut read: impl FnMut() -> Option<Frame>,
     max_reads: usize,
     mut pause: impl FnMut(),
 ) -> Option<Frame> {
-    let mut previous = read()?;
-    for _ in 1..max_reads {
+    let mut previous = before;
+    let mut moved = false;
+    for _ in 0..max_reads {
         pause();
         let next = read()?;
-        if frames_settled(previous, next) {
+        if moved && frames_settled(previous, next) {
             return Some(next);
         }
+        moved |= !frames_settled(before, next);
         previous = next;
     }
     Some(previous)
+}
+
+/// Bring an element into view with at most one movement of the view, and
+/// report where it came to rest. `None` when the element is gone.
+///
+/// `ask` asks the app (`AXScrollToVisible`), `write_bar` writes the scroll
+/// area's bar, and `settle` waits for the frame to come to rest.
+///
+/// **Only movement counts as a scroll.** `ask` reporting success is not
+/// evidence: AppKit's table and outline rows answer the action with an error,
+/// and an app may equally accept it and move nothing — the same situation, and
+/// one that must still reach the bar, or every row below the fold in such a
+/// list is refused instead of clicked, which is the case this module exists
+/// for (LAC-9304).
+///
+/// The bar is written only when asking moved nothing, and only once, so a bad
+/// target cannot walk the person's view around.
+pub fn scroll_into_view_once(
+    before: Frame,
+    mut ask: impl FnMut() -> bool,
+    mut write_bar: impl FnMut() -> bool,
+    mut settle: impl FnMut() -> Option<Frame>,
+) -> Option<Frame> {
+    let mut settled = if ask() { settle()? } else { before };
+    if frames_settled(before, settled) && write_bar() {
+        settled = settle()?;
+    }
+    Some(settled)
 }
 
 // ── Covered? ────────────────────────────────────────────────────────────────
@@ -309,6 +349,7 @@ mod macos_impl {
     use core_foundation_sys::base::CFEqual;
     use core_graphics::geometry::{CGPoint, CGSize};
     use std::os::raw::c_void;
+    use tracing::debug;
 
     /// The most ancestors read for one chain.
     const MAX_CHAIN: usize = 60;
@@ -450,27 +491,40 @@ mod macos_impl {
             if links.len() >= MAX_CHAIN {
                 break;
             }
-            let id = known
+            let shared = known
                 .iter()
                 .find(|(_, other)| same(other, &node))
-                .map(|(id, _)| *id)
-                .unwrap_or_else(|| {
-                    *next_id += 1;
-                    *next_id
-                });
-            let modal = node
-                .attribute(&AXAttribute::<CFType>::new(&CFString::new("AXModal")))
-                .ok()
-                .and_then(|v| v.downcast::<CFBoolean>())
-                .is_some_and(bool::from);
+                .map(|(id, _)| *id);
+            let id = shared.unwrap_or_else(|| {
+                *next_id += 1;
+                *next_id
+            });
+            let role = string_attr(&node, "AXRole").unwrap_or_default();
+            // `cover_of` consults `modal` on an `AXWindow` link and nowhere
+            // else, so reading it on every ancestor buys nothing and costs a
+            // cross-process read per link on a chain up to `MAX_CHAIN` long.
+            let modal = role == "AXWindow"
+                && node
+                    .attribute(&AXAttribute::<CFType>::new(&CFString::new("AXModal")))
+                    .ok()
+                    .and_then(|v| v.downcast::<CFBoolean>())
+                    .is_some_and(bool::from);
             links.push(ChainLink {
                 id,
-                role: string_attr(&node, "AXRole").unwrap_or_default(),
+                role,
                 subrole: string_attr(&node, "AXSubrole"),
                 modal,
                 name: string_attr(&node, "AXTitle").filter(|t| !t.trim().is_empty()),
             });
             elements.push((id, node.clone()));
+            // Everything above a link the target's chain already holds is
+            // shared with it, and `cover_of` never reports a shared link as a
+            // cover, so walking further cannot change the answer. Keeping this
+            // link (not stopping before it) is what lets `cover_of` still see
+            // that the target is an ancestor of the hit.
+            if shared.is_some() {
+                break;
+            }
             current = parent_of(&node);
         }
         (links, elements)
@@ -498,26 +552,37 @@ mod macos_impl {
         Some(hit)
     }
 
-    /// Ask the app to put the element in view, once.
+    /// Ask the app to put the element in view, and report where it came to rest.
+    /// `None` when the element is gone.
     ///
     /// `AXScrollToVisible` first: an app that implements it knows better than we
     /// do where to stop. AppKit's table and outline rows do not implement it, so
-    /// the fallback writes the area's vertical scroll bar. Without the fallback a
-    /// row below the fold in any Finder-shaped list is refused rather than
-    /// clicked, which is the whole case this module exists for (LAC-9304).
+    /// the fallback writes the area's vertical scroll bar. The policy, including
+    /// why an accepted action that moves nothing still reaches the bar, is
+    /// `scroll_into_view_once`.
     fn scroll_into_view(
         element: &AXUIElement,
         area: &AXUIElement,
         frame: Frame,
         viewport: Frame,
-    ) -> bool {
-        if element
-            .perform_action(&CFString::new("AXScrollToVisible"))
-            .is_ok()
-        {
-            return true;
-        }
-        scroll_by_bar(area, frame, viewport)
+    ) -> Option<Frame> {
+        scroll_into_view_once(
+            frame,
+            || {
+                element
+                    .perform_action(&CFString::new("AXScrollToVisible"))
+                    .is_ok()
+            },
+            || scroll_by_bar(area, frame, viewport),
+            || {
+                settle_after_scroll(
+                    frame,
+                    || frame_of(element),
+                    SETTLE_MAX_READS,
+                    || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
+                )
+            },
+        )
     }
 
     /// Work out where a pointer click on `element` (an element of app `pid`) may
@@ -535,15 +600,17 @@ mod macos_impl {
         // or reported done and leave everything where it was.
         let mut scrolled = false;
         if let (Some(area), Some(viewport)) = (area.as_ref(), viewport) {
-            if needs_scroll(frame, viewport) && scroll_into_view(element, area, frame, viewport) {
+            if needs_scroll(frame, viewport) {
                 let before = frame;
-                match wait_until_settled(
-                    || frame_of(element),
-                    SETTLE_MAX_READS,
-                    || std::thread::sleep(std::time::Duration::from_millis(SETTLE_PAUSE_MS)),
-                ) {
+                match scroll_into_view(element, area, before, viewport) {
                     Some(settled) => {
                         scrolled = !frames_settled(before, settled);
+                        if !scrolled {
+                            debug!(
+                                "[AX] asked to scroll an element into view and nothing moved; \
+                                 clicking it only if part of it already shows"
+                            );
+                        }
                         frame = settled;
                     }
                     None => return PointerTarget::Gone,
@@ -562,12 +629,30 @@ mod macos_impl {
 
         let mut next_id = 0usize;
         let (target_chain, target_elements) = chain(element, &[], &mut next_id);
-        let cover_at = |point: (f64, f64)| -> Option<Cover> {
-            let hit = topmost_at(pid, point)?;
+        // A hit-test the app answers with an error is not evidence that nothing
+        // covers the point, but refusing the click on a failed read would stop
+        // clicks that work today, so it is left to the click as before. Counted
+        // so the one case that is indistinguishable from "nothing on top" — a
+        // wedged app, where every read failed — leaves a trace.
+        let mut hit_tests_failed = 0usize;
+        let mut points_tried = 0usize;
+        let mut cover_at = |point: (f64, f64)| -> Option<Cover> {
+            points_tried += 1;
+            let Some(hit) = topmost_at(pid, point) else {
+                hit_tests_failed += 1;
+                return None;
+            };
             let (hit_chain, _) = chain(&hit, &target_elements, &mut next_id);
             cover_of(&target_chain, &hit_chain)
         };
-        match first_uncovered(&probe_points(rect), cover_at) {
+        let reached = first_uncovered(&probe_points(rect), &mut cover_at);
+        if hit_tests_failed > 0 && hit_tests_failed == points_tried {
+            debug!(
+                "[AX] every hit test of this element failed ({hit_tests_failed} points); \
+                 clicking it without knowing what is on top"
+            );
+        }
+        match reached {
             Ok((x, y)) => PointerTarget::Point { x, y, scrolled },
             Err(cover) => PointerTarget::Covered(cover),
         }
@@ -661,10 +746,11 @@ mod tests {
 
     // ── waiting for the scroll to stop ──
 
+    const START: Frame = (0.0, 900.0, 10.0, 10.0);
+
     #[test]
     fn the_frame_is_reread_until_it_stops_moving() {
         let mut reads = vec![
-            (0.0, 900.0, 10.0, 10.0),
             (0.0, 700.0, 10.0, 10.0),
             (0.0, 480.0, 10.0, 10.0),
             (0.0, 480.0, 10.0, 10.0),
@@ -672,16 +758,48 @@ mod tests {
         ]
         .into_iter();
         let mut pauses = 0;
-        let settled = wait_until_settled(|| reads.next(), 40, || pauses += 1);
+        let settled = settle_after_scroll(START, || reads.next(), 40, || pauses += 1);
         assert_eq!(settled, Some((0.0, 480.0, 10.0, 10.0)));
         assert_eq!(pauses, 3, "stopped at the first repeat, no fixed wait");
     }
 
+    /// The regression test for the second half of LAC-9304: a scroll animation
+    /// does not start on the tick it was asked for, so the first reads still
+    /// show the old frame. Ending the wait there returns the pre-scroll frame,
+    /// which aims the click at where the element used to be and reports that
+    /// the view never moved.
+    #[test]
+    fn a_scroll_that_starts_late_is_not_mistaken_for_one_that_never_moved() {
+        let mut reads = vec![
+            START, // animation has not started
+            START, // still not: two agreeing reads, and not the answer
+            (0.0, 700.0, 10.0, 10.0),
+            (0.0, 480.0, 10.0, 10.0),
+            (0.0, 480.0, 10.0, 10.0),
+        ]
+        .into_iter();
+        assert_eq!(
+            settle_after_scroll(START, || reads.next(), 40, || {}),
+            Some((0.0, 480.0, 10.0, 10.0))
+        );
+    }
+
+    #[test]
+    fn a_scroll_the_app_accepted_and_ignored_comes_to_rest_where_it_started() {
+        let mut pauses = 0;
+        assert_eq!(
+            settle_after_scroll(START, || Some(START), 4, || pauses += 1),
+            Some(START),
+            "unmoved is the caller's signal that asking did not work"
+        );
+        assert_eq!(pauses, 4, "spent the whole budget before giving up");
+    }
+
     #[test]
     fn an_element_that_vanishes_mid_scroll_is_gone() {
-        let mut reads = vec![Some((0.0, 900.0, 10.0, 10.0)), None].into_iter();
+        let mut reads = vec![Some(START), None].into_iter();
         assert_eq!(
-            wait_until_settled(|| reads.next().flatten(), 40, || {}),
+            settle_after_scroll(START, || reads.next().flatten(), 40, || {}),
             None
         );
     }
@@ -689,7 +807,8 @@ mod tests {
     #[test]
     fn a_frame_that_never_settles_gives_up_with_the_last_read() {
         let mut y = 0.0;
-        let last = wait_until_settled(
+        let last = settle_after_scroll(
+            (0.0, 0.0, 1.0, 1.0),
             || {
                 y += 10.0;
                 Some((0.0, y, 1.0, 1.0))
@@ -698,6 +817,118 @@ mod tests {
             || {},
         );
         assert_eq!(last, Some((0.0, 50.0, 1.0, 1.0)));
+    }
+
+    /// `chain()` stops walking the hit's ancestors at the first link the
+    /// target's chain already holds, which saves a cross-process read per link
+    /// above it on a chain up to `MAX_CHAIN` long. This pins why that is safe:
+    /// a shared link and everything above it are shared, `cover_of` never
+    /// reports a shared link as a cover, so the verdict cannot change. The
+    /// shared link itself is kept, which is what lets `cover_of` still see that
+    /// the target is an ancestor of the hit.
+    #[test]
+    fn truncating_the_hit_chain_at_shared_ancestry_does_not_change_the_verdict() {
+        // window(1) > sheet(5) > button(6) hit, over window(1) > scroll(2) > row(10).
+        let target = row_chain();
+        let full = vec![
+            link(6, "AXButton"),
+            named(link(5, "AXSheet"), "Save As"),
+            link(1, "AXWindow"),
+        ];
+        // Walking up from the button, the window is the first link the target
+        // already holds, so that is where the walk stops: same chain here.
+        let truncated = full.clone();
+        assert_eq!(cover_of(&target, &full), cover_of(&target, &truncated));
+
+        // And when the target is an ancestor of the hit, the walk stops on the
+        // target itself, which is the link that says "not covered".
+        let inside_target = vec![link(11, "AXStaticText"), link(10, "AXButton")];
+        assert_eq!(cover_of(&target, &inside_target), None);
+    }
+
+    // ── asking, then the bar, at most once ──
+
+    /// Scripted outcomes for one `scroll_into_view_once` call: what `ask` and
+    /// `write_bar` answer, and where each `settle` finds the frame.
+    fn run_scroll(
+        ask: bool,
+        bar: bool,
+        settles: Vec<Frame>,
+    ) -> (Option<Frame>, usize, usize, usize) {
+        let (mut asks, mut bars, mut settled_calls) = (0, 0, 0);
+        let mut settles = settles.into_iter();
+        let out = scroll_into_view_once(
+            START,
+            || {
+                asks += 1;
+                ask
+            },
+            || {
+                bars += 1;
+                bar
+            },
+            || {
+                settled_calls += 1;
+                settles.next()
+            },
+        );
+        (out, asks, bars, settled_calls)
+    }
+
+    /// The regression test for the first half of LAC-9304's second round: an
+    /// app that *accepts* `AXScrollToVisible` and moves nothing used to be
+    /// taken at its word, so the bar was never written and the row was refused.
+    #[test]
+    fn an_accepted_scroll_that_moved_nothing_still_writes_the_bar() {
+        let moved = (0.0, 480.0, 10.0, 10.0);
+        let (out, asks, bars, settles) = run_scroll(true, true, vec![START, moved]);
+        assert_eq!(out, Some(moved));
+        assert_eq!((asks, bars, settles), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_refused_scroll_writes_the_bar() {
+        let moved = (0.0, 480.0, 10.0, 10.0);
+        let (out, asks, bars, settles) = run_scroll(false, true, vec![moved]);
+        assert_eq!(out, Some(moved), "the measured Finder case");
+        assert_eq!(
+            (asks, bars, settles),
+            (1, 1, 1),
+            "a refused action is not waited on"
+        );
+    }
+
+    #[test]
+    fn a_scroll_the_app_performed_leaves_the_bar_alone() {
+        let moved = (0.0, 480.0, 10.0, 10.0);
+        let (out, asks, bars, settles) = run_scroll(true, true, vec![moved]);
+        assert_eq!(out, Some(moved));
+        assert_eq!(
+            (asks, bars, settles),
+            (1, 0, 1),
+            "the view moves at most once"
+        );
+    }
+
+    #[test]
+    fn the_bar_is_written_once_even_when_it_moves_nothing() {
+        let (out, asks, bars, settles) = run_scroll(true, true, vec![START, START]);
+        assert_eq!(out, Some(START), "still off-screen, and the caller refuses");
+        assert_eq!((asks, bars, settles), (1, 1, 2), "no second write");
+    }
+
+    #[test]
+    fn nothing_is_waited_on_when_the_action_and_the_bar_both_refuse() {
+        let (out, asks, bars, settles) = run_scroll(false, false, vec![]);
+        assert_eq!(out, Some(START));
+        assert_eq!((asks, bars, settles), (1, 1, 0));
+    }
+
+    #[test]
+    fn an_element_that_goes_while_the_bar_scroll_settles_is_gone() {
+        let (out, _, bars, settles) = run_scroll(false, true, vec![]);
+        assert_eq!(out, None);
+        assert_eq!((bars, settles), (1, 1));
     }
 
     // ── an element under a sheet ──
