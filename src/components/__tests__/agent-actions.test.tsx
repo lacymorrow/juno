@@ -109,6 +109,7 @@ describe("CliSetupButton", () => {
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
         query: "what is on my screen",
         conversation: "conv-a",
+        retry: "r-1",
       }),
     );
     expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: "r-1" });
@@ -130,13 +131,35 @@ describe("CliSetupButton", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Sign in A" }));
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retry: "r-a" }),
     );
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", { query: "from a" });
     fireEvent.click(screen.getByRole("button", { name: "Sign in B" }));
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retry: "r-b" }),
     );
+  });
+
+  it("keeps the card pressable when the send is refused, and presses again (LAC-9849)", async () => {
+    let refuse = true;
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cli_setup_run") return { ready: { retry: "keep me", conversation: "conv-a" } };
+      if (cmd === "dispatch_query" && refuse) throw new Error("could not open it");
+      return undefined;
+    });
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" retry="r-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("Couldn't send your message. Try again.")).toBeTruthy();
+    refuse = false;
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.filter(([cmd]) => cmd === "dispatch_query")).toHaveLength(2),
+    );
+    expect(mockedInvoke).toHaveBeenLastCalledWith("dispatch_query", {
+      query: "keep me",
+      conversation: "conv-a",
+      retry: "r-1",
+    });
   });
 
   it("says to try again when sign in did not finish, and sends nothing", async () => {

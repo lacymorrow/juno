@@ -184,6 +184,20 @@ fn build_reply(tool: CliTool, problem: CliProblem, retry_id: &str) -> Reply {
     )
 }
 
+fn peek_pending_retry(retry_id: Option<&str>) -> Option<PendingRetry> {
+    let retry_id = retry_id?;
+    let retries = PENDING_RETRIES.lock().ok()?;
+    retries
+        .iter()
+        .find(|(id, _)| id == retry_id)
+        .map(|(_, retry)| retry.clone())
+}
+
+/// Spend a retry once its message has been accepted for sending.
+pub fn finish_retry(retry_id: &str) {
+    let _ = take_pending_retry(Some(retry_id));
+}
+
 fn take_pending_retry(retry_id: Option<&str>) -> Option<PendingRetry> {
     let retry_id = retry_id?;
     let mut retries = PENDING_RETRIES.lock().ok()?;
@@ -207,15 +221,21 @@ pub fn refusal_card(
 }
 
 /// The conversation whose turn was just refused: the one that owns the running
-/// turn, else the one on screen.
+/// turn, else the one on screen. An empty id is no conversation.
 pub async fn conversation_of_turn(app: &tauri::AppHandle) -> Option<String> {
     use tauri::Manager;
     let state = app.try_state::<crate::state::AppState>()?;
-    if let Some(owner) = state.executing_conversation_id() {
-        return Some(owner);
-    }
+    let owner = state.executing_conversation_id();
     let current = state.current_conversation_id.lock().await.clone();
-    Some(current)
+    choose_conversation(owner, current)
+}
+
+/// The decision: the running turn's owner wins over what is on screen, and an
+/// empty id on either side means "none", never a conversation named "".
+fn choose_conversation(owner: Option<String>, on_screen: String) -> Option<String> {
+    owner
+        .filter(|id| !id.is_empty())
+        .or(Some(on_screen).filter(|id| !id.is_empty()))
 }
 
 /// What happened, for the button to show.
@@ -398,7 +418,10 @@ pub async fn run_setup(tool: CliTool, retry_id: Option<&str>) -> SetupOutcome {
             return SetupOutcome::StillSignedOut;
         }
     }
-    let pending = take_pending_retry(retry_id);
+    // Peek, never take: the message is spent only when `dispatch_query`
+    // accepts it (`finish_retry`). If the switch to its conversation fails,
+    // the card can be pressed again and the message is still here.
+    let pending = peek_pending_retry(retry_id);
     SetupOutcome::Ready {
         retry: pending.as_ref().map(|p| p.query.clone()),
         conversation: pending.and_then(|p| p.conversation),
@@ -489,10 +512,9 @@ mod tests {
         );
     }
 
-    /// LAC-9837: pressed in A while B is on screen, the card still answers to
-    /// A. Each card carries the conversation it was refused in, whichever
-    /// order they are pressed in. A mutant that stores one shared "current
-    /// conversation" (or drops the field) fails the two asserts below.
+    /// LAC-9837: each card carries the conversation it was refused in, so
+    /// pressing A's card after B's still answers to A. A mutant that stores one
+    /// shared conversation (or drops the field) fails the asserts below.
     #[test]
     fn each_card_sends_to_the_conversation_it_was_refused_in() {
         let id_of = |reply: &Reply| {
@@ -512,7 +534,6 @@ mod tests {
             Some("conv-b"),
         );
         let (a_id, b_id) = (id_of(&a), id_of(&b));
-        // B was refused last, so it is the newest and the one "on screen".
         let for_a = take_pending_retry(Some(&a_id));
         assert_eq!(
             for_a,
@@ -526,6 +547,29 @@ mod tests {
             for_b.and_then(|r| r.conversation).as_deref(),
             Some("conv-b")
         );
+    }
+
+    /// LAC-9849: setup finishing must not spend the message. Only
+    /// `finish_retry` does, after the send is accepted.
+    #[test]
+    fn setup_leaves_the_message_until_the_send_is_accepted() {
+        let reply = setup_reply(CliTool::Claude, CliProblem::SignedOut, "keep me", Some("c"));
+        let after = reply.display.split("retry=\"").nth(1).unwrap_or_default();
+        let id = after.split('"').next().unwrap_or_default().to_string();
+        assert!(peek_pending_retry(Some(&id)).is_some());
+        assert!(peek_pending_retry(Some(&id)).is_some());
+        finish_retry(&id);
+        assert_eq!(peek_pending_retry(Some(&id)), None);
+    }
+
+    #[test]
+    fn the_running_turns_owner_wins_and_empty_ids_are_none() {
+        let s = |v: &str| v.to_string();
+        assert_eq!(choose_conversation(Some(s("a")), s("b")), Some(s("a")));
+        assert_eq!(choose_conversation(None, s("b")), Some(s("b")));
+        assert_eq!(choose_conversation(Some(s("")), s("b")), Some(s("b")));
+        assert_eq!(choose_conversation(None, s("")), None);
+        assert_eq!(choose_conversation(Some(s("")), s("")), None);
     }
 
     #[test]

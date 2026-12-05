@@ -72,10 +72,25 @@ pub(crate) async fn ensure_live(
     state: &AppState,
     id: String,
 ) -> Result<(), String> {
-    if *state.current_conversation_id.lock().await == id {
+    let current = state.current_conversation_id.lock().await.clone();
+    ensure_live_with(&current, &id, || {
+        load_into_live(app_handle, state, id.clone())
+    })
+    .await
+}
+
+/// The decision inside `ensure_live`, with the load passed in so a test can
+/// refuse it: already on screen means no load; otherwise the load's answer is
+/// the answer, and a refusal must reach the caller.
+async fn ensure_live_with<F, Fut>(current: &str, id: &str, load: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if current == id {
         return Ok(());
     }
-    load_into_live(app_handle, state, id).await
+    load().await
 }
 
 /// Whether `id` is the conversation whose turn is running right now.
@@ -207,5 +222,44 @@ mod owns_running_turn_tests {
         assert!(owns_running_turn(true, None, "b"));
         assert!(!owns_running_turn(false, Some("a"), "a"));
         assert!(!owns_running_turn(false, None, "a"));
+    }
+}
+
+#[cfg(test)]
+mod ensure_live_tests {
+    use super::ensure_live_with;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// LAC-9849: a refused switch must reach the caller, or a message meant
+    /// for A is sent into B. A mutant that returns `Ok(())` unconditionally
+    /// fails this test.
+    #[tokio::test]
+    async fn a_refused_switch_is_an_error() {
+        let result = ensure_live_with("b", "a", || async { Err("gone".to_string()) }).await;
+        assert_eq!(result, Err("gone".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_conversation_on_screen_is_not_reloaded() {
+        let loads = AtomicUsize::new(0);
+        let result = ensure_live_with("a", "a", || async {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Err("must not run".to_string())
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn another_conversation_is_loaded_once() {
+        let loads = AtomicUsize::new(0);
+        let result = ensure_live_with("b", "a", || async {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 }
