@@ -1593,25 +1593,26 @@ async fn run_element_action(
                     )));
                 }
             };
+            use computer_use_ai_sdk::ax_reach::PointerTarget;
             match reached {
-                computer_use_ai_sdk::ax_reach::PointerTarget::Point { x, y, scrolled } => {
+                PointerTarget::Point { x, y, scrolled } => {
                     (center_x, center_y) = (x, y);
                     scrolled_into_view = scrolled;
                 }
-                computer_use_ai_sdk::ax_reach::PointerTarget::Covered(cover) => {
+                PointerTarget::Covered(cover) => {
                     return Ok(create_anthropic_error_response(format!(
                         "{element_id} is covered by {}. Nothing was clicked. Dismiss it first, \
                          then list the elements again",
                         cover.describe()
                     )))
                 }
-                computer_use_ai_sdk::ax_reach::PointerTarget::OffScreen => {
+                PointerTarget::OffScreen => {
                     return Ok(create_anthropic_error_response(format!(
                         "{element_id} is off-screen and the app would not scroll it into view. \
                          Nothing was clicked. Scroll to it yourself, then list the elements again"
                     )))
                 }
-                computer_use_ai_sdk::ax_reach::PointerTarget::Gone => {
+                PointerTarget::Gone => {
                     return Ok(create_anthropic_error_response(format!(
                         "{element_id} is no longer on screen ({reason}). List the elements again"
                     )))
