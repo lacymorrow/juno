@@ -22,7 +22,7 @@ mkdir -p "$H/.local/bin" "$D"
 # Onboarding's "Connect Your AI" step reads the Claude CLI (binary on PATH, then
 # `claude auth status --json`) and Copilot (a GitHub token). It no longer reads a
 # Codex sign-in, which is why the old fixture left two states identical (LAC-9826).
-# signedin  : claude present, loggedIn true  (Juno picks it, skips ahead)
+# signedin  : claude present, loggedIn true  (Juno picks it, shows step 1 Welcome)
 # signedout : claude present, loggedIn false (row asks to sign in)
 # notinstalled: no claude at all             (row offers to install)
 # Copilot is validated over the network, so it stays absent in every state.
