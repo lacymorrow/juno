@@ -752,7 +752,19 @@ mod macos_impl {
             let (hit_chain, _) = chain(&hit, &target_elements, &mut next_id);
             cover_of(&target_chain, &hit_chain)
         };
-        let reached = first_uncovered(&probe_points(rect), &mut cover_at);
+        let points = probe_points(rect);
+        let reached = first_uncovered(&points, &mut cover_at);
+        // A click that does not land on the element's centre is the shape of
+        // every reach bug on this ticket, and the point alone does not say so.
+        if let Ok(point) = reached {
+            if point != points[0] {
+                debug!(
+                    "[AX] the centre of this element was covered; clicking ({:.0},{:.0}) instead \
+                     of ({:.0},{:.0})",
+                    point.0, point.1, points[0].0, points[0].1
+                );
+            }
+        }
         if hit_tests_failed > 0 && hit_tests_failed == points_tried {
             debug!(
                 "[AX] every hit test of this element failed ({hit_tests_failed} points); \
