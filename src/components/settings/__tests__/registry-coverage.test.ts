@@ -69,8 +69,8 @@ const NOT_A_SETTING: Record<string, string> = {
 };
 
 /**
- * Rows that hold a value but sit behind a guardrail prefix (\`updates.\`,
- * \`providers.\`), so the agent may not set them. Whether it may at least read
+ * Rows that hold a value but sit behind a guardrail prefix (`updates.`,
+ * `providers.`), so the agent may not set them. Whether it may at least read
  * them is the owner's call on the protected list (LAC-9874). Policed like the
  * ratchet: when a row gets a key it must leave this list.
  */
