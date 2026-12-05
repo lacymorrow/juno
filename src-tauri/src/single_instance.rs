@@ -296,19 +296,23 @@ mod unix {
         match claim(&dir, BuildKind::current(), &launch, TAKEOVER_BUDGET) {
             Claim::Run(lock) => {
                 if let Some((lock, socket)) = lock {
-                    match listen(&socket, &QUITTING, super::receive) {
-                        // Preflight runs once, so the slot is empty.
-                        Ok(()) => {
-                            let _ = LOCK.set(lock);
-                        }
-                        // A lock nobody answers for would stall every later
-                        // launch for the whole budget, so let it go.
-                        Err(e) => warn!(
+                    if !socket_path_fits(&socket) {
+                        // `bind` would refuse it. A lock nobody answers for
+                        // would stall every later launch for the whole budget,
+                        // so let it go.
+                        warn!(
                             "[SingleInstance] Cannot hear later launches on a {}-byte socket path \
-                             (limit {}): {e}",
+                             (limit {SOCKET_PATH_LIMIT})",
                             socket.as_os_str().len(),
-                            SOCKET_PATH_LIMIT
-                        ),
+                        );
+                    } else {
+                        match listen(&socket, &QUITTING, super::receive) {
+                            // Preflight runs once, so the slot is empty.
+                            Ok(()) => {
+                                let _ = LOCK.set(lock);
+                            }
+                            Err(e) => warn!("[SingleInstance] Cannot hear later launches: {e}"),
+                        }
                     }
                 }
                 true
@@ -767,6 +771,11 @@ mod tests {
                 (&["juno", "--check-accessibility"], false),
                 (&["juno", "--test-focused-element-ns"], false),
                 (&["juno", "--tts-text", "hi"], false),
+                (
+                    &["juno", "--tts-provider", "say", "--tts-text", "hi"],
+                    false,
+                ),
+                // `--tts-provider` alone fails to parse (it requires `--tts-text`).
                 (&["juno", "--tts-provider", "say"], false),
                 (&["juno", "--no-such-flag"], false),
             ];
