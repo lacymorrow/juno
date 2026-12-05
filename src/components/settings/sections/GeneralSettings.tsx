@@ -45,11 +45,18 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         if (typeof barSettings?.agent_cursor_color === "string") {
           setCursorColor(barSettings.agent_cursor_color);
         }
-        const audio = await invoke<{ launch_greeting?: boolean }>(
-          COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
-        );
-        if (typeof audio?.launch_greeting === "boolean") {
-          setLaunchGreeting(audio.launch_greeting);
+        // Its own try, so a failure reading audio settings cannot reach the
+        // catch below and switch "Open at login" off on a person who has it on.
+        // Unreadable leaves the greeting on, the answer the backend also gives.
+        try {
+          const audio = await invoke<{ launch_greeting?: boolean }>(
+            COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
+          );
+          if (typeof audio?.launch_greeting === "boolean") {
+            setLaunchGreeting(audio.launch_greeting);
+          }
+        } catch (greetingError) {
+          console.error("Failed to load the launch greeting setting:", greetingError);
         }
       } catch (error) {
         console.error("Failed to load initial data:", error);
