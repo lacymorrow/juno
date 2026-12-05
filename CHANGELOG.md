@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.334] - 2026-12-05
+
+### Fixed
+
+- **copilot:** status copy without backticks, footer only when signed in (LAC-9759) (#1171) (f66fd074)
+- **chat:** a stale window cannot lower the New-line watermark (LAC-9583) (#1134) (7fe98602)
+- **lifecycle:** single-instance follow-ups from #1083 (LAC-9817) (#1179) (d1a44c56)
+
 ## [0.8.333] - 2026-12-05
 
 ### Added
@@ -2142,7 +2150,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.333...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.334...HEAD
+[0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
 [0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
 [0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
 [0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
