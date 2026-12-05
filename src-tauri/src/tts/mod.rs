@@ -26,6 +26,50 @@ use tracing::{debug, error, info, warn};
 // Global flags for TTS coordination
 static TTS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TTS_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Unix millis when playback last stopped; 0 until Juno has spoken (LAC-9596).
+static TTS_LAST_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long after Juno stops speaking an overheard "send it" still counts as
+/// her own voice (room reverb, transcriber lag), not the person's.
+///
+/// Capture unmutes the instant playback ends, so tail audio is captured at
+/// about end+0.3s, but a pause-split fragment can be delivered 2.5s or more
+/// later (LAC-6492). The window is tested at delivery, so it has to outlast
+/// that lag.
+pub const POST_SPEECH_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(4000);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+        .as_millis() as u64
+}
+
+/// Pure rule behind [`heard_own_voice_recently`].
+fn within_echo_window(
+    playing: bool,
+    queued: bool,
+    last_end_ms: u64,
+    now_ms: u64,
+    window_ms: u64,
+) -> bool {
+    // `playing` drops between chunks while the next one renders, so a queued
+    // chunk counts as speaking too.
+    playing || queued || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < window_ms)
+}
+
+/// True while Juno speaks and for a short tail afterwards. An ambient
+/// transcript in this span may be her own read-aloud body, so it must never
+/// approve a send (LAC-9596).
+pub fn heard_own_voice_recently() -> bool {
+    within_echo_window(
+        is_tts_playing(),
+        with_queue(|queue| queue.is_busy()),
+        TTS_LAST_ENDED_MS.load(Ordering::SeqCst),
+        now_unix_ms(),
+        POST_SPEECH_ECHO_WINDOW.as_millis() as u64,
+    )
+}
 
 // Global mutex for preventing concurrent TTS operations
 static TTS_MUTEX: Mutex<()> = Mutex::const_new(());
@@ -874,6 +918,9 @@ pub fn is_tts_playing() -> bool {
 // Set TTS playing state
 fn set_tts_playing(playing: bool) {
     TTS_PLAYING.store(playing, Ordering::SeqCst);
+    if !playing {
+        TTS_LAST_ENDED_MS.store(now_unix_ms(), Ordering::SeqCst);
+    }
     // Echo guard: mute the always-listening mic while Juno speaks so she never
     // wakes on her own TTS, and unmute the instant playback ends. This is the
     // single choke point for both (start at play, stop when playback finishes).
@@ -2334,6 +2381,18 @@ pub async fn set_supertonic_settings_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn echo_window_covers_playback_and_a_short_tail_only() {
+        assert!(within_echo_window(true, false, 0, 10_000, 4_000));
+        assert!(within_echo_window(false, false, 8_000, 10_000, 4_000));
+        // A fragment delivered just outside the window is not echo.
+        assert!(!within_echo_window(false, false, 5_999, 10_000, 4_000));
+        // Between chunks: not playing, tail long expired, queue still busy.
+        assert!(within_echo_window(false, true, 1_000, 10_000, 4_000));
+        // Never spoke: not in the window.
+        assert!(!within_echo_window(false, false, 0, 10, 4_000));
+    }
+
     use super::*;
 
     /// LAC-7987. On a Mac the default engine *is* the Mac's own voice, so the
