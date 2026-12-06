@@ -30,8 +30,9 @@
  * the ring brightened over one well and the bar landed in another.
  *
  * The 2560x1600 @ 0,0 geometry in tauri.conf.json is only a startup fallback
- * (JSON cannot carry comments): this component sizes and places the window
- * over its display before every show().
+ * (JSON cannot carry comments): this component puts the window over its
+ * display before every show, in one step (`placeOverlay`), and draws against
+ * the frame the window is found to have afterwards.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -55,7 +56,6 @@ import { distinctWells, predictedWindowOrigin } from "@/lib/barDock";
 import {
   cursorInPoints,
   monitorsInPoints,
-  windowOriginInPoints,
   type TauriMonitorLike,
 } from "@/lib/desktopPoints";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
@@ -113,6 +113,39 @@ export function hangingRect(rect: OverlayRect, radius: number): OverlayRect {
   if (rect.y >= 0) return rect;
   const bottom = Math.max(rect.y + rect.h, HANGING_WELL_MIN);
   return { x: rect.x, y: -radius, w: rect.w, h: bottom + radius };
+}
+
+/** The overlay window's frame, in global points. */
+export interface OverlayFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Put this overlay on `asked` in one step and return the frame it has. Rust
+ * sets size and position together (`place_snap_wells_overlay`); they used to
+ * be two calls sent at once, whose order nothing fixed, so an overlay could be
+ * resized after it was positioned and come up part of a screen too low on the
+ * first drag after a display change. Falls back to the two calls, in order, if the
+ * command is not there.
+ */
+async function placeOverlay(
+  win: ReturnType<typeof getCurrentWindow>,
+  asked: OverlayFrame,
+): Promise<OverlayFrame> {
+  try {
+    const placed = await invoke<OverlayFrame | null>(COMMANDS.BAR_PLACE_SNAP_WELLS_OVERLAY, {
+      ...asked,
+    });
+    if (placed && placed.width > 0 && placed.height > 0) return placed;
+  } catch (err) {
+    console.debug("[SnapWells] atomic placement failed:", err);
+  }
+  await win.setSize(new LogicalSize(asked.width, asked.height));
+  await win.setPosition(new LogicalPosition(asked.x, asked.y));
+  return asked;
 }
 
 // A rendered hole: overlay-local CSS rect, the well it draws (global points,
@@ -226,12 +259,23 @@ export const SnapWellsOverlay = () => {
           return;
         }
 
-        await Promise.all([
-          win.setSize(new LogicalSize(display.size.width, display.size.height)),
-          win.setPosition(new LogicalPosition(display.position.x, display.position.y)),
-          // Must NOT intercept the in-flight drag.
-          win.setIgnoreCursorEvents(true),
-        ]);
+        // Must NOT intercept the in-flight drag.
+        await win.setIgnoreCursorEvents(true);
+        const asked: OverlayFrame = {
+          x: display.position.x,
+          y: display.position.y,
+          width: display.size.width,
+          height: display.size.height,
+        };
+        // Frame first, then show, then ask where the window really is: macOS
+        // may move a window as it comes on screen (it keeps the top of one
+        // under the menu bar). Nothing is drawn until that answer is in, and
+        // the wells are drawn against it, so they are in the right place on
+        // screen wherever the window ended up.
+        await placeOverlay(win, asked);
+        await win.show();
+        const frame = await placeOverlay(win, asked);
+        const drawnAt: MonitorRect = { ...display, position: { x: frame.x, y: frame.y } };
 
         // Same wells the bar snaps to: same computeWells, same bar size, and
         // the same includeCenter (`settleBarSnap` enables the centre well, so
@@ -242,8 +286,7 @@ export const SnapWellsOverlay = () => {
         //
         // The Notch has its own five wells, flush with the display's edges.
         // Its top ones are inside the menu bar, which this overlay is kept
-        // below, so they are measured from where the overlay actually is and
-        // drawn hanging from the menu bar.
+        // below, so they are drawn hanging from the menu bar.
         const isNotch = notch === 1;
         const wells: Well[] = isNotch
           ? notchWells(monitorRects)
@@ -254,25 +297,15 @@ export const SnapWellsOverlay = () => {
                 includeCenter: true,
               }),
             );
-        let drawnAt: MonitorRect = display;
-        if (isNotch) {
-          try {
-            const [pos, scale] = await Promise.all([win.outerPosition(), win.scaleFactor()]);
-            drawnAt = { ...display, position: windowOriginInPoints(pos, scale) };
-          } catch {
-            // Measured from the display; a top well may then be drawn short.
-          }
-        }
-
         const nextHoles: Hole[] = wellsForDisplay(wells, displayIndex.current).map((w, i) => ({
           key: `${w.monitorIndex}-${w.fy}-${w.fx}-${i}`,
           rect: isNotch
             ? hangingRect(wellToOverlayRect(w, drawnAt), HOLE_RADIUS)
-            : wellToOverlayRect(w, display),
+            : wellToOverlayRect(w, drawnAt),
           well: w,
         }));
-        const spanW = display.size.width;
-        const spanH = display.size.height;
+        const spanW = frame.width;
+        const spanH = frame.height;
         allWellsRef.current = wells;
 
         monitorsRef.current = monitors;
@@ -284,8 +317,6 @@ export const SnapWellsOverlay = () => {
         setHoles(nextHoles);
         setHighlight(-1);
         setVisible(true);
-
-        await win.show();
 
         // Showing put this overlay in front of everything at its level, the
         // bar included; put the bar back on top so the dim never covers the

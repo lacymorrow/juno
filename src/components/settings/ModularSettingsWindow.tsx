@@ -8,10 +8,11 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
-import { useSystemTheme } from "@/hooks/useSystemTheme";
+import { useDocumentTheme } from "@/hooks/useSystemTheme";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
+  Brain,
   Cpu,
   CalendarClock,
   Mic,
@@ -24,12 +25,13 @@ import {
   Wrench,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { revealRow } from "./revealRow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import {
   GeneralSettings,
   VoiceSettings,
@@ -38,6 +40,7 @@ import {
   SecuritySettings,
   AdvancedSettings,
   AutomationsSettings,
+  MemorySettings,
   NetworkSettings,
   ToolsSettings,
   TriggersSettings,
@@ -58,6 +61,13 @@ export interface SettingsNavigation {
   pane: string | null;
   row: string | null;
   reload: boolean;
+  /**
+   * One option a `juno://settings/<pane>?suggest=` link offered for `row`'s
+   * setting. Display state: the pane draws a single button for it and nothing
+   * changes until the person presses it. Rust only ever sends a string from
+   * that setting's own allowlist, never one from the URL.
+   */
+  suggest: string | null;
 }
 
 /**
@@ -110,6 +120,9 @@ export const settingsCategories: MacCategory[] = [
     icon: <Cpu className="h-3.5 w-3.5" />,
     tile: "bg-[#64D2FF]",
     description: "Which services Juno uses",
+    // Every group in this pane is advanced-only, so with the toggle off the
+    // pane would open empty. Providers sit behind Advanced (LAC-7682).
+    advanced: true,
     keywords:
       "model anthropic openai gemini api key provider claude llm tts text to speech voice engine elevenlabs kokoro supertonic chatterbox",
   },
@@ -120,6 +133,14 @@ export const settingsCategories: MacCategory[] = [
     tile: "bg-[#5856D6]",
     description: "Dictation models",
     keywords: "dictation whisper parakeet stt speech model fast balanced accurate download on device",
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    icon: <Brain className="h-3.5 w-3.5" />,
+    tile: "bg-[#AF52DE]",
+    description: "What Juno remembers about you",
+    keywords: "memory memories remember remembers remembered forget delete clear about you privacy",
   },
   {
     id: "tools",
@@ -205,6 +226,7 @@ export interface SettingsRowEntry {
 export const settingsRowIndex: SettingsRowEntry[] = [
   // General
   { sectionId: "general", rowId: "auto-launch", label: "Open at login", keywords: "startup login boot autostart launch" },
+  { sectionId: "general", rowId: "launch-greeting", label: "Say hello at launch", keywords: "greeting hello welcome back startup launch voice quiet" },
   { sectionId: "general", rowId: "big-cursor-enabled", label: "Enable big cursor", keywords: "cursor pointer magnify enlarge big" },
   { sectionId: "general", rowId: "cursor-color", label: "Cursor color", keywords: "cursor color colour glow agent pointer accent blue pink green orange purple" },
   { sectionId: "general", rowId: "bar-appearance", label: "Bar appearance", keywords: "bar appearance look style pill island orb halo avatar persona floating preview" },
@@ -214,6 +236,7 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // Triggers
   { sectionId: "triggers", rowId: "add-trigger", label: "Add shortcut", keywords: "trigger shortcut activation summon hotkey shortcut mouse button voice push to talk toggle wake word phrase" },
   // Models
+  { sectionId: "models", rowId: "dictation-model", label: "Dictation model", keywords: "dictation model speech to text transcription whisper parakeet which model" },
   { sectionId: "models", rowId: "model-row-parakeet-tdt", label: "Balanced dictation model", keywords: "parakeet tdt balanced recommended dictation model download capitals punctuation" },
   { sectionId: "models", rowId: "model-row-parakeet-ctc", label: "Parakeet CTC dictation model", keywords: "parakeet ctc dictation model lowercase", advanced: true },
   { sectionId: "voice", rowId: "dictation-dictionary", label: "Words to spell right", keywords: "dictionary vocabulary names spelling dictation words misspelled juno custom" },
@@ -235,6 +258,8 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // terms, so searching "approval" still lands on the control that works.
   { sectionId: "security", rowId: "permission-mode", label: "When Juno needs permission", keywords: "permission permissions approval approve approvals confirm ask autonomy allow always risky safe tools bash terminal don't ask" },
   { sectionId: "security", rowId: "cli-ask-before-send", label: "Ask before Juno sends", keywords: "approvals approval ask confirm send email message calendar sends", advanced: true },
+  // Memory
+  { sectionId: "memory", rowId: "memory-list", label: "What Juno remembers", keywords: "memory memories remember forget delete clear all about you" },
   // Tools
   { sectionId: "tools", rowId: "smooth-mouse-movement", label: "Enable Smooth Mouse Movement", keywords: "smooth mouse movement animation cursor" },
   // Network
@@ -269,6 +294,14 @@ export function searchRows(query: string, showAdvanced = true): SettingsRowEntry
   });
 }
 
+/**
+ * Calls the section's render inside the boundary, so a throw while building
+ * its element is contained like a throw inside it.
+ */
+function SettingsPane({ render }: { render: () => ReactNode }) {
+  return <>{render()}</>;
+}
+
 export default function ModularSettingsWindow() {
   return (
     <AdvancedSettingsProvider>
@@ -286,6 +319,10 @@ function SettingsWindowContent() {
   // The row to point at. Its own state, so clearing `navigation` does not
   // cancel the wait for a section that is still loading.
   const [revealTarget, setRevealTarget] = useState<{ row: string; retried?: boolean } | null>(null);
+  // An option a link offered, held with the pane it belongs to so leaving
+  // that pane drops the offer. Nothing is written from here: the pane draws a
+  // button and its own write path runs when the person presses it.
+  const [offer, setOffer] = useState<{ pane: string; option: string } | null>(null);
   // Bumped when the agent changes a setting: the pane remounts and reads
   // every value back from Rust, as if it had just been opened.
   const [paneVersion, setPaneVersion] = useState(0);
@@ -298,19 +335,7 @@ function SettingsWindowContent() {
       .close()
       .catch((error) => console.error("Settings: could not close:", error));
   });
-  const theme = useSystemTheme();
-
-  // The same class on the document, because a menu is not drawn inside this
-  // component. Radix portals its content to `document.body`, which is outside
-  // the `.dark` div below, so a popover opened in a dark settings window came
-  // out white: white sheet, black text, over a black window. Nobody had caught
-  // it because this window had exactly one menu and it was rarely opened. Each
-  // Tauri window owns its own document, so this cannot reach another window.
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
-    return () => root.classList.remove("dark");
-  }, [theme]);
+  const theme = useDocumentTheme();
 
   const contentRef = useRef<HTMLDivElement>(null);
   const { advanced, loading: advancedLoading, setAdvanced } =
@@ -393,8 +418,18 @@ function SettingsWindowContent() {
     if (!categories.some((c) => c.id === navigation.pane)) return;
     setSelectedCategory(navigation.pane);
     if (navigation.row) setRevealTarget({ row: navigation.row });
+    // Lands with the pane, so a cold-launched link (where the request waits in
+    // Rust until the window mounts) offers exactly what a link to the running
+    // app does.
+    setOffer(navigation.suggest ? { pane: navigation.pane, option: navigation.suggest } : null);
     setNavigation(null);
   }, [navigation, categories, advancedLoading]);
+
+  // Leaving the pane drops the offer, whether the person clicked away in the
+  // sidebar or a search moved the selection.
+  useEffect(() => {
+    if (offer && offer.pane !== selectedCategory) setOffer(null);
+  }, [offer, selectedCategory]);
 
   // A row Juno points at that never shows up is behind the advanced toggle
   // the registry did not know about: turn it on and look again, once. The
@@ -432,7 +467,14 @@ function SettingsWindowContent() {
       case "ai":
         return <AIProviderSettings settings={settings} />;
       case "models":
-        return <ModelsSettings />;
+        return (
+          <ModelsSettings
+            suggestedTier={offer?.pane === "models" ? offer.option : null}
+            onOfferSettled={() => setOffer(null)}
+          />
+        );
+      case "memory":
+        return <MemorySettings />;
       case "tools":
         return <ToolsSettings settings={settings} />;
       case "automations":
@@ -577,7 +619,15 @@ function SettingsWindowContent() {
               <h1 className="pb-4 pt-1 text-[22px] font-bold tracking-tight">
                 {current?.name}
               </h1>
-              <Fragment key={paneVersion}>{renderCategoryContent()}</Fragment>
+              {/* Keyed by section, so leaving a broken one and coming back
+                  starts it fresh; new values from Rust try it again too. */}
+              <RecoverableBoundary
+                key={selectedCategory}
+                surface={`settings ${selectedCategory}`}
+                resetKeys={[paneVersion, settings]}
+              >
+                <SettingsPane key={paneVersion} render={renderCategoryContent} />
+              </RecoverableBoundary>
             </div>
           </div>
         </main>

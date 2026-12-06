@@ -96,7 +96,9 @@ const INSTRUCTIONS_KEY: &str = "spare_developer_instructions";
 // Pure pieces: framing, parsing, the fallback decision. Unit-tested below.
 // ---------------------------------------------------------------------------
 
-/// `-c` overrides that hand Codex Juno's computer tool. The URL is not a
+/// `-c` overrides that hand Codex Juno's computer and settings tools (the same
+/// two the Claude CLI is allowed, `cli_approval::ALLOWED_TOOLS`; without
+/// `settings` Codex cannot act on "stop saying hello", LAC-9891). The URL is not a
 /// secret; the token travels in [`MCP_TOKEN_ENV`].
 pub fn mcp_config_args(url: &str) -> Vec<String> {
     let name = MCP_SERVER_NAME;
@@ -111,7 +113,7 @@ pub fn mcp_config_args(url: &str) -> Vec<String> {
         "-c".to_string(),
         format!("mcp_servers.{name}.default_tools_approval_mode=\"approve\""),
         "-c".to_string(),
-        format!("mcp_servers.{name}.enabled_tools=[\"computer\"]"),
+        format!("mcp_servers.{name}.enabled_tools=[\"computer\",\"settings\"]"),
     ]
 }
 
@@ -951,9 +953,27 @@ pub struct TurnRequest<'a> {
     pub thread: ThreadConfig,
     pub conversation_id: &'a str,
     pub query: &'a str,
+    /// Sent instead of `query` on a thread that has no turns yet.
+    pub opening: &'a str,
+    /// This turn's pictures, as base64 data URLs.
+    pub images: &'a [String],
     pub app_handle: &'a tauri::AppHandle,
     pub message_id: Option<String>,
     pub cancel_rx: Option<crate::state::CancelReceiver>,
+}
+
+/// A turn's `input`: the pictures, then the words. `turn/start` takes a data
+/// URL as an `image` item (checked on codex-cli 0.161.0). The words are left
+/// out when there are none and a picture carries the turn.
+fn turn_input(query: &str, images: &[String]) -> Vec<Value> {
+    let mut input: Vec<Value> = images
+        .iter()
+        .map(|url| json!({ "type": "image", "url": url }))
+        .collect();
+    if input.is_empty() || !query.trim().is_empty() {
+        input.push(json!({ "type": "text", "text": query }));
+    }
+    input
 }
 
 pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
@@ -989,6 +1009,10 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
     // Whatever arrived while no turn was listening belongs to nobody.
     while events.try_recv().is_ok() {}
 
+    let input = match origin {
+        Origin::Warm => req.query,
+        Origin::Spare | Origin::Cold => req.opening,
+    };
     crate::turn_timing::note_llm(origin.timing_label(), &req.thread.model);
     crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
     let started = server
@@ -996,7 +1020,7 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": req.query }],
+                "input": turn_input(input, req.images),
                 "model": req.thread.model,
             }),
         )
@@ -1289,6 +1313,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_turn_sends_its_pictures_ahead_of_the_words() {
+        let images = vec!["data:image/png;base64,aGk=".to_string()];
+
+        assert_eq!(
+            Value::Array(turn_input("what is this?", &images)),
+            json!([
+                { "type": "image", "url": "data:image/png;base64,aGk=" },
+                { "type": "text", "text": "what is this?" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_picture_with_no_words_sends_no_empty_text() {
+        let images = vec!["data:image/png;base64,aGk=".to_string()];
+
+        assert_eq!(
+            Value::Array(turn_input("", &images)),
+            json!([{ "type": "image", "url": "data:image/png;base64,aGk=" }])
+        );
+    }
+
+    #[test]
     fn requests_are_one_json_object_per_line() {
         let line = encode_request(7, "turn/start", json!({ "threadId": "t" }));
         assert!(line.ends_with('\n'));
@@ -1487,7 +1534,7 @@ mod tests {
         assert!(joined.contains(r#"mcp_servers.juno.url="http://127.0.0.1:51234/mcp""#));
         assert!(joined.contains(r#"mcp_servers.juno.bearer_token_env_var="JUNO_MCP_TOKEN""#));
         assert!(joined.contains(r#"mcp_servers.juno.default_tools_approval_mode="approve""#));
-        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer"]"#));
+        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer","settings"]"#));
         assert_eq!(args.iter().filter(|a| *a == "-c").count(), 4);
     }
 

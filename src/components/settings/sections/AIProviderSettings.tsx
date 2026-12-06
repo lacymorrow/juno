@@ -105,7 +105,10 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
         </SettingsGroup>
       )}
 
-      {/* Shared with the Models pane — one source of truth for the agent model. */}
+      {/* Where the agent's provider+model is chosen in Settings. The chat input
+          has its own model menu that writes the same pair. Settings > Models is
+          the dictation catalog; #578 removed this picker from it as a
+          duplicate. */}
       <AssistantModelPicker settings={settings} advanced />
 
       {settings.activeProvider && settings.providerSettings && (
@@ -120,7 +123,9 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                 : settings.activeProvider === "codex_cli"
                   ? "Nothing to enter. Juno talks to Codex on this Mac."
                   : settings.activeProvider === "copilot"
-                    ? "Nothing to enter. Juno uses the GitHub sign-in already on this Mac."
+                    ? copilot.status?.signed_in
+                      ? "Nothing to enter. Juno uses the GitHub sign-in already on this Mac."
+                      : undefined
                     : "Changes save when you leave a field."
           }
         >

@@ -5,30 +5,61 @@ use crate::agent::tools::tool_versioning::ApiVersion;
 
 // Model ID Constants - Single source of truth
 pub mod model_ids {
-    // Anthropic Claude Models — the current lineup, per the "Compare models"
+    // Anthropic Claude Models — the current lineup, per the "Latest models"
     // table at <https://platform.claude.com/docs/en/about-claude/models/overview>.
-    pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
+    //
+    // That page has renamed both of its sections: "Compare models" is now
+    // "Latest models", and "Legacy models (still available)" is now "All
+    // models", which lists the current four alongside every older model rather
+    // than only the older ones. Read the "Latest models" table for the current
+    // lineup and treat everything else in "All models" as legacy.
+    // (Verified live 2026-11-16, LAC-8375.)
+    pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
     pub const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
     pub const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
-    pub const CLAUDE_HAIKU_4_5: &str = "claude-haiku-4-5-20251001";
+    pub const CLAUDE_HAIKU_5_5: &str = "claude-haiku-5-5";
 
-    // Anthropic Claude Models — "Legacy models (still available)" on that same
-    // page: Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 5,
-    // Sonnet 4.6. Still callable, so they stay selectable, but only under
-    // advanced settings. (Sonnet 5 moved here from the current lineup when
-    // Sonnet 5.5 launched; 2026-10-05 weekly check, LAC-4142.)
+    // Anthropic Claude Models — the older rows of "All models" on that same
+    // page: Fable 5.1, Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
+    // Sonnet 5, Sonnet 4.6, Haiku 4.5. Still callable, so they stay
+    // selectable, but only under advanced settings.
+    //
+    // (Sonnet 5 moved here from the current lineup when Sonnet 5.5 launched;
+    // 2026-10-05 weekly check, LAC-4142. Fable 5.1 and Haiku 4.5 moved here
+    // when Fable 5.2 and Haiku 5.5 launched; 2026-11-16 weekly check,
+    // LAC-8375.)
     //
     // NOTE: Only models the Anthropic API still serves belong here. Opus 4.1
-    // (retired 2026-08-05), Opus 4, and Sonnet 4 (both retired 2026-06-15) were
-    // removed — requests to retired models return 404. Verify against the live
+    // (retired 2026-08-05), Opus 4, Sonnet 4 (both retired 2026-06-15), and
+    // Sonnet 4.5 (page read `Retired` 2026-12-01, LAC-8397) were removed —
+    // requests to retired models return 404. Verify against the live
     // deprecations page before adding an ID back:
     // https://platform.claude.com/docs/en/about-claude/model-deprecations
     //
-    // Sonnet 4.5 stays only because the deprecations page still lists it as
-    // SERVED, but it was DEPRECATED 2026-09-30 and retires 2026-11-30, and the
-    // models-overview page has already dropped it from "Legacy models (still
-    // available)". Remove it from this catalog once that page lists it as
-    // Retired (verify live, do not guess the date).
+    // ONE row in this catalog is deprecated rather than Active. It stays
+    // until the deprecations page reads `Retired`, because a saved choice
+    // still answers requests until then, so removing it early breaks
+    // working function rather than tidying up after it.
+    //
+    // Removing a row no longer strands anyone who had it saved: a saved id
+    // the catalog does not know is ported to the latest `Current` model of
+    // its line, with a one-time notice in the chat (`Provider::port_retired_model`,
+    // `retired_model.rs`, LAC-6399). That needs no per-model entry. It does
+    // need each line to keep exactly one `Current` row, so when a new version
+    // ships, the old row goes `Legacy` in the same change (a test enforces it).
+    //
+    // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
+    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
+    // (verified live 2026-12-01, LAC-9474).
+    //
+    // Every other row here reads `Active`, Haiku 4.5 included.
+    //
+    // Do not act on an announced retirement date alone: verify the page says
+    // `Retired`. Keep each date here rather than in notes elsewhere, because
+    // Sonnet 4.5's was tracked outside this file for seven weeks while the
+    // row carried no marker at all, which is why its removal became a ticket
+    // with nothing in the code to trigger it (LAC-8948).
+    pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
     pub const CLAUDE_FABLE_5: &str = "claude-fable-5";
     pub const CLAUDE_OPUS_5: &str = "claude-opus-5";
     pub const CLAUDE_OPUS_4_8: &str = "claude-opus-4-8";
@@ -37,11 +68,12 @@ pub mod model_ids {
     pub const CLAUDE_OPUS_4_5: &str = "claude-opus-4-5-20251101";
     pub const CLAUDE_SONNET_5: &str = "claude-sonnet-5";
     pub const CLAUDE_SONNET_4_6: &str = "claude-sonnet-4-6";
-    pub const CLAUDE_SONNET_4_5: &str = "claude-sonnet-4-5-20250929";
+    pub const CLAUDE_HAIKU_4_5: &str = "claude-haiku-4-5-20251001";
 
-    // Claude Mythos 5 / 5.1 are deliberately absent: they are invite-only
-    // Project Glasswing access, so listing them would offer every user a model
-    // almost none of them can call.
+    // Claude Mythos 5 / 5.1 / 5.2 are deliberately absent: the models-overview
+    // page marks each one "limited availability" (verification-program access
+    // only), so listing them would offer every user a model almost none of them
+    // can call.
 
     // NOTE: computer-use tiering is NOT a list of model IDs here. Each model
     // declares what it supports in its own `ModelDefinition` (`computer_use`,
@@ -68,7 +100,6 @@ pub mod model_ids {
     pub const GEMINI_3_5_FLASH: &str = "gemini-3.5-flash";
     pub const GEMINI_3_5_FLASH_LITE: &str = "gemini-3.5-flash-lite";
     pub const GEMINI_3_FLASH_PREVIEW: &str = "gemini-3-flash-preview";
-    pub const GEMINI_2_5_COMPUTER_USE_PREVIEW: &str = "gemini-2.5-computer-use-preview-10-2025";
 }
 
 /// USD per million tokens, by token category.
@@ -79,7 +110,16 @@ pub mod model_ids {
 /// turn — so `cache_read` is the load-bearing number here, not `input`.
 ///
 /// `long_context`, when present, replaces all four rates once a request's
-/// prompt tokens pass its threshold.
+/// prompt tokens pass its threshold. When it is absent every prompt is billed
+/// at the four rates above, however long it gets, so a provider tier that is
+/// not declared here is a silent underprice and not an error.
+///
+/// There is deliberately no "threshold known, rates unknown" state: no
+/// catalog model needs one, and a variant with no caller is machinery that
+/// the first real case would be designed around rather than into (LAC-8405).
+/// What guards the gap instead is the parity test in `cost_log`, which
+/// refuses any tier that `scripts/pricing/prices.json` documents and this
+/// table does not — a bare threshold included.
 #[derive(Debug, Clone)]
 pub struct Rates {
     pub input: f64,
@@ -232,14 +272,15 @@ impl ComputerUse {
 /// This tracks the provider's own lifecycle label, not any tool version.
 /// For Anthropic that is the split on
 /// <https://platform.claude.com/docs/en/about-claude/models/overview>: the
-/// "Compare models" table is `Current` (Fable 5.1, Opus 5.5, Sonnet 5.5,
-/// Haiku 4.5) and everything under "Legacy models (still available)" is
-/// `Legacy` (Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
-/// Sonnet 5, Sonnet 4.6).
+/// "Latest models" table is `Current` (Fable 5.2, Opus 5.5, Sonnet 5.5,
+/// Haiku 5.5) and every older row of "All models" is `Legacy` (Fable 5.1,
+/// Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 5,
+/// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
+/// so it is not itself the legacy list.
 ///
-/// `Legacy` models stay callable and stay selectable, but the picker hides
-/// them unless advanced settings are on — except for the active model, which
-/// is always shown so a saved choice never disappears.
+/// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
+/// except the selected one (LAC-9116). The Settings picker, mounted only while
+/// advanced settings are on, lists every model the backend reports (LAC-8407).
 ///
 /// Toolset GA is a *separate* axis: see `ModelDefinition::toolset_ga`. #580
 /// conflated the two, which is how a model Anthropic had already moved to
@@ -346,6 +387,13 @@ impl ModelDefinition {
     /// Whether this model drives the computer through the
     /// `computer_toolset_20260801` toolset. Derived from the declared tool
     /// version, never from `availability` and never from `toolset_ga`.
+    ///
+    /// This picks a request shape. It is not a visibility rule and not an
+    /// advanced opt-in: Juno's default model (Opus 5.5) is one of these, so a
+    /// picker that filtered on it would hide the default and the only
+    /// `is_recommended` Anthropic row (LAC-6396, LAC-8407). That is why it is
+    /// no longer serialized to the frontend at all (LAC-7431) — the only
+    /// consumer that ever read it read it wrongly.
     pub fn uses_computer_toolset(&self) -> bool {
         self.computer_use.uses_toolset()
     }
@@ -368,14 +416,9 @@ pub struct ModelInfo {
     pub category: ModelCategory,
     pub supports_computer_use: bool,
     pub is_recommended: bool,
-    /// True when the provider lists the model as legacy. The picker hides
-    /// these unless advanced settings are on, or the model is the active one.
+    /// True when the provider lists the model as legacy. The chat picker hides
+    /// these unless selected; the Settings picker lists them. See `Availability`.
     pub is_legacy: bool,
-    /// True when the model can only do computer use through
-    /// `computer_toolset_20260801`. Hidden like a legacy model: the toolset is
-    /// newer, costs roughly 2x the input-token overhead per request, and is not
-    /// what Juno drives by default, so opting into it is an advanced choice.
-    pub requires_computer_toolset: bool,
 }
 
 impl From<&ModelDefinition> for ModelInfo {
@@ -387,7 +430,6 @@ impl From<&ModelDefinition> for ModelInfo {
             supports_computer_use: def.supports_computer_use(),
             is_recommended: def.is_recommended,
             is_legacy: def.availability == Availability::Legacy,
-            requires_computer_toolset: def.uses_computer_toolset(),
         }
     }
 }
@@ -564,7 +606,9 @@ impl Provider {
         //
         // `CU_20251124` is the DEFAULT. `CU_TOOLSET` is the current GA toolset,
         // and a model gets it only when it accepts nothing earlier — today that
-        // is Opus 5.5 alone. The toolset is not an upgrade to reach for: it
+        // is the whole current lineup (Fable 5.2, Opus 5.5, Sonnet 5.5,
+        // Haiku 5.5), each of which 400s on `computer_20251124` on the Claude
+        // API. The toolset is not an upgrade to reach for: it
         // costs roughly 2x the input-token overhead on every request (4,530 vs
         // 2,152 on an identical call, measured against the live API
         // 2026-09-22) because it ships 17 member tool definitions instead of
@@ -583,12 +627,27 @@ impl Provider {
                 // calls `Price::per_mtok`. Naming the constant makes the
                 // `'static` explicit instead of hoping promotion applies.
                 const MODELS: &[ModelDefinition] = &[
-                    // --- Current lineup (models overview "Compare models") ---
+                    // --- Current lineup (models overview "Latest models") ---
+                    // Fable 5.2 replaced Fable 5.1 in the current lineup
+                    // (2026-11-16 weekly check, LAC-8375). Same request surface
+                    // as Fable 5.1 — always-on adaptive thinking, forced
+                    // `tool_choice` rejected, the same refusal handling — at a
+                    // lower price, with one difference that matters here: the
+                    // earlier `computer_20251124` tool returns a 400 on every
+                    // platform except Amazon Bedrock, so this row is
+                    // toolset-only.
+                    //
+                    // It also REQUIRES 30-day data retention: a request from an
+                    // organization or workspace without it returns a 400
+                    // `invalid_request_error`, whatever else is in the request.
+                    // Nothing Juno can detect in advance, but it is the first
+                    // thing to check when someone reports that only this model
+                    // fails for them.
                     ModelDefinition {
-                        id: model_ids::CLAUDE_FABLE_5_1,
-                        name: "Claude Fable 5.1",
-                        price: Price::per_mtok(10.0, 50.0, 0.25, 12.50),
-                        computer_use: CU_20251124,
+                        id: model_ids::CLAUDE_FABLE_5_2,
+                        name: "Claude Fable 5.2",
+                        price: Price::per_mtok(8.0, 40.0, 0.20, 10.0),
+                        computer_use: CU_TOOLSET,
                         availability: Availability::Current,
                         toolset_ga: true,
                         image_tier: ImageTier::HighResolution,
@@ -640,26 +699,70 @@ impl Provider {
                         // Sonnet 5.5 is the only current non-Opus/non-Haiku one.
                         router_role: Some(RouterRole::Chat),
                     },
-                    // Haiku 4.5 is in the current lineup even though it drives
-                    // the computer through the oldest tool version Juno sends.
-                    // Lifecycle and tool version are separate axes.
+                    // Haiku 5.5 replaced Haiku 4.5 in the current lineup
+                    // (2026-11-16 weekly check, LAC-8375). Every axis moved, so
+                    // this is not a version bump of the row above it: the
+                    // toolset instead of `computer_20250124`, adaptive thinking
+                    // instead of `budget_tokens` (which now 400s), and the
+                    // high-resolution image tier instead of standard — which
+                    // means Juno captures screenshots for it at 2576 px, not
+                    // 1568 px.
+                    //
+                    // Priced by prompt length rather than by a long-context
+                    // tier bolted onto one rate: a request whose prompt passes
+                    // 100k tokens pays 5x on all four categories, counting
+                    // cache reads and writes toward that length, and each
+                    // request is priced on its own.
+                    //
+                    // The one capability it does NOT have is a server-side
+                    // fallback. It is named on the refusals page because it has
+                    // safety classifiers, but that page also says it has no
+                    // server-side fallback: `fallbacks: "default"` leaves a
+                    // decline standing and a list of fallback models returns a
+                    // 400. So `server_side_fallback` is false and Juno omits
+                    // the parameter.
                     ModelDefinition {
-                        id: model_ids::CLAUDE_HAIKU_4_5,
-                        name: "Claude Haiku 4.5",
-                        price: Price::per_mtok(1.0, 5.0, 0.10, 1.25),
-                        computer_use: CU_20250124,
+                        id: model_ids::CLAUDE_HAIKU_5_5,
+                        name: "Claude Haiku 5.5",
+                        price: Price::per_mtok_tiered(
+                            0.10, 0.50, 0.01, 0.125, 100_000, 0.50, 2.50, 0.05, 0.625,
+                        ),
+                        computer_use: CU_TOOLSET,
                         availability: Availability::Current,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
                         server_side_fallback: false,
                         is_recommended: false,
+                        // The Classifier role follows the current Haiku: 10x
+                        // cheaper per input token than Haiku 4.5 and the fastest
+                        // model in the lineup. The toolset overhead does not
+                        // reach it — `router::build_classifier_request` sends
+                        // one tool of its own and no computer-use tools — and
+                        // Haiku 5.5 still accepts the forced `tool_choice` that
+                        // request depends on, unlike the 5.5 Opus/Sonnet rows.
                         router_role: Some(RouterRole::Classifier),
                     },
-                    // --- Legacy models (still available) ---
-                    // Anthropic's own "Legacy models (still available)" list.
+                    // --- Legacy: the older rows of "All models" ---
                     // Every one of these still answers requests; the picker
                     // just keeps them behind advanced settings.
+                    //
+                    // Fable 5.1 keeps `computer_20251124`: the toolset-only
+                    // rule applies to Fable 5.2, not to it, and it is still
+                    // listed under that tool version's models.
+                    ModelDefinition {
+                        id: model_ids::CLAUDE_FABLE_5_1,
+                        name: "Claude Fable 5.1",
+                        price: Price::per_mtok(10.0, 50.0, 0.25, 12.50),
+                        computer_use: CU_20251124,
+                        availability: Availability::Legacy,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
+                        server_side_fallback: true,
+                        is_recommended: false,
+                        router_role: None,
+                    },
                     ModelDefinition {
                         id: model_ids::CLAUDE_FABLE_5,
                         name: "Claude Fable 5",
@@ -771,13 +874,15 @@ impl Provider {
                         is_recommended: false,
                         router_role: None,
                     },
-                    // Sonnet 4.5 drives the computer on the older
-                    // computer_20250124 tool version. It is not chat only;
-                    // it is just further behind.
+                    // Haiku 4.5 keeps every capability it had; only its
+                    // lifecycle label moved when Haiku 5.5 launched. It is the
+                    // one model in this catalog on the older computer_20250124
+                    // tool version. It is not chat only; it is just further
+                    // behind.
                     ModelDefinition {
-                        id: model_ids::CLAUDE_SONNET_4_5,
-                        name: "Claude Sonnet 4.5",
-                        price: Price::per_mtok(3.0, 15.0, 0.30, 3.75),
+                        id: model_ids::CLAUDE_HAIKU_4_5,
+                        name: "Claude Haiku 4.5",
+                        price: Price::per_mtok(1.0, 5.0, 0.10, 1.25),
                         computer_use: CU_20250124,
                         availability: Availability::Legacy,
                         toolset_ga: false,
@@ -799,7 +904,16 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_SOL_5_6,
                         name: "GPT-5.6 Sol",
-                        price: Price::per_mtok(4.0, 20.0, 0.40, 0.0),
+                        // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                        // and /api/docs/pricing, standard tier, after the promo ended
+                        // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                        // request bills at 2x input and 1.5x output; cache writes are
+                        // 1.25x the input rate for the default 30-minute lifetime.
+                        price: Price::per_mtok_tiered(
+                            5.0, 30.0, 0.50, 6.25,    // short context
+                            272_000, // threshold, prompt tokens
+                            10.0, 45.0, 1.00, 12.50, // long context
+                        ),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
                         toolset_ga: false,
@@ -812,7 +926,9 @@ impl Provider {
                     ModelDefinition {
                         id: model_ids::OPENAI_CODEX_5_3,
                         name: "GPT-5.3 Codex",
-                        price: Price::per_mtok(1.75, 14.0, 0.175, 0.0),
+                        // No separate cache-write charge, so a written token costs
+                        // the input rate. 0.0 here would price it as free.
+                        price: Price::per_mtok(1.75, 14.0, 0.175, 1.75),
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
                         toolset_ga: false,
@@ -829,7 +945,16 @@ impl Provider {
                 const MODELS: &[ModelDefinition] = &[ModelDefinition {
                     id: model_ids::OPENAI_SOL_5_6,
                     name: "GPT-5.6 Sol via Rig",
-                    price: Price::per_mtok(4.0, 20.0, 0.40, 0.0),
+                    // Verified 2026-12-01 against developers.openai.com/api/docs/models/gpt-5.6-sol
+                    // and /api/docs/pricing, standard tier, after the promo ended
+                    // on 2026-11-30 (LAC-8441). Above 272K input tokens the whole
+                    // request bills at 2x input and 1.5x output; cache writes are
+                    // 1.25x the input rate for the default 30-minute lifetime.
+                    price: Price::per_mtok_tiered(
+                        5.0, 30.0, 0.50, 6.25,    // short context
+                        272_000, // threshold, prompt tokens
+                        10.0, 45.0, 1.00, 12.50, // long context
+                    ),
                     computer_use: ComputerUse::FunctionTools,
                     availability: Availability::Current,
                     toolset_ga: false,
@@ -908,20 +1033,6 @@ impl Provider {
                         is_recommended: false,
                         router_role: None,
                     },
-                    // Google labels this one "Legacy Preview".
-                    ModelDefinition {
-                        id: model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
-                        name: "Gemini 2.5 Computer Use (Legacy Preview)",
-                        price: Price::Unpublished,
-                        computer_use: ComputerUse::FunctionTools,
-                        availability: Availability::Legacy,
-                        toolset_ga: false,
-                        image_tier: ImageTier::Standard,
-                        adaptive_thinking: false,
-                        server_side_fallback: false,
-                        is_recommended: false,
-                        router_role: None,
-                    },
                 ];
                 MODELS
             }
@@ -930,6 +1041,13 @@ impl Provider {
             // picks its own tool versions and Juno sends no Anthropic beta
             // flag. The aliases track the current generation, which is the
             // high-resolution image tier.
+            //
+            // These IDs are FLOATING pointers, so a new model release changes
+            // what a row describes with no ID anywhere to grep for. `haiku` sat
+            // on the standard tier because the latest Haiku was 4.5; Haiku 5.5
+            // is documented on the high-resolution tier, so the row moved with
+            // it (2026-11-16 weekly check, LAC-8375). Re-read these three rows
+            // on every model check, not just the dated ones.
             Provider::ClaudeCli => {
                 const MODELS: &[ModelDefinition] = &[
                     ModelDefinition {
@@ -965,7 +1083,7 @@ impl Provider {
                         computer_use: ComputerUse::FunctionTools,
                         availability: Availability::Current,
                         toolset_ga: false,
-                        image_tier: ImageTier::Standard,
+                        image_tier: ImageTier::HighResolution,
                         adaptive_thinking: false,
                         server_side_fallback: false,
                         is_recommended: false,
@@ -1084,12 +1202,15 @@ impl Provider {
                         is_recommended: false,
                         router_role: None,
                     },
+                    // Legacy since Haiku 5.5 launched. Availability is a fact
+                    // about the model, not about Copilot serving it, so this
+                    // row follows the Claude API row.
                     ModelDefinition {
                         id: "claude-haiku-4.5",
                         name: "Claude Haiku 4.5 (via Copilot)",
                         price: Price::Subscription,
                         computer_use: CU_20250124,
-                        availability: Availability::Current,
+                        availability: Availability::Legacy,
                         toolset_ga: false,
                         image_tier: ImageTier::Standard,
                         adaptive_thinking: false,
@@ -1146,6 +1267,43 @@ impl Provider {
     /// model is used verbatim, so settings can still name one Juno has dropped.
     pub fn knows_model(&self, model: &str) -> bool {
         self.model_definitions().iter().any(|def| def.id == model)
+    }
+
+    /// The newer model a saved `model` should be ported to, when the catalog
+    /// no longer knows it (LAC-6399).
+    ///
+    /// This is the standing policy for every Claude line, not a Sonnet 4.5
+    /// special case: a saved id that has left the catalog moves to the latest
+    /// `Current` model of the same line (Sonnet 4.5 to 5.5, Opus 4.5 to 5.5,
+    /// and whatever comes after). Removing a row therefore never strands the
+    /// person who had it selected, and nothing here names a model.
+    ///
+    /// `None` means leave the saved choice alone: the catalog knows it, it
+    /// is not a Claude id, its line has no `Current` model (Mythos), or it is
+    /// not older than that model (a newer id the catalog has not caught up
+    /// with is never walked back).
+    // Scope: ids shaped `claude-<line>-<version>` (4-5, 5.5). Old-style
+    // `claude-3-5-sonnet-...` ids have no line this parser can read, so they are
+    // not ported (LAC-6399 review, deliberate). Version segments of six digits or
+    // more are treated as date stamps (`model_version`), which holds for every id
+    // Anthropic has shipped.
+    //
+    // Custom ids: Juno has no base-URL override and the picker lists only
+    // catalog rows, so a `claude-` id the catalog lacks is a retired or
+    // hand-edited one. Unlisted ids on a non-Anthropic/Copilot provider are
+    // never touched (see the guard below).
+    pub fn port_retired_model(&self, model: &str) -> Option<&'static ModelDefinition> {
+        if !matches!(self, Provider::Anthropic | Provider::Copilot) || self.knows_model(model) {
+            return None;
+        }
+        let line = model_line(model)?;
+        let saved_version = model_version(model);
+        self.model_definitions()
+            .iter()
+            .find(|def| {
+                def.availability == Availability::Current && model_line(def.id) == Some(line)
+            })
+            .filter(|latest| saved_version < model_version(latest.id))
     }
 
     /// The image tier `model` accepts. Unknown models get the standard tier:
@@ -1212,7 +1370,7 @@ impl Provider {
                     Provider::Anthropic => model_ids::CLAUDE_OPUS_5_5,
                     Provider::OpenAI => model_ids::OPENAI_SOL_5_6,
                     Provider::Rig => model_ids::OPENAI_SOL_5_6,
-                    Provider::Gemini => model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW,
+                    Provider::Gemini => model_ids::GEMINI_3_8_FLASH,
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
                     Provider::Copilot => "claude-opus-5.5",
@@ -1274,6 +1432,66 @@ impl Provider {
             .iter()
             .find(|def| def.router_role == Some(role))
     }
+}
+
+/// Gemini ids Google has shut down (aistudio deprecations page, read
+/// 2026-12-01, LAC-9556). Nothing Juno ships may name one: not a catalog row,
+/// not a default, not the image tool. Add an id here the day Google lists a
+/// shutdown date for it.
+pub const RETIRED_GEMINI_IDS: &[&str] = &[
+    "gemini-3.1-flash-image-preview",
+    "gemini-3-pro-image-preview",
+    "gemini-2.5-flash-image-preview",
+    "gemini-2.5-computer-use-preview-10-2025",
+];
+
+/// The model line a Claude id belongs to: `claude-sonnet-4-5-20250929` and
+/// `claude-sonnet-5` are both `claude-sonnet`. The line is everything before
+/// the first `-<digit>`. `None` for anything that is not a Claude id.
+fn model_line(id: &str) -> Option<&str> {
+    if !id.starts_with("claude-") {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    // `-` and the digit after it are ASCII, so the slice is on a char boundary.
+    let dash = (0..bytes.len().saturating_sub(1))
+        .find(|&i| bytes[i] == b'-' && bytes[i + 1].is_ascii_digit())?;
+    Some(&id[..dash])
+}
+
+/// The version numbers in a Claude id, oldest-first comparable: `4-5-2025…`
+/// is `[4, 5]`, `5.5` is `[5, 5]`. A date stamp (six digits or more) is not a
+/// version and is skipped.
+fn model_version(id: &str) -> Vec<u32> {
+    let rest = model_line(id).map_or("", |line| &id[line.len()..]);
+    rest.split(['-', '.'])
+        .filter(|seg| seg.len() < 6)
+        .filter_map(|seg| seg.parse().ok())
+        .collect()
+}
+
+/// A person-readable name for a Claude id the catalog no longer carries:
+/// `claude-sonnet-4-5-20250929` is `Claude Sonnet 4.5`. The row (and its
+/// `name`) is gone by the time this is needed.
+pub fn display_name_from_id(id: &str) -> String {
+    let Some(line) = model_line(id) else {
+        return id.to_string();
+    };
+    let words: Vec<String> = line
+        .split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    let version: Vec<String> = model_version(id).iter().map(u32::to_string).collect();
+    if version.is_empty() {
+        return words.join(" ");
+    }
+    format!("{} {}", words.join(" "), version.join("."))
 }
 
 #[cfg(test)]
@@ -1356,30 +1574,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_tool_type_sonnet_4_5_remaps_editor_only() {
-        // Sonnet 4.5 needs new editor but keeps old computer type
-        let computer = Provider::Anthropic.resolve_tool_type(
-            "computer",
-            "computer_20250124",
-            model_ids::CLAUDE_SONNET_4_5,
-        );
-        assert_eq!(
-            computer, "computer_20250124",
-            "Sonnet 4.5 should keep old computer type"
-        );
-
-        let editor = Provider::Anthropic.resolve_tool_type(
-            "str_replace_based_edit_tool",
-            "text_editor_20250429",
-            model_ids::CLAUDE_SONNET_4_5,
-        );
-        assert_eq!(
-            editor, "text_editor_20250728",
-            "Sonnet 4.5 should use new editor type"
-        );
-    }
-
-    #[test]
     fn test_resolve_tool_type_haiku_4_5_remaps_editor_only() {
         // Haiku 4.5 needs new editor but keeps old computer type
         let computer = Provider::Anthropic.resolve_tool_type(
@@ -1428,8 +1622,9 @@ mod tests {
             model_ids::CLAUDE_SONNET_5,
         );
         // Toolset-GA, but it also accepts the cheaper legacy tool, so that is
-        // what Juno sends. Only the 5.5 models (Opus 5.5, Sonnet 5.5) take the
-        // toolset, because they accept no earlier tool type.
+        // what Juno sends. Only the current lineup (Fable 5.2, Opus 5.5,
+        // Sonnet 5.5, Haiku 5.5) takes the toolset, because those four accept
+        // no earlier tool type.
         assert_eq!(computer, "computer_20251124");
 
         let editor = Provider::Anthropic.resolve_tool_type(
@@ -1448,8 +1643,9 @@ mod tests {
             model_ids::CLAUDE_OPUS_5,
         );
         // Toolset-GA, but it also accepts the cheaper legacy tool, so that is
-        // what Juno sends. Only the 5.5 models (Opus 5.5, Sonnet 5.5) take the
-        // toolset, because they accept no earlier tool type.
+        // what Juno sends. Only the current lineup (Fable 5.2, Opus 5.5,
+        // Sonnet 5.5, Haiku 5.5) takes the toolset, because those four accept
+        // no earlier tool type.
         assert_eq!(computer, "computer_20251124");
 
         let editor = Provider::Anthropic.resolve_tool_type(
@@ -1468,6 +1664,7 @@ mod tests {
         let pairs = [
             ("claude-opus-5.5", model_ids::CLAUDE_OPUS_5_5),
             ("claude-sonnet-5.5", model_ids::CLAUDE_SONNET_5_5),
+            ("claude-haiku-5.5", model_ids::CLAUDE_HAIKU_5_5),
             ("claude-haiku-4.5", model_ids::CLAUDE_HAIKU_4_5),
             ("claude-opus-5", model_ids::CLAUDE_OPUS_5),
             ("claude-sonnet-5", model_ids::CLAUDE_SONNET_5),
@@ -1494,13 +1691,15 @@ mod tests {
         }
 
         // Every Copilot row is either checked above or named here with the
-        // reason, so a row added later cannot go unchecked.
-        // `claude-haiku-5.5`: the Claude API catalog has no Haiku 5.5 row yet.
-        let unpaired = ["claude-haiku-5.5"];
+        // reason, so a row added later cannot go unchecked. Empty since the
+        // Claude API catalog gained its Haiku 5.5 row (2026-11-16, LAC-8375);
+        // keep the mechanism, so the next Copilot-only model has a sanctioned
+        // place to be declared instead of this assertion being weakened.
+        const UNPAIRED: &[&str] = &[];
         for def in Provider::Copilot.model_definitions() {
             assert!(
                 pairs.iter().any(|(copilot_id, _)| *copilot_id == def.id)
-                    || unpaired.contains(&def.id),
+                    || UNPAIRED.contains(&def.id),
                 "{} has no Claude API row to agree with",
                 def.id
             );
@@ -1690,8 +1889,9 @@ mod tests {
             model_ids::CLAUDE_FABLE_5_1,
         );
         // Toolset-GA, but it also accepts the cheaper legacy tool, so that is
-        // what Juno sends. Only the 5.5 models (Opus 5.5, Sonnet 5.5) take the
-        // toolset, because they accept no earlier tool type.
+        // what Juno sends. Only the current lineup (Fable 5.2, Opus 5.5,
+        // Sonnet 5.5, Haiku 5.5) takes the toolset, because those four accept
+        // no earlier tool type.
         assert_eq!(computer, "computer_20251124");
         assert_eq!(
             Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_FABLE_5_1),
@@ -1701,10 +1901,14 @@ mod tests {
 
     #[test]
     fn test_adaptive_thinking_and_fallback_capabilities() {
+        assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_FABLE_5_2));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_FABLE_5_1));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_5_5));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_SONNET_5_5));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_5));
+        // The Haiku line crossed this axis: `budget_tokens` is a 400 on
+        // Haiku 5.5, where it was the only thinking mode Haiku 4.5 took.
+        assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_HAIKU_5_5));
         assert!(!Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_HAIKU_4_5));
         assert!(!Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_4_5));
 
@@ -1713,6 +1917,7 @@ mod tests {
         // request."
         // <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback>
         for id in [
+            model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
             model_ids::CLAUDE_FABLE_5,
             model_ids::CLAUDE_OPUS_5_5,
@@ -1725,7 +1930,18 @@ mod tests {
             );
         }
         // Sonnet 5 is NOT in that list — only Sonnet 5.5 gained the classifier.
-        for id in [model_ids::CLAUDE_SONNET_5, model_ids::CLAUDE_OPUS_4_8] {
+        //
+        // Haiku 5.5 is the trap: it IS on the refusals page, because it has
+        // safety classifiers, and it still has no server-side fallback. That
+        // page says so in words — `fallbacks: "default"` leaves a decline
+        // standing, and a list of fallback models returns a 400 — so reading
+        // the page's model list as the `fallbacks` accept list is wrong for
+        // exactly this one row.
+        for id in [
+            model_ids::CLAUDE_HAIKU_5_5,
+            model_ids::CLAUDE_SONNET_5,
+            model_ids::CLAUDE_OPUS_4_8,
+        ] {
             assert!(
                 !Provider::Anthropic.supports_server_side_fallbacks(id),
                 "{id}"
@@ -1742,8 +1958,9 @@ mod tests {
             model_ids::CLAUDE_FABLE_5,
         );
         // Toolset-GA, but it also accepts the cheaper legacy tool, so that is
-        // what Juno sends. Only the 5.5 models (Opus 5.5, Sonnet 5.5) take the
-        // toolset, because they accept no earlier tool type.
+        // what Juno sends. Only the current lineup (Fable 5.2, Opus 5.5,
+        // Sonnet 5.5, Haiku 5.5) takes the toolset, because those four accept
+        // no earlier tool type.
         assert_eq!(computer, "computer_20251124");
 
         let editor = Provider::Anthropic.resolve_tool_type(
@@ -1766,47 +1983,58 @@ mod tests {
     /// The catalog must match Anthropic's docs on all four axes. If Anthropic
     /// moves a model, this is the test that should fail.
     ///
-    /// Lifecycle:    the "Compare models" table and the "Legacy models (still
-    ///               available)" line at
+    /// Lifecycle:    the "Latest models" table at
     ///               <https://platform.claude.com/docs/en/about-claude/models/overview>
+    ///               (the second section is now "All models", which lists the
+    ///               current four as well, so it is not the legacy list)
     /// Tool version: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions>
     /// Toolset GA:   the `supportedModels` list on that same page
     /// Image tier:   <https://platform.claude.com/docs/en/build-with-claude/vision#evaluate-image-size>
     #[test]
     fn anthropic_catalog_matches_the_documented_tables() {
-        // "Compare models" — the whole current lineup, and all of it is in
-        // Juno's catalog.
+        // "Latest models" — the whole current lineup, and all of it is in
+        // Juno's catalog. Verified live 2026-11-16 (LAC-8375).
         let current_lineup = [
-            model_ids::CLAUDE_FABLE_5_1,
+            model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
-            model_ids::CLAUDE_HAIKU_4_5,
+            model_ids::CLAUDE_HAIKU_5_5,
         ];
 
-        // The docs list exactly these two under `computer_20250124`; every
-        // other model Juno offers is listed under `computer_20251124`.
-        let earlier_tool = [model_ids::CLAUDE_SONNET_4_5, model_ids::CLAUDE_HAIKU_4_5];
+        // Haiku 4.5 is the one model Juno offers that the docs list under
+        // `computer_20250124`; every other one is on a later tool version.
+        let earlier_tool = [model_ids::CLAUDE_HAIKU_4_5];
 
         // The models Juno actually SENDS the toolset to: the ones that accept
         // no earlier tool type, so the toolset's ~2x input-token overhead buys
         // the only working path. The computer-use-tool page (verified live
-        // 2026-10-05) states "Claude 5.5 and later models support computer use
-        // only through the computer_toolset_20260801 toolset and return an
-        // error for the earlier computer_20251124 tool version", which is both
-        // Opus 5.5 and Sonnet 5.5. Opus 5.5 was additionally wire-verified
-        // 2026-09-22 (it returned "does not support tool types:
-        // computer_20251124"); every other toolset-GA model returned HTTP 200
-        // for the legacy tool.
-        let toolset_only = [model_ids::CLAUDE_OPUS_5_5, model_ids::CLAUDE_SONNET_5_5];
+        // 2026-11-16) states "Claude Fable 5.2, Claude Mythos 5.2, Claude Opus
+        // 5.5, Claude Sonnet 5.5, and Claude Haiku 5.5 support computer use
+        // through the computer_toolset_20260801 toolset. They return a 400
+        // error for any computer use tool version they don't accept, such as
+        // computer_20251124 on the Claude API" — which is the whole current
+        // lineup. That page's `computer_20251124` model list confirms the
+        // other direction: none of these four appears on it. Opus 5.5 was
+        // additionally wire-verified 2026-09-22 (it returned "does not support
+        // tool types: computer_20251124"); every other toolset-GA model
+        // returned HTTP 200 for the legacy tool.
+        let toolset_only = [
+            model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_5,
+            model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_HAIKU_5_5,
+        ];
 
         // `supportedModels` for computer_toolset_20260801, intersected with
         // what Juno offers — the documented capability, which is broader than
         // what Juno sends. (The docs also list claude-mythos-5 and
         // claude-mythos-5-1, which are invite-only and not in Juno's catalog.)
         let toolset_ga = [
+            model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_HAIKU_5_5,
             model_ids::CLAUDE_SONNET_5,
             model_ids::CLAUDE_FABLE_5,
             model_ids::CLAUDE_OPUS_5,
@@ -1814,11 +2042,18 @@ mod tests {
         ];
 
         // "High-resolution | Claude 4.7 and later models". Opus 4.7 is legacy
-        // on lifecycle but high-resolution on image tier.
+        // on lifecycle but high-resolution on image tier. Haiku 5.5 is here and
+        // Haiku 4.5 is not: the Haiku 5.5 migration guide says so outright
+        // ("Claude Haiku 5.5 uses the high-resolution image tier ... Claude
+        // Haiku 4.5 and earlier Haiku models use the standard tier"), so the
+        // same screenshot costs about 2.5x the visual tokens across that
+        // boundary.
         let high_res = [
+            model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_HAIKU_5_5,
             model_ids::CLAUDE_SONNET_5,
             model_ids::CLAUDE_FABLE_5,
             model_ids::CLAUDE_OPUS_5,
@@ -1893,9 +2128,68 @@ mod tests {
         }
     }
 
-    /// Lifecycle and toolset GA are separate axes, and #580 conflated them.
-    /// Opus 4.8 is toolset-GA yet legacy; Haiku 4.5 is current yet not
-    /// toolset-GA. Either direction must be representable.
+    /// Haiku 5.5 is the first catalog row priced by prompt length, so the
+    /// long-context tier is no longer dead machinery. Every figure here is from
+    /// the live pricing page (verified 2026-11-16): base $0.10 / $0.50 with
+    /// $0.01 cache reads and $0.125 5-minute cache writes, and 5x all four
+    /// above a 100,000-token prompt.
+    ///
+    /// Cache reads dominate a computer-use turn, so that one rate is the
+    /// load-bearing number; a cached catalog once reported Sonnet 5.5's at
+    /// double the published figure (LAC-3106, LAC-4127).
+    #[test]
+    fn haiku_5_5_is_the_one_row_priced_by_prompt_length() {
+        let tiered: Vec<_> = Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .filter(
+                |def| matches!(&def.price, Price::Metered(rates) if rates.long_context.is_some()),
+            )
+            .map(|def| def.id)
+            .collect();
+        assert_eq!(
+            tiered,
+            vec![model_ids::CLAUDE_HAIKU_5_5],
+            "only Haiku 5.5 is priced by prompt length; every other current model \
+             includes the full 1M window at standard pricing"
+        );
+
+        let def = Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .find(|def| def.id == model_ids::CLAUDE_HAIKU_5_5)
+            .expect("Haiku 5.5 must be in the catalog");
+        let Price::Metered(rates) = &def.price else {
+            panic!("Haiku 5.5 is metered, not a subscription seat");
+        };
+        assert_eq!(
+            (
+                rates.input,
+                rates.output,
+                rates.cache_read,
+                rates.cache_write
+            ),
+            (0.10, 0.50, 0.01, 0.125)
+        );
+        let long = rates
+            .long_context
+            .as_ref()
+            .expect("the filter above already matched on this");
+        assert_eq!(long.threshold_tokens, 100_000);
+        assert_eq!(
+            (long.input, long.output, long.cache_read, long.cache_write),
+            (0.50, 2.50, 0.05, 0.625)
+        );
+    }
+
+    /// Which computer-use shape each model gets, asserted per model, because
+    /// #580 derived it from a lifecycle label and made a legacy model the
+    /// default. This test owns the tool-version axis only; the independence of
+    /// `availability` and `toolset_ga` is asserted by the three tests below
+    /// (`lifecycle_is_not_inferred_from_toolset_ga`,
+    /// `toolset_ga_is_not_inferred_from_a_legacy_lifecycle` and the
+    /// `every_current_model_is_toolset_ga_today` census), which is also where
+    /// the one empty cell of that 2x2 is recorded.
     #[test]
     fn the_toolset_path_is_selected_per_model_and_leaves_the_rest_alone() {
         for (model, expected_type, expected_flag) in [
@@ -1904,9 +2198,20 @@ mod tests {
                 "computer_toolset_20260801",
                 None,
             ),
-            // Claude 5.5 and later are toolset-only on the Claude API.
+            // The whole current lineup is toolset-only on the Claude API, and
+            // the toolset is GA, so none of these sends a beta flag.
             (
                 model_ids::CLAUDE_SONNET_5_5,
+                "computer_toolset_20260801",
+                None,
+            ),
+            (
+                model_ids::CLAUDE_FABLE_5_2,
+                "computer_toolset_20260801",
+                None,
+            ),
+            (
+                model_ids::CLAUDE_HAIKU_5_5,
                 "computer_toolset_20260801",
                 None,
             ),
@@ -1956,11 +2261,6 @@ mod tests {
                 model_ids::CLAUDE_OPUS_4_5,
                 "computer_20251124",
                 Some("computer-use-2025-11-24"),
-            ),
-            (
-                model_ids::CLAUDE_SONNET_4_5,
-                "computer_20250124",
-                Some("computer-use-2025-01-24"),
             ),
             (
                 model_ids::CLAUDE_HAIKU_4_5,
@@ -2048,23 +2348,286 @@ mod tests {
         );
     }
 
+    fn anthropic_model(id: &str) -> &'static ModelDefinition {
+        Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .find(|def| def.id == id)
+            .expect("model must be in the catalog")
+    }
+
+    /// Fable 5.2 replaced Fable 5.1 in the current lineup, and the request
+    /// shape moved with it: one field changed and four deliberately did not.
+    /// A version bump that copied the old row forward would keep sending
+    /// `computer_20251124`, which Fable 5.2 answers with a 400.
+    ///
+    /// Ported from PR #963 (LAC-7413, the 2026-11-09 weekly check) via
+    /// LAC-8416. Two independent readings of the same live docs produced the
+    /// same row, which is stronger evidence than either reading alone.
+    /// Negative controls recorded on #963, not re-run here: mutating Fable
+    /// 5.2's `CU_TOOLSET` to `CU_20251124` reds this test (M1).
+    #[test]
+    fn fable_5_2_is_not_a_point_upgrade_of_fable_5_1() {
+        let new = anthropic_model(model_ids::CLAUDE_FABLE_5_2);
+        let old = anthropic_model(model_ids::CLAUDE_FABLE_5_1);
+
+        assert_eq!(new.availability, Availability::Current);
+        assert_eq!(old.availability, Availability::Legacy);
+
+        // The one field that moved. Fable 5.1 accepts computer use BOTH ways
+        // and Juno sends it the cheaper legacy tool; Fable 5.2 accepts only
+        // the toolset.
+        assert_eq!(
+            new.computer_use,
+            ComputerUse::AnthropicTool(ApiVersion::ComputerToolset20260801)
+        );
+        assert_eq!(
+            old.computer_use,
+            ComputerUse::AnthropicTool(ApiVersion::Computer20251124)
+        );
+        assert_eq!(
+            Provider::Anthropic.resolve_tool_type(
+                "computer",
+                "computer_20251124",
+                model_ids::CLAUDE_FABLE_5_2
+            ),
+            "computer_toolset_20260801",
+            "the tool version a generation test would pick is exactly what Fable 5.2 400s on"
+        );
+        // GA, so no beta header — where Fable 5.1 still needs one.
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_FABLE_5_2),
+            None
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_FABLE_5_1),
+            Some("computer-use-2025-11-24")
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_FABLE_5_2),
+            Some("computer")
+        );
+
+        // The four that did NOT move. Checked, not inherited.
+        assert!(new.toolset_ga && old.toolset_ga);
+        assert_eq!(new.image_tier, ImageTier::HighResolution);
+        assert_eq!(old.image_tier, ImageTier::HighResolution);
+        assert!(new.adaptive_thinking && old.adaptive_thinking);
+        assert!(new.server_side_fallback && old.server_side_fallback);
+
+        // Opus 5.5 stays the recommended default: the overview still says
+        // "start with Claude Opus 5.5", and Fable 5.2 is the escalation for
+        // demanding reasoning, at 2x the input price.
+        assert!(!new.is_recommended);
+        assert_eq!(
+            Provider::Anthropic.default_model(),
+            model_ids::CLAUDE_OPUS_5_5
+        );
+    }
+
+    /// Haiku 5.5 crossed four axes at once, not just the version number. A
+    /// find-and-replace of the model ID would have shipped the legacy tool
+    /// version, the wrong screenshot resolution, `budget_tokens` on an
+    /// adaptive-thinking model, and `fallbacks` on the one current model that
+    /// returns a 400 for it.
+    ///
+    /// Ported from PR #963 (LAC-7413) via LAC-8416. Negative controls recorded
+    /// on #963, not re-run here: flipping `toolset_ga` true -> false reds this
+    /// test (M2), and moving `long_output` 2.50 -> 2.60 reds the price parity
+    /// test (M3).
+    #[test]
+    fn haiku_5_5_is_not_a_point_upgrade_of_haiku_4_5() {
+        let new = anthropic_model(model_ids::CLAUDE_HAIKU_5_5);
+        let old = anthropic_model(model_ids::CLAUDE_HAIKU_4_5);
+
+        assert_eq!(new.availability, Availability::Current);
+        assert_eq!(old.availability, Availability::Legacy);
+
+        // 1. Computer use: toolset-only, where Haiku 4.5 is on the oldest tool
+        //    version Juno sends. Sending `computer_20250124` here is a 400.
+        assert_eq!(
+            new.computer_use,
+            ComputerUse::AnthropicTool(ApiVersion::ComputerToolset20260801)
+        );
+        assert_eq!(
+            old.computer_use,
+            ComputerUse::AnthropicTool(ApiVersion::Computer20250124)
+        );
+        assert!(new.toolset_ga);
+        assert_eq!(
+            Provider::Anthropic.resolve_tool_type(
+                "computer",
+                "computer_20250124",
+                model_ids::CLAUDE_HAIKU_5_5
+            ),
+            "computer_toolset_20260801",
+            "the legacy type it would otherwise inherit is exactly what it 400s on"
+        );
+        // GA means no beta flag, where Haiku 4.5 still needs its own.
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_HAIKU_5_5),
+            None
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_HAIKU_4_5),
+            Some("computer-use-2025-01-24")
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_HAIKU_5_5),
+            Some("computer")
+        );
+
+        // 2. Image tier: high-resolution, so screenshots capture at 2576 px.
+        assert_eq!(new.image_tier, ImageTier::HighResolution);
+        assert_eq!(old.image_tier, ImageTier::Standard);
+
+        // 3. Adaptive thinking: on, where Haiku 4.5 takes `budget_tokens`.
+        assert!(new.adaptive_thinking);
+        assert!(!old.adaptive_thinking);
+
+        // 4. Classifiers without server-side fallback. Sending `fallbacks` to
+        //    this model returns a 400, so this must stay false even though the
+        //    refusals page lists it among the models that can decline.
+        assert!(!new.server_side_fallback);
+
+        // It is not the recommended default — Opus 5.5 is, and a cheap routing
+        // model becoming the default is the #580 shape in reverse.
+        assert!(!new.is_recommended);
+        assert_eq!(
+            Provider::Anthropic.default_model(),
+            model_ids::CLAUDE_OPUS_5_5
+        );
+    }
+
+    /// `toolset_ga` is a citation; `computer_use` is the wire format. This is
+    /// the guard that keeps the two from drifting, and the implication runs
+    /// one way only: a row that declares `computer_toolset_20260801` must be
+    /// toolset-GA, because Anthropic answers 400 to a toolset request from a
+    /// model that does not support it. A row that is GA and still declares an
+    /// earlier version is correct and deliberate, since the toolset costs
+    /// roughly 2x the input-token overhead on every request.
+    ///
+    /// Both comments that cite this test by name (the `toolset_ga` field docs
+    /// and `model_definitions`) predate the test itself, and CLAUDE.md
+    /// asserted it existed too. All three described a guard nobody had
+    /// written. Until LAC-8406 the only coverage was the enumerated table in
+    /// `the_toolset_path_is_selected_per_model_and_leaves_the_rest_alone`,
+    /// which protects exactly the models someone remembered to list, so a
+    /// newly added row was unguarded by construction. The weekly model check
+    /// adds rows, which is why it is the one that had to notice.
+    ///
+    /// Anthropic and Copilot are the only providers that can reach the
+    /// toolset, so sweeping both makes the coverage total: the other five are
+    /// held by `function_tool_providers_are_never_on_the_toolset_path`, which
+    /// asserts they declare neither the toolset nor `toolset_ga`. Copilot
+    /// needs its own sweep rather than inheriting Anthropic's through
+    /// `copilot_rows_agree_with_the_same_models_on_the_claude_api`: that test
+    /// compares `computer_use` and `toolset_ga` only for rows it can pair with
+    /// a Claude API row, and its `unpaired` list exists precisely for
+    /// Copilot-only models -- today `claude-haiku-5.5`, which is on the
+    /// toolset. Every model Copilot ships ahead of the Claude API catalog
+    /// lands there, so without this sweep it would be unguarded by
+    /// construction.
+    #[test]
+    fn catalog_toolset_ga_agrees_with_the_declared_tool_version() {
+        let mut on_toolset = 0usize;
+        let mut ga_on_an_earlier_version = 0usize;
+
+        for provider in [Provider::Anthropic, Provider::Copilot] {
+            for def in provider.model_definitions() {
+                if def.uses_computer_toolset() {
+                    on_toolset += 1;
+                    assert!(
+                        def.toolset_ga,
+                        "{} ({}) on {:?} is sent computer_toolset_20260801 but is \
+                         not recorded as toolset-GA; Anthropic answers 400 to a \
+                         toolset request from a model that does not support it",
+                        def.name, def.id, provider
+                    );
+                } else if def.toolset_ga {
+                    ga_on_an_earlier_version += 1;
+                }
+            }
+        }
+
+        // Neither counter may be zero, or the sweep above proves nothing: an
+        // empty toolset arm passes vacuously, and the lineup is exactly what
+        // this weekly check moves.
+        assert!(
+            on_toolset >= 1,
+            "no Anthropic or Copilot row declares computer_toolset_20260801, so the \
+             arm above never ran and this sweep proves nothing; the current lineup \
+             is toolset-only, so zero here means the catalog lost those rows \
+             entirely"
+        );
+        // And the asymmetry is deliberate, not an oversight. If this reaches
+        // zero, someone has put every GA model on the toolset and doubled the
+        // input-token overhead on rows that do not need it.
+        assert!(
+            ga_on_an_earlier_version >= 1,
+            "no row is toolset-GA while still being sent an earlier tool version, so \
+             the one-directional claim is untested; if that is genuinely true now, \
+             say so in the `toolset_ga` field docs AND in the model policy section \
+             of the root CLAUDE.md, which states the same asymmetry"
+        );
+    }
+
+    /// `availability` does not follow from `toolset_ga`: two toolset-GA models
+    /// sit on opposite sides of the lifecycle line. This direction has live
+    /// instances in both cells and is proven outright.
     #[test]
     fn lifecycle_is_not_inferred_from_toolset_ga() {
-        let by_id = |id: &str| {
-            Provider::Anthropic
-                .model_definitions()
-                .iter()
-                .find(|def| def.id == id)
-                .expect("model must be in the catalog")
-        };
-
-        let opus_4_8 = by_id(model_ids::CLAUDE_OPUS_4_8);
+        let opus_4_8 = anthropic_model(model_ids::CLAUDE_OPUS_4_8);
         assert!(opus_4_8.toolset_ga);
         assert_eq!(opus_4_8.availability, Availability::Legacy);
 
-        let haiku = by_id(model_ids::CLAUDE_HAIKU_4_5);
-        assert!(!haiku.toolset_ga);
-        assert_eq!(haiku.availability, Availability::Current);
+        let haiku_5_5 = anthropic_model(model_ids::CLAUDE_HAIKU_5_5);
+        assert!(haiku_5_5.toolset_ga);
+        assert_eq!(haiku_5_5.availability, Availability::Current);
+    }
+
+    /// The converse, and it is deliberately named for the half that has
+    /// instances. Two *legacy* models disagree on `toolset_ga`, so the flag
+    /// cannot be derived from a legacy label. Among *current* models the
+    /// catalog holds no counter-example today — see
+    /// `every_current_model_is_toolset_ga_today`, which records that gap as
+    /// a measurement rather than leaving this test's name to imply it.
+    #[test]
+    fn toolset_ga_is_not_inferred_from_a_legacy_lifecycle() {
+        let opus_4_8 = anthropic_model(model_ids::CLAUDE_OPUS_4_8);
+        assert_eq!(opus_4_8.availability, Availability::Legacy);
+        assert!(opus_4_8.toolset_ga);
+
+        let haiku_4_5 = anthropic_model(model_ids::CLAUDE_HAIKU_4_5);
+        assert_eq!(haiku_4_5.availability, Availability::Legacy);
+        assert!(!haiku_4_5.toolset_ga);
+    }
+
+    /// The empty cell of that 2x2, asserted so it cannot rot into a comment.
+    ///
+    /// As of 2026-11-16 every current Anthropic model is toolset-GA — Haiku
+    /// 4.5 was the last current row that was not, and it went legacy when
+    /// Haiku 5.5 launched. Nothing in the types forbids the combination, so
+    /// this is a census, not a rule: when it fails, Anthropic has shipped a
+    /// current model that declines the toolset. That is the live instance
+    /// `toolset_ga_is_not_inferred_from_a_legacy_lifecycle` is missing, so
+    /// add it there, widen this test's name, and fix the paragraph in
+    /// `CLAUDE.md` that still says the gap exists. Do not "fix" it by
+    /// deriving either field from the other.
+    #[test]
+    fn every_current_model_is_toolset_ga_today() {
+        let current_without_toolset: Vec<_> = Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .filter(|def| def.availability == Availability::Current && !def.toolset_ga)
+            .map(|def| def.id)
+            .collect();
+        assert!(
+            current_without_toolset.is_empty(),
+            "{current_without_toolset:?} are current but not toolset-GA. The \
+             current-and-not-GA cell has an instance again: give it a real \
+             assertion instead of this census."
+        );
     }
 
     /// Image tier and tool version are separate axes. Opus 4.6 shares Opus
@@ -2131,8 +2694,11 @@ mod tests {
             "computer_20250124"
         );
 
-        // The default model is on the newer version and must not inherit the
-        // old hardcoded default.
+        // A model on the newer tool version must not inherit the old
+        // hardcoded default. (Fable 5.1 is legacy since 2026-11-16 and was
+        // never Juno's default — Opus 5.5 is — but it is still the clearest
+        // `computer_20251124` case, since it is toolset-GA and declines the
+        // toolset anyway.)
         let fable = model_ids::CLAUDE_FABLE_5_1;
         assert_eq!(
             Provider::Anthropic.computer_use_beta_flag(fable),
@@ -2224,16 +2790,43 @@ mod tests {
         }
     }
 
+    /// The Claude CLI aliases resolve to whatever Anthropic ships as latest, so
+    /// a release moves what a row describes with no model ID to grep for. That
+    /// is how `haiku` sat on the standard tier after Haiku 5.5 shipped on the
+    /// high-resolution one, downscaling every screenshot for it to 1568 px.
+    ///
+    /// All three track the current generation, and the current generation is
+    /// entirely high-resolution, so pin that rather than wait to notice again.
+    #[test]
+    fn the_cli_aliases_track_the_current_generation_image_tier() {
+        for alias in ["opus", "sonnet", "haiku"] {
+            let def = Provider::ClaudeCli
+                .model_definitions()
+                .iter()
+                .find(|def| def.id == alias)
+                .unwrap_or_else(|| panic!("{alias} must be in the Claude CLI catalog"));
+            assert_eq!(
+                def.image_tier,
+                ImageTier::HighResolution,
+                "the CLI `{alias}` alias resolves to the latest model in its line, \
+                 and every current model is on the high-resolution tier"
+            );
+        }
+    }
+
     /// The screenshot resolution tier reads the per-model declaration rather
     /// than keeping a second list of model IDs.
     #[test]
     fn high_res_tier_follows_the_declared_image_tier() {
         use crate::constants::ui::standard_resolutions::supports_high_res;
 
+        assert!(supports_high_res(model_ids::CLAUDE_FABLE_5_2));
         assert!(supports_high_res(model_ids::CLAUDE_FABLE_5_1));
         assert!(supports_high_res(model_ids::CLAUDE_OPUS_5));
+        // The Haiku line crosses the tier boundary, so both rows are asserted:
+        // a screenshot for 5.5 is captured at 2576 px and for 4.5 at 1568 px.
+        assert!(supports_high_res(model_ids::CLAUDE_HAIKU_5_5));
         assert!(!supports_high_res(model_ids::CLAUDE_HAIKU_4_5));
-        assert!(!supports_high_res(model_ids::CLAUDE_SONNET_4_5));
         // Claude CLI aliases track the current generation.
         assert!(supports_high_res("opus"));
         assert!(supports_high_res("sonnet"));
@@ -2269,31 +2862,179 @@ mod tests {
                 provider.id()
             );
         }
-
-        // Google labels the 2.5 preview legacy, so it is advanced-only.
-        let gemini_25 = Provider::Gemini
-            .model_definitions()
-            .iter()
-            .find(|def| def.id == model_ids::GEMINI_2_5_COMPUTER_USE_PREVIEW)
-            .expect("legacy Gemini preview still selectable");
-        assert_eq!(gemini_25.availability, Availability::Legacy);
     }
 
-    /// Sonnet 4.5 and Haiku 4.5 drive the computer through the oldest tool
-    /// version Juno sends. Marking them chat-only would remove working
-    /// function — and note Haiku 4.5 is in the *current* lineup, so an old
-    /// tool version is not the same thing as a legacy model.
+    /// LAC-9556: a catalog row or default that names a shut-down Gemini id
+    /// fails every call the user makes with it.
     #[test]
-    fn older_tool_version_models_are_not_chat_only() {
-        for id in [model_ids::CLAUDE_SONNET_4_5, model_ids::CLAUDE_HAIKU_4_5] {
+    fn gemini_catalog_and_default_name_no_retired_id() {
+        for def in Provider::Gemini.model_definitions() {
             assert!(
-                Provider::Anthropic.model_supports_computer_use(id),
-                "{id} supports computer use via computer_20250124"
-            );
-            assert_eq!(
-                Provider::Anthropic.computer_use_beta_flag(id),
-                Some("computer-use-2025-01-24")
+                !RETIRED_GEMINI_IDS.contains(&def.id),
+                "{} is shut down by Google; remove it from the Gemini catalog",
+                def.id
             );
         }
+        let default = Provider::Gemini.default_model();
+        assert!(
+            !RETIRED_GEMINI_IDS.contains(&default),
+            "{default} is retired"
+        );
+        assert!(Provider::Gemini
+            .model_definitions()
+            .iter()
+            .any(|d| d.id == default));
+    }
+
+    /// Haiku 4.5 drives the computer through the oldest tool version Juno
+    /// sends. Marking it chat-only would remove working function. An old tool
+    /// version is still not the same thing as a legacy model — Fable 5.1 is
+    /// legacy on `computer_20251124` while Opus 4.8 is legacy and toolset-GA —
+    /// it is only that this one happens to be both.
+    #[test]
+    fn older_tool_version_models_are_not_chat_only() {
+        let id = model_ids::CLAUDE_HAIKU_4_5;
+        assert!(
+            Provider::Anthropic.model_supports_computer_use(id),
+            "{id} supports computer use via computer_20250124"
+        );
+        assert_eq!(
+            Provider::Anthropic.computer_use_beta_flag(id),
+            Some("computer-use-2025-01-24")
+        );
+    }
+}
+
+#[cfg(test)]
+mod port_retired_model_tests {
+    use super::*;
+
+    fn ported(provider: Provider, saved: &str) -> Option<(&'static str, &'static str)> {
+        provider
+            .port_retired_model(saved)
+            .map(|def| (def.id, def.name))
+    }
+
+    #[test]
+    fn a_retired_sonnet_moves_to_the_current_sonnet() {
+        // The id LAC-6399 is about: gone from the catalog, still saved.
+        let (id, _) = ported(Provider::Anthropic, "claude-sonnet-4-5-20250929")
+            .expect("a retired Sonnet must be ported");
+        let def = Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .find(|d| d.id == id)
+            .expect("target is in the catalog");
+        assert_eq!(def.availability, Availability::Current);
+        assert_eq!(model_line(id), Some("claude-sonnet"));
+    }
+
+    #[test]
+    fn the_mechanism_covers_every_line_not_just_sonnet() {
+        // None of these ids is in the catalog; each must land on its own line.
+        for (retired, line) in [
+            ("claude-opus-4-1-20250805", "claude-opus"),
+            ("claude-haiku-3-5-20241022", "claude-haiku"),
+            ("claude-fable-4", "claude-fable"),
+        ] {
+            let (id, _) = ported(Provider::Anthropic, retired)
+                .unwrap_or_else(|| panic!("{retired} must be ported"));
+            assert_eq!(model_line(id), Some(line), "{retired} -> {id}");
+        }
+    }
+
+    #[test]
+    fn copilot_dotted_ids_port_within_the_copilot_catalog() {
+        let (id, _) = ported(Provider::Copilot, "claude-sonnet-4.5")
+            .expect("a retired Copilot Sonnet must be ported");
+        assert!(Provider::Copilot.knows_model(id));
+    }
+
+    #[test]
+    fn a_choice_the_catalog_knows_is_left_alone() {
+        for def in Provider::Anthropic.model_definitions() {
+            assert!(
+                Provider::Anthropic.port_retired_model(def.id).is_none(),
+                "{} is in the catalog and must not be ported",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_unlisted_id_is_never_walked_back() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-opus-9")
+            .is_none());
+    }
+
+    #[test]
+    fn lines_without_a_current_model_and_other_providers_are_left_alone() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-mythos-5")
+            .is_none());
+        assert!(Provider::Anthropic
+            .port_retired_model("my-custom-model")
+            .is_none());
+        assert!(Provider::OpenAI
+            .port_retired_model("claude-sonnet-4-5-20250929")
+            .is_none());
+    }
+
+    /// `claude-3-5-sonnet-...` puts the version before the family name, so
+    /// `model_line` cannot read a line from it. Pinned so a parser change that
+    /// starts guessing one (and so rewrites a model the person chose) fails
+    /// here (LAC-9719).
+    #[test]
+    fn a_pre_4_naming_scheme_id_has_no_line_and_is_left_alone() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-3-5-sonnet-20241022")
+            .is_none());
+    }
+
+    #[test]
+    fn each_line_has_exactly_one_current_model() {
+        // "The latest of the line" is only well defined if this holds. When a
+        // new version ships, the old row must go Legacy in the same change.
+        for provider in [Provider::Anthropic, Provider::Copilot] {
+            let mut lines: Vec<&str> = provider
+                .model_definitions()
+                .iter()
+                .filter(|d| d.availability == Availability::Current)
+                .filter_map(|d| model_line(d.id))
+                .collect();
+            let total = lines.len();
+            lines.sort_unstable();
+            lines.dedup();
+            assert_eq!(
+                lines.len(),
+                total,
+                "{provider:?}: two Current models in one line"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_major_is_older_than_its_point_release() {
+        // `claude-sonnet-5` must port to `claude-sonnet-5.5`: relies on
+        // `[5] < [5, 5]`, the ordering of Vec<u32>.
+        assert!(model_version("claude-sonnet-5") < model_version("claude-sonnet-5.5"));
+        assert!(model_version("claude-sonnet-4-5-20250929") < model_version("claude-sonnet-5"));
+        assert_eq!(model_version("claude-opus-4-5-20251101"), vec![4, 5]);
+    }
+
+    #[test]
+    fn display_name_reads_like_a_model_name() {
+        assert_eq!(
+            display_name_from_id("claude-sonnet-4-5-20250929"),
+            "Claude Sonnet 4.5"
+        );
+        assert_eq!(display_name_from_id("claude-opus-5.5"), "Claude Opus 5.5");
+        assert_eq!(display_name_from_id("not-a-claude-id"), "not-a-claude-id");
+        assert_eq!(display_name_from_id("claude-opus-4-5"), "Claude Opus 4.5");
+        assert_eq!(display_name_from_id("claude-haiku-4.5"), "Claude Haiku 4.5");
+        // No parsable version: no trailing space.
+        let name = display_name_from_id("claude-opus-20250101");
+        assert_eq!(name, name.trim());
     }
 }

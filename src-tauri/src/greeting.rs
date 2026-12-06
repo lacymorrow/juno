@@ -4,8 +4,11 @@
 //!
 //! The first time, at the moment onboarding ends and she actually becomes
 //! usable, she says who she is and which key summons her. Every launch after
-//! that, two words. That is the whole feature: no setting of its own, no
-//! rotating pool of quips, nothing to dismiss.
+//! that, two words. No rotating pool of quips, nothing to dismiss. The two
+//! words have one switch, "Say hello at launch" in Settings (the agent can flip
+//! it too, as `general.launch_greeting`). Off means no hello and no render
+//! made ahead for it. The introduction is not governed by it: that is said
+//! once, and it is how a person learns which key summons her.
 //!
 //! Two things keep it from becoming noise. Turning TTS off silences it, like
 //! every other thing Juno says, because it goes through the same
@@ -43,14 +46,56 @@ const BAR_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// it plays the moment the reveal starts. Called at launch, in parallel with
 /// startup, and after any change of engine, voice or rate.
 pub fn refresh_cache(app: &AppHandle) {
-    crate::tts::prerender::refresh_in_background(app, HELLO);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Nothing to render for a line that will not be said.
+        if launch_greeting_on(&app).await {
+            crate::tts::prerender::refresh_in_background(&app, HELLO);
+        }
+    });
+}
+
+/// Is the launch hello switched on? An unreadable store counts as on, the
+/// behaviour every install had before there was a switch.
+async fn launch_greeting_on(app: &AppHandle) -> bool {
+    match crate::settings::manager::SettingsManager::new(app.clone()) {
+        Ok(manager) => manager
+            .get_audio_settings()
+            .await
+            .map(|audio| audio.launch_greeting)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// Save the "Say hello at launch" switch. Used by the Settings window and by
+/// the agent's `settings` tool. Turning it back on renders the line right
+/// away so the next launch can play it at once.
+#[tauri::command]
+pub async fn set_launch_greeting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = crate::settings::manager::SettingsManager::new(app.clone())
+        .map_err(|e| format!("Failed to initialize settings manager: {e}"))?;
+    manager
+        .update_audio_settings(|audio| audio.launch_greeting = enabled)
+        .await
+        .map_err(|e| format!("Failed to save audio settings: {e}"))?;
+    info!("[Greeting] Say hello at launch set to {enabled}");
+    if enabled {
+        refresh_cache(&app);
+    }
+    Ok(())
 }
 
 /// How often to look while waiting.
 const BAR_POLL: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Say hello. Called on every launch where onboarding is already behind us.
+/// Say hello, unless the person turned the launch greeting off. Called on every
+/// launch where onboarding is already behind us.
 pub async fn on_launch(app: &AppHandle) {
+    if !launch_greeting_on(app).await {
+        debug!("[Greeting] Say hello at launch is off; staying quiet");
+        return;
+    }
     speak(app, HELLO.to_string(), true).await;
 }
 
@@ -280,6 +325,35 @@ mod tests {
         });
         ts.push(t);
         ts
+    }
+
+    #[test]
+    fn the_launch_greeting_is_on_unless_turned_off() {
+        assert!(crate::settings::AudioSettings::default().launch_greeting);
+    }
+
+    #[test]
+    fn a_store_from_before_the_switch_keeps_the_greeting() {
+        let mut value = serde_json::to_value(crate::settings::AudioSettings::default())
+            .expect("default AudioSettings serializes");
+        value
+            .as_object_mut()
+            .expect("AudioSettings is an object")
+            .remove("launch_greeting");
+        let back: crate::settings::AudioSettings =
+            serde_json::from_value(value).expect("an old store parses");
+        assert!(back.launch_greeting);
+    }
+
+    #[test]
+    fn an_explicit_off_survives_a_round_trip() {
+        let off = crate::settings::AudioSettings {
+            launch_greeting: false,
+            ..crate::settings::AudioSettings::default()
+        };
+        let json = serde_json::to_value(&off).expect("serializes");
+        let back: crate::settings::AudioSettings = serde_json::from_value(json).expect("parses");
+        assert!(!back.launch_greeting);
     }
 
     #[test]

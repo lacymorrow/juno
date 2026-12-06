@@ -200,6 +200,19 @@ describe("barEscape: a press outside the bar", () => {
     );
   });
 
+  it("never touches an open microphone: a click in another app is where the words go", () => {
+    // The looks draw a live mic as their text box, so the composer reads open.
+    for (const barState of [
+      UI.BAR_STATES_LISTENING,
+      UI.BAR_STATES_DICTATING,
+      UI.BAR_STATES_TRANSCRIBING,
+      UI.BAR_STATES_FINISHING,
+    ]) {
+      expect(outsidePressStep({ ...rest, barState, composerOpen: true }, fresh)).toBe("nothing");
+      expect(outsidePressStep({ ...chat, barState, composerOpen: true }, fresh)).toBe("nothing");
+    }
+  });
+
   it("leaves a popup to close itself", () => {
     expect(outsidePressStep({ ...chat, popupOpen: true }, fresh)).toBe("nothing");
   });

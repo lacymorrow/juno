@@ -41,9 +41,24 @@ fn saved_copilot_token() -> Option<String> {
 /// running `gh` and asking GitHub on each focus.
 #[tauri::command]
 pub(crate) async fn get_copilot_status(
+    app_handle: tauri::AppHandle,
 ) -> Result<crate::agent::providers::copilot::CopilotStatus, String> {
+    use crate::agent::providers::{copilot, Provider};
     let token = saved_copilot_token();
-    Ok(crate::agent::providers::copilot::status_for_display(token.as_deref()).await)
+    let mut status = copilot::status_for_display(token.as_deref()).await;
+    // The note is about a saved choice, so unreadable settings just mean none.
+    if let Ok(manager) = SettingsManager::new(app_handle) {
+        if let Ok(config) = ProviderConfig::load_from_centralized_settings(&manager).await {
+            let wanted = config
+                .providers
+                .iter()
+                .find(|p| p.id == Provider::Copilot.id())
+                .and_then(|p| p.model.clone())
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
+            status.model_note = copilot::substitution_note(&wanted, &status.usable_models);
+        }
+    }
+    Ok(status)
 }
 
 /// Use the Copilot CLI's sign-in: read its token from the Keychain (macOS
@@ -168,49 +183,6 @@ pub(crate) async fn validate_provider_model(
         provider.model_info.iter().any(|m| m.id == model_id) || provider.models.contains(&model_id);
 
     Ok(is_valid)
-}
-
-/// Get available models for a specific provider
-#[tauri::command]
-pub(crate) async fn get_provider_models(
-    provider_id: String,
-) -> Result<Vec<serde_json::Value>, String> {
-    let providers = BrainFactory::list_providers();
-    let provider = providers
-        .iter()
-        .find(|p| p.id == provider_id)
-        .ok_or_else(|| format!("Provider '{}' not found", provider_id))?;
-
-    // Return enhanced model info if available, otherwise fall back to simple model list
-    if !provider.model_info.is_empty() {
-        Ok(provider
-            .model_info
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "supports_computer_use": m.supports_computer_use,
-                    "is_recommended": m.is_recommended,
-                    "is_legacy": m.is_legacy
-                })
-            })
-            .collect())
-    } else {
-        Ok(provider
-            .models
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m,
-                    "name": m,
-                    "supports_computer_use": false,
-                    "is_recommended": false,
-                    "is_legacy": false
-                })
-            })
-            .collect())
-    }
 }
 
 /// Get settings for a specific provider
@@ -646,7 +618,9 @@ pub(crate) enum KeyCheck {
     Ok,
     /// The provider says this is not a key it knows.
     Rejected,
-    /// The key is real and its account has nothing left to spend.
+    /// The key is real and its account cannot spend: no credit left, a billing
+    /// problem, or a spending limit already reached. Trying again will not help;
+    /// whoever owns the account has to change something.
     NoCredit,
     /// No verdict: offline, a timeout, or an answer that is not about the key.
     /// Never shown as a failure.
@@ -656,6 +630,48 @@ pub(crate) enum KeyCheck {
 /// How long the check may take before it gives up and says nothing.
 const KEY_CHECK_TIMEOUT_SECS: u64 = 8;
 
+/// Error identifiers that mean the account cannot spend, wherever a provider
+/// puts them: Anthropic `error.type` and `error.details.error_code`, OpenAI
+/// `error.code` (its `error.type` "can still be" `insufficient_quota`, so both
+/// are read).
+/// <https://platform.claude.com/docs/en/api/errors>
+/// <https://developers.openai.com/api/docs/guides/error-codes>
+const CANNOT_SPEND_CODES: &[&str] = &[
+    "billing_error",
+    "enforced_spend_limit_reached",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+];
+
+/// Whether an error body says the account behind the key cannot spend.
+fn says_account_cannot_spend(status: u16, body: &str) -> bool {
+    let coded = serde_json::from_str::<serde_json::Value>(body).is_ok_and(|json| {
+        ["/error/type", "/error/code", "/error/details/error_code"]
+            .iter()
+            .filter_map(|path| json.pointer(path).and_then(|v| v.as_str()))
+            .any(|code| CANNOT_SPEND_CODES.contains(&code))
+    });
+    if coded {
+        return true;
+    }
+    // Some of these answers carry no code of their own, only the sentence. A
+    // spend limit the account owner set is a plain `invalid_request_error`.
+    // Only a client error can be about the account: a 5xx body is the provider's
+    // own trouble, whatever words it carries.
+    if !(400..500).contains(&status) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    body.contains("credit balance")
+        || body.contains("reached your specified api usage limits")
+        || body.contains("reached your specified workspace api usage limits")
+        // Gemini, past-due billing.
+        || (status == 403 && body.contains("outstanding balance"))
+}
+
 /// Read a provider's answer. Only a definite statement about the key or its
 /// balance counts against it; everything else (a retired model id, a rate
 /// limit, a server error) is `Unknown`, because telling someone a good key is
@@ -664,10 +680,12 @@ fn classify_key_response(status: u16, body: &str) -> KeyCheck {
     if (200..300).contains(&status) {
         return KeyCheck::Ok;
     }
-    let body = body.to_ascii_lowercase();
-    if body.contains("credit balance") || body.contains("insufficient_quota") {
+    // Payment Required: Anthropic `billing_error`, Gemini with prepaid credit
+    // used up.
+    if status == 402 || says_account_cannot_spend(status, body) {
         return KeyCheck::NoCredit;
     }
+    let body = body.to_ascii_lowercase();
     if status == 401 || body.contains("api key not valid") || body.contains("api_key_invalid") {
         return KeyCheck::Rejected;
     }
@@ -699,12 +717,13 @@ pub(crate) async fn check_provider_api_key(
         return Ok(KeyCheck::Unknown);
     };
 
-    // The smallest request that makes each provider look at the key and, where
-    // it has one, the balance behind it. Listing models would be free and would
-    // catch a bad key, but it answers 200 for an account with no credit, which
-    // is the failure a person handed a key is most likely to meet. So Anthropic
-    // and OpenAI get one real, tiny message. A retired default model answers
-    // 404, which reads as `Unknown`, never as a bad key.
+    // The smallest request that makes each provider look at the key and the
+    // balance behind it. Listing models would be free and would catch a bad key,
+    // but it answers 200 for an account with no credit (Google says its model
+    // list does not check billing), which is the failure a person handed a key
+    // is most likely to meet. So each provider gets one real, tiny message. A
+    // retired default model answers 404, which reads as `Unknown`, never as a
+    // bad key.
     let request = match provider_id.as_str() {
         "anthropic" => client
             .post("https://api.anthropic.com/v1/messages")
@@ -724,8 +743,14 @@ pub(crate) async fn check_provider_api_key(
                 "messages": [{ "role": "user", "content": "hi" }],
             })),
         "gemini" => client
-            .get("https://generativelanguage.googleapis.com/v1beta/models")
-            .header("x-goog-api-key", api_key),
+            .post(format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            ))
+            .header("x-goog-api-key", api_key)
+            .json(&serde_json::json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                "generationConfig": { "maxOutputTokens": 16 },
+            })),
         _ => return Ok(KeyCheck::Unknown),
     };
 
@@ -782,6 +807,78 @@ mod key_check_tests {
         assert_eq!(
             classify_key_response(429, r#"{"error":{"type":"insufficient_quota"}}"#),
             KeyCheck::NoCredit
+        );
+    }
+
+    /// LAC-9512: the documented ways each provider says the account cannot pay.
+    #[test]
+    fn documented_billing_answers_are_no_credit() {
+        let cases = [
+            (
+                402,
+                r#"{"type":"error","error":{"type":"billing_error","message":"There's an issue with your billing or payment information."}}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits."}}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits."}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+            ),
+            (429, r#"{"error":{"code":"credit_balance_exhausted"}}"#),
+            (
+                429,
+                r#"{"error":{"type":"x","code":"organization_spend_limit_exceeded"}}"#,
+            ),
+            (429, r#"{"error":{"code":"project_spend_limit_exceeded"}}"#),
+            (
+                429,
+                r#"{"error":{"code":"organization_usage_limit_exceeded"}}"#,
+            ),
+            (
+                402,
+                r#"{"error":{"code":402,"message":"Your Prepay credit balance is depleted."}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Your project has an outstanding balance."}}"#,
+            ),
+        ];
+        for (status, body) in cases {
+            assert_eq!(
+                classify_key_response(status, body),
+                KeyCheck::NoCredit,
+                "{status} {body}"
+            );
+        }
+    }
+
+    /// A limit that clears by waiting says nothing about the account's balance.
+    #[test]
+    fn a_passing_limit_is_not_no_credit() {
+        for body in [
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            r#"{"error":{"type":"requests","code":"rate_limit_exceeded"}}"#,
+            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#,
+        ] {
+            assert_eq!(
+                classify_key_response(429, body),
+                KeyCheck::Unknown,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_error_is_not_no_credit_whatever_it_says() {
+        assert_eq!(
+            classify_key_response(500, "upstream: your credit balance lookup failed"),
+            KeyCheck::Unknown
         );
     }
 

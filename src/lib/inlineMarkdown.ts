@@ -137,7 +137,7 @@ type EmphasisType = "strong" | "em" | "strike";
 function matchEmphasis(
   src: string,
   start: number,
-): { type: EmphasisType; inner: string; end: number } | null {
+): { type: EmphasisType; inner: string; innerStart: number; end: number } | null {
   const ch = src[start];
   const length = Math.min(runLength(src, start), 3);
   // `~` is a mark only doubled; a single one is a tilde.
@@ -177,9 +177,64 @@ function matchEmphasis(
       continue;
     }
     const type: EmphasisType = ch === "~" ? "strike" : width === 1 ? "em" : "strong";
-    return { type, inner: src.slice(start + width, i), end: i + width };
+    return { type, inner: src.slice(start + width, i), innerStart: start + width, end: i + width };
   }
   return null;
+}
+
+/** One step along the line: literal characters, or a whole span. */
+type Token =
+  | { type: "text"; value: string; end: number }
+  | { type: "code"; value: string; end: number }
+  | { type: "link"; label: string; href: string; end: number }
+  | { type: "image"; label: string; href: string; end: number }
+  | { type: "emphasis"; mark: EmphasisType; inner: string; innerStart: number; end: number };
+
+/** What begins at `i`. The one place that decides what is a span. */
+function readToken(src: string, i: number): Token {
+  const ch = src[i];
+
+  if (ch === "\\" && ESCAPABLE.has(src[i + 1] ?? "")) {
+    return { type: "text", value: src[i + 1], end: i + 2 };
+  }
+
+  if (ch === "`") {
+    const code = matchCodeSpan(src, i);
+    if (code) return { type: "code", ...code };
+  }
+
+  if (ch === "!" && src[i + 1] === "[") {
+    const link = matchLink(src, i + 1);
+    if (link) return { type: "image", ...link };
+  }
+
+  if (ch === "[") {
+    const link = matchLink(src, i);
+    if (link) return { type: "link", ...link };
+  }
+
+  if (ch === "*" || ch === "_" || ch === "~") {
+    const mark = matchEmphasis(src, i);
+    if (mark) {
+      return {
+        type: "emphasis",
+        mark: mark.type,
+        inner: mark.inner,
+        innerStart: mark.innerStart,
+        end: mark.end,
+      };
+    }
+    // A run that cannot open a mark is literal, and all of it is. Stepping
+    // one character on would re-enter the same run, letting its tail open a
+    // mark against its own head: in `__init__.py and it was _fine_.` the
+    // `__` is refused (its only closer is a filename's), then the second
+    // `_` opens against the first, because `_` is punctuation rather than a
+    // word character, and pairs with the `_` after `fine` (QA, LAC-5166).
+    const run = runLength(src, i);
+    return { type: "text", value: src.slice(i, i + run), end: i + run };
+  }
+
+  return { type: "text", value: ch, end: i + 1 };
 }
 
 function parseNodes(src: string): InlineNode[] {
@@ -194,81 +249,71 @@ function parseNodes(src: string): InlineNode[] {
 
   let i = 0;
   while (i < src.length) {
-    const ch = src[i];
+    const token = readToken(src, i);
 
-    if (ch === "\\" && ESCAPABLE.has(src[i + 1] ?? "")) {
-      text += src[i + 1];
-      i += 2;
-      continue;
-    }
-
-    if (ch === "`") {
-      const code = matchCodeSpan(src, i);
-      if (code) {
-        // An empty span (``` `` ```) has nothing to show; drop the backticks.
-        if (code.value) {
-          flush();
-          out.push({ type: "code", value: code.value });
-        }
-        i = code.end;
-        continue;
-      }
-    }
-
-    // An image is its alt text here. A preview row has no room for the image,
-    // and `![Chart](…)` would otherwise read as a stray exclamation mark.
-    if (ch === "!" && src[i + 1] === "[") {
-      const link = matchLink(src, i + 1);
-      if (link) {
+    if (token.type === "text") {
+      text += token.value;
+    } else if (token.type === "code") {
+      // An empty span (``` `` ```) has nothing to show; drop the backticks.
+      if (token.value) {
         flush();
-        out.push(...parseNodes(link.label));
-        i = link.end;
-        continue;
+        out.push({ type: "code", value: token.value });
       }
+    } else if (token.type === "image") {
+      // An image is its alt text here. A preview row has no room for the
+      // image, and `![Chart](…)` would otherwise read as a stray `!`.
+      flush();
+      out.push(...parseNodes(token.label));
+    } else if (token.type === "link") {
+      flush();
+      out.push({ type: "link", href: token.href, children: parseNodes(token.label) });
+    } else {
+      flush();
+      const children = parseNodes(token.inner);
+      // `***both***` is emphasis inside strong, the way markdown nests it.
+      out.push(
+        runLength(src, i) >= 3 && token.mark === "strong"
+          ? { type: "strong", children: [{ type: "em", children }] }
+          : { type: token.mark, children },
+      );
     }
-
-    if (ch === "[") {
-      const link = matchLink(src, i);
-      if (link) {
-        flush();
-        out.push({ type: "link", href: link.href, children: parseNodes(link.label) });
-        i = link.end;
-        continue;
-      }
-    }
-
-    if (ch === "*" || ch === "_" || ch === "~") {
-      const mark = matchEmphasis(src, i);
-      if (mark) {
-        flush();
-        const children = parseNodes(mark.inner);
-        // `***both***` is emphasis inside strong, the way markdown nests it.
-        out.push(
-          runLength(src, i) >= 3 && mark.type === "strong"
-            ? { type: "strong", children: [{ type: "em", children }] }
-            : { type: mark.type, children },
-        );
-        i = mark.end;
-        continue;
-      }
-      // A run that cannot open a mark is literal, and all of it is. Stepping
-      // one character on would re-enter the same run, letting its tail open a
-      // mark against its own head: in `__init__.py and it was _fine_.` the
-      // `__` is refused (its only closer is a filename's), then the second
-      // `_` opens against the first, because `_` is punctuation rather than a
-      // word character, and pairs with the `_` after `fine` (QA, LAC-5166).
-      const run = runLength(src, i);
-      text += src.slice(i, i + run);
-      i += run;
-      continue;
-    }
-
-    text += ch;
-    i++;
+    i = token.end;
   }
 
   flush();
   return out;
+}
+
+/** How much of the start of `text` is a block marker the preview drops. */
+export function leadingBlockMarkLength(text: string): number {
+  return text.match(LEADING_BLOCK_MARK)?.[0].length ?? 0;
+}
+
+function cutNodes(src: string, end: number): string | null {
+  let i = 0;
+  while (i < end) {
+    const token = readToken(src, i);
+    if (end < token.end) {
+      // Half a command or half a link is not worth showing: no cut here.
+      if (token.type !== "emphasis") return token.type === "text" ? src.slice(0, end) : null;
+      // Emphasis loses its opener, so the words stay and the raw mark goes.
+      const inner = cutNodes(token.inner, end - token.innerStart);
+      return inner === null ? null : src.slice(0, i) + inner;
+    }
+    i = token.end;
+  }
+  return src.slice(0, end);
+}
+
+/**
+ * `text` up to `end`, safe to render on its own: a span the cut would leave
+ * open never prints its opener. Null when `end` falls inside code or a link.
+ * A mark with no closer anywhere (still streaming) is left as it is.
+ */
+export function cutInlineMarkdown(text: string, end: number): string | null {
+  const lead = leadingBlockMarkLength(text);
+  const body = cutNodes(text.slice(lead), end - lead);
+  return body === null ? null : text.slice(0, lead) + body;
 }
 
 /** Parse one line of prose into inline nodes. Never returns block content. */

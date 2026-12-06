@@ -21,6 +21,7 @@ import {
   RATIONALE_ANYWHERE_PATTERN,
   RATIONALE_LEAD_PATTERN,
   hasMixedContent,
+  isCaption,
 } from "@/lib/mixedContent";
 
 /**
@@ -109,26 +110,34 @@ export function splitMixedContent(content: string, isStreaming = false): Content
   let remaining =
     isStreaming && openFenceCount % 2 === 0 ? trimUnresolvedTagTail(content) : content;
 
-  while (remaining.length > 0) {
-    const match = JSX_OPEN_TAG_PATTERN.exec(remaining);
+  // Where the next tag search starts. It moves past a tag that turned out to
+  // be prose, so the text around that tag stays in one piece.
+  let from = 0;
 
-    if (!match || match.index === undefined) {
+  while (remaining.length > 0) {
+    const match = JSX_OPEN_TAG_PATTERN.exec(remaining.slice(from));
+
+    if (!match) {
       // No more JSX — rest is text
       pushText(segments, remaining);
       break;
     }
 
+    const jsxStart = from + match.index;
+    const componentName = match[1];
+
     // Check if this JSX tag is inside a markdown code block (``` ... ```)
-    const beforeMatch = remaining.slice(0, match.index);
+    const beforeMatch = remaining.slice(0, jsxStart);
     const openFences = (beforeMatch.match(/```/g) || []).length;
     if (openFences % 2 !== 0) {
       // Inside a code fence — skip this match, treat everything up to the
       // closing fence as text, then continue scanning
-      const closeFenceIdx = remaining.indexOf("```", match.index);
+      const closeFenceIdx = remaining.indexOf("```", jsxStart);
       if (closeFenceIdx !== -1) {
         const textEnd = closeFenceIdx + 3;
         pushText(segments, remaining.slice(0, textEnd));
         remaining = remaining.slice(textEnd);
+        from = 0;
         continue;
       }
       // No closing fence found — treat rest as text
@@ -138,7 +147,7 @@ export function splitMixedContent(content: string, isStreaming = false): Content
 
     // A lowercase wrapper that holds a component (`<div className="flex gap-2">`
     // around two buttons) is one block, so its layout survives.
-    const wrapper = findLowercaseWrapper(remaining, match.index, isStreaming);
+    const wrapper = findLowercaseWrapper(remaining, jsxStart, isStreaming);
     if (wrapper) {
       if (wrapper.start > 0) pushText(segments, remaining.slice(0, wrapper.start));
       if (wrapper.end === -1) {
@@ -152,16 +161,33 @@ export function splitMixedContent(content: string, isStreaming = false): Content
       }
       segments.push({ type: "jsx", content: remaining.slice(wrapper.start, wrapper.end) });
       remaining = remaining.slice(wrapper.end);
+      from = 0;
+      continue;
+    }
+
+    const isKnown = Object.prototype.hasOwnProperty.call(availableComponents, componentName);
+
+    // Find the end of this JSX block
+    let jsxEnd = findJsxBlockEnd(remaining, jsxStart, componentName);
+    const openTagEnd = findOpenTagEnd(remaining, jsxStart);
+
+    // A self-closing tag with a `>` inside an attribute value slips past the
+    // regex in findJsxBlockEnd; the quote-aware scan still sees it close.
+    if (jsxEnd === -1 && openTagEnd !== -1 && remaining[openTagEnd - 2] === "/") {
+      jsxEnd = openTagEnd;
+    }
+
+    // An unclosed tag that is not a known component (`Vec<String>`) was prose
+    // all along: leave it in the text and look further on.
+    if (!isStreaming && jsxEnd === -1 && !isKnown && componentName !== WHY_TAG) {
+      from = jsxStart + 1;
       continue;
     }
 
     // Text before the JSX block
-    if (match.index > 0) {
-      pushText(segments, remaining.slice(0, match.index));
+    if (jsxStart > 0) {
+      pushText(segments, remaining.slice(0, jsxStart));
     }
-
-    const componentName = match[1];
-    const jsxStart = match.index;
 
     // `<Why>` is rationale prose, not a component: lift its body out verbatim
     if (componentName === WHY_TAG) {
@@ -173,6 +199,7 @@ export function splitMixedContent(content: string, isStreaming = false): Content
       if (remaining[openEnd - 1] === "/") {
         // `<Why />` carries nothing
         remaining = remaining.slice(openEnd + 1);
+        from = 0;
         continue;
       }
       const closeIdx = remaining.indexOf(WHY_CLOSE, openEnd + 1);
@@ -185,17 +212,8 @@ export function splitMixedContent(content: string, isStreaming = false): Content
       }
       if (closeIdx === -1) break;
       remaining = remaining.slice(closeIdx + WHY_CLOSE.length);
+      from = 0;
       continue;
-    }
-
-    // Find the end of this JSX block
-    let jsxEnd = findJsxBlockEnd(remaining, jsxStart, componentName);
-    const openTagEnd = findOpenTagEnd(remaining, jsxStart);
-
-    // A self-closing tag with a `>` inside an attribute value slips past the
-    // regex in findJsxBlockEnd; the quote-aware scan still sees it close.
-    if (jsxEnd === -1 && openTagEnd !== -1 && remaining[openTagEnd - 2] === "/") {
-      jsxEnd = openTagEnd;
     }
 
     if (jsxEnd === -1) {
@@ -213,18 +231,15 @@ export function splitMixedContent(content: string, isStreaming = false): Content
             name: componentName,
           });
         }
-      } else if (Object.prototype.hasOwnProperty.call(availableComponents, componentName)) {
+      } else {
         // A known component that never closed is malformed: keep its words.
         segments.push({ type: "fallback", content: describeFallback(rest) });
-      } else {
-        // Not a component (`Vec<String>`): it was prose all along.
-        pushText(segments, rest);
       }
       break;
     }
 
     const jsxContent = remaining.slice(jsxStart, jsxEnd);
-    if (Object.prototype.hasOwnProperty.call(availableComponents, componentName)) {
+    if (isKnown) {
       segments.push({ type: "jsx", content: jsxContent });
     } else {
       // A tag nothing registers would render as a blank line. Its words are
@@ -232,6 +247,7 @@ export function splitMixedContent(content: string, isStreaming = false): Content
       pushText(segments, describeFallback(jsxContent));
     }
     remaining = remaining.slice(jsxEnd);
+    from = 0;
   }
 
   return segments;
@@ -340,7 +356,9 @@ function findJsxBlockEnd(
 /**
  * An answer split for a surface that shows its component as the hero (the
  * Island's component face): the component markup on its own, and the prose
- * around it as one plain line. Null when the answer has no component.
+ * around it as one plain line. Null when there is no hero: the answer has no
+ * component, or its prose is more than a caption (`isCaption`: a table, a
+ * list, a second paragraph) and the whole answer has to be shown in order.
  *
  * `components` is markup `MixedContentRenderer` renders as it would inside the
  * full answer, so a component still streaming shows its skeleton there too.
@@ -357,9 +375,13 @@ export function splitHeroContent(
     .filter((s) => s.type === "text" || s.type === "fallback")
     .map((s) => s.content.trim())
     .filter(Boolean)
-    .join(" ")
-    .replace(/\s+/g, " ");
-  return { components: parts.map((s) => s.content).join("\n\n"), prose };
+    // Text on both sides of a component is two paragraphs.
+    .join("\n\n");
+  if (!isCaption(prose)) return null;
+  return {
+    components: parts.map((s) => s.content).join("\n\n"),
+    prose: prose.replace(/\s+/g, " "),
+  };
 }
 
 // Re-exported: the check lives in a module with no rendering in it, so the

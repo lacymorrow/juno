@@ -379,6 +379,42 @@ pub fn set_bar_frame_atomic(
     }
 }
 
+/// Move and resize any Juno window in a single `NSWindow setFrame:`, and say
+/// where it is afterwards: `(x, y, width, height)` in global points, top-left
+/// origin. The drop overlays are placed this way (see
+/// `commands::bar_position::place_snap_wells_overlay` for what separate size
+/// and position calls did to them). Same space and same flip as
+/// `set_bar_frame_atomic`. Main thread only.
+#[cfg(target_os = "macos")]
+pub fn set_window_frame_atomic(
+    window: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    w_pt: f64,
+    h_pt: f64,
+) -> Result<(f64, f64, f64, f64), String> {
+    use crate::platform::desktop_points::cocoa_frame_top_left;
+    let ns_window = window.ns_window().map_err(|e| e.to_string())? as cocoa_id;
+
+    // SAFETY: `frame` and `setFrame:` are standard AppKit selectors on a live
+    // window handle from Tauri; the caller dispatches this to the main thread.
+    unsafe {
+        let primary_h = primary_screen_height()?;
+        let new_frame = NSRect::new(
+            NSPoint::new(x, primary_h - y - h_pt),
+            NSSize::new(w_pt, h_pt),
+        );
+        let _: () = msg_send![ns_window, setFrame: new_frame display: YES animate: NO];
+        let placed: NSRect = msg_send![ns_window, frame];
+        let (x, y) = cocoa_frame_top_left(
+            (placed.origin.x, placed.origin.y),
+            placed.size.height,
+            primary_h,
+        );
+        Ok((x, y, placed.size.width, placed.size.height))
+    }
+}
+
 /// Where `set_bar_frame_atomic` left the bar, in global points.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy)]

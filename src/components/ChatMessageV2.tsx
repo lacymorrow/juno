@@ -59,6 +59,7 @@ import { UI, COMMANDS } from "@/lib/constants.generated";
 
 export type { ChatMessage } from "@/types/chat";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
+import { hasMixedContent } from "@/lib/mixedContent";
 import type { ShareAnchor } from "@/hooks/useConversation";
 import type { TurnScreenshot } from "@/lib/turn-summary";
 
@@ -974,7 +975,11 @@ export function ChatMessageComponent({
           // A stream that has not produced text yet is not "Done": only the
           // shimmer below shows until the first chunk or the end of the stream.
           msg.isStreaming ? null : <AgentStatusBadge agentState={msg.agent_state} />
-        ) : msg.role === "assistant" && msg.content && msg.isJsx ? (
+        ) : msg.role === "assistant" &&
+          msg.content &&
+          // Only the live stream sets `isJsx`; a reply reopened from History
+          // arrives without it, so the content has to be asked too.
+          (msg.isJsx || hasMixedContent(msg.content)) ? (
           <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
         ) : msg.role === "assistant" && msg.content ? (
           <MessageResponse>{msg.content}</MessageResponse>

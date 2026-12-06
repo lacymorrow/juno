@@ -211,10 +211,13 @@ pub async fn refresh_running_app(app: &AppHandle, before: &Before) {
     if let Err(e) = app.emit(events::BETA_FEATURES_CHANGED, all.beta_features_enabled) {
         warn!("[Settings] Reset could not announce the beta switch: {e}");
     }
+    // No suggestion: a reset is the person asking for the defaults, so it
+    // must not carry a pending offer into the redrawn panes.
     let redraw = crate::agent::tools::settings_tool::Navigation {
         pane: None,
         row: None,
         reload: true,
+        suggest: None,
     };
     if let Err(e) = app.emit(events::SETTINGS_NAVIGATE, &redraw) {
         warn!("[Settings] Reset could not reach the Settings window: {e}");
@@ -327,6 +330,18 @@ mod tests {
             secrets_in_section(Some("providers")).contains(&Secret::Provider(Provider::Copilot))
         );
         assert!(secrets_in_section(Some("agent")).is_empty());
+    }
+
+    /// LAC-7987. A reset writes `AppSettings::default()` wholesale, so the
+    /// engine it lands on is the shared constant and nothing else: on a Mac
+    /// configured for Kokoro, Reset moves the person to the Mac's own voice.
+    /// That claim rested on reading `apply_reset` and had no test of its own.
+    #[test]
+    fn a_reset_lands_on_the_shared_default_voice_engine() {
+        assert_eq!(
+            AppSettings::default().audio.tts_provider,
+            crate::constants::settings::defaults::TTS_PROVIDER
+        );
     }
 
     #[test]

@@ -10,15 +10,14 @@ export interface ProviderInfo {
     name: string;
     supports_computer_use: boolean;
     is_recommended: boolean;
-    /** The provider lists this model as legacy. Hidden unless advanced
-     * settings are on, or it is the model currently in use. */
+    /** The provider lists this model as legacy. The chat input's model picker
+     * hides it unless it is the selected model; the Settings picker lists it
+     * (LAC-9116). */
     is_legacy: boolean;
-	/** Model drives the computer only through computer_toolset_20260801 (advanced). */
-	requires_computer_toolset?: boolean;
-    /** Drives the computer, but only through a tool version Juno does not
-     * send yet. Not a chat-only model — say so accurately. */
   }[];
   is_available: boolean;
+  /** Why signing in or adding a key would not help. Shown verbatim. */
+  unavailable_reason?: string | null;
   is_default: boolean;
   computer_use_supported: boolean;
   /** Installed, but signed out: a CLI (Claude, Codex) or GitHub Copilot with

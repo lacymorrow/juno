@@ -17,7 +17,7 @@
 //!
 //! The model is reached through a small Swift bridge (`swift/DictationCleanup.swift`,
 //! built by `build.rs`) that links FoundationModels weakly so the app still
-//! launches on macOS 12.3 to 25 and on Intel.
+//! launches on macOS 14.0 to 25 and on Intel.
 
 use crate::settings::manager::SettingsManager;
 use serde::Serialize;
@@ -226,21 +226,18 @@ pub fn open_settings_pane() -> Result<(), String> {
 /// grammar pass when it is on and can run. Never fails; the worst case is the
 /// ellipsis-stripped transcript.
 pub async fn prepare(app_handle: &AppHandle, text: &str) -> String {
-    let stripped = tauri_plugin_voice_transcription::utils::strip_pause_ellipses(text);
-    let stripped = stripped.trim().to_string();
-
     // The personal dictionary goes first, so the grammar pass (when it
-    // runs) reads the person's names spelled the way they spell them.
-    let stripped = match SettingsManager::new(app_handle.clone()) {
-        Ok(manager) => match manager.get_audio_settings().await {
-            Ok(audio) => tauri_plugin_voice_transcription::apply_dictionary(
-                &stripped,
-                &audio.dictation_dictionary,
-            ),
-            Err(_) => stripped,
-        },
-        Err(_) => stripped,
+    // runs) reads the person's names spelled the way they spell them. With
+    // no readable settings the dictionary is empty and changes nothing.
+    let dictionary = match SettingsManager::new(app_handle.clone()) {
+        Ok(manager) => manager
+            .get_audio_settings()
+            .await
+            .map(|audio| audio.dictation_dictionary)
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
     };
+    let stripped = tauri_plugin_voice_transcription::prepare_transcript(text, &dictionary);
 
     let started = Instant::now();
     let (result, outcome) = if !is_enabled(app_handle).await {

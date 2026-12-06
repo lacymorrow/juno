@@ -64,6 +64,12 @@ interface RowProps {
   stt: SttModelsController;
   /** Advanced is on, so the model's own name and its engine may be shown. */
   advanced: boolean;
+  /**
+   * Called before this row's own Use or Download runs. Picking a model by hand
+   * answers whatever a link was offering, so the offer goes away rather than
+   * sitting there proposing something the person just declined by acting.
+   */
+  onPicked?: () => void;
 }
 
 function DownloadingAction({
@@ -106,7 +112,7 @@ function DownloadingAction({
   );
 }
 
-function ModelRow({ model, stt, advanced }: RowProps) {
+function ModelRow({ model, stt, advanced, onPicked }: RowProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState<"use" | "delete" | null>(null);
 
@@ -128,6 +134,7 @@ function ModelRow({ model, stt, advanced }: RowProps) {
   }, [model.downloaded, model.bundled, downloading]);
 
   const runUse = async () => {
+    onPicked?.();
     setBusy("use");
     try {
       await stt.use(model.id);
@@ -172,19 +179,40 @@ function ModelRow({ model, stt, advanced }: RowProps) {
       </Button>
     );
   } else {
-    const label = failed ? "Try again" : "Download";
+    // A network that blocks Hugging Face is not a reason to take the button
+    // away: pressing it is how the person says "try this network again", and
+    // the backend re-probes before it fetches. One control, not a disabled
+    // button plus a separate Retry somewhere else. No internet at all is
+    // different: there is nothing to try until it comes back. A mirrored model
+    // downloads either way.
+    const blocked = stt.network === "blocked" && !model.mirrored;
+    const label = failed || blocked ? "Try again" : "Download";
     action = (
       <Button
         size="sm"
-        onClick={() => stt.download(model.id)}
+        onClick={() => {
+          // Asking a blocked network again downloads nothing and does not move
+          // the active model, so it is not the hand-pick that answers a link's
+          // offer. Retiring the offer here would take the button away after a
+          // press that changed nothing, leaving no route back to the
+          // suggestion but the original link.
+          if (blocked) {
+            void stt.retryNetwork();
+            return;
+          }
+          onPicked?.();
+          void stt.download(model.id);
+        }}
         disabled={!stt.online || anotherDownloading}
         aria-label={`${label}: ${title}`}
         title={
           !stt.online
             ? "No internet connection"
-            : anotherDownloading
-              ? "Another download is in progress"
-              : undefined
+            : blocked
+              ? (stt.networkNote ?? undefined)
+              : anotherDownloading
+                ? "Another download is in progress"
+                : undefined
         }
       >
         <Download aria-hidden />
@@ -286,7 +314,111 @@ function ModelRow({ model, stt, advanced }: RowProps) {
   );
 }
 
-export default function ModelsSettings() {
+export interface ModelsSettingsProps {
+  /**
+   * A tier a `juno://settings/models?suggest=<tier>` link offered, or null.
+   * Rust has already checked it against the registry's allowlist, so this is
+   * one of "fast" | "balanced" | "accurate" or nothing.
+   */
+  suggestedTier?: string | null;
+  /** The offer has been answered, one way or another: stop showing it. */
+  onOfferSettled?: () => void;
+}
+
+/**
+ * The one row that is the `models.dictation_model` setting: which model
+ * dictation is using, and the only place a link's offer appears.
+ *
+ * With no offer it is a summary line, which is what makes it an honest anchor
+ * for `highlight` on that setting. With an offer it grows one button, and that
+ * button is the only thing in this feature that writes: the link that proposed
+ * it never touched a write path.
+ */
+function DictationModelRow({
+  stt,
+  offered,
+  onSettled,
+}: {
+  stt: SttModelsController;
+  /** The model a link offered, when there is something to offer. */
+  offered: SttModelInfo | null;
+  onSettled: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const active = stt.status?.models.find((m) => m.active);
+  // The hook's own error channel, the one the model rows above already read.
+  // Neither `use` nor `download` ever rejects — both turn the refusal into
+  // this state — so a `catch` here would be unreachable and the only honest
+  // signal is what they return.
+  const refusal =
+    (offered &&
+      (stt.actionError?.modelId === offered.id
+        ? stt.actionError.error
+        : stt.downloadError?.modelId === offered.id
+          ? stt.downloadError.error
+          : null)) ||
+    null;
+  const title = offered ? (offered.tier_name ?? offered.name) : null;
+  // While it is downloading, the group's notice above already says so and says
+  // dictation switches over when it lands. A second button for the same thing
+  // would be two ways to say one thing.
+  const downloading = !!offered && stt.progress?.model_id === offered.id;
+
+  const take = async () => {
+    if (!offered) return;
+    setBusy(true);
+    try {
+      // The window's own write path, the same one the row's Use and Download
+      // buttons call. `activate: true` is what makes this one press: the
+      // backend switches to the model the moment it lands (LAC-9296).
+      const done = offered.downloaded
+        ? await stt.use(offered.id)
+        : await stt.download(offered.id, true);
+      // Only a press that worked retires the offer, which is why this is not
+      // in `finally`. Both calls resolve either way, so settling regardless
+      // took the button away on a refusal and said nothing, leaving no route
+      // back to the suggestion but the original link.
+      if (done) onSettled();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      id="dictation-model"
+      label="Dictation model"
+      description={
+        active ? `Using ${active.tier_name ?? active.name}.` : "Checking which model is in use…"
+      }
+      below={
+        refusal ? (
+          <p role="alert" data-testid="take-suggestion-error" className="text-xs text-destructive">
+            {refusal}
+          </p>
+        ) : undefined
+      }
+    >
+      {offered && !downloading ? (
+        <Button
+          size="sm"
+          onClick={take}
+          disabled={busy || (!offered.downloaded && !stt.online)}
+          data-testid="take-suggestion"
+          title={!offered.downloaded && !stt.online ? "No internet connection" : undefined}
+        >
+          {busy ? <Loader2 className="animate-spin" aria-hidden /> : null}
+          {offered.downloaded ? `Use ${title}` : "Download and use"}
+        </Button>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+export default function ModelsSettings({
+  suggestedTier = null,
+  onOfferSettled,
+}: ModelsSettingsProps = {}) {
   const stt = useSttModels();
   const { advanced } = useAdvancedSettings();
 
@@ -302,6 +434,17 @@ export default function ModelsSettings() {
   // it. No popup and no badge: the row it points at is already in the list
   // below with its own Download button.
   const notice = stt.status?.quality_notice ?? null;
+  // Said once, above the list, not repeated on every row it applies to. The
+  // affected rows already say it in their own way: their button reads Try
+  // again. `offline` is left to the line below, which already covers it.
+  const blockedNote = stt.network === "blocked" ? stt.networkNote : null;
+
+  // What the link offered, if there is anything left to offer. A tier with no
+  // row on this Mac, or one that is already what dictation uses, offers
+  // nothing: the person needs no button for a thing that is already true.
+  const offered =
+    (suggestedTier && models.find((m) => m.tier === suggestedTier && !m.active)) || null;
+  const settleOffer = onOfferSettled ?? (() => {});
 
   return (
     <div className="space-y-6">
@@ -309,7 +452,7 @@ export default function ModelsSettings() {
         title="Dictation model"
         footer="All models run on your Mac. Your voice never leaves it."
       >
-        {(downloadingModel || changed || notice || !stt.online) && (
+        {(downloadingModel || changed || notice || blockedNote || !stt.online) && (
           <SettingsRow
             below={
               <div className="space-y-1 text-[12px] text-muted-foreground" role="status">
@@ -336,11 +479,14 @@ export default function ModelsSettings() {
                   </p>
                 )}
                 {notice && <p data-testid="model-quality-notice">{notice}</p>}
+                {blockedNote && <p data-testid="model-network-note">{blockedNote}</p>}
                 {!stt.online && <p>No internet connection. Downloaded models still work.</p>}
               </div>
             }
           />
         )}
+
+        <DictationModelRow stt={stt} offered={offered} onSettled={settleOffer} />
 
         {stt.loading && models.length === 0 ? (
           <SettingsRow
@@ -352,7 +498,13 @@ export default function ModelsSettings() {
           />
         ) : (
           visible.map((model) => (
-            <ModelRow key={model.id} model={model} stt={stt} advanced={advanced} />
+            <ModelRow
+              key={model.id}
+              model={model}
+              stt={stt}
+              advanced={advanced}
+              onPicked={settleOffer}
+            />
           ))
         )}
       </SettingsGroup>

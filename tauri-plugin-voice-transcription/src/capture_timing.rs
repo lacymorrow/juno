@@ -8,11 +8,17 @@
 //! from the press:
 //!
 //! ```text
-//! [CaptureTiming] capture=4 outcome=first_sample press=0 start_cmd=3 mic_ready=3 engine_ready=3 locked=4 preferred=4 claimed=9 thread=9 opening=10 live=42 first_sample=53 warm=yes rate=48000 device="MacBook Air Microphone"
+//! [CaptureTiming] capture=4 outcome=first_sample press=0 start_cmd=3 mic_ready=3 engine_ready=3 locked=4 preferred=4 claimed=9 thread=9 opening=10 live=42 first_sample=53 warm=yes rate=48000 device="MacBook Air Microphone" stop_tail=250
 //! ```
 //!
 //! A stage the press never reached prints as `-`. Grep `[CaptureTiming]` in the
 //! log.
+//!
+//! `stop_tail` is the one field that is not a measurement: it is how long this
+//! build keeps capturing *after* the key comes up
+//! ([`crate::controller::STOP_TAIL`]), which is the other end of the same
+//! question this line asks. A clipped word and a lost first word read as the
+//! same complaint in a bug report, and both answers are now on one grep.
 //!
 //! This is [`crate`]'s mirror of the app's `turn_timing`, which measures the
 //! other half: that one starts at the key *release* and ends at the first
@@ -240,7 +246,7 @@ impl CaptureTimer {
             }
         }
         out.push_str(&format!(
-            " warm={} rate={} device={:?}",
+            " warm={} rate={} device={:?} stop_tail={}",
             match self.warm {
                 Some(true) => "yes",
                 Some(false) => "no",
@@ -250,6 +256,7 @@ impl CaptureTimer {
                 .map(|r| r.to_string())
                 .unwrap_or_else(|| "-".to_string()),
             self.device.as_deref().unwrap_or("-"),
+            crate::controller::STOP_TAIL.as_millis(),
         ));
         out
     }
@@ -438,6 +445,10 @@ mod tests {
         );
         assert!(line.contains(" mic_ready=-"));
         assert!(line.contains(" warm=yes rate=48000 device=\"MacBook Air Microphone\""));
+        assert!(
+            line.contains(" stop_tail=250"),
+            "how long capture runs past the release is readable on the same line: {line}"
+        );
     }
 
     #[test]

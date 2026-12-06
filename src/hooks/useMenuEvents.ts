@@ -1,36 +1,25 @@
 import { useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { COMMANDS, EVENTS } from "@/lib/constants.generated";
+import { EVENTS } from "@/lib/constants.generated";
 import { safeCleanupEventListener } from "@/lib/safeEventCleanup";
 
 interface MenuEventsProps {
 	// Navigation
-	setCurrentView: (view: "chat" | "devtools" | "permissions") => void;
+	setCurrentView: (view: "chat" | "devtools") => void;
 	setIsDevPanelOpen: (value: boolean | ((current: boolean) => boolean)) => void;
-
-	// Modal management
-	setActiveModal: (modal: "help" | "feedback" | "export" | "import" | null) => void;
-	setFeedbackData: (data: any) => void;
 
 	// Chat actions
 	startNewChat: () => void;
 
 	// System message
 	addSystemMessage: (message: string) => void;
-
-	// Update check
-	handleUpdateCheck: () => Promise<void>;
 }
 
 export function useMenuEvents({
 	setCurrentView,
 	setIsDevPanelOpen,
-	setActiveModal,
-	setFeedbackData,
 	startNewChat,
 	addSystemMessage,
-	handleUpdateCheck,
 }: MenuEventsProps) {
 	useEffect(() => {
 		let mounted = true;
@@ -59,51 +48,6 @@ export function useMenuEvents({
 				setCurrentView("devtools");
 			});
 
-			await addListener(EVENTS.MENU_VIEW_PERMISSIONS, () => {
-				console.log("🔒 Menu: Switching to permissions view");
-				setCurrentView("permissions");
-			});
-
-			// Modal management
-			await addListener(EVENTS.MENU_SHOW_HELP, () => {
-				console.log("❓ Menu: Opening help modal");
-				setActiveModal("help");
-			});
-
-			// The backend sends "issue" for Report Issue... and "feedback" for
-			// Send Feedback.... Report Issue... goes straight to the GitHub bug
-			// form: Juno has nothing to ask that the form does not ask better,
-			// and it fills in the version and the OS itself (LAC-5069).
-			await addListener<string>(EVENTS.MENU_SHOW_FEEDBACK, (kind) => {
-				if (kind === "issue") {
-					console.log("🐞 Menu: Opening the bug report form");
-					invoke(COMMANDS.ISSUE_REPORT_OPEN, { kind: "bug" }).catch((error) => {
-						console.error("Failed to open the bug report form:", error);
-						addSystemMessage(`Could not open the bug report form: ${error}`);
-					});
-					return;
-				}
-
-				console.log("📝 Menu: Opening feedback modal");
-				setFeedbackData({
-					type: "general",
-					title: "",
-					description: "",
-					priority: "medium",
-				});
-				setActiveModal("feedback");
-			});
-
-			await addListener(EVENTS.MENU_EXPORT_CHAT, () => {
-				console.log("📤 Menu: Opening export modal");
-				setActiveModal("export");
-			});
-
-			await addListener(EVENTS.MENU_IMPORT_CHAT, () => {
-				console.log("📥 Menu: Opening import modal");
-				setActiveModal("import");
-			});
-
 			// Chat management
 			await addListener(EVENTS.MENU_NEW_CHAT_REQUESTED, () => {
 				console.log("🆕 Menu: Starting new chat");
@@ -115,12 +59,6 @@ export function useMenuEvents({
 				console.log("🗑️ Menu: Clearing chat (using new chat)");
 				startNewChat();
 				addSystemMessage("🗑️ Chat history cleared");
-			});
-
-			// Update management
-			await addListener(EVENTS.MENU_UPDATE_CHECK_REQUESTED, () => {
-				console.log("🔄 Menu: Checking for updates");
-				handleUpdateCheck();
 			});
 
 			// Application events
@@ -211,12 +149,9 @@ export function useMenuEvents({
 	}, [
 		setCurrentView,
 		setIsDevPanelOpen,
-		setActiveModal,
-		setFeedbackData,
-		startNewChat,
+				startNewChat,
 		addSystemMessage,
-		handleUpdateCheck,
-	]);
+		]);
 }
 
 /**
