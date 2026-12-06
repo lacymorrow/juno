@@ -80,9 +80,21 @@ export function useNewMessagesMarker(
   }, [sentCount]);
 
   useEffect(() => {
-    away.current = isAway();
+    // Which events a hidden bar panel's webview really fires is unmeasured
+    // (LAC-9753). Ids and counts only, so the log answers it. The mount line
+    // records the starting state, so a panel that never fires an event is
+    // still on record (and is told apart from broken log forwarding).
+    // Temporary: remove once LAC-9753's attended run has its answer.
+    const logState = (what: string) =>
+      console.info(
+        `[NewMarker] ${what} hidden=${document.hidden} focused=${document.hasFocus()} prevAway=${away.current} count=${latest.current.length}`,
+      );
 
-    const sync = () => {
+    away.current = isAway();
+    logState("init");
+
+    const sync = (event: Event) => {
+      logState(event.type);
       const nowAway = isAway();
       if (nowAway === away.current) return;
       away.current = nowAway;
