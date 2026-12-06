@@ -704,10 +704,14 @@ async fn ask_first_answer(
     tool_name: &str,
     input: &Value,
     approved: &Value,
+    mode: PermissionMode,
 ) -> Option<Value> {
     let (mapped, mapped_input, risk) = ask_first_risk(tool_name, input)?;
-    if !permission_policy::requires_approval_for(mapped, PermissionMode::AskFirst, &risk, false) {
-        return Some(allow_result(approved));
+    if !permission_policy::requires_approval_for(mapped, mode, &risk, false) {
+        // Under "Ask me first" this module owns the tool and answers for it.
+        // In every other mode only the Critical floor is ours (LAC-8390): a
+        // call below it carries on down the ordinary path, unchanged.
+        return (mode == PermissionMode::AskFirst).then(|| allow_result(approved));
     }
 
     // A loop retrying the same declined call gets the same answer without a
@@ -746,10 +750,13 @@ async fn ask_first_answer(
         Some(false) => {
             record_denial(&key);
             info!("[CliApproval] Ask me first, declined: {description}");
-            deny_result(
+            deny_result(if mode == PermissionMode::AskFirst {
                 "The person chose to be asked first and declined, so Juno did not do this. \
-                 Tell them it was not done; they can ask again if they change their mind.",
-            )
+                 Tell them it was not done; they can ask again if they change their mind."
+            } else {
+                "This could not be undone, so Juno asked first and the person declined. \
+                 Tell them it was not done; they can ask again if they change their mind."
+            })
         }
         None => {
             record_denial(&key);
@@ -1199,11 +1206,15 @@ pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value 
     // Unreadable fails closed here too, matching the spawn-time read in
     // `claude_cli::turn_environment`: a store that stops opening mid-turn must
     // not hand a person on "Ask me first" the lighter mode for this call.
+    //
+    // Every mode, not only "Ask me first" (LAC-8390): `requires_approval_for`
+    // keeps a Critical floor in all three, so a `Write` to `/etc/sudoers` or an
+    // `Edit` through `..` asks on the default mode and on "Don't ask" exactly
+    // as it does in the in-process runner. Below the floor, other modes get
+    // `None` and carry on as before.
     let mode = per_call_mode(super::juno_mcp::permission_mode_known(app).await);
-    if mode == PermissionMode::AskFirst {
-        if let Some(answer) = ask_first_answer(app, tool_name, &input, &approved).await {
-            return answer;
-        }
+    if let Some(answer) = ask_first_answer(app, tool_name, &input, &approved, mode).await {
+        return answer;
     }
 
     // Off means off: the old behaviour, everything runs. Not under "Ask me
@@ -1736,6 +1747,11 @@ mod tests {
         // Opted out, by the person's own choice. Nothing was promised.
         assert_eq!(unaskable_spawn_refusal(false, false), None);
         assert_eq!(unaskable_spawn_refusal(false, true), None);
+        // The case that actually exercises the `ask_first` guard: no tool
+        // server, so the argv carries skip-permissions, and only the person's
+        // own opt-out keeps this from refusing. (`(false, true)` above passes
+        // with the guard removed, because a tool server alone avoids the flag.)
+        assert_eq!(unaskable_spawn_refusal(false, false), None);
     }
 
     /// The two guards answer about different things, and neither covers the
@@ -2427,6 +2443,68 @@ mod tests {
         assert!(
             !window.contains("allow_result"),
             "a background rewrite must not answer allow before the card: {window}"
+        );
+    }
+
+    /// LAC-8390: the Critical floor holds in every mode, and only the floor.
+    /// A system path or a traversal asks on the default mode and on "Don't
+    /// ask"; the person's own file does not, which is the interruption nobody
+    /// asked for (`risk_classifier` pins a file write at Medium).
+    #[test]
+    fn the_critical_floor_asks_outside_ask_me_first_and_nothing_below_it_does() {
+        let asks = |tool: &str, input: Value, mode: PermissionMode| {
+            let (mapped, _, risk) = ask_first_risk(tool, &input).expect("a file write is gated");
+            permission_policy::requires_approval_for(mapped, mode, &risk, false)
+        };
+        for mode in [PermissionMode::AskWhenRisky, PermissionMode::DontAsk] {
+            assert!(
+                asks(
+                    "Write",
+                    json!({"file_path": "/etc/sudoers", "content": "x"}),
+                    mode
+                ),
+                "{mode:?}: a system path"
+            );
+            assert!(
+                asks(
+                    "Edit",
+                    json!({"file_path": "/Users/a/../../etc/passwd"}),
+                    mode
+                ),
+                "{mode:?}: a traversal"
+            );
+            assert!(
+                !asks(
+                    "Write",
+                    json!({"file_path": "/Users/a/notes.txt", "content": "x"}),
+                    mode
+                ),
+                "{mode:?}: the person's own file must not raise a card"
+            );
+        }
+    }
+
+    /// LAC-8390 mutant guard: the call to `ask_first_answer` in `handle_approve`
+    /// must not sit behind a check for "Ask me first", or the floor above never
+    /// reaches the default mode.
+    #[test]
+    fn handle_approve_asks_the_gate_in_every_mode() {
+        let body = include_str!("cli_approval.rs")
+            .split_once("pub async fn handle_approve")
+            .expect("handle_approve is declared in this file")
+            .1;
+        let call_at = body
+            .find("= ask_first_answer(")
+            .expect("handle_approve consults the gate");
+        let head: String = body[..call_at]
+            .lines()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !head.contains("AskFirst"),
+            "the gate call is conditioned on the mode again: {head}"
         );
     }
 
