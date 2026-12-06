@@ -27,11 +27,12 @@
 //!    0..3.5 s segment, two words over 3.5 s, 0.57 w/s, which rules 1 to 3
 //!    alone would drop. The `no_speech_prob` that would answer this directly
 //!    is not exposed by whisper-rs 0.11 (whisper.cpp 1.5), so this rule looks
-//!    at the audio instead. A burst counts only if [`MIN_VOICED_WINDOWS`]
-//!    consecutive 100 ms windows (300 ms) are each above [`VOICED_MIN_RMS`] and
-//!    [`VOICED_OVER_MEDIAN`] times the span's median. One keystroke, a cough or
-//!    a breath is shorter than that, and so is a slow drift of fan noise, so
-//!    none of them can protect a hallucination from the drop.
+//!    at the audio instead. A burst counts only if [`MIN_VOICED_WINDOWS`] of
+//!    any [`BURST_FRAME`] consecutive 100 ms windows are each above
+//!    [`VOICED_MIN_RMS`] and [`VOICED_OVER_MEDIAN`] times the span's median. One
+//!    keystroke is shorter than that, and so is a slow drift of fan noise, so
+//!    neither can protect a hallucination from the drop. A breath or cough of
+//!    speech level for 300 ms can, and is typed.
 //!
 //! A segment is dropped only when rules 1 to 3 hold **and** rule 4 finds no
 //! burst, so a quiet speaker saying "Thank you." keeps it (their segment is
@@ -43,14 +44,31 @@
 //!
 //! The two ways to be wrong are not equal. A hallucination typed is a nuisance;
 //! a real word eaten is the worse bug (juno#868). Rule 4 is the only one that
-//! can cause a false drop through a wrong threshold, so it errs toward keeping.
+//! can cause a false drop through a wrong threshold, and **it does not fully
+//! err toward keeping**: it is solid for ordinary speech and fragile for very
+//! quiet speech.
+//!
+//! **Measured floor (LAC-9952, synthetic).** A 400 ms word shaped as a raised
+//! cosine over a 0.001 noise floor, tried at ten offsets across the 100 ms
+//! grid, is kept at every offset from crest RMS 0.05 up (0.02 keeps 1 of 10,
+//! 0.04 keeps 9). A two-syllable "thank you" with a 50 ms dip is kept at every
+//! offset from 0.04 up (0.02 keeps 4 of 10). The envelope reaches zero at both
+//! ends, so a real word is gentler than this. Below that level a quiet speaker's
+//! one stock phrase, stamped over 2 s or more at under 1 w/s, can be dropped.
+//! Lowering [`VOICED_MIN_RMS`] does not fix it: a one-word envelope at that level
+//! is also what a breath looks like, and the breath tests need it dropped.
+//!
+//! **Long end.** The median is taken over the whole span, so once speech fills
+//! more than half of it the median is speech level, nothing is four times that,
+//! and the span reads as not voiced. A four-word stock phrase actually said in
+//! 2.3 s inside a 4.1 s stamp is therefore dropped; at 2.0 s of speech it is
+//! kept. Reaching it needs a span over 4 s, since no stock phrase is longer than
+//! five words, so it is rare. Pinned by test, not fixed.
 //!
 //! **Untuned.** `VOICED_MIN_RMS` (0.01), `VOICED_OVER_MEDIAN` (4.0) and
-//! `MIN_VOICED_WINDOWS` (3) were chosen from reasoning and synthetic audio, not
-//! measured against recorded clips. A breath or cough that stays above 0.01 for
-//! 300 ms reads as speech here and is typed; that is the accepted failure. Tune
-//! them against real quiet-room and quiet-speaker clips before trusting the
-//! margins.
+//! `MIN_VOICED_WINDOWS` of `BURST_FRAME` (3 of 4) were chosen from reasoning and
+//! synthetic audio, not measured against recorded clips. Tune them against real
+//! quiet-room and quiet-speaker clips before trusting the margins.
 
 use tracing::info;
 
@@ -194,21 +212,27 @@ const WINDOW: usize = 1_600;
 const VOICED_MIN_RMS: f32 = 0.01;
 /// And be at least this many times the span's median window RMS. Untuned.
 const VOICED_OVER_MEDIAN: f32 = 4.0;
-/// Consecutive voiced windows needed: 300 ms. A transient of 100 ms touches at
-/// most two windows, so it can never reach this. Untuned.
-pub const MIN_VOICED_WINDOWS: usize = 3;
+/// Voiced windows needed inside any [`BURST_FRAME`] consecutive ones. A
+/// transient of 100 ms touches at most two windows, so it can never reach this.
+/// Three of four, not three in a row, because speech has a dip in it: the gap
+/// between two syllables ("thank you") is one quiet window, and a strict run
+/// would read it as two bursts of two. Untuned.
+const MIN_VOICED_WINDOWS: usize = 3;
+/// How many consecutive windows the voiced count is taken over: 400 ms.
+const BURST_FRAME: usize = 4;
 
 /// Does the audio in `start_ms..end_ms` contain a sustained burst of speech?
 ///
-/// True when [`MIN_VOICED_WINDOWS`] consecutive 100 ms windows are each loud in
-/// absolute terms and several times the span's median window level. Speech
+/// True when [`MIN_VOICED_WINDOWS`] of any [`BURST_FRAME`] consecutive 100 ms
+/// windows are each loud in absolute terms and several times the span's median
+/// window level. Speech
 /// after a pause has that shape (quiet, then loud for a while); a steady or
 /// drifting fan, a breath, a cough or a keystroke does not. A span too short
-/// for three windows, or outside the buffer, is not judged voiced.
+/// for a frame of four windows, or outside the buffer, is not judged voiced.
 pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool {
     let lo = (start_ms.max(0) * SAMPLE_RATE / 1000) as usize;
     let hi = ((end_ms.max(0) * SAMPLE_RATE / 1000) as usize).min(audio.len());
-    if hi <= lo || hi - lo < WINDOW * 3 {
+    if hi <= lo || hi - lo < WINDOW * BURST_FRAME {
         return false;
     }
     let levels: Vec<f32> = audio[lo..hi]
@@ -218,18 +242,13 @@ pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool 
     let mut sorted = levels.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2];
-    let mut run = 0;
-    for level in levels {
-        if level >= VOICED_MIN_RMS && level >= VOICED_OVER_MEDIAN * median {
-            run += 1;
-            if run >= MIN_VOICED_WINDOWS {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
+    let voiced: Vec<bool> = levels
+        .iter()
+        .map(|&l| l >= VOICED_MIN_RMS && l >= VOICED_OVER_MEDIAN * median)
+        .collect();
+    voiced
+        .windows(BURST_FRAME)
+        .any(|frame| frame.iter().filter(|&&v| v).count() >= MIN_VOICED_WINDOWS)
 }
 
 /// Lowercased, with everything that is not a letter, a digit or a space
@@ -268,8 +287,9 @@ pub fn is_stock_phrase(text: &str) -> bool {
 ///
 /// All four rules from the module docs have to hold: whole-text stock phrase,
 /// the span floor, the sub-1 w/s rate, and no sustained voiced burst in the
-/// audio. A segment whose span is missing, empty or backwards reads as zero seconds, which is under the
-/// floor, so it is kept: an unjudgeable segment is not a hallucination.
+/// audio. A segment whose span is missing, empty or backwards reads as zero
+/// seconds, which is under the floor, so it is kept: an unjudgeable segment is
+/// not a hallucination.
 pub fn is_invented(segment: &TimedSegment) -> bool {
     let Some(phrase) = stock_phrase(&segment.text) else {
         return false;
@@ -557,14 +577,107 @@ mod tests {
     }
 
     #[test]
-    fn the_burst_must_be_consecutive() {
-        // Three loud windows split by a quiet one is two bursts of two.
+    fn two_separate_clicks_are_not_a_burst() {
+        // Two 100 ms clicks, each straddling two windows (50 ms off the grid),
+        // with two quiet windows between them. No four consecutive windows hold
+        // three voiced ones, so this is two bursts of two, not one of three.
         let mut clip = noise(5 * 16_000, 0.001, 1);
-        for start in [2_000usize, 2_100, 2_300, 2_400] {
-            let w = noise(1_600, 0.1, start as u32);
+        for start in [2_050usize, 2_450] {
+            let w = noise(1_600, 0.4, start as u32);
             clip[start * 16..start * 16 + 1_600].copy_from_slice(&w);
         }
         assert!(!span_has_voiced_burst(&clip, 0, 5_000));
+    }
+
+    /// A word of `envelope` (one amplitude per 10 ms, 0..=1) at `crest` RMS,
+    /// laid over a 0.001 floor with its start `offset_ms` past a window edge.
+    fn modulated_word(envelope: &[f32], crest: f32, offset_ms: usize) -> Vec<f32> {
+        let mut word = noise(envelope.len() * 160, crest, 9);
+        for (i, v) in word.iter_mut().enumerate() {
+            *v *= envelope[i / 160];
+        }
+        floor_with(4.5, 0.001, 3_000 + offset_ms, &word)
+    }
+
+    /// Raised-cosine bump of `ms` milliseconds, as 10 ms steps. Reaches zero at
+    /// both ends, so it is harsher than a real syllable.
+    fn bump(ms: usize) -> Vec<f32> {
+        (0..ms / 10)
+            .map(|i| {
+                (std::f32::consts::PI * (i as f32 + 0.5) / (ms / 10) as f32)
+                    .sin()
+                    .powi(2)
+            })
+            .collect()
+    }
+
+    /// How many of the ten 10 ms offsets across one 100 ms window keep the word.
+    fn offsets_kept(envelope: &[f32], crest: f32) -> usize {
+        (0..10)
+            .filter(|k| span_has_voiced_burst(&modulated_word(envelope, crest, k * 10), 0, 4_500))
+            .count()
+    }
+
+    fn one_word() -> Vec<f32> {
+        bump(400)
+    }
+
+    /// "Thank you": two 250 ms syllables with a 50 ms dip between.
+    fn two_syllables() -> Vec<f32> {
+        let mut e = bump(250);
+        e.extend([0.0; 5]);
+        e.extend(bump(250));
+        e
+    }
+
+    #[test]
+    fn a_modulated_word_is_kept_at_and_above_the_measured_floor() {
+        // The flat-envelope test above hides the quiet end: real words swell and
+        // fall, so only their crest is at the stated level. These are the
+        // quietest crest RMS levels (to 0.01) that keep the word at every one of
+        // the ten grid offsets (LAC-9952), for a raised-cosine envelope that
+        // reaches zero at both ends, so harsher than a real syllable.
+        assert_eq!(offsets_kept(&one_word(), 0.05), 10);
+        assert_eq!(offsets_kept(&two_syllables(), 0.04), 10);
+        // Everything louder keeps it too.
+        for crest in [0.06, 0.1, 0.3] {
+            assert_eq!(offsets_kept(&one_word(), crest), 10, "{crest}");
+            assert_eq!(offsets_kept(&two_syllables(), crest), 10, "{crest}");
+        }
+    }
+
+    #[test]
+    fn a_modulated_word_below_the_floor_can_be_dropped() {
+        // The honest other half, and why the docs state a floor instead of
+        // claiming the rule errs toward keeping. Measured, not hoped: at 0.02 the
+        // one-word envelope is kept at 1 of 10 offsets, the two-syllable one at
+        // 4 of 10. A one-word envelope at this level is also exactly what a
+        // breath looks like (see the breath test), so no threshold separates them.
+        assert!(offsets_kept(&one_word(), 0.02) <= 2);
+        assert!(offsets_kept(&two_syllables(), 0.02) <= 5);
+    }
+
+    /// Four-word boilerplate stamped over 4.1 s (0.98 w/s) of `speech_s` seconds
+    /// of speech at 0.1 RMS and the rest at a 0.001 floor, speech first.
+    fn long_span_with(speech_s: f32) -> TimedSegment {
+        let clip = audio(4.1 - speech_s, 0.001, speech_s, 0.1);
+        TimedSegment::from_whisper(" Thank you for watching.", Some(0), Some(410), &clip)
+    }
+
+    #[test]
+    fn at_the_long_end_speech_over_half_the_span_reads_as_not_voiced() {
+        // The median is span-wide, so once speech fills more than half the span
+        // the median is speech and nothing is 4x it. A real "thank you for
+        // watching" would need the whole span to be 0.98 w/s or slower, so this
+        // is a four-word phrase said in 2.3 s inside a 4.1 s stamp. Pre-existing
+        // and rare; pinned so a change to it is a decision (LAC-9952).
+        let s = long_span_with(2.3);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
+        // Under half the span the median is quiet and the speech is found.
+        let s = long_span_with(2.0);
+        assert!(s.voiced);
+        assert!(!is_invented(&s));
     }
 
     #[test]
