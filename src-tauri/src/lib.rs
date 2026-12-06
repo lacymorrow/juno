@@ -66,6 +66,7 @@ pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
 pub mod message_queue; // Messages sent while Juno works, waiting their turn
 pub mod model_host; // Can Juno fetch a model from Hugging Face on this network: one answer for every download
+pub mod model_mirror; // Juno's own copy of the speech models, for networks that block Hugging Face
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
@@ -442,8 +443,7 @@ pub fn run() {
             configure_screenshot_compression,
             // Persistent Cross-Session Memory Commands
             get_persistent_memory,
-            add_persistent_memory,
-            update_persistent_memory,
+            get_memory_pane_note,
             delete_persistent_memory,
             clear_persistent_memory,
             preview_memory_injection,
@@ -642,6 +642,7 @@ pub fn run() {
             commands::frontend_log::frontend_log,
             commands::dock_icon::set_dock_icon_visible,
 
+            greeting::set_launch_greeting,
             // Sound Commands
             play_error_sound,
             get_sound_enabled,
@@ -877,6 +878,7 @@ pub fn run() {
             // Off by default — docs/plans/cli-persistent-session-spike.md
             agent::providers::claude_cli_session::get_cli_persistent_session_enabled,
             agent::providers::claude_cli_session::set_cli_persistent_session_enabled,
+            agent::providers::cli_setup::cli_setup_run,
             // Ask before Juno sends (LAC-4058): per-send approval for connector writes.
             agent::providers::cli_approval::get_cli_ask_before_send_enabled,
             agent::providers::cli_approval::set_cli_ask_before_send_enabled,

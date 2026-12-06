@@ -328,6 +328,10 @@ pub struct AudioSettings {
     #[serde(default = "AudioSettings::default_voice_rate")]
     pub voice_rate: f64,
     pub sound_enabled: bool,
+    /// Whether Juno says "Juno here. Welcome back." when she starts. The
+    /// first-run introduction is not governed by this.
+    #[serde(default = "defaults::launch_greeting")]
+    pub launch_greeting: bool,
     /// Legacy single clipboard knob, kept so older stores migrate cleanly.
     /// Read through [`AudioSettings::dictation_copy_to_clipboard`], which
     /// prefers the explicit `dictation_copy_to_clipboard` field.
@@ -757,6 +761,7 @@ impl Default for AudioSettings {
             supertonic_speed: Self::default_supertonic_speed(),
             voice_rate: Self::default_voice_rate(),
             sound_enabled: defaults::SOUND_ENABLED,
+            launch_greeting: defaults::LAUNCH_GREETING,
             dictation_clipboard_enabled: defaults::DICTATION_CLIPBOARD_ENABLED,
             dictation_insertion_mode: defaults::dictation_insertion_mode(),
             dictation_copy_to_clipboard: Some(defaults::DICTATION_CLIPBOARD_ENABLED),

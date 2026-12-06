@@ -1094,6 +1094,14 @@ mod tests {
     }
 
     #[test]
+    fn skipped_result_keeps_the_prefix_settings_matches_on() {
+        // `skipReason` in `src/components/settings/sections/AutomationsSettings.tsx`
+        // reads a skip by this prefix. Its tests hardcode the sentence, so a reword
+        // that drops the colon would pass both suites and blank the row.
+        assert!(SKIPPED_RESULT.starts_with("skipped:"));
+    }
+
+    #[test]
     fn skipping_notes_the_result_and_reschedules_without_recording_a_run() {
         let mut a = automation(true, Some(NINE_AM));
         a.last_run_at = Some(NINE_AM - DAY);

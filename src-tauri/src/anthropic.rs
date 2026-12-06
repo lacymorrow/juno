@@ -11,6 +11,7 @@ use crate::agent::implementations::{
 };
 use crate::agent::prompts::PromptManager;
 // use crate::agent::providers::anthropic::ToolChoice;
+use crate::agent::local_intents::QueryOrigin;
 use crate::agent::providers::config::AgentMode;
 use crate::agent::providers::factory::BrainFactory;
 use crate::agent::tools::{
@@ -204,6 +205,28 @@ impl QueryOutcome {
     }
 }
 
+/// The setup card for a `CliSetup` error, or `None` for any other error, an id
+/// this build does not know, or a headless caller (scripts read the error
+/// itself, never a button). The one decision, called by both brain init and the
+/// run-time arm, so a missing tool and a signed-out one reach the person the
+/// same way and deleting either call site reddens a test.
+fn cli_setup_card(
+    error: &AgentError,
+    query: &str,
+    conversation: Option<&str>,
+    headless: bool,
+) -> Option<crate::agent::local_intents::Reply> {
+    if headless {
+        return None;
+    }
+    match error {
+        AgentError::CliSetup { tool, problem, .. } => {
+            crate::agent::providers::cli_setup::refusal_card(tool, problem, query, conversation)
+        }
+        _ => None,
+    }
+}
+
 // --- Helper Functions ---
 
 /// Does this text contain a component-style tag the frontend should render?
@@ -374,9 +397,16 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    submit(query, images, state, app_handle, WhenBusy::Replace)
-        .await
-        .map(|_| ())
+    submit(
+        query,
+        images,
+        QueryOrigin::Other,
+        state,
+        app_handle,
+        WhenBusy::Replace,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// [`submit_query`], also reporting how the run ended, for callers that have
@@ -387,7 +417,15 @@ pub(crate) async fn run_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<QueryOutcome, String> {
-    submit(query, images, state, app_handle, WhenBusy::Replace).await
+    submit(
+        query,
+        images,
+        QueryOrigin::Other,
+        state,
+        app_handle,
+        WhenBusy::Replace,
+    )
+    .await
 }
 
 /// A message the person typed or spoke. While Juno is working it is queued
@@ -395,10 +433,11 @@ pub(crate) async fn run_query(
 pub async fn submit_person_message(
     query: String,
     images: Option<Vec<String>>,
+    origin: QueryOrigin,
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    submit(query, images, state, app_handle, WhenBusy::Wait)
+    submit(query, images, origin, state, app_handle, WhenBusy::Wait)
         .await
         .map(|_| ())
 }
@@ -406,11 +445,16 @@ pub async fn submit_person_message(
 async fn submit(
     query: String,
     images: Option<Vec<String>>,
+    origin: QueryOrigin,
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
     when_busy: WhenBusy,
 ) -> Result<QueryOutcome, String> {
-    info!("Received query for event-driven processing: {}", query);
+    // Length only: a query can be the person's own words for Juno's memory.
+    info!(
+        "Received query for event-driven processing ({} chars)",
+        query.chars().count()
+    );
 
     // --- Validate the message ---
     let trimmed_query = query.trim();
@@ -486,7 +530,7 @@ async fn submit(
 
     // --- Wait in line, or start now ---
     // After the approval answers above: they belong to the running turn.
-    let message = Message::new(trimmed_query.to_string(), images);
+    let message = Message::new(trimmed_query.to_string(), images).from_origin(origin);
     let (turn, message) = if waits {
         match state.message_queue.admit(message) {
             Admission::Run(turn, next) => (turn, next),
@@ -646,8 +690,18 @@ async fn run_turn(
         // agent would spend seconds of model time arriving at that same card,
         // so serve it here and only fall through when the request needs
         // interpretation.
-        if crate::agent::local_intents::try_handle_local_intent(&app_handle, trimmed_query).await {
-            info!("Query handled locally as a local intent: {}", trimmed_query);
+        if crate::agent::local_intents::try_handle_local_intent(
+            &app_handle,
+            trimmed_query,
+            message.origin,
+            images.as_ref().is_some_and(|v| !v.is_empty()),
+        )
+        .await
+        {
+            info!(
+                "Query handled locally as a local intent ({} chars)",
+                trimmed_query.chars().count()
+            );
             // No agent run will start, so nothing further will ever say this
             // ended, and every surface that switched to a working state when
             // the query was accepted would sit there. The flag is already
@@ -1301,7 +1355,7 @@ async fn execute_agent_internal(
                     .get_prompt(prompt_type, Some(prompt_context))
                     .unwrap_or_else(|_| prompt_manager.get_default_system_prompt());
 
-                let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+                let system_prompt = append_persistent_memory(system_prompt, &app_handle);
                 let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
                 // Smart routing may run this one query on another model.
                 let model_override = route
@@ -1316,6 +1370,51 @@ async fn execute_agent_internal(
             let brain = match brain_result {
                 Ok(brain) => brain,
                 Err(e) => {
+                    // The AI tool is missing: the brain cannot even be built.
+                    // That is the same fixable setup problem the run-time arm
+                    // answers with a card, so it gets the card too, never the
+                    // raw "not found" text (LAC-9860).
+                    {
+                        if let AgentError::CliSetup { message, .. } = &e {
+                            warn!("Brain init refused, the CLI needs setup: {}", message);
+                            let conversation =
+                                crate::agent::providers::cli_setup::conversation_of_turn(
+                                    &app_handle,
+                                )
+                                .await;
+                            if let Some(reply) = cli_setup_card(
+                                &e,
+                                &query,
+                                conversation.as_deref(),
+                                crate::cli::headless::is_headless_mode(),
+                            ) {
+                                let spoken = reply.spoken.clone();
+                                crate::agent::local_intents::emit_reply_message(
+                                    &app_handle,
+                                    reply,
+                                    crate::constants::ui::agent_status::FINISHED,
+                                );
+                                let coordinator =
+                                    crate::commands::escape_key_coordinator::get_escape_key_coordinator();
+                                let _ = coordinator
+                                    .unregister_escape_user(&app_handle, "agent_execution")
+                                    .await;
+                                // Deliberate split: the chat reply is FINISHED (a
+                                // card, nothing to alarm on) while the session
+                                // is Failed (the run did no work). The roster
+                                // notification gets the words the person heard.
+                                finish_session_terminal_state(
+                                    session_handle.as_ref(),
+                                    &app_handle,
+                                    &state,
+                                    crate::agents::AgentSessionStatus::Failed,
+                                    &spoken,
+                                )
+                                .await;
+                                return Ok(QueryOutcome::Failed(spoken));
+                            }
+                        }
+                    }
                     let err_msg = format!("Failed to initialize single agent brain: {}", e);
                     error!("{}", err_msg);
 
@@ -1596,7 +1695,7 @@ async fn execute_agent_internal(
                     .get_prompt(prompt_type, Some(prompt_context))
                     .unwrap_or_else(|_| prompt_manager.get_orchestrator_personality_prompt());
 
-                let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+                let system_prompt = append_persistent_memory(system_prompt, &app_handle);
                 let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
                 BrainFactory::create_brain_with_system_prompt(system_prompt, Some(&app_handle))
             };
@@ -1860,6 +1959,35 @@ async fn execute_agent_internal(
                 // Headless callers (the CLI, scripts) read the error itself.
                 _ if crate::cli::headless::is_headless_mode() => {
                     ("Failed".to_string(), format!("Agent error: {}", e))
+                }
+                // The AI tool is missing or signed out: a button fixes it, so
+                // the person gets that, never a command to type (LAC-9324).
+                AgentError::CliSetup { message, .. } => {
+                    warn!("Agent run refused, the CLI needs setup: {}", message);
+                    // The conversation that owns this turn, which is not always
+                    // the one on screen by the time the card is pressed.
+                    let conversation =
+                        crate::agent::providers::cli_setup::conversation_of_turn(&app_handle).await;
+                    match cli_setup_card(
+                        e,
+                        &query,
+                        conversation.as_deref(),
+                        crate::cli::headless::is_headless_mode(),
+                    ) {
+                        Some(reply) => {
+                            let spoken = reply.spoken.clone();
+                            crate::agent::local_intents::emit_reply_message(
+                                &app_handle,
+                                reply,
+                                crate::constants::ui::agent_status::FINISHED,
+                            );
+                            (
+                                crate::constants::ui::agent_status::FINISHED.to_string(),
+                                spoken,
+                            )
+                        }
+                        None => ("Failed".to_string(), FAILED_REPLY.to_string()),
+                    }
                 }
                 _ if crate::connectivity::signed_out() => {
                     // Not a failure either: the person isn't signed in, which
@@ -2213,7 +2341,7 @@ async fn execute_specialized_agent_task(
 
     // Create appropriate brain for the specialist agent with focused system prompt
     let system_prompt = get_specialist_system_prompt(agent_type, &app_handle).await;
-    let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+    let system_prompt = append_persistent_memory(system_prompt, &app_handle);
     let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
     let specialist_brain =
         match BrainFactory::create_brain_with_system_prompt(system_prompt, Some(&app_handle)) {
@@ -2374,45 +2502,19 @@ pub(crate) async fn next_turn_system_prompt(app_handle: &tauri::AppHandle) -> St
             .unwrap_or_else(|_| prompt_manager.get_default_system_prompt())
     };
 
-    let system_prompt = append_persistent_memory(system_prompt, app_handle, false);
+    let system_prompt = append_persistent_memory(system_prompt, app_handle);
     inject_chat_only_notice(system_prompt, app_handle)
 }
 
 // --- Persistent Memory Injection ---
 
-/// Appends the user's persistent memory block to a system prompt.
-/// Silently skips injection on any error so agent execution is never blocked.
-fn inject_persistent_memory(system_prompt: String, app_handle: &tauri::AppHandle) -> String {
-    append_persistent_memory(system_prompt, app_handle, true)
-}
-
-/// [`inject_persistent_memory`], and with `record_access` false, without
-/// counting the entries as used: for a prompt built ahead of a turn.
-fn append_persistent_memory(
-    system_prompt: String,
-    app_handle: &tauri::AppHandle,
-    record_access: bool,
-) -> String {
+/// Appends Juno's memory section to a system prompt: the rule that only the
+/// person writes to it, then every line they asked Juno to remember.
+/// Skips injection on any error so agent execution is never blocked.
+fn append_persistent_memory(system_prompt: String, app_handle: &tauri::AppHandle) -> String {
     let store = PersistentMemoryStore::new(app_handle.clone());
-    match store.build_injection_block() {
-        Ok(Some((block, _))) if !record_access => format!("{}{}", system_prompt, block),
-        Ok(Some((block, ids))) => {
-            let entry_count = ids.len();
-            // Record access in a background task so we don't block the agent start path
-            let app_handle_bg = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let store = PersistentMemoryStore::new(app_handle_bg);
-                if let Err(e) = store.record_access(&ids) {
-                    warn!("Failed to record persistent memory access: {}", e);
-                }
-            });
-            info!(
-                "Injecting {} persistent memory entries into system prompt",
-                entry_count
-            );
-            format!("{}{}", system_prompt, block)
-        }
-        Ok(None) => system_prompt,
+    match store.injection_block() {
+        Ok(block) => format!("{}{}", system_prompt, block),
         Err(e) => {
             warn!("Failed to load persistent memory for injection: {}", e);
             system_prompt
@@ -2669,5 +2771,55 @@ mod approval_answer_tests {
             approval_answer(&state, "send it", false).await,
             PendingAnswer::Answered
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_setup_card_tests {
+    use super::{cli_setup_card, AgentError};
+
+    fn setup(tool: &str, problem: &str) -> AgentError {
+        AgentError::CliSetup {
+            tool: tool.to_string(),
+            problem: problem.to_string(),
+            message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+                .to_string(),
+        }
+    }
+
+    /// LAC-9860: a missing tool at brain init answers with the card, never the
+    /// raw "Failed to initialize" text.
+    #[test]
+    fn a_missing_tool_at_brain_init_is_a_card() {
+        for tool in ["claude", "codex"] {
+            let reply = cli_setup_card(
+                &setup(tool, "missing"),
+                "What is two plus two?",
+                None,
+                false,
+            )
+            .expect("a card");
+            assert!(reply.display.contains("<CliSetupButton"), "{tool}");
+            assert!(!reply.display.contains("Failed to initialize"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn other_errors_get_no_card() {
+        assert!(cli_setup_card(
+            &AgentError::ConfigurationError("x".into()),
+            "q",
+            None,
+            false
+        )
+        .is_none());
+        assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
+    }
+
+    /// Scripts read the error, never a button.
+    #[test]
+    fn headless_gets_no_card() {
+        assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
+        assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
     }
 }

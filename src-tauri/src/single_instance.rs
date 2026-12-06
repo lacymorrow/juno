@@ -285,9 +285,15 @@ mod unix {
         let Some(dir) = dirs::data_dir().map(|d| d.join(identifier)) else {
             return true;
         };
-        if let Err(e) = ensure_private_dir(&dir) {
-            warn!("[SingleInstance] No place for the lock ({e}); starting anyway");
-            return true;
+        match ensure_private_dir(&dir) {
+            Err(e) => {
+                warn!("[SingleInstance] No place for the lock ({e}); starting anyway");
+                return true;
+            }
+            Ok(Some(e)) => {
+                warn!("[SingleInstance] Could not make {dir:?} private ({e}); keeping the lock");
+            }
+            Ok(None) => {}
         }
         let launch = Launch {
             parent_pid: std::os::unix::process::parent_id(),
@@ -333,12 +339,18 @@ mod unix {
         socket.as_os_str().len() <= SOCKET_PATH_LIMIT
     }
 
-    /// Create the app data dir, and make it the owner's alone. `create_dir_all`
-    /// follows the umask, and whoever can reach the socket can send Juno links.
-    pub(super) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    /// Create the app data dir, and make it the owner's alone: whoever can reach
+    /// the socket can send Juno links. A new dir is born 0700, never 0755 for a
+    /// moment. `Err` means there is no dir. `Ok(Some(e))` means the dir exists
+    /// and is usable but could not be tightened (not ours to chmod), so the
+    /// caller keeps the lock and logs.
+    pub(super) fn ensure_private_dir(dir: &Path) -> io::Result<Option<io::Error>> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        Ok(std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).err())
     }
 
     /// A launch of the app itself. Command-line use (`juno query ...`,
@@ -595,7 +607,7 @@ mod tests {
 
     /// `quitting()` is never undone, which is only sound while nothing can
     /// cancel an exit. If code starts calling `prevent_exit`, it must reset the
-    /// marker too, and this test is where that is noticed.
+    /// marker too, and this test is where that is noticed. Best effort: it scans `src/` for one-line calls only.
     #[test]
     fn nothing_prevents_an_exit() {
         fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
@@ -635,7 +647,7 @@ mod tests {
 
         use super::super::unix::{
             claim, ensure_private_dir, is_app_launch, listen, mark_quitting, socket_path_fits,
-            Claim,
+            Claim, SOCKET_PATH_LIMIT,
         };
         use super::*;
 
@@ -794,14 +806,14 @@ mod tests {
         fn the_data_dir_is_private() {
             use std::os::unix::fs::PermissionsExt;
             let dir = scratch("mode").join("app");
-            ensure_private_dir(&dir).expect("create");
+            assert!(ensure_private_dir(&dir).expect("create").is_none());
             let mode = |p: &std::path::Path| {
                 std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
             };
             assert_eq!(mode(&dir), 0o700);
             // An existing, looser dir is tightened.
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            ensure_private_dir(&dir).expect("again");
+            assert!(ensure_private_dir(&dir).expect("again").is_none());
             assert_eq!(mode(&dir), 0o700);
             let _ = std::fs::remove_dir_all(dir.parent().expect("parent"));
         }
@@ -815,6 +827,23 @@ mod tests {
             // The real limit and ours agree: a path over it fails to bind.
             std::fs::create_dir_all(long.parent().expect("parent")).ok();
             assert!(listen(&long, &NEVER, |_| {}).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn the_socket_path_limit_is_exact() {
+            let dir = scratch("edge");
+            let at = |len: usize| {
+                let name = len - dir.as_os_str().len() - 1;
+                dir.join("s".repeat(name))
+            };
+            let fits = at(SOCKET_PATH_LIMIT);
+            assert_eq!(fits.as_os_str().len(), SOCKET_PATH_LIMIT);
+            assert!(socket_path_fits(&fits));
+            assert!(listen(&fits, &NEVER, |_| {}).is_ok());
+            let over = at(SOCKET_PATH_LIMIT + 1);
+            assert!(!socket_path_fits(&over));
+            assert!(listen(&over, &NEVER, |_| {}).is_err());
             let _ = std::fs::remove_dir_all(&dir);
         }
 

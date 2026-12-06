@@ -61,6 +61,13 @@ export interface SettingsNavigation {
   pane: string | null;
   row: string | null;
   reload: boolean;
+  /**
+   * One option a `juno://settings/<pane>?suggest=` link offered for `row`'s
+   * setting. Display state: the pane draws a single button for it and nothing
+   * changes until the person presses it. Rust only ever sends a string from
+   * that setting's own allowlist, never one from the URL.
+   */
+  suggest: string | null;
 }
 
 /**
@@ -219,6 +226,7 @@ export interface SettingsRowEntry {
 export const settingsRowIndex: SettingsRowEntry[] = [
   // General
   { sectionId: "general", rowId: "auto-launch", label: "Open at login", keywords: "startup login boot autostart launch" },
+  { sectionId: "general", rowId: "launch-greeting", label: "Say hello at launch", keywords: "greeting hello welcome back startup launch voice quiet" },
   { sectionId: "general", rowId: "big-cursor-enabled", label: "Enable big cursor", keywords: "cursor pointer magnify enlarge big" },
   { sectionId: "general", rowId: "cursor-color", label: "Cursor color", keywords: "cursor color colour glow agent pointer accent blue pink green orange purple" },
   { sectionId: "general", rowId: "bar-appearance", label: "Bar appearance", keywords: "bar appearance look style pill island orb halo avatar persona floating preview" },
@@ -228,6 +236,7 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // Triggers
   { sectionId: "triggers", rowId: "add-trigger", label: "Add shortcut", keywords: "trigger shortcut activation summon hotkey shortcut mouse button voice push to talk toggle wake word phrase" },
   // Models
+  { sectionId: "models", rowId: "dictation-model", label: "Dictation model", keywords: "dictation model speech to text transcription whisper parakeet which model" },
   { sectionId: "models", rowId: "model-row-parakeet-tdt", label: "Balanced dictation model", keywords: "parakeet tdt balanced recommended dictation model download capitals punctuation" },
   { sectionId: "models", rowId: "model-row-parakeet-ctc", label: "Parakeet CTC dictation model", keywords: "parakeet ctc dictation model lowercase", advanced: true },
   { sectionId: "voice", rowId: "dictation-dictionary", label: "Words to spell right", keywords: "dictionary vocabulary names spelling dictation words misspelled juno custom" },
@@ -310,6 +319,10 @@ function SettingsWindowContent() {
   // The row to point at. Its own state, so clearing `navigation` does not
   // cancel the wait for a section that is still loading.
   const [revealTarget, setRevealTarget] = useState<{ row: string; retried?: boolean } | null>(null);
+  // An option a link offered, held with the pane it belongs to so leaving
+  // that pane drops the offer. Nothing is written from here: the pane draws a
+  // button and its own write path runs when the person presses it.
+  const [offer, setOffer] = useState<{ pane: string; option: string } | null>(null);
   // Bumped when the agent changes a setting: the pane remounts and reads
   // every value back from Rust, as if it had just been opened.
   const [paneVersion, setPaneVersion] = useState(0);
@@ -405,8 +418,18 @@ function SettingsWindowContent() {
     if (!categories.some((c) => c.id === navigation.pane)) return;
     setSelectedCategory(navigation.pane);
     if (navigation.row) setRevealTarget({ row: navigation.row });
+    // Lands with the pane, so a cold-launched link (where the request waits in
+    // Rust until the window mounts) offers exactly what a link to the running
+    // app does.
+    setOffer(navigation.suggest ? { pane: navigation.pane, option: navigation.suggest } : null);
     setNavigation(null);
   }, [navigation, categories, advancedLoading]);
+
+  // Leaving the pane drops the offer, whether the person clicked away in the
+  // sidebar or a search moved the selection.
+  useEffect(() => {
+    if (offer && offer.pane !== selectedCategory) setOffer(null);
+  }, [offer, selectedCategory]);
 
   // A row Juno points at that never shows up is behind the advanced toggle
   // the registry did not know about: turn it on and look again, once. The
@@ -444,7 +467,12 @@ function SettingsWindowContent() {
       case "ai":
         return <AIProviderSettings settings={settings} />;
       case "models":
-        return <ModelsSettings />;
+        return (
+          <ModelsSettings
+            suggestedTier={offer?.pane === "models" ? offer.option : null}
+            onOfferSettled={() => setOffer(null)}
+          />
+        );
       case "memory":
         return <MemorySettings />;
       case "tools":

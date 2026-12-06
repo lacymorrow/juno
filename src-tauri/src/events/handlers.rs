@@ -70,6 +70,16 @@ fn setup_voice_transcription_listeners(app: &AppHandle) {
         },
     );
 
+    // The microphone just opened. Sent from the audio thread, so this runs
+    // inline and only plays a cue that was waiting for it (`play_start_cue`).
+    let app_handle_for_listener = app.clone();
+    app.listen(
+        constants::events::voice_transcription::DICTATION_STARTED,
+        move |_event| {
+            crate::commands::sound::mic_is_on(&app_handle_for_listener);
+        },
+    );
+
     // Listen for dictation stopped events
     let app_handle_for_listener = app.clone();
     app.listen(
@@ -321,8 +331,10 @@ async fn handle_agent_mode_result(
                     return;
                 }
 
+                // A spoken message is the person's own words.
                 let transformed_payload = serde_json::json!({
-                    "query": text_value
+                    "query": text_value,
+                    "origin": "person"
                 });
 
                 // Use a different event for agent mode to avoid confusion with dictation mode

@@ -82,7 +82,7 @@ describe("AutomationsSettings: a skipped missed run", () => {
     expect(screen.queryByText("Last run failed")).not.toBeInTheDocument();
 
     expect(
-      screen.getByText("Too late to run after a missed schedule."),
+      screen.getByText("Skipped: too late to run after a missed schedule."),
     ).toBeInTheDocument();
   });
 
@@ -95,7 +95,7 @@ describe("AutomationsSettings: a skipped missed run", () => {
   });
 
   it("falls back to a bare sentence when the skip carries no reason", async () => {
-    await renderWith("skipped");
+    await renderWith("skipped:");
 
     expect(screen.getByText("Run skipped")).toBeInTheDocument();
     expect(screen.getByText("The scheduled run was skipped.")).toBeInTheDocument();

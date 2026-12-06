@@ -649,7 +649,7 @@ fn judge_token_by_models(listing: ModelsAnswer) -> Validation {
         ),
         ModelsAnswer::NotAsked | ModelsAnswer::Refused => Validation::NoCopilot(
             "GitHub could not confirm Copilot access for this token. If the account is on a \
-             Copilot Business or Enterprise plan, sign in with `gh auth login` instead of a \
+             Copilot Business or Enterprise plan, sign in with gh auth login instead of a \
              personal access token."
                 .to_string(),
         ),
@@ -887,7 +887,7 @@ fn pick_problem(no_copilot: Option<String>, rejected: bool, unreachable: bool) -
     no_copilot
         .or_else(|| {
             rejected.then(|| {
-                "GitHub rejected the saved sign-in. Run `gh auth login` and try again.".to_string()
+                "GitHub rejected the saved sign-in. Run gh auth login in Terminal and try again.".to_string()
             })
         })
         .or_else(|| unreachable.then(|| "Could not reach GitHub to check the sign-in.".to_string()))
@@ -1257,6 +1257,9 @@ mod tests {
         assert_eq!(pick_problem(why(), true, true), why());
         assert_eq!(pick_problem(why(), false, false), why());
         assert!(pick_problem(None, true, true).is_some_and(|p| p.contains("gh auth login")));
+        // Settings and setup render this as plain text, so a backtick shows literally
+        // (LAC-9759).
+        assert!(pick_problem(None, true, true).is_some_and(|p| !p.contains('`')));
         assert!(
             pick_problem(None, false, true).is_some_and(|p| p.contains("Could not reach GitHub"))
         );
