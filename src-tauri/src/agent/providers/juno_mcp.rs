@@ -74,6 +74,11 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
 /// The cursor identity for the CLI connection that sent `headers`: one id per
 /// connection, `claude-cli` when the client sent none (or a malformed one).
+///
+/// The id is a label only. The server keeps no per-connection state, so any
+/// well-formed value is accepted; the bearer token (`authorized`) is what
+/// gates the route. Only the first 8 characters are used, so two ids that
+/// differ only after character 8 share a cursor, by design.
 fn cursor_id_for(headers: &HeaderMap) -> String {
     let presented = headers
         .get(MCP_SESSION_HEADER)
@@ -312,7 +317,12 @@ async fn handle_rpc(
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
     };
-    // `initialize` opens a connection: hand it an id the client will echo back.
+    (StatusCode::OK, response_headers(method), Json(body)).into_response()
+}
+
+/// `initialize` opens a connection: hand it an id the client will echo back.
+/// Every other method answers with no extra headers.
+fn response_headers(method: &str) -> HeaderMap {
     let mut extra = HeaderMap::new();
     if method == "initialize" {
         if let Ok(value) = axum::http::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
@@ -322,7 +332,7 @@ async fn handle_rpc(
             );
         }
     }
-    (StatusCode::OK, extra, Json(body)).into_response()
+    extra
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
@@ -1038,6 +1048,60 @@ mod tests {
             axum::http::HeaderValue::from_static("has space"),
         );
         assert_eq!(cursor_id_for(&bad), CLI_CURSOR_ID);
+
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            if let Ok(value) = axum::http::HeaderValue::from_str(v) {
+                h.insert(MCP_SESSION_HEADER, value);
+            }
+            h
+        };
+        // Empty header.
+        assert_eq!(cursor_id_for(&with("")), CLI_CURSOR_ID);
+        // Longer than 64 characters, though every character is valid.
+        assert_eq!(cursor_id_for(&with(&"a".repeat(65))), CLI_CURSOR_ID);
+        assert_eq!(cursor_id_for(&with(&"a".repeat(64))), "claude-cli:aaaaaaaa");
+        // Non-ASCII: `to_str` refuses it outright, so build the header from bytes.
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
+                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("")),
+        );
+        assert_eq!(cursor_id_for(&non_ascii), CLI_CURSOR_ID);
+    }
+
+    #[test]
+    fn two_ids_differing_only_after_char_8_share_a_cursor() {
+        let with = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(MCP_SESSION_HEADER, axum::http::HeaderValue::from_static(v));
+            h
+        };
+        assert_eq!(
+            cursor_id_for(&with("aaaaaaaa-1111")),
+            cursor_id_for(&with("aaaaaaaa-2222"))
+        );
+    }
+
+    #[test]
+    fn initialize_returns_a_fresh_session_id_and_nothing_else_does() {
+        let first = response_headers("initialize");
+        let second = response_headers("initialize");
+        let a = first
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let b = second
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert!(a.is_some(), "initialize must mint mcp-session-id");
+        assert_ne!(a, b, "each connection gets its own id");
+        // What it mints must be an id cursor_id_for accepts.
+        assert_ne!(cursor_id_for(&first), CLI_CURSOR_ID);
+        assert!(response_headers("tools/call").is_empty());
+        assert!(response_headers("ping").is_empty());
     }
 
     fn test_endpoint() -> Endpoint {

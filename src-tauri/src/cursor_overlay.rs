@@ -26,8 +26,9 @@
 use crate::constants::ui::{agent_cursor_colors, agent_session_colors};
 use crate::state::{AgentCursorState, AppState};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// How long the overlay page takes to fade a cursor out. The window is hidden
@@ -127,16 +128,36 @@ pub fn cursor_state_for_action(action: &str) -> &'static str {
 static OVERLAY_FRAME: Mutex<Option<DisplayRect>> = Mutex::new(None);
 
 /// Cursors that belong to a run with no session (a single run, the Claude
-/// CLI). Nothing drops them the way a session drops its own, so they are
-/// released when the query that made them ends.
-static TRANSIENT_CURSORS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// CLI), with when each last acted. Nothing drops them the way a session drops
+/// its own, so a query ending releases them (see [`release_transient`]).
+static TRANSIENT_CURSORS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// The id prefix every Claude CLI connection's cursor carries
+/// (`claude-cli`, `claude-cli:<connection>`). Those cursors belong to a CLI
+/// process that outlives any one query, so a query ending is not proof theirs
+/// is done.
+const CLI_CURSOR_PREFIX: &str = "claude-cli";
+
+/// A CLI cursor that has been still this long is released when any query ends.
+/// Longer than the pause between two actions of a live session (the model
+/// thinks in between), shorter than a ghost anyone would notice lingering.
+const CLI_CURSOR_IDLE_RELEASE: Duration = Duration::from_secs(20);
 
 fn note_transient(agent_id: &str) {
     if let Ok(mut guard) = TRANSIENT_CURSORS.lock() {
         guard
-            .get_or_insert_with(HashSet::new)
-            .insert(agent_id.to_string());
+            .get_or_insert_with(HashMap::new)
+            .insert(agent_id.to_string(), Instant::now());
     }
+}
+
+/// Whether a query ending should release this transient cursor.
+///
+/// A run with no session owns its cursor outright: release it. A CLI
+/// connection's cursor is only let go once it has been idle, so one CLI query
+/// ending does not drop another live CLI session's cursor.
+fn releasable_at_query_end(agent_id: &str, idle: Duration) -> bool {
+    !agent_id.starts_with(CLI_CURSOR_PREFIX) || idle >= CLI_CURSOR_IDLE_RELEASE
 }
 
 /// What a computer action did, as far as the overlay is concerned.
@@ -310,8 +331,8 @@ pub fn release(app: &AppHandle, agent_id: &str) {
         state.remove_agent_cursor(agent_id);
     }
     if let Ok(mut guard) = TRANSIENT_CURSORS.lock() {
-        if let Some(set) = guard.as_mut() {
-            set.remove(agent_id);
+        if let Some(map) = guard.as_mut() {
+            map.remove(agent_id);
         }
     }
     let payload = serde_json::json!({ "agent_id": agent_id });
@@ -352,12 +373,18 @@ pub fn release(app: &AppHandle, agent_id: &str) {
     });
 }
 
-/// Release every cursor no session owns. Called when a query ends.
+/// Release the cursors no session owns that this query ending can speak for.
+/// Called when a query ends; see [`releasable_at_query_end`] for which.
 pub fn release_transient(app: &AppHandle) {
     let ids: Vec<String> = match TRANSIENT_CURSORS.lock() {
-        Ok(mut guard) => guard
-            .take()
-            .map(|s| s.into_iter().collect())
+        Ok(guard) => guard
+            .as_ref()
+            .map(|m| {
+                m.iter()
+                    .filter(|(id, at)| releasable_at_query_end(id, at.elapsed()))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
@@ -376,6 +403,7 @@ fn nobody_driving(app: &AppHandle) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashSet;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> DisplayRect {
         DisplayRect {
@@ -527,9 +555,22 @@ mod tests {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|s| s.iter().filter(|id| *id == "agent-test-1").count())
+            .map(|m| m.keys().filter(|id| *id == "agent-test-1").count())
             .unwrap_or(0);
         assert_eq!(held, 1);
+    }
+
+    #[test]
+    fn a_query_ending_spares_a_live_cli_cursor_but_not_a_stale_one() {
+        let fresh = Duration::from_secs(1);
+        let stale = CLI_CURSOR_IDLE_RELEASE + Duration::from_secs(1);
+        // A sessionless API run's cursor goes with its query.
+        assert!(releasable_at_query_end("agent-1", fresh));
+        // Another CLI connection's cursor survives while it is active.
+        assert!(!releasable_at_query_end("claude-cli:aaaaaaaa", fresh));
+        assert!(!releasable_at_query_end("claude-cli", fresh));
+        // Once idle, it is let go.
+        assert!(releasable_at_query_end("claude-cli:aaaaaaaa", stale));
     }
 
     /// Root cause of the never-seen ring: a window no capability names cannot
