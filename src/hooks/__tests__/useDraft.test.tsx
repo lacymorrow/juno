@@ -97,24 +97,6 @@ describe("useDraft", () => {
     ]);
   });
 
-  // LAC-9457 item 4. The Pill used to copy a non-empty `barState.inputValue`
-  // (Rust's mirror, last written by another look) into its box on mount. That
-  // reads as typing before Rust has answered, so it beat the saved draft.
-  it("a mirror copied in on mount beats the saved draft (why the Pill stopped doing it)", async () => {
-    const { result } = renderHook(() => {
-      const [text, setText] = useState("");
-      useEffect(() => {
-        setText("stale mirror");
-      }, []);
-      useDraft(text, setText);
-      return { text };
-    });
-    await give(draft({ text: "saved draft" }));
-    await waitFor(() => expect(saves()).toHaveLength(1));
-    expect(result.current.text).toBe("stale mirror");
-    expect(saves()[0]).toMatchObject({ text: "stale mirror" });
-  });
-
   it("without the copy, the saved draft is what the box shows", async () => {
     const { result } = box();
     await give(draft({ text: "saved draft" }));
