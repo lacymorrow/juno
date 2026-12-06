@@ -43,7 +43,8 @@ interface ChatInputProps {
   isProcessing: boolean;
   canSubmit: boolean;
   onQueryChange: (value: string) => void;
-  onSubmit: (text: string, images?: string[]) => void;
+  /** Resolve `false` when the message did not go, so its pictures stay in the box. */
+  onSubmit: (text: string, images?: string[]) => void | boolean | Promise<boolean | void>;
   onStop: () => void;
   placeholder?: string;
 }
@@ -168,7 +169,7 @@ export const ChatInput = React.memo(function ChatInput({
   }, [settings]);
 
   const handleSubmit = useCallback(
-    (message: PromptInputMessage) => {
+    async (message: PromptInputMessage) => {
       const text = message.text.trim();
       // Images used to be collected into chips here and then dropped on the
       // floor: `message.files` was right there and never read, so pasting a
@@ -177,7 +178,11 @@ export const ChatInput = React.memo(function ChatInput({
         .map((file) => file.url)
         .filter((url): url is string => typeof url === "string" && url.startsWith("data:"));
       if (!text && images.length === 0) return;
-      onSubmit(text, images);
+      // `PromptInput` empties the pictures once this resolves and keeps them
+      // if it throws, so a send that failed hands them back by throwing.
+      if ((await onSubmit(text, images)) === false) {
+        throw new Error("message not sent");
+      }
     },
     [onSubmit]
   );

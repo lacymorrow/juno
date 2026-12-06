@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useDraft } from "@/hooks/useDraft";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
@@ -95,6 +95,13 @@ describe("useDraft", () => {
     expect(saves()).toEqual([
       { conversationId: "one", text: "look", images: ["data:image/png;base64,AA=="] },
     ]);
+  });
+
+  it("without the copy, the saved draft is what the box shows", async () => {
+    const { result } = box();
+    await give(draft({ text: "saved draft" }));
+    expect(result.current.text).toBe("saved draft");
+    expect(saves()).toEqual([]);
   });
 
   it("keeps what was typed before Rust answered", async () => {
