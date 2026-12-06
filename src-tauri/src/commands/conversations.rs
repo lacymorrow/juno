@@ -91,7 +91,7 @@ pub(crate) async fn ensure_live(
 ) -> Result<(), String> {
     let current = state.current_conversation_id.lock().await.clone();
     ensure_live_with(&current, &id, || {
-        load_into_live(app_handle, state, id.clone())
+        load_into_live(app_handle, state, id.clone(), None)
     })
     .await
 }
