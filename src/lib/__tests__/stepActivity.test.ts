@@ -123,6 +123,18 @@ describe("stepResultLine", () => {
     );
   });
 
+  it("caps a long error by character and never splits an emoji", () => {
+    const line = stepResultLine({
+      tool_output: "😀".repeat(300),
+      tool_name: "Bash",
+      success: false,
+    });
+    const chars = Array.from(line);
+    expect(chars.length).toBe(200);
+    expect(chars[chars.length - 1]).toBe("…");
+    expect(chars.slice(0, -1).every((c) => c === "😀")).toBe(true);
+  });
+
   it("keeps a success generic: its output belongs behind the disclosure", () => {
     expect(
       stepResultLine({ tool_output: "a\nb\nc", tool_name: "Read", success: true })

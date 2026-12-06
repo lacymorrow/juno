@@ -128,8 +128,11 @@ export function stepResultLine(result: {
           .find((line) => line.length > 0)
       : undefined;
   if (!firstLine) return name ? `Tool ${name} failed.` : "The step failed.";
-  return firstLine.length > ERROR_LINE_MAX
-    ? `${firstLine.slice(0, ERROR_LINE_MAX - 1)}…`
+  // Count characters (code points), not UTF-16 units, so the cut never splits
+  // an emoji or other astral character into a lone surrogate.
+  const chars = Array.from(firstLine);
+  return chars.length > ERROR_LINE_MAX
+    ? `${chars.slice(0, ERROR_LINE_MAX - 1).join("")}…`
     : firstLine;
 }
 

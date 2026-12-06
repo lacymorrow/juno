@@ -2474,8 +2474,8 @@ impl PendingTools {
         }
     }
 
-    /// The turn was interrupted. Every result that arrives after this is a step
-    /// Juno stopped, whatever the CLI labels it.
+    /// The turn was interrupted. Every error result that arrives after this is
+    /// a step Juno stopped; a clean result still counts as a success.
     pub(super) fn mark_interrupted(&mut self) {
         self.interrupted = true;
     }
@@ -2737,8 +2737,14 @@ pub(super) fn clear_finished_tools(
         // answers an `interrupt` by closing the step it abandoned with an
         // `is_error` result, which read as a real failure and drew a red row
         // and a failure count for a turn the person had simply stopped
-        // (LAC-9720 defect 1).
-        let stopped = pending_tools.is_interrupted();
+        // (LAC-9720 defect 1). Only an error result becomes stopped: a step
+        // that finished cleanly just before the interrupt landed did succeed,
+        // and saying otherwise would hide work that happened.
+        let is_error = block
+            .get("is_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stopped = is_error && pending_tools.is_interrupted();
         if let Some(PendingTool {
             started: Some(started),
             durable: true,
@@ -2747,11 +2753,7 @@ pub(super) fn clear_finished_tools(
         {
             if pending_tools.mark_resolved(tool_use_id, stopped) {
                 if let Some(handle) = app_handle {
-                    let succeeded = !stopped
-                        && !block
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                    let succeeded = !is_error;
                     crate::agent::tool_logger::emit_step_result(
                         handle,
                         tool_use_id,
@@ -3495,6 +3497,34 @@ mod tests {
             pending_tools.terminals,
             vec![("t0".to_string(), true)],
             "an interrupted step owes one terminal result, and it is stopped"
+        );
+    }
+
+    /// A step that finished cleanly just before the interrupt landed did
+    /// succeed. Only the abandoned step's error result becomes stopped.
+    #[test]
+    fn a_step_that_succeeded_before_the_interrupt_is_not_stopped() {
+        let mut pending_tools = PendingTools::new(None);
+        for id in ["t0", "t1"] {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                id,
+                "Bash",
+                serde_json::json!({"command": "echo hi"}),
+            );
+        }
+        pending_tools.mark_interrupted();
+        let results = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "content": "hi"},
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": true,
+             "content": "Interrupted by user"}]}});
+        clear_finished_tools(&results, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), false), ("t1".to_string(), true)],
+            "the finished step keeps its success; the abandoned one is stopped"
         );
     }
 
