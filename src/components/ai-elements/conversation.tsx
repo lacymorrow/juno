@@ -328,12 +328,17 @@ export const ConversationScrollToNew = ({ marker }: { marker: number | null }) =
  */
 export type ConversationScrollToMessageProps = {
   target: { index: number; nonce: number } | null;
+  /** Fired after the row was scrolled to (or could not be found), once per target. */
+  onConsumed?: () => void;
 };
 
 export const ConversationScrollToMessage = ({
   target,
+  onConsumed,
 }: ConversationScrollToMessageProps) => {
   const { scrollToElement } = useConversationContext();
+  const onConsumedRef = useRef(onConsumed);
+  onConsumedRef.current = onConsumed;
 
   useEffect(() => {
     if (!target) return;
@@ -341,6 +346,7 @@ export const ConversationScrollToMessage = ({
     const frame = requestAnimationFrame(() => {
       const row = document.querySelector(`[data-message-index="${target.index}"]`);
       if (row) scrollToElement(row);
+      onConsumedRef.current?.();
     });
     return () => cancelAnimationFrame(frame);
   }, [target, scrollToElement]);

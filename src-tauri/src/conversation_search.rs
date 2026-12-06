@@ -8,8 +8,9 @@
 //! as the rest. A conversation whose `updated_at` moved is re-read on demand.
 
 use serde::Serialize;
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::AppHandle;
 
 use crate::conversation_history::{self, ConversationMeta};
@@ -19,13 +20,34 @@ const SNIPPET_CONTEXT: usize = 40;
 /// A hit list longer than this is noise; the person types more instead.
 const MAX_HITS: usize = 50;
 
+/// One visible message line, with a case-folded copy for matching.
+#[derive(Debug, Clone)]
+pub struct SearchLine {
+    /// Ordinal among user and assistant messages. An ordinal, not a row index:
+    /// the loader adds "stopped" rows that would shift a row index.
+    pub ordinal: usize,
+    pub text: String,
+    /// `fold` of every char of `text`: same length, so an index into it is an
+    /// index into `text`.
+    folded: Vec<char>,
+}
+
+impl SearchLine {
+    pub fn new(ordinal: usize, text: String) -> Self {
+        let folded = fold_chars(&text);
+        Self {
+            ordinal,
+            text,
+            folded,
+        }
+    }
+}
+
 /// One searchable conversation: a title plus its visible message lines.
 #[derive(Debug, Clone)]
 pub struct SearchDoc {
     pub meta: ConversationMeta,
-    /// (ordinal among user and assistant messages, its text). An ordinal, not a
-    /// row index: the loader adds "stopped" rows that would shift a row index.
-    pub lines: Vec<(usize, String)>,
+    pub lines: Vec<SearchLine>,
 }
 
 /// A conversation that matched. Mirrored by `SearchHit` in HistoryView.tsx.
@@ -46,26 +68,49 @@ pub struct SearchHit {
     pub message_index: Option<usize>,
 }
 
-fn cache() -> &'static Mutex<HashMap<String, SearchDoc>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, SearchDoc>>> = OnceLock::new();
+fn cache() -> &'static Mutex<HashMap<String, Arc<SearchDoc>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<SearchDoc>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Lowercase-insensitive char index of `needle` (already lowercased) in `hay`.
-fn find_chars(hay: &str, needle: &str) -> Option<usize> {
-    let hay: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
-    let needle: Vec<char> = needle.chars().collect();
+/// Case-fold one char without changing the char count: a lowercase form that
+/// is more than one char (`İ` lowercases to `i` plus a combining dot) is left
+/// as it is, so indices into the folded text are indices into the original.
+fn fold(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+fn fold_chars(text: &str) -> Vec<char> {
+    text.chars().map(fold).collect()
+}
+
+/// Char index of `needle` in `hay`; both already folded.
+fn find_folded(hay: &[char], needle: &[char]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    (0..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == needle[..])
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// A trimmed window of `line` around the char range `at..at + len`, and where
+/// the match starts inside it. Every bound is clamped to the line.
 fn snippet_around(line: &str, at: usize, len: usize) -> (String, usize) {
     let chars: Vec<char> = line.chars().collect();
+    let at = at.min(chars.len());
     let start = at.saturating_sub(SNIPPET_CONTEXT);
-    let end = (at + len + SNIPPET_CONTEXT).min(chars.len());
-    let mut s: String = chars[start..end].iter().collect();
+    let end = at
+        .saturating_add(len)
+        .saturating_add(SNIPPET_CONTEXT)
+        .min(chars.len());
+    let mut s: String = chars
+        .iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
     s = s.replace('\n', " ");
     let mut offset = at - start;
     if start > 0 {
@@ -80,19 +125,19 @@ fn snippet_around(line: &str, at: usize, len: usize) -> (String, usize) {
 
 /// Pure matcher. Title hits and message hits both count; the newest
 /// conversation comes first. Empty query: no hits (the caller shows the list).
-pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
-    let q: String = query.trim().chars().flat_map(char::to_lowercase).collect();
+pub fn search_docs<D: Borrow<SearchDoc>>(docs: &[D], query: &str) -> Vec<SearchHit> {
+    let q: Vec<char> = fold_chars(query.trim());
     if q.is_empty() {
         return Vec::new();
     }
-    let qlen = q.chars().count();
+    let qlen = q.len();
     let mut hits: Vec<SearchHit> = Vec::new();
     for doc in docs {
-        let line_hit = doc
-            .lines
-            .iter()
-            .find_map(|(i, l)| find_chars(l, &q).map(|at| (*i, snippet_around(l, at, qlen))));
-        let title_hit = find_chars(&doc.meta.title, &q).is_some();
+        let doc: &SearchDoc = doc.borrow();
+        let line_hit = doc.lines.iter().find_map(|l| {
+            find_folded(&l.folded, &q).map(|at| (l.ordinal, snippet_around(&l.text, at, qlen)))
+        });
+        let title_hit = find_folded(&fold_chars(&doc.meta.title), &q).is_some();
         if line_hit.is_none() && !title_hit {
             continue;
         }
@@ -116,7 +161,7 @@ pub fn search_docs(docs: &[SearchDoc], query: &str) -> Vec<SearchHit> {
     hits
 }
 
-fn build_doc(app: &AppHandle, meta: &ConversationMeta) -> SearchDoc {
+fn build_doc(app: &AppHandle, meta: &ConversationMeta) -> Arc<SearchDoc> {
     let messages = conversation_history::load_messages(app, &meta.id).unwrap_or_default();
     let lines = conversation_history::to_ui_messages(&messages)
         .iter()
@@ -124,18 +169,18 @@ fn build_doc(app: &AppHandle, meta: &ConversationMeta) -> SearchDoc {
         .enumerate()
         .filter_map(|(ordinal, row)| {
             let text = row.get("content")?.as_str()?.trim();
-            (!text.is_empty()).then(|| (ordinal, text.to_string()))
+            (!text.is_empty()).then(|| SearchLine::new(ordinal, text.to_string()))
         })
         .collect();
-    SearchDoc {
+    Arc::new(SearchDoc {
         meta: meta.clone(),
         lines,
-    }
+    })
 }
 
 /// Docs for every saved conversation, reading only what the cache lacks or
 /// has gone stale on. Also drops cache entries for deleted conversations.
-fn current_docs(app: &AppHandle) -> Vec<SearchDoc> {
+fn current_docs(app: &AppHandle) -> Vec<Arc<SearchDoc>> {
     let metas = conversation_history::list(app);
     let mut docs = Vec::with_capacity(metas.len());
     for meta in &metas {
@@ -147,7 +192,7 @@ fn current_docs(app: &AppHandle) -> Vec<SearchDoc> {
         let doc = cached.unwrap_or_else(|| {
             let fresh = build_doc(app, meta);
             if let Ok(mut c) = cache().lock() {
-                c.insert(meta.id.clone(), fresh.clone());
+                c.insert(meta.id.clone(), Arc::clone(&fresh));
             }
             fresh
         });
@@ -190,7 +235,7 @@ mod tests {
             lines: lines
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i * 2, s.to_string()))
+                .map(|(i, s)| SearchLine::new(i * 2, s.to_string()))
                 .collect(),
         }
     }
@@ -243,9 +288,9 @@ mod tests {
     fn five_hundred_conversations_scan_fast() {
         let docs: Vec<_> = (0..500)
             .map(|i| {
-                let lines: Vec<(usize, String)> = (0..40)
+                let lines: Vec<SearchLine> = (0..40)
                     .map(|j| {
-                        (
+                        SearchLine::new(
                             j,
                             format!("message {j} of chat {i} about nothing in particular at all"),
                         )
@@ -267,5 +312,45 @@ mod tests {
         let _ = search_docs(&docs, "zebra");
         // Generous bound: debug build on a loaded CI runner.
         assert!(t.elapsed().as_millis() < 1000);
+    }
+
+    fn shown(h: &SearchHit) -> String {
+        h.snippet
+            .chars()
+            .skip(h.match_start)
+            .take(h.match_len)
+            .collect()
+    }
+
+    #[test]
+    fn dotted_capital_i_does_not_shift_the_match() {
+        // `İ` lowercases to two chars; a match after it must still line up.
+        let docs = [doc("a", "t", 1, &["İİİ İstanbul trip İİ notes"])];
+        let hits = search_docs(&docs, "trip");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(shown(&hits[0]), "trip");
+    }
+
+    #[test]
+    fn dotted_capital_i_near_the_end_does_not_panic() {
+        let docs = [doc("a", "t", 1, &["İİİİİİİİİİİİİİİİİİİİ", "x İ"])];
+        assert!(search_docs(&docs, "i").len() <= 1);
+        assert!(search_docs(&docs, "İ").len() == 1);
+    }
+
+    #[test]
+    fn sharp_s_stays_aligned() {
+        let docs = [doc("a", "t", 1, &["Straße ßß then the Lisbon flight"])];
+        let hits = search_docs(&docs, "lisbon");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(shown(&hits[0]), "Lisbon");
+        assert_eq!(search_docs(&docs, "straße").len(), 1);
+    }
+
+    #[test]
+    fn snippet_bounds_are_clamped() {
+        let (s, off) = snippet_around("abc", 99, 5);
+        assert_eq!(s, "abc");
+        assert_eq!(off, 3);
     }
 }

@@ -126,6 +126,8 @@ interface ChatContainerProps {
   contentClassName?: string;
   /** Open on this row of `conversation` (a search hit) instead of the newest. */
   focusRequest?: { index: number; nonce: number } | null;
+  /** Called once the focus request has been scrolled to, so a remount does not repeat it. */
+  onFocusConsumed?: () => void;
 }
 
 const ChatPane = React.memo(function ChatPane({
@@ -140,6 +142,7 @@ const ChatPane = React.memo(function ChatPane({
   className,
   contentClassName,
   focusRequest = null,
+  onFocusConsumed,
 }: ChatContainerProps) {
   // Tool cards are a development view. The backend owns the answer; this is one
   // read at mount, long before any tool call can arrive, and the default until
@@ -292,7 +295,7 @@ const ChatPane = React.memo(function ChatPane({
             streamed token. */}
         <ConversationScrollOnSend signal={sentCount} />
         <ConversationScrollToNew marker={newMarker} />
-        <ConversationScrollToMessage target={focusRequest} />
+        <ConversationScrollToMessage target={focusRequest} onConsumed={onFocusConsumed} />
         {!hasExchange ? (
           // Scrolls, and centres with auto margins rather than flex centring:
           // flex centring clips both ends once the content is taller than the

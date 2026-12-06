@@ -60,6 +60,7 @@ function App() {
   const [focusRequest, setFocusRequest] = useState<{ index: number; nonce: number } | null>(
     null,
   );
+  const clearFocusRequest = useCallback(() => setFocusRequest(null), []);
   const { isOnboardingActive } = useOnboardingState();
   const { playError } = useSound();
   const agentSessions = useAgentSessions();
@@ -500,6 +501,7 @@ function App() {
                         onApprovalUpdate={handleApprovalUpdate}
                         onContinuationUpdate={handleContinuationUpdate}
                         focusRequest={focusRequest}
+                        onFocusConsumed={clearFocusRequest}
                       />
 
                       <AgentSessionSwitcher

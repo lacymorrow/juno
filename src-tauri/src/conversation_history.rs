@@ -634,6 +634,17 @@ pub(crate) fn is_spoken_row(row: &serde_json::Value) -> bool {
     )
 }
 
+/// Row index (in the payload sent to the chat, which indexes its conversation
+/// array 1:1 and puts it in `data-message-index`) of the `n`th user or
+/// assistant row.
+pub(crate) fn focus_row_index(rows: &[serde_json::Value], n: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| is_spoken_row(row))
+        .nth(n)
+        .map(|(i, _)| i)
+}
+
 /// Same, and ask the chat to bring one message into view (a search hit's match).
 /// `focus_ordinal` counts user and assistant rows only, which does not move when
 /// `to_ui_messages_for` adds "stopped" rows; it is resolved to a row of the
@@ -645,13 +656,7 @@ pub fn emit_loaded_at(
     focus_ordinal: Option<usize>,
 ) -> Result<(), String> {
     let rows = to_ui_messages_for(messages, !agent_running);
-    let focus_index = focus_ordinal.and_then(|n| {
-        rows.iter()
-            .enumerate()
-            .filter(|(_, row)| is_spoken_row(row))
-            .nth(n)
-            .map(|(i, _)| i)
-    });
+    let focus_index = focus_ordinal.and_then(|n| focus_row_index(&rows, n));
     app.emit(
         events::messages::CONVERSATION_LOADED,
         serde_json::json!({ "messages": rows, "focus_index": focus_index }),
@@ -1130,6 +1135,33 @@ mod tests {
         m.success = success;
         m.stopped = stopped;
         m
+    }
+
+    #[test]
+    fn focus_ordinal_lands_on_the_same_row_when_stopped_rows_are_added() {
+        // The loader inserts a "stopped" result for the unanswered call, which
+        // shifts every later row; the ordinal must still find the right one.
+        let mut asst = msg(Role::Assistant, "clicking");
+        asst.tool_calls = Some(vec![ToolCall {
+            id: "c".to_string(),
+            name: "click".to_string(),
+            input: serde_json::json!({}),
+        }]);
+        let messages = [
+            msg(Role::User, "first"),
+            asst,
+            msg(Role::User, "second"),
+            msg(Role::Assistant, "done"),
+        ];
+        let rows = to_ui_messages_for(&messages, true);
+        let at = |n: usize| focus_row_index(&rows, n).map(|i| rows[i]["content"].clone());
+        assert_eq!(at(0), Some(serde_json::json!("first")));
+        assert_eq!(at(1), Some(serde_json::json!("clicking")));
+        assert_eq!(at(2), Some(serde_json::json!("second")));
+        assert_eq!(at(3), Some(serde_json::json!("done")));
+        assert_eq!(focus_row_index(&rows, 4), None);
+        // A shift really happened: ordinal 2 is not row 2.
+        assert_ne!(focus_row_index(&rows, 2), Some(2));
     }
 
     #[test]

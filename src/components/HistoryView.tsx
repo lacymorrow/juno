@@ -74,6 +74,8 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
   const [selected, setSelected] = useState(0);
   // Only the newest query may write results: answers can arrive out of order.
   const searchSeq = useRef(0);
+  // The seq whose answer is on screen; Enter waits until it catches up.
+  const answeredSeq = useRef(0);
 
   const refresh = useCallback(async () => {
     try {
@@ -101,6 +103,7 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
     setSelected(0);
     const seq = ++searchSeq.current;
     if (!value.trim()) {
+      answeredSeq.current = seq;
       setHits([]);
       return;
     }
@@ -108,11 +111,17 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
       query: value,
     })
       .then((found) => {
-        if (seq === searchSeq.current) setHits(found);
+        if (seq === searchSeq.current) {
+          answeredSeq.current = seq;
+          setHits(found);
+        }
       })
       .catch(() => {
         // Fail silently: the list below still works.
-        if (seq === searchSeq.current) setHits([]);
+        if (seq === searchSeq.current) {
+          answeredSeq.current = seq;
+          setHits([]);
+        }
       });
   }, []);
 
@@ -125,7 +134,13 @@ export function HistoryView({ onLoad }: HistoryViewProps) {
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelected((i) => Math.max(i - 1, 0));
-    } else if (e.key === "Enter" && searching && hits[selected]) {
+    } else if (
+      e.key === "Enter" &&
+      !e.nativeEvent.isComposing &&
+      answeredSeq.current === searchSeq.current &&
+      searching &&
+      hits[selected]
+    ) {
       onLoad(hits[selected].id, hits[selected].message_index ?? undefined);
     }
   };
