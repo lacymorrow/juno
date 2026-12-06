@@ -56,9 +56,13 @@ pub fn current_session_id() -> Option<String> {
 /// process is a per-launch id, which that file cannot carry — it is
 /// pid-scoped and shared, deliberately, so the warm spare's fingerprint
 /// matches the turn that adopts it.
+/// A `BTreeMap` because `BTreeMap::new` is a `const fn` and `HashMap::new` is
+/// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
+/// one entry per in-flight out-of-band step, which is the width of one tool
+/// batch.
 static STEP_OWNERS: std::sync::Mutex<
-    std::collections::HashMap<String, Arc<crate::agents::AgentSession>>,
-> = std::sync::Mutex::new(std::collections::HashMap::new());
+    std::collections::BTreeMap<String, Arc<crate::agents::AgentSession>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// One session's claim on one out-of-band step, released when dropped.
 ///
