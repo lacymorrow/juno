@@ -87,9 +87,11 @@ pub const MIN_DROP_SECONDS: f32 = 2.0;
 /// - `transcription by eso`, `translation by eso`: an ESO subtitling credit,
 ///   seen mostly on `large-v2`/`v3`. The least attested entries; kept because
 ///   a person dictating exactly that, alone, over 2 s of slow audio is
-///   implausible. Kept deliberately short: every
-/// entry is a real thing someone could say, so each one is a small risk paid
-/// for by the two rules above, and a long list is a long list of risks.
+///   implausible.
+///
+/// Kept deliberately short: every entry is a real thing someone could say, so
+/// each one is a small risk paid for by the two rules above, and a long list is
+/// a long list of risks.
 ///
 /// `thanks`, `bye`, `goodbye` and `bye bye` were on this list and were taken
 /// off. Each is a plausible whole dictation on its own ("Thanks" in a chat
