@@ -131,6 +131,8 @@ impl WhisperSession {
                 // which `caption_boilerplate` keeps rather than judges. The
                 // conversion and fallbacks live in `from_whisper`, where they
                 // are unit tested: this file needs a loaded model to run.
+                // `audio` is the exact buffer `.full(params, audio)` decoded above
+                // (same binding), so t0/t1 index it with no offset or padding.
                 segments.push(TimedSegment::from_whisper(
                     seg,
                     state.full_get_segment_t0(i).ok(),
