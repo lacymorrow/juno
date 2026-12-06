@@ -14,6 +14,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
 import { Button } from "@/components/ui/button";
+import { useReplyIsCurrent } from "@/components/ui/reply-context";
 import { cn } from "@/lib/utils";
 import { COMMANDS } from "@/lib/constants.generated";
 import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
@@ -114,6 +115,11 @@ export function QueryButton({ query, label, primary, className }: QueryButtonPro
   const [status, setStatus] = useState<"idle" | "loading" | "sent" | "error">("idle");
   const resetToIdle = useCallback(() => setStatus("idle"), []);
   const scheduleReset = useStatusResetTimer(resetToIdle);
+  // A follow-up only makes sense under the reply it follows up. Once the
+  // conversation has moved past that reply the button goes inert: it stays
+  // where it was, so the record reads the same, but a press does nothing and
+  // cannot end whatever run is going now.
+  const current = useReplyIsCurrent();
 
   const handleClick = useCallback(async () => {
     setStatus("loading");
@@ -136,7 +142,8 @@ export function QueryButton({ query, label, primary, className }: QueryButtonPro
         size="card"
         variant={primary ? "default" : "secondary"}
         onClick={handleClick}
-        disabled={status === "loading"}
+        disabled={!current || status === "loading"}
+        data-state={current ? undefined : "superseded"}
         className={className}
       >
         {label || query}
@@ -145,6 +152,33 @@ export function QueryButton({ query, label, primary, className }: QueryButtonPro
         <span className="text-[11px] text-muted-foreground">Could not send that. Try again.</span>
       )}
     </span>
+  );
+}
+
+// ============================================================
+// InertButton — a bare <Button> the model wrote, bound to nothing
+// ============================================================
+
+/**
+ * The registry used to hand the model the raw shadcn Button. Nothing can be
+ * wired to it from markup, so every one it wrote was a button that did
+ * nothing when pressed: the dead-control defect. It still renders, so an
+ * answer that leaned on it keeps its words and its shape, but it is disabled,
+ * and it never takes a click. The working buttons are QueryButton, OpenButton
+ * and CopyButton.
+ */
+export function InertButton({
+  children,
+  className,
+}: {
+  children?: React.ReactNode;
+  className?: string;
+  [prop: string]: unknown;
+}) {
+  return (
+    <Button type="button" size="card" variant="secondary" disabled data-state="inert" className={className}>
+      {children}
+    </Button>
   );
 }
 
