@@ -222,6 +222,7 @@ interface CliSetupButtonProps extends ButtonCommonProps {
   tool: string;
   /** What is wrong: "missing" or "signed_out" */
   problem?: string;
+  /** Accepted so model-authored JSX still parses, and ignored: the text comes from `problem`. */
   label?: string;
   /** Id of the refused message to send again. Without a known one nothing is sent. */
   retry?: string;
@@ -237,8 +238,12 @@ type CliSetupOutcome =
  * Display only: Rust installs the tool or runs its sign-in, waits for the
  * browser, reads the sign-in state from the tool, and hands back the message
  * to send again. This button just asks and sends it.
+ *
+ * The text is derived from `problem`, never from the `label` prop: a model-authored
+ * reply can render this component, and must not be able to call an install button
+ * "Continue" (LAC-9836).
  */
-export function CliSetupButton({ tool, problem, label, retry, primary, className }: CliSetupButtonProps) {
+export function CliSetupButton({ tool, problem, retry, primary, className }: CliSetupButtonProps) {
   const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
   const [hint, setHint] = useState("");
   const missing = problem === "missing";
@@ -287,7 +292,7 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
         disabled={status === "working"}
         className={className}
       >
-        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (label ?? "Sign in")}
+        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (missing ? "Install" : "Sign in")}
       </Button>
       {status === "retry" && (
         <span className="text-[11px] text-muted-foreground">{hint}</span>
