@@ -257,7 +257,45 @@ struct AnthropicMessageResponse {
     _model: String,
     stop_reason: String, // e.g., "end_turn", "tool_use", "max_tokens"
     _stop_sequence: Option<String>,
-    // usage: ApiUsageInfo,
+    /// Thinking blocks the API dropped from the request it just answered. Present on every
+    /// response while the thinking block-binding controls beta is on the request, empty
+    /// when nothing was dropped; `default` because a response from a model without
+    /// thinking carries no such field.
+    #[serde(default)]
+    input_transformations: Vec<Value>,
+    /// What the request billed. Absent on no real response, but defaulted
+    /// rather than required so a shape change cannot fail the whole parse —
+    /// a missing cost figure must never cost the person their answer.
+    #[serde(default)]
+    usage: ApiUsageInfo,
+}
+
+/// The `usage` block on a non-streamed response.
+///
+/// Anthropic reports `input_tokens` **excluding** cache reads and writes, so
+/// the four are added, not nested. The cache fields are absent when nothing
+/// was cached, which is why every field defaults.
+#[derive(Serialize, Deserialize, Debug, Default)]
+struct ApiUsageInfo {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+}
+
+impl From<&ApiUsageInfo> for crate::cost_log::TokenUsage {
+    fn from(usage: &ApiUsageInfo) -> Self {
+        crate::cost_log::TokenUsage {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cache_read: usage.cache_read_input_tokens,
+            cache_write: usage.cache_creation_input_tokens,
+        }
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -460,16 +498,35 @@ const MESSAGE_CACHE_BREAKPOINTS: usize = MAX_CACHE_BREAKPOINTS - PREFIX_CACHE_BR
 /// TTL) as insurance when the newest entry misses — e.g. on the turn right after a batch prune.
 const CACHE_ANCHOR_STRIDE: usize = 8;
 
+/// Where Messages API requests go, and how they authenticate.
+#[derive(Clone)]
+enum Endpoint {
+    /// The Claude API, with an `x-api-key`.
+    Anthropic { api_key: String },
+    /// GitHub Copilot's Anthropic Messages endpoint, with the person's GitHub
+    /// token as a bearer. The token and API host are resolved per request by
+    /// [`super::copilot::session`], so a sign-in made after Juno started is
+    /// picked up without a restart.
+    Copilot { configured_token: Option<String> },
+}
+
 #[derive(Clone)]
 pub struct AnthropicBrain {
     client: Client,
-    api_key: String,
+    endpoint: Endpoint,
+    /// Whose catalog answers per-model questions (tool version, thinking,
+    /// fallbacks, price). The same model has a different ID on Copilot.
+    catalog: Provider,
     model: String,
     max_tokens: u32,
     system_prompt: Option<String>, // Optional system prompt
     streaming_enabled: bool,       // New field for streaming support
     #[allow(dead_code)]
     default_tool_choice: Option<ToolChoice>, // Default tool choice behavior
+    /// Set when the saved model was retired and ported at construction; taken
+    /// by the first streamed turn, which tells the person (LAC-6399).
+    pending_port_notice:
+        std::sync::Arc<std::sync::Mutex<Option<super::retired_model::PortedModel>>>,
     /// Thinking blocks captured from tool-use turns, keyed by the first tool_use id of that
     /// turn. The API requires the thinking blocks of the previous assistant turn to be
     /// replayed unchanged whenever that turn contained tool calls; our `Message` history only
@@ -477,6 +534,20 @@ pub struct AnthropicBrain {
     /// history is converted back into API messages. Bounded to `THINKING_CACHE_LIMIT` turns.
     thinking_cache:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<ApiContentBlock>>>>,
+}
+
+/// Whether the conversation's last message carries tool results back, which
+/// is what makes a request a follow-up step rather than a new question.
+///
+/// Only the last message is read, on purpose: anything a person typed after
+/// the tool results (a steering message) is a new question and is counted as
+/// one. Erring that way never under-reports what the person asked for.
+fn ends_with_tool_result(messages: &[ApiMessage]) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == "user"
+            && matches!(&message.content, ApiContent::Blocks(blocks)
+                if blocks.iter().any(|block| block.block_type == "tool_result"))
+    })
 }
 
 /// Maximum number of tool-use turns whose thinking blocks are retained for replay.
@@ -496,8 +567,32 @@ impl AnthropicBrain {
     ) -> Result<Self, AgentError> {
         use crate::agent::providers::types::Provider;
 
-        // Use centralized defaults from provider configuration
-        let model = model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string());
+        // A saved model the catalog has dropped is ported to the latest of its
+        // line (LAC-6399) rather than sent to an API that now answers 404.
+        let ported = model
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Anthropic, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => model.unwrap_or_else(|| Provider::Anthropic.default_model().to_string()),
+        };
+        Self::build(api_key, model, ported, max_tokens, system_prompt)
+    }
+
+    /// Builds the brain around a model that is already resolved. Nothing here
+    /// consults a catalog: [`Self::new`] ports against the Anthropic catalog and
+    /// [`Self::for_copilot`] against Copilot's, and running the first rule over
+    /// the second's ids would rewrite a valid dotted Copilot id into one
+    /// Copilot rejects.
+    fn build(
+        api_key: String,
+        model: String,
+        ported: Option<super::retired_model::PortedModel>,
+        max_tokens: Option<u32>,
+        system_prompt: Option<String>,
+    ) -> Result<Self, AgentError> {
+        use crate::agent::providers::types::Provider;
+
         let max_tokens =
             max_tokens.unwrap_or(crate::constants::agent::config::DEFAULT_MAX_TOKENS_ANTHROPIC);
 
@@ -518,10 +613,12 @@ impl AnthropicBrain {
 
         Ok(AnthropicBrain {
             client,
-            api_key,
+            endpoint: Endpoint::Anthropic { api_key },
+            catalog: Provider::Anthropic,
             model,
             max_tokens,
             system_prompt,
+            pending_port_notice: std::sync::Arc::new(std::sync::Mutex::new(ported)),
             streaming_enabled: true, // Default to streaming for real-time user experience
             default_tool_choice: None, // Default tool choice behavior
             thinking_cache: std::sync::Arc::new(std::sync::Mutex::new(
@@ -531,12 +628,12 @@ impl AnthropicBrain {
     }
 
     /// Creates a new AnthropicBrain from a CentralizedProviderConfig struct.
-    /// The key comes from the settings store, then the ANTHROPIC_API_KEY env
-    /// var (a .env file rather than the Tauri Store), then the key baked into
-    /// a demo build. The person's own key always wins.
+    /// The key comes from the credential store (`crate::secrets`), then the
+    /// ANTHROPIC_API_KEY env var, then the key baked into a demo build. The
+    /// person's own key always wins.
     pub fn from_config(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
         let api_key = crate::demo::resolve_api_key(
-            config.api_key.clone(),
+            crate::secrets::provider_key(&Provider::Anthropic),
             env::var("ANTHROPIC_API_KEY").ok(),
             crate::demo::api_key(),
         )
@@ -553,6 +650,181 @@ impl AnthropicBrain {
         )
     }
 
+    /// A brain that talks to Claude through GitHub Copilot.
+    ///
+    /// The request is the Claude API's, minus `fallbacks`: adaptive thinking,
+    /// the thinking-binding-controls beta with `block_binding`, prompt caching
+    /// and both computer-use shapes were accepted by the live Copilot endpoint
+    /// for every catalog row (2026-11-12, see #984).
+    ///
+    /// Nothing is checked here: the token is found and validated on the first
+    /// request (see [`super::copilot::session`]), so creating the brain never
+    /// fails for want of a sign-in and the error, when there is one, says how
+    /// to sign in. The model is settled then too (see
+    /// [`Self::on_copilot_plan`]).
+    pub fn for_copilot(config: &crate::settings::ProviderConfig) -> Result<Self, AgentError> {
+        let ported = config
+            .model
+            .as_deref()
+            .and_then(|saved| super::retired_model::resolve(&Provider::Copilot, saved));
+        let model = match &ported {
+            Some(p) => p.to_id.to_string(),
+            None => config
+                .model
+                .clone()
+                .filter(|m| Provider::Copilot.knows_model(m))
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string()),
+        };
+        let mut brain = Self::build(
+            String::new(),
+            model,
+            ported,
+            config.max_tokens,
+            config.system_prompt.clone(),
+        )?;
+        brain.endpoint = Endpoint::Copilot {
+            configured_token: crate::secrets::provider_key(&Provider::Copilot),
+        };
+        brain.catalog = Provider::Copilot;
+        Ok(brain)
+    }
+
+    /// The name people know this service by, for error messages.
+    fn service_name(&self) -> &'static str {
+        match self.endpoint {
+            Endpoint::Anthropic { .. } => "Anthropic API",
+            Endpoint::Copilot { .. } => "GitHub Copilot",
+        }
+    }
+
+    /// Whether the key in use is a demo build's rather than the person's.
+    fn using_demo_key(&self) -> bool {
+        match &self.endpoint {
+            Endpoint::Anthropic { api_key } => crate::demo::is_demo_key(api_key),
+            Endpoint::Copilot { .. } => false,
+        }
+    }
+
+    /// The Copilot credential for a request, or `None` on the Claude API.
+    /// `after_401` forgets the cached one first, so what comes back is
+    /// whatever sign-in is on the Mac now.
+    async fn copilot_session(
+        &self,
+        after_401: bool,
+    ) -> Result<Option<super::copilot::Session>, AgentError> {
+        match &self.endpoint {
+            Endpoint::Copilot { configured_token } => {
+                if after_401 {
+                    super::copilot::invalidate();
+                }
+                Ok(Some(
+                    super::copilot::session(configured_token.as_deref()).await?,
+                ))
+            }
+            Endpoint::Anthropic { .. } => Ok(None),
+        }
+    }
+
+    /// The Copilot credential for a turn, and this brain set to a model the
+    /// plan can call (a plan can have the picked one off and others on).
+    ///
+    /// In that order: the sign-in check is what reads the plan's model list,
+    /// and the model decides the shape of the whole request.
+    async fn on_copilot_plan(&self) -> Result<(Self, Option<super::copilot::Session>), AgentError> {
+        let session = self.copilot_session(false).await?;
+        let mut brain = self.clone();
+        brain.model = super::copilot::model_for(&self.model);
+        Ok((brain, session))
+    }
+
+    /// Send one Messages request, retrying what is worth retrying.
+    ///
+    /// `sign_in` supplies the Copilot credential (`None` on the Claude API);
+    /// it is a parameter so the retry rules can be tested against a local
+    /// server without a GitHub account.
+    async fn send_messages_request<P, F, Fut>(
+        &self,
+        payload: &P,
+        initiator: &str,
+        sign_in: F,
+    ) -> Result<reqwest::Response, AgentError>
+    where
+        P: Serialize + ?Sized,
+        F: Fn(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<super::copilot::Session>, AgentError>>,
+    {
+        let mut copilot_session = sign_in(false).await?;
+        let mut attempt = 0usize;
+        let mut signed_in_again = false;
+        loop {
+            let request = match (&self.endpoint, &copilot_session) {
+                (_, Some(session)) => self
+                    .client
+                    .post(session.messages_url())
+                    .bearer_auth(&session.token)
+                    .header("Copilot-Integration-Id", super::copilot::INTEGRATION_ID)
+                    .header("X-Initiator", initiator)
+                    .header("User-Agent", format!("Juno/{}", env!("CARGO_PKG_VERSION"))),
+                (Endpoint::Anthropic { api_key }, None) => self
+                    .client
+                    .post(ANTHROPIC_API_URL)
+                    .header("x-api-key", api_key),
+                (Endpoint::Copilot { .. }, None) => {
+                    return Err(AgentError::ConfigurationError(
+                        "GitHub Copilot is not signed in.".to_string(),
+                    ))
+                }
+            };
+            let sent = request
+                .header("anthropic-version", "2023-06-01") // Current stable API version
+                // Computer use beta + prompt caching (+ server-side fallbacks on supported models),
+                // comma-separated in a single header. Prompt caching reduces input token costs by
+                // ~90% and latency by ~50-80% for the stable system prompt and tool definitions.
+                .header("anthropic-beta", self.beta_header_value())
+                .header("content-type", "application/json")
+                .json(payload)
+                .send()
+                .await;
+            // A 401 from Copilot means the token was revoked or rotated
+            // since it was checked (`gh auth refresh`, a new sign-in).
+            // Find the current one and ask once more, so the person never
+            // sees it. Once only: a second 401 is a real answer, and the
+            // caller reports it.
+            let unauthorized = matches!(
+                &sent,
+                Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
+            );
+            if unauthorized && !signed_in_again && copilot_session.is_some() {
+                signed_in_again = true;
+                log::warn!("GitHub Copilot answered 401; checking the GitHub sign-in again");
+                copilot_session = sign_in(true).await?;
+                continue;
+            }
+            let delay = Self::SEND_RETRY_DELAYS.get(attempt).copied();
+            match (sent, delay) {
+                (Ok(r), Some(delay)) if Self::is_retryable_status(r.status()) => {
+                    log::warn!(
+                        "{} answered {}; retrying in {:?}",
+                        self.service_name(),
+                        r.status(),
+                        delay
+                    );
+                    drop(r);
+                    tokio::time::sleep(delay).await;
+                }
+                (Err(e), Some(delay)) if e.is_connect() => {
+                    log::warn!("Anthropic request failed ({}); retrying in {:?}", e, delay);
+                    tokio::time::sleep(delay).await;
+                }
+                (Ok(r), _) => return Ok(r),
+                (Err(e), _) => {
+                    return Err(AgentError::LlmError(format!("HTTP request failed: {}", e)))
+                }
+            }
+            attempt += 1;
+        }
+    }
+
     /// Statuses worth one more try before the turn fails: rate limited,
     /// overloaded (529), or a server or gateway error.
     fn is_retryable_status(status: reqwest::StatusCode) -> bool {
@@ -566,10 +838,24 @@ impl AnthropicBrain {
         std::time::Duration::from_millis(2500),
     ];
 
+    /// True when the error body is Anthropic's `invalid_request_error` about
+    /// data retention.
+    fn is_data_retention_refusal(error_body: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(error_body) else {
+            return false;
+        };
+        value.pointer("/error/type").and_then(|v| v.as_str()) == Some("invalid_request_error")
+            && value
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.to_lowercase().contains("data retention"))
+    }
+
     fn format_anthropic_http_error_for_user(
         status: reqwest::StatusCode,
         error_body: &str,
         using_demo_key: bool,
+        service: &str,
     ) -> String {
         // A demo build's key is not the person's, so API-shaped advice about it
         // is useless to them. Tell them the demo ended and where to go next.
@@ -587,6 +873,22 @@ impl AnthropicBrain {
 
         let trimmed = error_body.trim();
 
+        // A Covered Model (Fable 5.x) refuses an org or workspace without
+        // 30-day data retention with a 400 `invalid_request_error`. Key off the
+        // provider's own message, not a model ID, so a future Covered Model
+        // needs no change here. The message is Anthropic's documented text.
+        // Not for Copilot: its account settings are not Anthropic's.
+        if service != "GitHub Copilot"
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && Self::is_data_retention_refusal(trimmed)
+        {
+            return "This model needs 30-day data retention, and your Anthropic organization or \
+                    workspace doesn't have it (zero data retention accounts can't use it). \
+                    Pick another model, or turn on standard retention for a workspace: \
+                    https://platform.claude.com/docs/en/manage-claude/api-and-data-retention#model-specific-data-retention-requirements"
+                .to_string();
+        }
+
         // Prefer extracting a clean, user-facing message from Anthropic's structured error JSON.
         // Example shape:
         // {"type":"error","error":{"type":"invalid_request_error","message":"..."},"request_id":"..."}
@@ -601,12 +903,9 @@ impl AnthropicBrain {
             if let Some(message) = message {
                 let mut formatted = match error_type {
                     Some(error_type) => {
-                        format!(
-                            "Anthropic API error {} ({}): {}",
-                            status, error_type, message
-                        )
+                        format!("{} error {} ({}): {}", service, status, error_type, message)
                     }
-                    None => format!("Anthropic API error {}: {}", status, message),
+                    None => format!("{} error {}: {}", service, status, message),
                 };
 
                 if let Some(request_id) = request_id {
@@ -619,9 +918,9 @@ impl AnthropicBrain {
 
         // Never surface raw JSON blobs to the user; keep details in logs instead.
         if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
-            format!("Anthropic API returned error {}.", status)
+            format!("{} returned error {}.", service, status)
         } else {
-            format!("Anthropic API returned error {}: {}", status, trimmed)
+            format!("{} returned error {}: {}", service, status, trimmed)
         }
     }
 
@@ -634,7 +933,7 @@ impl AnthropicBrain {
     /// model declares no computer-use tool version — a chat-only or unknown
     /// model must not advertise a computer-use beta it cannot honour.
     fn resolve_computer_use_beta_header(&self) -> Option<&'static str> {
-        Provider::Anthropic.computer_use_beta_flag(&self.model)
+        self.catalog.computer_use_beta_flag(&self.model)
     }
 
     /// Whether the selected model drives the computer through the
@@ -644,12 +943,12 @@ impl AnthropicBrain {
     /// question that selects between the two wire formats; there is no model-ID
     /// list here or anywhere else.
     fn uses_computer_toolset(&self) -> bool {
-        Provider::Anthropic.uses_computer_toolset(&self.model)
+        self.catalog.uses_computer_toolset(&self.model)
     }
 
     /// The `toolset_name` this model's computer tool calls arrive with, if any.
     fn computer_toolset_name(&self) -> Option<&'static str> {
-        Provider::Anthropic.computer_toolset_name(&self.model)
+        self.catalog.computer_toolset_name(&self.model)
     }
 
     /// Route a raw `(name, toolset_name, input)` triple from the wire into the
@@ -687,17 +986,89 @@ impl AnthropicBrain {
         if let Some(computer_use) = self.resolve_computer_use_beta_header() {
             flags.insert(0, computer_use);
         }
-        if Provider::Anthropic.supports_server_side_fallbacks(&self.model) {
+        if self.catalog.supports_server_side_fallbacks(&self.model) {
             flags.push(crate::constants::api::beta_flags::SERVER_SIDE_FALLBACK);
+        }
+        if self.sends_thinking() {
+            flags.push(crate::constants::api::beta_flags::THINKING_BINDING_CONTROLS);
         }
         flags.join(",")
     }
 
+    /// Whether this request carries a `thinking` parameter at all.
+    ///
+    /// One predicate for two places: the `thinking` object itself and the beta flag that
+    /// permits the `block_binding` controls nested inside it. They must not drift — the
+    /// field without the header is a 400 on every request.
+    fn sends_thinking(&self) -> bool {
+        self.catalog.supports_adaptive_thinking(&self.model)
+    }
+
+    /// Take the port notice, if this brain still owes one. A poisoned lock is
+    /// recovered the way `retired_model::first_announcement` recovers its set:
+    /// the value is a plain `Option`, so a panic elsewhere cannot have left it
+    /// half-written, and swallowing the notice would hide the switch.
+    fn take_port_notice(&self) -> Option<super::retired_model::PortedModel> {
+        match self.pending_port_notice.lock() {
+            Ok(mut pending) => pending.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    /// Say a ported model is in use, and save it, before the request leaves
+    /// (LAC-6399). Done ahead of the send so a first request that fails still
+    /// tells the person why the model changed under them. Streaming turns get
+    /// the inline notice; the rest save quietly. No `AppHandle` (headless)
+    /// means no chat and no store, so there is nothing to do.
+    ///
+    /// The save ends in `update_provider_settings`, which emits
+    /// `provider_settings_changed` while the first request is in flight. Every
+    /// listener of that event was read (LAC-9722): the warm-spare and Codex
+    /// warm-thread re-primes (debounced, touch only their own spare), the
+    /// connectivity probe, and the frontend settings hook. None cancels,
+    /// restarts or rebuilds the running turn, whose brain is already built.
+    ///
+    /// Only the orchestrator's main brain is built before a turn starts;
+    /// specialists are built later, by delegation inside that turn. So the
+    /// main brain always settles the notice first, streaming or not.
+    fn settle_port_notice(&self, app_handle: Option<&tauri::AppHandle>, streaming: bool) {
+        let (Some(ported), Some(handle)) = (self.take_port_notice(), app_handle) else {
+            return;
+        };
+        if streaming {
+            super::retired_model::announce(handle, &ported);
+        } else {
+            super::retired_model::save_quietly(handle, &ported);
+        }
+    }
+
     /// `thinking` request parameter for the selected model, or `None` when the model does
     /// not accept adaptive thinking (older models would return 400).
+    ///
+    /// `block_binding.prefix_mismatch_behavior: "drop_block"` is the insurance on the
+    /// thinking blocks Juno replays on tool-use turns. From Fable 5.1 onward (so Fable 5.2,
+    /// Opus 5.5, Sonnet 5.5 and Haiku 5.5, which includes the default model) a replayed
+    /// block's signature is
+    /// bound to the prefix that produced it: the top-level `system` prompt, the `tools`
+    /// array, and every message before the block. Juno changes all three inside a live
+    /// conversation — the system prompt is rebuilt per turn from live settings and the MCP
+    /// tool list (`anthropic::next_turn_system_prompt`), and the screenshot pruner rewrites
+    /// older message content in batches. The default on a mismatch is a 400 that kills the
+    /// turn; `"drop_block"` drops the offending blocks and answers anyway. Dropping costs
+    /// output tokens (the model re-derives what it had already reasoned through), which is
+    /// the better trade against losing the turn, and each drop is reported in the response's
+    /// `input_transformations` so it is visible rather than silent.
+    ///
+    /// Models that do not run the prefix check accept the object and report only
+    /// model-binding drops, so one request body is correct across the catalog and this
+    /// needs no per-model capability flag.
     fn thinking_param(&self) -> Option<Value> {
-        if Provider::Anthropic.supports_adaptive_thinking(&self.model) {
-            Some(serde_json::json!({ "type": "adaptive", "display": "summarized" }))
+        if self.sends_thinking() {
+            Some(serde_json::json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+            }))
         } else {
             None
         }
@@ -705,7 +1076,7 @@ impl AnthropicBrain {
 
     /// `fallbacks` request parameter for the selected model.
     fn fallbacks_param(&self) -> Option<Value> {
-        if Provider::Anthropic.supports_server_side_fallbacks(&self.model) {
+        if self.catalog.supports_server_side_fallbacks(&self.model) {
             Some(Value::String("default".to_string()))
         } else {
             None
@@ -749,7 +1120,8 @@ impl AnthropicBrain {
     /// Opus 4.5+ models require newer tool type identifiers (e.g. computer_20251124,
     /// text_editor_20250728) while older models use the registered defaults.
     fn resolve_tool_api_type(&self, tool_name: &str, registered_type: &str) -> String {
-        Provider::Anthropic.resolve_tool_type(tool_name, registered_type, &self.model)
+        self.catalog
+            .resolve_tool_type(tool_name, registered_type, &self.model)
     }
 
     /// How many of the oldest screenshots to prune, given how many are in the history.
@@ -979,13 +1351,77 @@ impl AnthropicBrain {
         }
     }
 
+    /// Pull `input_transformations` out of a streaming event, wherever it rides.
+    ///
+    /// `message_start` carries it on the `message` object. After a mid-stream
+    /// server-side fallback the final `message_delta` carries it *again* with the
+    /// serving model's entries, and the docs do not fix whether it sits at the event
+    /// top level or under `delta` there, so both are accepted.
+    fn event_input_transformations(event: &Value) -> Option<&Vec<Value>> {
+        event
+            .get("message")
+            .and_then(|m| m.get("input_transformations"))
+            .or_else(|| event.get("input_transformations"))
+            .or_else(|| {
+                event
+                    .get("delta")
+                    .and_then(|d| d.get("input_transformations"))
+            })
+            .and_then(|t| t.as_array())
+    }
+
+    /// How many of these entries are blocks the API actually discarded.
+    ///
+    /// Only `thinking_dropped` is a loss. `thinking_mismatch_allowed` is the grace path
+    /// for accounts created before the enforcement cutoff: the block failed the prefix
+    /// check, was passed to the model anyway and was billed, so nothing was lost.
+    /// Counting the whole array as dropped overstates the damage.
+    fn dropped_thinking_count(transformations: &[Value]) -> usize {
+        transformations
+            .iter()
+            .filter(|entry| entry.get("type").and_then(|t| t.as_str()) == Some("thinking_dropped"))
+            .count()
+    }
+
+    /// Log what the prefix check did to the thinking blocks Juno replayed, if anything.
+    ///
+    /// `input_transformations` rides on every response once the thinking block-binding
+    /// controls beta is on the request. An empty array is the healthy case and says
+    /// nothing. A non-empty one means the check fired on a replayed block, and `type`
+    /// says what the API did about it: `thinking_dropped` is the block discarded instead
+    /// of 400ing the turn (`prefix_mismatch_behavior: "drop_block"`), a silent quality
+    /// loss worth writing down because the model answered that turn without reasoning it
+    /// had already done; `thinking_mismatch_allowed` is the pre-cutoff grace path, where
+    /// the block reached the model and was billed. `reason` says why the check fired, and
+    /// there are three: `prefix_binding_mismatch` is Juno editing the prefix under a live
+    /// conversation, `model_binding_mismatch` is the conversation moving to a model that
+    /// cannot read the earlier model's blocks (including the server-side fallback Juno
+    /// itself asks for with `fallbacks: "default"`), and `organization_binding_mismatch`
+    /// is a block from another account. Unknown entries are logged as-is rather than
+    /// filtered; the API adds values over time.
+    fn log_input_transformations(transformations: &[Value]) {
+        if transformations.is_empty() {
+            return;
+        }
+        log::warn!(
+            "Anthropic prefix check fired on {} replayed thinking block(s), {} dropped: {:?}",
+            transformations.len(),
+            Self::dropped_thinking_count(transformations),
+            transformations
+        );
+    }
+
     /// Handle streaming response from Anthropic API with XML-based TTS extraction
     /// Returns: (accumulated_text, tool_calls, stop_reason, stream_was_started, thinking_blocks)
+    ///
+    /// A cancel on `cancel_rx` stops reading at once and drops the connection;
+    /// the caller sees it on the receiver and ends the turn as cancelled.
     async fn handle_streaming_response<F>(
         &self,
         response: reqwest::Response,
         app_handle: Option<&tauri::AppHandle>,
         message_id: Option<String>,
+        mut cancel_rx: Option<crate::state::CancelReceiver>,
         mut on_text_chunk: F,
     ) -> Result<(String, Vec<ToolCall>, String, bool, Vec<ApiContentBlock>), AgentError>
     where
@@ -994,6 +1430,12 @@ impl AnthropicBrain {
         let mut accumulated_text = String::new();
         let mut tool_calls = Vec::new();
         let mut stop_reason = String::new();
+
+        // What this request billed. Accumulated across `message_start` and
+        // `message_delta`, written once when the stream ends — see the record
+        // after the loop.
+        let request_started = std::time::Instant::now();
+        let mut turn_usage = crate::cost_log::TokenUsage::default();
 
         // TTS XML parsing state (shared parser, see agent::tts_tags)
         let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
@@ -1030,7 +1472,24 @@ impl AnthropicBrain {
         let lines_stream = LinesStream::new(tokio::io::BufReader::new(reader).lines());
         tokio::pin!(lines_stream);
 
-        while let Some(line_result) = lines_stream.next().await {
+        // Escape lands here mid-answer. It used to be checked only between
+        // steps, so a long answer streamed and was spoken to its end after the
+        // person asked Juno to stop.
+        let mut cancelled = false;
+        loop {
+            let next = match cancel_rx.as_mut() {
+                Some(rx) => tokio::select! {
+                    line = lines_stream.next() => line,
+                    _ = until_cancelled(rx) => {
+                        cancelled = true;
+                        break;
+                    }
+                },
+                None => lines_stream.next().await,
+            };
+            let Some(line_result) = next else {
+                break;
+            };
             let line = line_result
                 .map_err(|e| AgentError::LlmError(format!("Failed to read stream line: {}", e)))?;
 
@@ -1071,6 +1530,24 @@ impl AnthropicBrain {
                     match event_type {
                         "message_start" => {
                             log::debug!("Stream: message started");
+                            // Thinking blocks the API dropped arrive here, on the `message`
+                            // object of the opening event. They can also arrive a second
+                            // time on the final `message_delta` after a mid-stream
+                            // server-side fallback, which the `message_delta` arm reads.
+                            if let Some(transformations) =
+                                Self::event_input_transformations(&event_data)
+                            {
+                                Self::log_input_transformations(transformations);
+                            }
+                            // The prompt's token counts arrive here, split into
+                            // fresh input, cache reads and cache writes. On a
+                            // computer-use turn the cache reads are most of the
+                            // bill, so dropping this event loses the cost.
+                            if let Some(usage) = event_data.pointer("/message/usage") {
+                                turn_usage.merge_max(
+                                    crate::cost_log::TokenUsage::from_anthropic_json(usage),
+                                );
+                            }
                         }
                         "content_block_start" => {
                             if let Some(content_block) = event_data.get("content_block") {
@@ -1352,6 +1829,28 @@ impl AnthropicBrain {
                                     stop_reason = reason.to_string();
                                 }
                             }
+                            // A mid-stream server-side fallback re-reports the
+                            // transformations here, with the serving model's entries.
+                            // These are the drops `message_start` cannot have seen: the
+                            // fallback is what invalidated the blocks, and it happens
+                            // after the opening event. The two sets overlap but are not
+                            // identical: `block_binding` rides on adaptive thinking, while
+                            // `fallbacks_param` reads `server_side_fallback`, and Haiku 5.5
+                            // gets the first and declines the second. So on every model that
+                            // does fall back this is a common drop rather than an edge case,
+                            // and it takes the whole replayed set with it.
+                            if let Some(transformations) =
+                                Self::event_input_transformations(&event_data)
+                            {
+                                Self::log_input_transformations(transformations);
+                            }
+                            // The final output count rides on this same event,
+                            // a sibling of `delta` rather than inside it.
+                            if let Some(usage) = event_data.get("usage") {
+                                turn_usage.merge_max(
+                                    crate::cost_log::TokenUsage::from_anthropic_json(usage),
+                                );
+                            }
                         }
                         "message_stop" => {
                             log::debug!("Stream: message completed");
@@ -1365,6 +1864,18 @@ impl AnthropicBrain {
                         }
                     }
                 }
+            }
+        }
+
+        // A reasoning panel open when the stream was cut stops spinning.
+        if cancelled {
+            log::info!("Anthropic stream cancelled; the connection is dropped");
+            if let (Some(handle), Some(msg_id), Some(text)) = (
+                app_handle,
+                api_thinking_message_id.as_ref(),
+                current_thinking_content.as_ref(),
+            ) {
+                crate::agent::tool_logger::emit_thinking_end(handle, msg_id.clone(), text.clone());
             }
         }
 
@@ -1408,7 +1919,8 @@ impl AnthropicBrain {
         // Flush any TTS state left at end of stream: an unterminated block is
         // still spoken, and a partial tag held in the buffer is shown as text.
         let (tail_display, tail_spoken) = tts_stream.finish();
-        if !tail_spoken.is_empty() {
+        // Nothing more is said once the person has asked Juno to stop.
+        if !tail_spoken.is_empty() && !cancelled {
             log::warn!(
                 "Stream ended inside a <TTS> block; speaking the partial content: {:?}",
                 tail_spoken
@@ -1422,6 +1934,22 @@ impl AnthropicBrain {
             );
             accumulated_text.push_str(&tail_display);
         }
+
+        // One cost record per request, written here rather than at
+        // `message_stop` so a stream that dies mid-answer is still counted:
+        // those tokens were billed, and a failed task spends the person's
+        // credit exactly like a successful one.
+        crate::cost_log::record_turn(
+            &self.catalog,
+            &self.model,
+            turn_usage,
+            request_started.elapsed().as_millis() as u64,
+            if stop_reason.is_empty() {
+                "incomplete"
+            } else {
+                &stop_reason
+            },
+        );
 
         Ok((
             accumulated_text,
@@ -1685,6 +2213,24 @@ impl AnthropicBrain {
     }
 }
 
+/// Resolves once the run is cancelled. Never resolves for a sender that is
+/// gone, since nothing can cancel then. Reads with `borrow` rather than
+/// `wait_for` so no guard is held across an await.
+async fn until_cancelled(rx: &mut crate::state::CancelReceiver) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn is_cancelled(rx: Option<&crate::state::CancelReceiver>) -> bool {
+    rx.is_some_and(|rx| *rx.borrow())
+}
+
 /// Save API request to file for debugging in development mode only
 #[cfg(debug_assertions)]
 async fn save_debug_request(request: &AnthropicRequest) {
@@ -1745,9 +2291,56 @@ impl AgentBrain for AnthropicBrain {
         available_tools: &[ToolDefinition],
         app_handle: Option<tauri::AppHandle>,
         message_id: Option<String>,
-        // Cancellation is enforced by AgentRunner between steps for the HTTP
-        // provider; only subprocess-based brains (Claude CLI) consume this.
-        _cancel_rx: Option<crate::state::CancelReceiver>,
+        // The run's cancel channel (merged session+global for session-tracked
+        // runs). Raced against the request and every streamed line, so Escape
+        // ends a turn mid-answer instead of after it.
+        cancel_rx: Option<crate::state::CancelReceiver>,
+    ) -> Result<AgentAction, AgentError> {
+        if !matches!(self.endpoint, Endpoint::Copilot { .. }) {
+            return self
+                .run_turn(
+                    messages,
+                    available_tools,
+                    app_handle,
+                    message_id,
+                    cancel_rx,
+                    None,
+                )
+                .await;
+        }
+        // Escape also ends a slow sign-in lookup (`gh`, then GitHub);
+        // dropping the future kills the `gh` child.
+        let (brain, session) = match cancel_rx.clone() {
+            Some(mut rx) => tokio::select! {
+                planned = self.on_copilot_plan() => planned?,
+                _ = until_cancelled(&mut rx) => return Err(AgentError::Terminated),
+            },
+            None => self.on_copilot_plan().await?,
+        };
+        brain
+            .run_turn(
+                messages,
+                available_tools,
+                app_handle,
+                message_id,
+                cancel_rx,
+                session,
+            )
+            .await
+    }
+}
+
+impl AnthropicBrain {
+    /// One turn with the model this brain names. `session` is the Copilot
+    /// credential already looked up for it, `None` on the Claude API.
+    async fn run_turn(
+        &self,
+        messages: &[Message],
+        available_tools: &[ToolDefinition],
+        app_handle: Option<tauri::AppHandle>,
+        message_id: Option<String>,
+        cancel_rx: Option<crate::state::CancelReceiver>,
+        session: Option<super::copilot::Session>,
     ) -> Result<AgentAction, AgentError> {
         // --- 1. Prepare API Request ---
         let mut api_messages = Vec::new();
@@ -1870,12 +2463,11 @@ impl AgentBrain for AnthropicBrain {
                                         source: Some(ApiImageSource {
                                             source_type: "base64".to_string(),
                                             // Screenshots are JPEG; zoom crops are PNG.
-                                            media_type: if base64_data.starts_with("iVBOR") {
-                                                "image/png"
-                                            } else {
-                                                "image/jpeg"
-                                            }
-                                            .to_string(),
+                                            media_type:
+                                                crate::agent::tools::anthropic_computer_use::screenshot_media_type(
+                                                    base64_data,
+                                                )
+                                                .to_string(),
                                             data: base64_data.to_string(),
                                         }),
                                         text: None,
@@ -1899,12 +2491,7 @@ impl AgentBrain for AnthropicBrain {
                                     ApiToolResultContent::Blocks(blocks)
                                 } else {
                                     // Computer tool result without screenshot (e.g., click, type)
-                                    let text = json_value
-                                        .get("output")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Action completed")
-                                        .to_string();
-                                    ApiToolResultContent::Text(text)
+                                    ApiToolResultContent::Text(computer_result_text(&json_value))
                                 }
                             }
                             // Extract stdout for command results
@@ -2221,43 +2808,39 @@ impl AgentBrain for AnthropicBrain {
             Self::sanitize_request_for_logging(&request_payload)
         );
 
-        crate::turn_timing::note_llm("anthropic", &self.model);
+        // Before the send, not after the reply: a first request that fails
+        // (bad key, offline) must not swallow the notice (LAC-6399).
+        self.settle_port_notice(app_handle.as_ref(), use_streaming);
+
+        crate::turn_timing::note_llm(self.catalog.id(), &self.model);
         crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
         // A blip (connect failure, 429, 5xx, 529) before anything streamed is
         // retried twice with a short pause; nothing has reached the person
         // yet, so a retry is invisible. Anything else returns at once.
-        let mut attempt = 0usize;
-        let response = loop {
-            let sent = self
-                .client
-                .post(ANTHROPIC_API_URL)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01") // Current stable API version
-                // Computer use beta + prompt caching (+ server-side fallbacks on supported models),
-                // comma-separated in a single header. Prompt caching reduces input token costs by
-                // ~90% and latency by ~50-80% for the stable system prompt and tool definitions.
-                .header("anthropic-beta", self.beta_header_value())
-                .header("content-type", "application/json")
-                .json(&request_payload)
-                .send()
-                .await;
-            let delay = Self::SEND_RETRY_DELAYS.get(attempt).copied();
-            match (sent, delay) {
-                (Ok(r), Some(delay)) if Self::is_retryable_status(r.status()) => {
-                    log::warn!("Anthropic answered {}; retrying in {:?}", r.status(), delay);
-                    drop(r);
-                    tokio::time::sleep(delay).await;
-                }
-                (Err(e), Some(delay)) if e.is_connect() => {
-                    log::warn!("Anthropic request failed ({}); retrying in {:?}", e, delay);
-                    tokio::time::sleep(delay).await;
-                }
-                (Ok(r), _) => break r,
-                (Err(e), _) => {
-                    return Err(AgentError::LlmError(format!("HTTP request failed: {}", e)))
+        // Times the non-streaming path's request. The streaming path keeps its
+        // own clock inside `handle_streaming_response`, which is where its
+        // record is written.
+        let request_started = std::time::Instant::now();
+        let initiator = super::copilot::initiator(ends_with_tool_result(&request_payload.messages));
+        // The turn's credential was looked up before the payload was built;
+        // only a 401 asks again, inside `send` where Escape ends it too.
+        let send = self.send_messages_request(&request_payload, initiator, |after_401| {
+            let looked_up = session.clone().filter(|_| !after_401);
+            async move {
+                match looked_up {
+                    Some(session) => Ok(Some(session)),
+                    None => self.copilot_session(after_401).await,
                 }
             }
-            attempt += 1;
+        });
+        // Escape while the request is in flight (or between retries) ends the
+        // turn here; dropping the future drops the connection.
+        let response = match cancel_rx.clone() {
+            Some(mut rx) => tokio::select! {
+                sent = send => sent?,
+                _ = until_cancelled(&mut rx) => return Err(AgentError::Terminated),
+            },
+            None => send.await?,
         };
 
         // --- 3. Parse API Response ---
@@ -2268,15 +2851,29 @@ impl AgentBrain for AnthropicBrain {
                 .await
                 .unwrap_or_else(|_| "Failed to read error body".to_string());
             log::error!(
-                "Anthropic API Error: Status {}, Body: {}",
+                "{} Error: Status {}, Body: {}",
+                self.service_name(),
                 status,
                 error_body
             );
+            if matches!(self.endpoint, Endpoint::Copilot { .. })
+                && status == reqwest::StatusCode::UNAUTHORIZED
+            {
+                // Still refused after signing in again above. Drop the token
+                // so the next turn starts from a fresh look.
+                super::copilot::invalidate();
+                return Err(AgentError::LlmError(
+                    "GitHub Copilot did not accept the GitHub sign-in. Run `gh auth login` \
+                     in Terminal, then try again."
+                        .to_string(),
+                ));
+            }
             return Err(AgentError::LlmError(
                 Self::format_anthropic_http_error_for_user(
                     status,
                     &error_body,
-                    crate::demo::is_demo_key(&self.api_key),
+                    self.using_demo_key(),
+                    self.service_name(),
                 ),
             ));
         }
@@ -2296,6 +2893,7 @@ impl AgentBrain for AnthropicBrain {
                     response,
                     Some(&app_handle),
                     Some(message_id.clone()),
+                    cancel_rx.clone(),
                     |chunk, tts_list| {
                         // Emit text chunk event - pass first TTS item if available for backward compatibility
                         crate::agent::tool_logger::emit_streaming_text_chunk(
@@ -2337,6 +2935,20 @@ impl AgentBrain for AnthropicBrain {
             }
 
             let final_display_text = accumulated_text;
+
+            // Cancelled mid-answer: close the bubble on what was already shown
+            // and end the turn. Neither the tools it asked for nor the rest of
+            // the answer is wanted any more; the runner keeps what was shown.
+            if is_cancelled(cancel_rx.as_ref()) {
+                if stream_was_started {
+                    crate::agent::tool_logger::emit_stream_end(
+                        &app_handle,
+                        message_id,
+                        final_display_text,
+                    );
+                }
+                return Err(AgentError::Terminated);
+            }
 
             // Always emit stream_start + stream_end so the frontend knows a response happened.
             // For TTS-only responses, display_text is empty but we still need to notify the
@@ -2398,6 +3010,15 @@ impl AgentBrain for AnthropicBrain {
             log::debug!(
                 "Received response from Anthropic: {:?}",
                 Self::sanitize_response_for_logging(&response_body)
+            );
+            Self::log_input_transformations(&response_body.input_transformations);
+
+            crate::cost_log::record_turn(
+                &self.catalog,
+                &self.model,
+                (&response_body.usage).into(),
+                request_started.elapsed().as_millis() as u64,
+                &response_body.stop_reason,
             );
 
             // --- 4. Determine AgentAction ---
@@ -2496,6 +3117,24 @@ impl StreamingAgentBrain for AnthropicBrain {
 
     fn set_streaming_enabled(&mut self, enabled: bool) {
         self.streaming_enabled = enabled;
+    }
+}
+
+/// What the model reads for a computer-tool result that carries no picture.
+///
+/// A result that is only a sentence (`output`) is that sentence. Anything else
+/// goes as it is: an element listing, what an action changed, the control it
+/// pressed, why it was refused. Replacing those with a fixed "Action
+/// completed" left the model unable to read a listing or learn of a failure.
+fn computer_result_text(result: &serde_json::Value) -> String {
+    let only_a_sentence = result.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "output" | "success"))
+    });
+    match result.get("output").and_then(|v| v.as_str()) {
+        Some(output) if only_a_sentence => output.to_string(),
+        _ => result.to_string(),
     }
 }
 
@@ -2630,11 +3269,16 @@ mod computer_toolset_request_tests {
 
     #[test]
     fn toolset_only_models_select_the_toolset_path() {
-        // Claude 5.5 and later accept no earlier tool type, so they are the
+        // The current lineup accepts no earlier tool type, so these are the
         // models worth the toolset's ~2x input-token overhead. Every other
         // toolset-GA model stays on `computer_20251124` and is covered by the
         // test below.
-        for model in [model_ids::CLAUDE_OPUS_5_5, model_ids::CLAUDE_SONNET_5_5] {
+        for model in [
+            model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_5,
+            model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_HAIKU_5_5,
+        ] {
             let b = brain(model);
             assert!(b.uses_computer_toolset(), "{model} should use the toolset");
             assert_eq!(b.computer_toolset_name(), Some("computer"));
@@ -2660,7 +3304,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer_20251124"),
             (model_ids::CLAUDE_SONNET_4_6, "computer_20251124"),
             (model_ids::CLAUDE_OPUS_4_5, "computer_20251124"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer_20250124"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer_20250124"),
         ] {
             let b = brain(model);
@@ -2681,7 +3324,12 @@ mod computer_toolset_request_tests {
     /// rather than an exact string.
     #[test]
     fn toolset_models_send_no_computer_use_beta_flag() {
-        for model in [model_ids::CLAUDE_OPUS_5_5, model_ids::CLAUDE_SONNET_5_5] {
+        for model in [
+            model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_5,
+            model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_HAIKU_5_5,
+        ] {
             let b = brain(model);
             assert_eq!(b.resolve_computer_use_beta_header(), None, "{model}");
             let header = b.beta_header_value();
@@ -2705,7 +3353,6 @@ mod computer_toolset_request_tests {
             (model_ids::CLAUDE_OPUS_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_SONNET_4_6, "computer-use-2025-11-24"),
             (model_ids::CLAUDE_OPUS_4_5, "computer-use-2025-11-24"),
-            (model_ids::CLAUDE_SONNET_4_5, "computer-use-2025-01-24"),
             (model_ids::CLAUDE_HAIKU_4_5, "computer-use-2025-01-24"),
         ] {
             let b = brain(model);
@@ -2719,6 +3366,27 @@ mod computer_toolset_request_tests {
     }
 
     // --- tool_result echo ---
+
+    #[test]
+    fn a_computer_result_without_a_picture_reaches_the_model() {
+        use serde_json::json;
+        for result in [
+            json!({ "window": { "id": 1 }, "elements": [{ "id": "e1", "role": "button" }] }),
+            json!({ "success": true, "window_changes": { "changes": "No change" } }),
+            json!({ "is_error": true, "error": "e3 is no longer listed" }),
+            json!({ "success": true, "output": "Typed", "pressed": { "role": "button" } }),
+        ] {
+            let text = super::computer_result_text(&result);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).ok(),
+                Some(result)
+            );
+        }
+        assert_eq!(
+            super::computer_result_text(&json!({ "success": true, "output": "X: 4, Y: 2" })),
+            "X: 4, Y: 2"
+        );
+    }
 
     #[test]
     fn tool_result_omits_toolset_name_on_the_legacy_path() {
@@ -2777,8 +3445,257 @@ mod computer_toolset_request_tests {
     }
 }
 
+/// The `thinking` request parameter, and the one thing about it that cannot be got
+/// wrong: `block_binding` is only legal with its beta flag on the same request.
+#[cfg(test)]
+mod thinking_block_binding_tests {
+    use super::*;
+    use crate::agent::providers::types::model_ids;
+    use crate::constants::api::beta_flags::THINKING_BINDING_CONTROLS;
+
+    fn brain(model: &str) -> AnthropicBrain {
+        AnthropicBrain::new("test-key".to_string(), Some(model.to_string()), None, None)
+            .expect("brain construction only builds an HTTP client")
+    }
+
+    fn binding(model: &str) -> Option<Value> {
+        brain(model).thinking_param()?.get("block_binding").cloned()
+    }
+
+    /// The models that run the prefix check on replayed thinking blocks. Juno rebuilds the
+    /// system prompt and the tool list every turn and rewrites older screenshots in
+    /// batches, so a replayed block *will* fail the check mid-conversation; without this
+    /// the API answers with a 400 that kills the turn.
+    #[test]
+    fn prefix_check_models_ask_the_api_to_drop_stale_thinking_blocks() {
+        for model in [
+            model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_FABLE_5_1,
+            model_ids::CLAUDE_OPUS_5_5,
+            model_ids::CLAUDE_SONNET_5_5,
+            // Haiku 5.5 joined this list by gaining adaptive thinking, and for
+            // it `drop_block` is not insurance but a requirement: the
+            // computer-use-tool page says client-side pruning on Haiku 5.5
+            // "invalidates every later thinking block already in the history",
+            // and Juno's screenshot pruner rewrites earlier turns on every long
+            // run.
+            //
+            // One condition, and it is a live trap. That page: "If you must
+            // prune on Claude Sonnet 5.5 or Claude Haiku 5.5:
+            // `prefix_mismatch_behavior` works only with
+            // `thinking: {"type": "adaptive"}`." Juno sends exactly that, so
+            // this holds — but Sonnet 5.5 also accepts
+            // `thinking: {"type": "between_tools"}`, and switching either model
+            // to it would silently void the field while leaving this test
+            // green, because the test reads the `block_binding` object and not
+            // the `type` beside it.
+            model_ids::CLAUDE_HAIKU_5_5,
+        ] {
+            assert_eq!(
+                binding(model),
+                Some(serde_json::json!({ "prefix_mismatch_behavior": "drop_block" })),
+                "{model} would 400 mid-conversation on a replayed thinking block"
+            );
+            // The field is only honoured alongside `thinking.type: "adaptive"`,
+            // so asserting the object alone would stay green while the setting
+            // it depends on was swapped out from under it.
+            assert_eq!(
+                brain(model)
+                    .thinking_param()
+                    .as_ref()
+                    .and_then(|t| t.get("type"))
+                    .and_then(|t| t.as_str()),
+                Some("adaptive"),
+                "{model} sends block_binding, which needs thinking.type=adaptive"
+            );
+        }
+    }
+
+    /// The trap this guards: `block_binding` without
+    /// `thinking-binding-controls-2026-08-01` is a 400 on *every* request, which is worse
+    /// than the bug it fixes. Asserted over the whole catalog in both directions, so
+    /// neither half can be added or removed alone.
+    #[test]
+    fn block_binding_never_ships_without_its_beta_flag() {
+        for def in Provider::Anthropic.model_definitions() {
+            let b = brain(def.id);
+            let sends_binding = b
+                .thinking_param()
+                .is_some_and(|t| t.get("block_binding").is_some());
+            let sends_flag = b.beta_header_value().contains(THINKING_BINDING_CONTROLS);
+            assert_eq!(
+                sends_binding, sends_flag,
+                "{} sends block_binding={sends_binding} with beta flag={sends_flag}",
+                def.id
+            );
+        }
+    }
+
+    /// Models with no adaptive thinking get no `thinking` object at all, so they must not
+    /// pick up the beta flag either.
+    #[test]
+    fn models_without_adaptive_thinking_send_neither_half() {
+        let model = model_ids::CLAUDE_HAIKU_4_5;
+        let b = brain(model);
+        assert!(
+            b.thinking_param().is_none(),
+            "{model} must send no thinking parameter"
+        );
+        assert!(
+            !b.beta_header_value().contains(THINKING_BINDING_CONTROLS),
+            "{model} sent the binding-controls flag with no thinking object"
+        );
+    }
+
+    /// The wire shape, not just the helper's return value: the field has to survive
+    /// serialization at the nesting the API expects, `thinking.block_binding.
+    /// prefix_mismatch_behavior`. A `skip_serializing_if` or a rename on the way out
+    /// would pass every assertion above and still send nothing.
+    #[test]
+    fn the_serialized_request_carries_the_binding_at_the_documented_path() {
+        let b = brain(model_ids::CLAUDE_OPUS_5_5);
+        let request = AnthropicRequest {
+            model: b.model.clone(),
+            messages: Vec::new(),
+            tools: None,
+            system: None,
+            max_tokens: 1024,
+            stream: None,
+            tool_choice: None,
+            thinking: b.thinking_param(),
+            fallbacks: b.fallbacks_param(),
+        };
+        let json = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(
+            json["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            serde_json::json!("drop_block")
+        );
+    }
+
+    /// `block_binding` rides *alongside* the existing shape. Losing `display: summarized`
+    /// empties the UI's reasoning panel, which is how this change could regress silently.
+    #[test]
+    fn the_existing_thinking_shape_is_unchanged() {
+        let thinking = brain(model_ids::CLAUDE_OPUS_5_5)
+            .thinking_param()
+            .expect("the default model sends thinking");
+        assert_eq!(thinking["type"], serde_json::json!("adaptive"));
+        assert_eq!(thinking["display"], serde_json::json!("summarized"));
+    }
+
+    fn dropped(reason: &str) -> Value {
+        serde_json::json!({"type": "thinking_dropped", "reason": reason, "index": 0})
+    }
+
+    /// The opening event's own shape: the array hangs off the `message` object.
+    #[test]
+    fn transformations_are_read_from_message_start() {
+        let event = serde_json::json!({
+            "type": "message_start",
+            "message": {"input_transformations": [dropped("prefix_binding_mismatch")]},
+        });
+        assert_eq!(
+            AnthropicBrain::event_input_transformations(&event).map(Vec::len),
+            Some(1)
+        );
+    }
+
+    /// A mid-stream server-side fallback re-reports the transformations on the final
+    /// `message_delta`, and those entries are the ones `message_start` cannot have seen.
+    /// Juno requests fallbacks on most of the models that get `block_binding` (Haiku 5.5
+    /// is the exception: `server_side_fallback: false`), so reading only `message_start`
+    /// makes the most likely drop in the whole feature invisible.
+    /// The docs do not fix the nesting at this event, so both shapes must be accepted.
+    #[test]
+    fn transformations_are_read_from_a_fallback_message_delta() {
+        let at_top_level = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "input_transformations": [dropped("model_binding_mismatch")],
+        });
+        let under_delta = serde_json::json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "end_turn",
+                "input_transformations": [dropped("model_binding_mismatch")],
+            },
+        });
+        for event in [at_top_level, under_delta] {
+            assert_eq!(
+                AnthropicBrain::event_input_transformations(&event).map(Vec::len),
+                Some(1),
+                "every documented nesting must be read: {event}"
+            );
+        }
+    }
+
+    /// The healthy stream must stay silent: an ordinary `message_delta` carries only a
+    /// stop reason, and reading it must not invent an empty transformation set to log.
+    #[test]
+    fn an_event_without_transformations_reads_none() {
+        let event = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+        });
+        assert!(AnthropicBrain::event_input_transformations(&event).is_none());
+    }
+
+    /// `thinking_mismatch_allowed` is the pre-cutoff grace path: the block failed the
+    /// check, still reached the model and was still billed. Counting it as a drop
+    /// overstates the loss in the one log line anybody will read about this feature.
+    #[test]
+    fn only_thinking_dropped_counts_as_a_drop() {
+        let entries = vec![
+            dropped("prefix_binding_mismatch"),
+            serde_json::json!({
+                "type": "thinking_mismatch_allowed",
+                "reason": "organization_binding_mismatch",
+            }),
+        ];
+        assert_eq!(AnthropicBrain::dropped_thinking_count(&entries), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn data_retention_400_names_the_account_setting() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"In order to access this model, your organization or workspace must have data retention enabled."}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "Anthropic",
+        );
+        assert!(msg.contains("30-day data retention"));
+        assert!(msg.contains("#model-specific-data-retention-requirements"));
+    }
+
+    #[test]
+    fn copilot_data_retention_400_gets_no_anthropic_advice() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"data retention required"}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "GitHub Copilot",
+        );
+        assert!(!msg.contains("platform.claude.com"));
+    }
+
+    #[test]
+    fn unrelated_400_keeps_the_provider_message() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens too large"}}"#;
+        let msg = AnthropicBrain::format_anthropic_http_error_for_user(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            false,
+            "Anthropic",
+        );
+        assert!(msg.contains("max_tokens too large"));
+        assert!(!msg.contains("retention"));
+    }
+
     use super::*;
 
     // --- Fixtures --------------------------------------------------------------------------
@@ -3369,5 +4286,268 @@ mod tests {
             })
             .count();
         assert_eq!(coincident, 3, "expected one 1h write per stride");
+    }
+}
+
+#[cfg(test)]
+mod copilot_endpoint_tests {
+    use super::*;
+
+    fn copilot_brain(model: Option<&str>) -> AnthropicBrain {
+        let config: crate::settings::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "copilot",
+            "model": model,
+        }))
+        .expect("a minimal provider config deserializes");
+        AnthropicBrain::for_copilot(&config).expect("brain construction only builds an HTTP client")
+    }
+
+    fn message(role: &str, content: Value) -> ApiMessage {
+        serde_json::from_value(serde_json::json!({"role": role, "content": content}))
+            .expect("message deserializes")
+    }
+
+    /// LAC-6399 review: `for_copilot` once ran its result through `new`, which
+    /// ports against the *Anthropic* catalog. A dotted Copilot id is never
+    /// known there and `claude-haiku-4.5`, `claude-opus-5` and
+    /// `claude-sonnet-5` are older than Anthropic's current models, so each
+    /// was rewritten to an Anthropic id Copilot does not serve.
+    #[test]
+    fn every_copilot_catalog_model_survives_construction_unchanged() {
+        for def in Provider::Copilot.model_definitions() {
+            let brain = copilot_brain(Some(def.id));
+            assert_eq!(brain.model, def.id, "a valid Copilot id must not be ported");
+            assert!(
+                brain
+                    .pending_port_notice
+                    .lock()
+                    .map(|pending| pending.is_none())
+                    .unwrap_or(false),
+                "{} must not announce a switch",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_copilot_model_ports_within_the_copilot_catalog() {
+        let brain = copilot_brain(Some("claude-sonnet-4.5"));
+        assert!(
+            Provider::Copilot.knows_model(&brain.model),
+            "ported to {}, which Copilot does not list",
+            brain.model
+        );
+        assert_ne!(brain.model, "claude-sonnet-4.5");
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn a_retired_anthropic_model_ports_on_construction() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        assert!(Provider::Anthropic.knows_model(&brain.model));
+        assert!(brain
+            .pending_port_notice
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(false));
+    }
+
+    /// A panic elsewhere must not swallow the switch notice (LAC-9719): the
+    /// poisoned lock is recovered, like `retired_model::first_announcement`.
+    #[test]
+    fn a_poisoned_notice_lock_still_yields_the_notice() {
+        let brain = AnthropicBrain::new(
+            "test-key".to_string(),
+            Some("claude-sonnet-4-5-20250929".to_string()),
+            None,
+            None,
+        )
+        .expect("brain construction only builds an HTTP client");
+        let lock = brain.pending_port_notice.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock();
+            panic!("poison the notice lock");
+        })
+        .join();
+        assert!(brain.pending_port_notice.is_poisoned());
+        assert!(brain.take_port_notice().is_some());
+        assert!(brain.take_port_notice().is_none(), "taken once");
+    }
+
+    /// A stand-in for the Copilot API: answers each request in turn with the
+    /// next status, and returns the `Authorization` header each one carried.
+    async fn answer_in_turn(listener: &tokio::net::TcpListener, statuses: &[u16]) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut seen = Vec::new();
+        for status in statuses {
+            let (mut socket, _) = listener.accept().await.expect("a connection");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head, body_start) = loop {
+                let read = socket.read(&mut chunk).await.expect("request bytes");
+                assert!(read > 0, "the request ended before its headers did");
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (
+                        String::from_utf8_lossy(&request[..end]).to_string(),
+                        end + 4,
+                    );
+                }
+            };
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_string())
+                })
+            };
+            let length: usize = header("content-length")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            while request.len() < body_start + length {
+                let read = socket.read(&mut chunk).await.expect("body bytes");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            seen.push(header("authorization").unwrap_or_default());
+            let reply = format!(
+                "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\n\
+                 content-length: 2\r\nconnection: close\r\n\r\n{{}}"
+            );
+            socket
+                .write_all(reply.as_bytes())
+                .await
+                .expect("the reply is written");
+            let _ = socket.shutdown().await;
+        }
+        seen
+    }
+
+    /// Runs the real send loop of a Copilot brain against a local server that
+    /// answers with `statuses`. Each sign-in hands out a new token
+    /// (`token-1`, `token-2`, ...), so the test can see which one was sent.
+    /// Returns the final status, the bearer tokens the server saw, and the
+    /// `after_401` flag of each sign-in.
+    async fn send_against(statuses: &[u16]) -> (u16, Vec<String>, Vec<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let base = format!("http://{}", listener.local_addr().expect("an address"));
+        let brain = copilot_brain(None);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let sign_in = |after_401: bool| {
+            let count = {
+                let mut asked = asked.lock().expect("the lock");
+                asked.push(after_401);
+                asked.len()
+            };
+            let session = super::super::copilot::Session {
+                token: format!("token-{count}"),
+                api_base: base.clone(),
+            };
+            async move { Ok::<_, AgentError>(Some(session)) }
+        };
+        let payload = serde_json::json!({"model": "claude-opus-5.5"});
+        let (sent, seen) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(
+                brain.send_messages_request(&payload, "user", sign_in),
+                answer_in_turn(&listener, statuses),
+            )
+        })
+        .await
+        .expect("the exchange finishes");
+        let status = sent.expect("a response").status().as_u16();
+        let asked = asked.lock().expect("the lock").clone();
+        (status, seen, asked)
+    }
+
+    /// A rotated token costs the person nothing: the 401 is answered by
+    /// signing in again and sending the same request with the new token.
+    #[tokio::test]
+    async fn a_401_signs_in_again_and_sends_once_more() {
+        let (status, seen, asked) = send_against(&[401, 200]).await;
+        assert_eq!(status, 200);
+        assert_eq!(seen, vec!["Bearer token-1", "Bearer token-2"]);
+        assert_eq!(asked, vec![false, true]);
+    }
+
+    /// Once only. A second 401 is GitHub's answer, handed back to the caller
+    /// to report, not a reason to keep asking.
+    #[tokio::test]
+    async fn a_second_401_is_the_answer() {
+        let (status, seen, asked) = send_against(&[401, 401]).await;
+        assert_eq!(status, 401);
+        assert_eq!(seen, vec!["Bearer token-1", "Bearer token-2"]);
+        assert_eq!(asked, vec![false, true]);
+    }
+
+    /// A request GitHub accepts is sent once, with the cached sign-in.
+    #[tokio::test]
+    async fn an_accepted_request_never_signs_in_again() {
+        let (status, seen, asked) = send_against(&[200]).await;
+        assert_eq!(status, 200);
+        assert_eq!(seen, vec!["Bearer token-1"]);
+        assert_eq!(asked, vec![false]);
+    }
+
+    /// Copilot rejects `fallbacks` with a 400, so neither the body field nor
+    /// its beta flag may ever reach it, whichever model is chosen.
+    #[test]
+    fn copilot_requests_never_ask_for_server_side_fallbacks() {
+        for model in Provider::Copilot.models() {
+            let brain = copilot_brain(Some(&model));
+            assert!(brain.fallbacks_param().is_none(), "{model}");
+            assert!(
+                !brain
+                    .beta_header_value()
+                    .contains(crate::constants::api::beta_flags::SERVER_SIDE_FALLBACK),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_model_falls_back_to_copilots_default() {
+        assert_eq!(
+            copilot_brain(Some("not-a-model")).model,
+            Provider::Copilot.default_model()
+        );
+        assert_eq!(copilot_brain(None).model, Provider::Copilot.default_model());
+    }
+
+    #[test]
+    fn a_turn_that_answers_a_tool_call_is_agent_initiated() {
+        let tool_result = message(
+            "user",
+            serde_json::json!([
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"},
+                {"type": "text", "text": "and also this"},
+            ]),
+        );
+        let typed = message("user", serde_json::json!("hello"));
+        let typed_blocks = message("user", serde_json::json!([{"type": "text", "text": "hi"}]));
+        let assistant = message("assistant", serde_json::json!("ok"));
+
+        let initiator = |messages: &[ApiMessage]| {
+            super::super::copilot::initiator(ends_with_tool_result(messages))
+        };
+        assert_eq!(initiator(&[typed.clone(), tool_result.clone()]), "agent");
+        assert_eq!(initiator(&[tool_result.clone(), typed]), "user");
+        assert_eq!(initiator(&[typed_blocks]), "user");
+        assert_eq!(initiator(&[tool_result, assistant]), "user");
+        assert_eq!(initiator(&[]), "user");
     }
 }

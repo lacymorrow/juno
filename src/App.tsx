@@ -4,12 +4,15 @@ import { getVersion } from "@tauri-apps/api/app";
 import { toast } from "sonner";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { stopTTS } from "@/lib/ttsService";
+import {
+  applyDictationForceReset,
+  dictationStateLabel,
+} from "@/lib/dictationState";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
 
 import { AppHeader } from "@/components/AppHeader";
 import DevToolsPanel from "@/components/DevToolsPanel";
-import { ModalSystem } from "@/components/ModalSystem";
-import { PermissionsFlow } from "@/components/PermissionsFlow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import { HistoryView } from "@/components/HistoryView";
 import {
   ResizableHandle,
@@ -30,12 +33,13 @@ import { useConversation } from "@/hooks/useConversation";
 import { useOnboardingState } from "@/hooks/useOnboardingState";
 import { useBackendEvents } from "@/hooks/useBackendEvents";
 import { useMenuEvents } from "@/hooks/useMenuEvents";
-import { useSound, useVoiceSounds } from "@/hooks/useSound";
+import { useSound } from "@/hooks/useSound";
 import { useShortcutEvents } from "@/hooks/useShortcutEvents";
 import { useDictationStateEvents } from "@/hooks/useDictationStateEvents";
 import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { useUpdater } from "@/hooks/useUpdater";
+import { useChatDocumentTheme } from "@/hooks/useSystemTheme";
 
 /**
  * One id per recurring notice. Sonner replaces a toast that reuses an id, so a
@@ -44,10 +48,11 @@ import { useUpdater } from "@/hooks/useUpdater";
  */
 const TOAST_IDS = {
   agentMode: "agent-mode",
-  dictationReset: "dictation-reset",
 } as const;
 
 function App() {
+  useChatDocumentTheme();
+
   // Initialize custom hooks
   const appState = useAppState();
   const conversation = useConversation();
@@ -55,7 +60,7 @@ function App() {
   const { playError } = useSound();
   const agentSessions = useAgentSessions();
 
-  const { status: updateStatus, checkNow, restart } = useUpdater();
+  const { status: updateStatus, restart } = useUpdater();
 
   // Escape here is one rung down the ladder: the big chat gives the
   // conversation to the floating chat. Rust declines while anything is
@@ -105,9 +110,6 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Use voice sounds hook
-  useVoiceSounds();
-
   // The single submission path for every query this window originates
   // (typed input and example prompts). The backend owns everything after
   // the invoke: it emits `user-message-submitted` (which appends the message
@@ -121,16 +123,23 @@ function App() {
       const hasImages = Boolean(images && images.length > 0);
       if (!appState.canSubmit || (!query && !hasImages)) return;
 
-      console.log("🚀 Submitting query:", query);
+      console.log(
+        `🚀 Submitting query: ${query.length} chars, ${images?.length ?? 0} images`,
+      );
       conversation.setQuery("");
 
       try {
         await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
           query,
           images: hasImages ? images : null,
+          // The composer is the person's own message; components send none.
+          origin: "person",
         });
       } catch (error) {
         console.error("❌ Failed to submit query:", error);
+        // The words go back in the box (and so stay saved), unless the person
+        // has started on something else.
+        conversation.setQuery((current) => current || text);
         // The reason goes to the console; the person gets one plain line.
         conversation.addSystemMessage("That didn't go through. Try again.");
         playError();
@@ -162,21 +171,6 @@ function App() {
       // Nothing to tell the person: the stop is retried by pressing it again.
     }
   }, [conversation.addSystemMessage]);
-
-  // "Check for Updates" from the menu. The backend owns the whole flow, so
-  // this only starts it; what happens next arrives on the status event and is
-  // announced below. Settings -> Updates is the durable surface.
-  const handleUpdateCheck = useCallback(async () => {
-    if (updateStatus?.stage === "checking" || updateStatus?.stage === "downloading") {
-      return;
-    }
-    try {
-      await checkNow();
-    } catch (error) {
-      console.error("❌ Error checking for updates:", error);
-      toast.error("Couldn't check for updates right now. Juno will try again later.");
-    }
-  }, [checkNow, updateStatus?.stage]);
 
   // Announce the end of an update once per version. The check itself is
   // silent: it runs on a timer, and a toast every six hours saying nothing
@@ -226,11 +220,8 @@ function App() {
   useMenuEvents({
     setCurrentView: appState.setCurrentView,
     setIsDevPanelOpen: appState.setIsDevPanelOpen,
-    setActiveModal: appState.setActiveModal,
-    setFeedbackData: appState.setFeedbackData,
     startNewChat: handleNewChat,
     addSystemMessage: conversation.addSystemMessage,
-    handleUpdateCheck,
   });
 
   // Shortcut events integration.
@@ -247,7 +238,9 @@ function App() {
   useShortcutEvents({
     onAgentModeShortcut: useCallback(
       (payload: any) => {
-        console.log("Agent mode shortcut event received:", payload);
+        console.log(
+          `Agent mode shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+        );
         if (payload.state === "pressed" && !payload.test_mode) {
           // The press edge can arrive more than once for a single key gesture:
           // the backend emits one event per enabled trigger bound to the combo,
@@ -267,7 +260,9 @@ function App() {
       [setIsAgentModeActive],
     ),
     onDictationInputShortcut: useCallback((payload: any) => {
-      console.log("Dictation input shortcut event received:", payload);
+      console.log(
+        `Dictation input shortcut event received: state=${payload.state}, test_mode=${payload.test_mode}`,
+      );
       if (payload.state === "pressed" && !payload.test_mode) {
         // Don't toggle local state - the backend will handle it and emit events
         // The frontend will update based on those events
@@ -282,32 +277,23 @@ function App() {
     onStateChanged: useCallback(
       (event: any) => {
         console.log("Dictation state changed:", event);
-        setDictationState(event.new_state);
-
-        // Update UI based on dictation state changes
-        if (event.new_state === "active") {
-          setIsDictationActive(true);
-        } else if (event.new_state === "idle") {
-          setIsDictationActive(false);
-        }
+        // Whether dictation is on is `dictation-active`'s to say (below);
+        // this only records the state for display.
+        setDictationState(dictationStateLabel(event.new_state));
       },
-      [setDictationState, setIsDictationActive],
+      [setDictationState],
     ),
+    // Every coordinated stop (Escape, the Stop button) resets dictation,
+    // dictating or not. Routine, so it is logged and never shown.
     onForceReset: useCallback(
       (reason: any) => {
-        console.log("Dictation force reset:", reason);
-        setDictationState("idle");
-        setIsDictationActive(false);
-        toast.error(`Dictation reset: ${reason}`, {
-          id: TOAST_IDS.dictationReset,
+        applyDictationForceReset(reason, {
+          setDictationState,
+          setIsDictationActive,
         });
       },
       [setDictationState, setIsDictationActive],
     ),
-    onInputChanged: useCallback((state: any) => {
-      console.log("Dictation input state changed:", state);
-      // Update input state tracking - could be used for visual feedback
-    }, []),
   });
 
   // Load app metadata on startup
@@ -317,15 +303,6 @@ function App() {
         // Load app version
         const version = await getVersion();
         appState.setAppVersion(version);
-
-        // Load keyboard shortcuts
-        const shortcuts = (await invoke(COMMANDS.SHORTCUTS_GET_KEYBOARD_SHORTCUTS)) as {
-          agent_mode: string;
-          dictation_input: string;
-          stop_current_task: string;
-          open_settings: string;
-        };
-        appState.setKeyboardShortcuts(shortcuts);
 
         // Initialize cloud connector event listeners (but don't start connection yet)
         // The connection will be started when user clicks "Start Connector" in settings
@@ -338,7 +315,7 @@ function App() {
     };
 
     initializeApp();
-  }, [appState.setAppVersion, appState.setKeyboardShortcuts]);
+  }, [appState.setAppVersion]);
 
   // Listen for dictation-active events from backend
   useEffect(() => {
@@ -426,7 +403,9 @@ function App() {
 
       if (!appState.canSubmit) return;
 
-      console.log("🚀 Auto-submitting example prompt:", trimmedPrompt);
+      console.log(
+        `🚀 Auto-submitting example prompt: ${trimmedPrompt.length} chars`,
+      );
       pendingTimers.current.push(
         setTimeout(() => {
           void handleSubmit(trimmedPrompt);
@@ -477,15 +456,17 @@ function App() {
   return (
     <div className="flex flex-col h-screen bg-background overflow-hidden antialiased">
       {/* Header - Fixed to include required props for model/agent selection */}
-      <AppHeader
-        currentView={appState.currentView}
-        onViewChange={appState.setCurrentView}
-        onToggleDevPanel={appState.toggleDevPanel}
-        serverStatus={appState.serverStatus}
-        isProcessing={appState.isProcessing}
-        isDevPanelOpen={appState.isDevPanelOpen}
-        onNewChat={handleNewChat}
-      />
+      <RecoverableBoundary surface="header" resetKeys={[appState.currentView, appState.serverStatus]}>
+        <AppHeader
+          currentView={appState.currentView}
+          onViewChange={appState.setCurrentView}
+          onToggleDevPanel={appState.toggleDevPanel}
+          serverStatus={appState.serverStatus}
+          isProcessing={appState.isProcessing}
+          isDevPanelOpen={appState.isDevPanelOpen}
+          onNewChat={handleNewChat}
+        />
+      </RecoverableBoundary>
 
       {/* Main Content */}
       <div className="flex-1 min-h-0">
@@ -495,51 +476,55 @@ function App() {
             <div className="flex flex-col h-full">
               {/* Content Area */}
               <div className="flex-1 min-h-0 px-0 pt-0 pb-4">
-                {appState.currentView === "chat" && (
-                  <div className="flex flex-col h-full">
-                    <ChatContainer
-                      conversation={conversation.conversation}
-                      copiedMessageId={appState.copiedMessageId}
-                      onCopyResponse={handleCopyResponse}
-                      onShareResponse={conversation.handleShareResponse}
-                      onExamplePromptSelect={handleExamplePromptSelect}
-                      backendStatus={appState.serverStatus}
-                      onApprovalUpdate={handleApprovalUpdate}
-                      onContinuationUpdate={handleContinuationUpdate}
-                    />
-
-                    <AgentSessionSwitcher
-                      sessions={agentSessions.sessions}
-                      onFocus={agentSessions.focusSession}
-                      onCancel={agentSessions.cancelSession}
-                    />
-
-                    <div className="px-3">
-                      <ChatInput
-                        query={conversation.query}
-                        isProcessing={appState.isProcessing}
-                        canSubmit={appState.canSubmit && !isOnboardingActive}
-                        onQueryChange={conversation.setQuery}
-                        onSubmit={handleSubmit}
-                        onStop={handleStop}
-                        placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                <RecoverableBoundary
+                  key={appState.currentView}
+                  surface={`view ${appState.currentView}`}
+                  resetKeys={[conversation.conversation]}
+                >
+                  {appState.currentView === "chat" && (
+                    <div className="flex flex-col h-full">
+                      <ChatContainer
+                        conversation={conversation.conversation}
+                        copiedMessageId={appState.copiedMessageId}
+                        onCopyResponse={handleCopyResponse}
+                        onShareResponse={conversation.handleShareResponse}
+                        onExamplePromptSelect={handleExamplePromptSelect}
+                        backendStatus={appState.serverStatus}
+                        onApprovalUpdate={handleApprovalUpdate}
+                        onContinuationUpdate={handleContinuationUpdate}
                       />
+
+                      <AgentSessionSwitcher
+                        sessions={agentSessions.sessions}
+                        onFocus={agentSessions.focusSession}
+                        onCancel={agentSessions.cancelSession}
+                      />
+
+                      <div className="px-3">
+                        <ChatInput
+                          query={conversation.query}
+                          isProcessing={appState.isProcessing}
+                          canSubmit={appState.canSubmit && !isOnboardingActive}
+                          onQueryChange={conversation.setQuery}
+                          onSubmit={handleSubmit}
+                          onStop={handleStop}
+                          placeholder={isOnboardingActive ? "Use the buttons above to proceed through setup…" : undefined}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {appState.currentView === "permissions" && <PermissionsFlow />}
-
-                {appState.currentView === "history" && (
-                  <HistoryView
-                    onLoad={(id) => {
-                      invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
-                        console.error("Failed to load conversation:", err),
-                      );
-                      appState.setCurrentView("chat");
-                    }}
-                  />
-                )}
+                  {appState.currentView === "history" && (
+                    <HistoryView
+                      onLoad={(id) => {
+                        invoke(COMMANDS.CONVERSATIONS_LOAD_CONVERSATION, { id }).catch((err) =>
+                          console.error("Failed to load conversation:", err),
+                        );
+                        appState.setCurrentView("chat");
+                      }}
+                    />
+                  )}
+                </RecoverableBoundary>
               </div>
             </div>
           </ResizablePanel>
@@ -549,7 +534,9 @@ function App() {
             <>
               <ResizableHandle />
               <ResizablePanel defaultSize={42} minSize={25} maxSize={70}>
-                <DevToolsPanel />
+                <RecoverableBoundary surface="developer panel" resetOnFocus>
+                  <DevToolsPanel />
+                </RecoverableBoundary>
               </ResizablePanel>
             </>
           )}
@@ -557,24 +544,12 @@ function App() {
       </div>
 
       {/* Overlays */}
-      <ClickVisualizer />
-      <CommandOverlay />
-      <KeyPressOverlay />
+      <RecoverableBoundary surface="overlays" resetKeys={[conversation.conversation]}>
+        <ClickVisualizer />
+        <CommandOverlay />
+        <KeyPressOverlay />
+      </RecoverableBoundary>
       {/* Inline tool approval is now handled in ChatMessageV2 */}
-
-      {/* Modal System - Fixed to match expected props */}
-      <ModalSystem
-        activeModal={appState.activeModal}
-        onClose={() => appState.setActiveModal(null)}
-        feedbackData={appState.feedbackData}
-        onFeedbackDataChange={appState.handleFeedbackDataChange}
-        conversation={conversation.conversation}
-        isExporting={false}
-        isImporting={false}
-        keyboardShortcuts={appState.keyboardShortcuts}
-        onUpdateConversation={conversation.updateConversation}
-        onAddSystemMessage={conversation.addSystemMessage}
-      />
     </div>
   );
 }

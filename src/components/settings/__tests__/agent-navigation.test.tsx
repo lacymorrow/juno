@@ -55,14 +55,25 @@ vi.mock("../index", async () => {
       </div>
     );
   }
+  // Prints the offer it was handed, so a link's suggestion is visible as it
+  // travels: Rust -> Navigation -> the window -> the pane that draws it.
+  function ModelsStub({ suggestedTier }: { suggestedTier?: string | null }) {
+    return (
+      <div data-testid="section-models">
+        <div id="settings-row-dictation-model">Dictation model</div>
+        <div data-testid="models-offer">{suggestedTier ?? "none"}</div>
+      </div>
+    );
+  }
   return {
     GeneralSettings: stub("general"),
     TriggersSettings: stub("triggers"),
     VoiceSettings: VoiceStub,
     AIProviderSettings: stub("ai"),
-    ModelsSettings: stub("models"),
+    ModelsSettings: ModelsStub,
     ToolsSettings: stub("tools"),
     AutomationsSettings: stub("automations"),
+    MemorySettings: stub("memory"),
     NetworkSettings: stub("network"),
     SecuritySettings: SecurityStub,
     AdvancedSettings: stub("advanced"),
@@ -204,6 +215,91 @@ describe("the agent points the Settings window", () => {
     expect(row?.scrollIntoView).toHaveBeenCalled();
   });
 
+  /**
+   * `juno://settings/models?suggest=balanced` (LAC-9740). The link navigated;
+   * the option rides the same `Navigation` to the pane as display state.
+   */
+  it("carries a link's offer to the pane it names, on cold launch", async () => {
+    // Cold launch is the path where the request waits in Rust until the window
+    // mounts and asks for it, which is the one the other two share nothing
+    // with. Three launch paths, one carrier.
+    backend({
+      pane: "models",
+      row: "dictation-model",
+      reload: false,
+      suggest: "balanced",
+    });
+    render(<ModularSettingsWindow />);
+
+    expect(await screen.findByTestId("section-models")).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.getByTestId("models-offer")).toHaveTextContent("balanced"),
+    );
+    // And it is still a navigation link: the row it offers for is pointed at.
+    const row = document.getElementById("settings-row-dictation-model");
+    await waitFor(() => expect(row?.style.outline).toContain("2px solid"));
+  });
+
+  it("carries the same offer from a running app's navigate event", async () => {
+    backend(null);
+    render(<ModularSettingsWindow />);
+    expect(await screen.findByTestId("section-general")).toBeTruthy();
+    await waitFor(() =>
+      expect(handlers().has(SETTINGS.EVENTS_SETTINGS_NAVIGATE)).toBe(true),
+    );
+
+    act(() => {
+      handlers().get(SETTINGS.EVENTS_SETTINGS_NAVIGATE)?.({
+        payload: {
+          pane: "models",
+          row: "dictation-model",
+          reload: false,
+          suggest: "accurate",
+        },
+      });
+    });
+    expect(await screen.findByTestId("section-models")).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.getByTestId("models-offer")).toHaveTextContent("accurate"),
+    );
+  });
+
+  it("drops the offer when the person leaves the pane", async () => {
+    backend({
+      pane: "models",
+      row: "dictation-model",
+      reload: false,
+      suggest: "balanced",
+    });
+    render(<ModularSettingsWindow />);
+    await waitFor(() =>
+      expect(screen.getByTestId("models-offer")).toHaveTextContent("balanced"),
+    );
+
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /General/ }));
+    });
+    expect(await screen.findByTestId("section-general")).toBeTruthy();
+
+    // Back again by hand: the offer was answered by walking away from it, so
+    // it does not reappear. A stale offer is a button proposing something
+    // nobody asked about any more.
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: /Models/ }));
+    });
+    expect(await screen.findByTestId("section-models")).toBeTruthy();
+    expect(screen.getByTestId("models-offer")).toHaveTextContent("none");
+  });
+
+  it("offers nothing for an ordinary navigation", async () => {
+    // Rust sends `suggest: null` for every link and tool call that is not a
+    // suggest link, which is nearly all of them.
+    backend({ pane: "models", row: null, reload: false, suggest: null });
+    render(<ModularSettingsWindow />);
+    expect(await screen.findByTestId("section-models")).toBeTruthy();
+    expect(screen.getByTestId("models-offer")).toHaveTextContent("none");
+  });
+
   it("follows an open window's navigate event", async () => {
     backend(null);
     render(<ModularSettingsWindow />);
@@ -229,10 +325,18 @@ describe("the agent points the Settings window", () => {
     backend({ pane: "voice", row: null, reload: false });
     render(<ModularSettingsWindow />);
     expect(await screen.findByTestId("section-voice")).toBeTruthy();
-    expect(voiceMounts).toHaveBeenCalledTimes(1);
+    // `findBy*` resolves on the DOM node, and React commits the node a task
+    // before it flushes the passive effect that counts the mount, so the count
+    // is waited for rather than read (LAC-4629).
+    await waitFor(() => expect(voiceMounts).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(handlers().has(SETTINGS.EVENTS_SETTINGS_NAVIGATE)).toBe(true),
+    );
 
+    const navigate = handlers().get(SETTINGS.EVENTS_SETTINGS_NAVIGATE);
+    if (!navigate) throw new Error("the window registered no navigate listener");
     act(() => {
-      handlers().get(SETTINGS.EVENTS_SETTINGS_NAVIGATE)?.({
+      navigate({
         payload: { pane: "voice", row: "juno-voice", reload: true },
       });
     });

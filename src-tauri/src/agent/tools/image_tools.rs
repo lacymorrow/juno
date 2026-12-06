@@ -17,7 +17,6 @@
 
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
-use crate::agent::providers::config::{load_provider_config, ProviderConfig};
 use crate::agent::providers::types::Provider;
 use crate::constants::agent;
 use async_trait::async_trait;
@@ -26,7 +25,6 @@ use base64::Engine as _;
 use chrono::Local;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
 use tracing::{error, info, warn};
 
 /// Entitlement name the LAC-4134 hook will match on. The hook is not landed
@@ -93,13 +91,14 @@ pub trait ImageProvider: Send + Sync {
 // ============================================================================
 // Gemini (Nano Banana) — default when GEMINI_API_KEY is present.
 //
-// Model id reported by Google as `gemini-3.1-flash-image-preview` at the time
-// of filing; confirm on ai.google.dev before the final price gets wired into
-// LAC-4124. Reported ~$0.067 per image.
+// `gemini-nano-banana-2.1` replaced `gemini-3.1-flash-image-preview`, which
+// Google's deprecations page lists as shut down 2026-06-25 (LAC-9556). Price
+// is from the pricing page, read 2026-12-01: $30 per 1M image tokens, 1120
+// tokens for a 1K image = $0.0336.
 // ============================================================================
 
-const GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image-preview";
-const GEMINI_IMAGE_COST_CENTS: f64 = 6.7;
+const GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
+const GEMINI_IMAGE_COST_CENTS: f64 = 3.36;
 
 pub struct GeminiImageProvider {
     api_key: String,
@@ -310,32 +309,22 @@ impl ImageProvider for OpenAIGptImageProvider {
 // line + palette.
 // ============================================================================
 
-/// Resolve the image provider from a `ProviderConfig`. Returns `None` when
-/// no supported key is configured; the caller surfaces that as a settings
-/// prompt, not as a hard error.
-pub fn select_provider(cfg: &ProviderConfig) -> Option<Box<dyn ImageProvider>> {
-    if let Some(key) = cfg
-        .get_provider_settings(Provider::Gemini.id())
-        .and_then(|p| p.api_key.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("GEMINI_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-    {
+/// Resolve the image provider from the saved keys, then the environment.
+/// Returns `None` when no supported key is configured; the caller surfaces
+/// that as a settings prompt, not as a hard error.
+pub fn select_provider() -> Option<Box<dyn ImageProvider>> {
+    if let Some(key) = crate::secrets::provider_key(&Provider::Gemini).or_else(|| {
+        std::env::var("GEMINI_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+    }) {
         return Some(Box::new(GeminiImageProvider::new(key)));
     }
-    if let Some(key) = cfg
-        .get_provider_settings(Provider::OpenAI.id())
-        .and_then(|p| p.api_key.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-    {
+    if let Some(key) = crate::secrets::provider_key(&Provider::OpenAI).or_else(|| {
+        std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+    }) {
         return Some(Box::new(OpenAIGptImageProvider::new(key)));
     }
     None
@@ -456,6 +445,110 @@ async fn read_source_image(image_arg: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("read source image {expanded:?}: {e}"))
 }
 
+/// Longest edge we upload. Both edit models work from a 1K input; a 12 MP
+/// phone photo spends upload seconds and provider tokens on detail the model
+/// resamples away.
+pub const MAX_UPLOAD_EDGE: u32 = 1024;
+
+/// Decode ceiling. Well past any camera roll, far short of a decompression
+/// bomb. A source over this fails to decode and goes up untouched, which is
+/// what happened to every source before this function existed.
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// Normalise a source image for upload: at most [`MAX_UPLOAD_EDGE`] on its
+/// longest edge, upright, and encoded as PNG.
+///
+/// All three matter.
+///
+/// *Size*: the providers resample to about 1K anyway, so a full-resolution
+/// photo buys nothing and costs upload time and tokens.
+///
+/// *Orientation*: a portrait phone photo is stored landscape with an EXIF tag
+/// saying which way is up. Decoding drops the tag, so without applying it
+/// first the model is asked to repaint a sideways room.
+///
+/// *Format*: [`GeminiImageProvider::edit`] labels whatever bytes it is handed
+/// `image/png`. Re-encoding every non-PNG source makes that label true.
+///
+/// An unrotated PNG already inside the budget is the one case that comes
+/// back byte-identical. Bytes we cannot decode pass through untouched: the
+/// provider's error about them is better than ours.
+pub fn downscale_for_upload(bytes: &[u8]) -> Vec<u8> {
+    match prepare_for_upload(bytes) {
+        Ok(Some(out)) => out,
+        Ok(None) => bytes.to_vec(),
+        Err(e) => {
+            warn!(error = %e, "image could not be prepared; uploading it unchanged");
+            bytes.to_vec()
+        }
+    }
+}
+
+/// `Ok(None)` means "the source is already what we would send".
+fn prepare_for_upload(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use image::ImageDecoder as _;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("guess image format: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let source_format = reader.format();
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("open image decoder: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("read image orientation: {e}"))?;
+    let mut decoded =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode image: {e}"))?;
+    decoded.apply_orientation(orientation);
+
+    let (w, h) = (decoded.width(), decoded.height());
+    let oversized = w.max(h) > MAX_UPLOAD_EDGE;
+    // Only an in-budget PNG that `apply_orientation` left alone is already
+    // what we would send. A PNG carrying an `eXIf` orientation tag is rare,
+    // but returning its original bytes would ship the tag unapplied and make
+    // the "upright" promise above false.
+    if !oversized
+        && source_format == Some(image::ImageFormat::Png)
+        && orientation == image::metadata::Orientation::NoTransforms
+    {
+        return Ok(None);
+    }
+
+    let prepared = if oversized {
+        // `resize` fits inside the box and keeps the aspect ratio.
+        decoded.resize(
+            MAX_UPLOAD_EDGE,
+            MAX_UPLOAD_EDGE,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+
+    let mut out = Vec::new();
+    prepared
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("re-encode as png: {e}"))?;
+
+    info!(
+        from = format!("{w}x{h}"),
+        to = format!("{}x{}", prepared.width(), prepared.height()),
+        source_format = ?source_format,
+        bytes_before = bytes.len(),
+        bytes_after = out.len(),
+        "prepared image for upload"
+    );
+    Ok(Some(out))
+}
+
 fn log_cost(action: &str, provider: &dyn ImageProvider) {
     // Per-turn cost report (PR #595 telemetry hook). LAC-4124 reads these
     // lines to price Pro usage.
@@ -468,15 +561,14 @@ fn log_cost(action: &str, provider: &dyn ImageProvider) {
     );
 }
 
-async fn generate_exec(input: Value, app_handle: AppHandle) -> Result<Value, String> {
+async fn generate_exec(input: Value) -> Result<Value, String> {
     let prompt = input
         .get("prompt")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing prompt".to_string())?;
     let size = input.get("size").and_then(|v| v.as_str());
 
-    let cfg = load_provider_config(Some(&app_handle));
-    let Some(provider) = select_provider(&cfg) else {
+    let Some(provider) = select_provider() else {
         warn!("generate_image called with no image provider configured");
         return Ok(no_key_response());
     };
@@ -497,7 +589,7 @@ async fn generate_exec(input: Value, app_handle: AppHandle) -> Result<Value, Str
     }))
 }
 
-async fn edit_exec(input: Value, app_handle: AppHandle) -> Result<Value, String> {
+async fn edit_exec(input: Value) -> Result<Value, String> {
     let image_arg = input
         .get("image")
         .and_then(|v| v.as_str())
@@ -507,14 +599,18 @@ async fn edit_exec(input: Value, app_handle: AppHandle) -> Result<Value, String>
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing instruction".to_string())?;
 
-    let cfg = load_provider_config(Some(&app_handle));
-    let Some(provider) = select_provider(&cfg) else {
+    let Some(provider) = select_provider() else {
         warn!("edit_image called with no image provider configured");
         return Ok(no_key_response());
     };
     log_cost("edit", provider.as_ref());
 
-    let source = read_source_image(image_arg).await?;
+    // Decode, rotate, resize and re-encode of a 12 MP photo is hundreds of
+    // milliseconds of CPU; it does not belong on an async worker.
+    let raw = read_source_image(image_arg).await?;
+    let source = tokio::task::spawn_blocking(move || downscale_for_upload(&raw))
+        .await
+        .map_err(|e| format!("prepare image for upload: {e}"))?;
     let bytes = provider.edit(&source, instruction).await.map_err(|e| {
         error!(provider = provider.name(), error = %e, "image edit failed");
         e
@@ -535,22 +631,13 @@ async fn edit_exec(input: Value, app_handle: AppHandle) -> Result<Value, String>
 /// Both tools carry the `image_edits` entitlement. The hook from LAC-4134 is
 /// not landed yet; while it's absent, the gate is open (the person pays their
 /// own provider).
-pub async fn register_image_tools(provider: &mut LocalToolProvider, app_handle: AppHandle) {
-    let gen_def = generate_definition();
-    let gen_handle = app_handle.clone();
-    let gen_fn = move |input| {
-        let handle = gen_handle.clone();
-        async move { generate_exec(input, handle).await }
-    };
-    provider.register_async_tool(gen_def, gen_fn).await;
-
-    let edit_def = edit_definition();
-    let edit_handle = app_handle.clone();
-    let edit_fn = move |input| {
-        let handle = edit_handle.clone();
-        async move { edit_exec(input, handle).await }
-    };
-    provider.register_async_tool(edit_def, edit_fn).await;
+pub async fn register_image_tools(provider: &mut LocalToolProvider) {
+    provider
+        .register_async_tool(generate_definition(), generate_exec)
+        .await;
+    provider
+        .register_async_tool(edit_definition(), edit_exec)
+        .await;
 
     info!(
         requires = ENTITLEMENT,
@@ -564,11 +651,27 @@ pub async fn register_image_tools(provider: &mut LocalToolProvider, app_handle: 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::agent::providers::config::ProviderConfig;
+    #[test]
+    fn gemini_image_model_is_not_retired() {
+        assert!(
+            !crate::agent::providers::types::RETIRED_GEMINI_IDS
+                .contains(&super::GEMINI_IMAGE_MODEL),
+            "GEMINI_IMAGE_MODEL names a shut-down id"
+        );
+    }
 
-    fn empty_cfg() -> ProviderConfig {
-        ProviderConfig::default()
+    use super::*;
+
+    /// The three `select_provider_*` tests set and clear the same process
+    /// environment variables, and tests run in parallel: one clearing
+    /// `OPENAI_API_KEY` while another relied on it failed CI at random. They
+    /// take turns. A failed test poisons the lock; the next one still runs.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
@@ -589,6 +692,7 @@ mod tests {
 
     #[test]
     fn select_provider_is_none_when_no_keys_set() {
+        let _env = env_lock();
         // Environment may bleed from the host shell in CI. Scrub to simulate
         // a Claude-login-only user.
         let gemini = std::env::var("GEMINI_API_KEY").ok();
@@ -596,7 +700,7 @@ mod tests {
         std::env::remove_var("GEMINI_API_KEY");
         std::env::remove_var("OPENAI_API_KEY");
 
-        let picked = select_provider(&empty_cfg());
+        let picked = select_provider();
         assert!(picked.is_none(), "no key means no provider");
 
         if let Some(v) = gemini {
@@ -609,12 +713,13 @@ mod tests {
 
     #[test]
     fn select_provider_prefers_gemini_over_openai() {
+        let _env = env_lock();
         let prior_g = std::env::var("GEMINI_API_KEY").ok();
         let prior_o = std::env::var("OPENAI_API_KEY").ok();
         std::env::set_var("GEMINI_API_KEY", "test-g");
         std::env::set_var("OPENAI_API_KEY", "test-o");
 
-        let picked = select_provider(&empty_cfg()).expect("one key is present");
+        let picked = select_provider().expect("one key is present");
         assert_eq!(picked.name(), "gemini");
 
         match prior_g {
@@ -629,12 +734,13 @@ mod tests {
 
     #[test]
     fn select_provider_falls_back_to_openai() {
+        let _env = env_lock();
         let prior_g = std::env::var("GEMINI_API_KEY").ok();
         let prior_o = std::env::var("OPENAI_API_KEY").ok();
         std::env::remove_var("GEMINI_API_KEY");
         std::env::set_var("OPENAI_API_KEY", "test-o");
 
-        let picked = select_provider(&empty_cfg()).expect("openai key is present");
+        let picked = select_provider().expect("openai key is present");
         assert_eq!(picked.name(), "openai");
 
         match prior_g {
@@ -669,5 +775,74 @@ mod tests {
             ]}}]
         });
         assert_eq!(extract_inline_image(&snake).unwrap(), b"world".to_vec());
+    }
+
+    /// Encode a solid test image at `w`x`h` in `format`.
+    fn encoded(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {
+        let buf = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(buf)
+            .write_to(&mut std::io::Cursor::new(&mut out), format)
+            .expect("encode test image");
+        out
+    }
+
+    #[test]
+    fn downscale_caps_the_longest_edge_and_keeps_the_aspect_ratio() {
+        let src = encoded(2048, 1024, image::ImageFormat::Png);
+        let out = downscale_for_upload(&src);
+        let got = image::load_from_memory(&out).expect("result decodes");
+        assert_eq!(got.width(), MAX_UPLOAD_EDGE);
+        assert_eq!(got.height(), MAX_UPLOAD_EDGE / 2);
+    }
+
+    #[test]
+    fn downscale_caps_the_tall_edge_too() {
+        let src = encoded(600, 3000, image::ImageFormat::Png);
+        let got = image::load_from_memory(&downscale_for_upload(&src)).expect("result decodes");
+        assert_eq!(got.height(), MAX_UPLOAD_EDGE);
+        assert!(got.width() < MAX_UPLOAD_EDGE);
+    }
+
+    #[test]
+    fn downscale_leaves_an_image_already_within_budget_byte_identical() {
+        let src = encoded(MAX_UPLOAD_EDGE, 400, image::ImageFormat::Png);
+        assert_eq!(downscale_for_upload(&src), src);
+    }
+
+    /// The Gemini edit path hardcodes `image/png`, so an oversized JPEG has to
+    /// come back out as a PNG or we lie to the provider about what we sent.
+    #[test]
+    fn downscale_reencodes_an_oversized_jpeg_as_png() {
+        let src = encoded(2000, 1500, image::ImageFormat::Jpeg);
+        let out = downscale_for_upload(&src);
+        assert_ne!(out, src);
+        assert_eq!(
+            image::guess_format(&out).expect("format is known"),
+            image::ImageFormat::Png
+        );
+    }
+
+    /// A small JPEG is inside the size budget and still has to be re-encoded:
+    /// the Gemini edit path calls everything it sends `image/png`.
+    #[test]
+    fn downscale_reencodes_a_small_jpeg_even_though_it_fits() {
+        let src = encoded(320, 240, image::ImageFormat::Jpeg);
+        let out = downscale_for_upload(&src);
+        assert_ne!(out, src);
+        assert_eq!(
+            image::guess_format(&out).expect("format is known"),
+            image::ImageFormat::Png
+        );
+        let got = image::load_from_memory(&out).expect("result decodes");
+        assert_eq!((got.width(), got.height()), (320, 240));
+    }
+
+    #[test]
+    fn downscale_passes_through_bytes_it_cannot_decode() {
+        let src = b"this is not an image".to_vec();
+        assert_eq!(downscale_for_upload(&src), src);
     }
 }

@@ -25,6 +25,21 @@ use tauri::{AppHandle, Emitter, Manager}; // Added Manager trait for accessing a
 pub(crate) const BATCH_HALT_SKIPPED_MESSAGE: &str =
     "Not executed: an earlier computer action in this turn failed.";
 
+/// The calls in `tool_calls` that no tool message in `messages` answers yet.
+fn unanswered_calls<'a>(
+    messages: &[Message],
+    tool_calls: &'a [crate::agent::core::ToolCall],
+) -> Vec<&'a crate::agent::core::ToolCall> {
+    tool_calls
+        .iter()
+        .filter(|call| {
+            !messages.iter().any(|m| {
+                matches!(m.role, Role::Tool) && m.tool_call_id.as_deref() == Some(call.id.as_str())
+            })
+        })
+        .collect()
+}
+
 /// The text of a tool result as the model will actually read it.
 ///
 /// This is the other half of the lying problem, and it was upstream of the
@@ -507,6 +522,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(true),
                 })
                 .await?;
                 cancelled_count += 1;
@@ -516,6 +533,45 @@ where
         log::info!(
             "Added cancellation messages for {} unexecuted tools",
             cancelled_count
+        );
+        Ok(())
+    }
+
+    /// Give every call in `tool_calls` that has no result yet one that says
+    /// why it did not run. A batch can end early before any result is written
+    /// (a stop while an approval or permission card waits), and an assistant
+    /// tool_use with no matching result makes the next request a 400.
+    async fn answer_unanswered_calls(
+        &mut self,
+        tool_calls: &[crate::agent::core::ToolCall],
+        error: &AgentError,
+    ) -> Result<(), AgentError> {
+        let mut mem = self.memory.lock().await;
+        let messages = mem.get_messages().await?;
+        let unanswered = unanswered_calls(&messages, tool_calls);
+        if unanswered.is_empty() {
+            return Ok(());
+        }
+        let content = match error {
+            AgentError::Terminated => "Tool execution was cancelled".to_string(),
+            other => format!("Error: {}", other),
+        };
+        for tool_call in &unanswered {
+            mem.add_message(Message {
+                role: Role::Tool,
+                content: content.clone(),
+                tool_calls: None,
+                tool_call_id: Some(tool_call.id.clone()),
+                name: Some(tool_call.name.clone()),
+                images: None,
+                success: Some(false),
+                stopped: Some(matches!(error, AgentError::Terminated)),
+            })
+            .await?;
+        }
+        log::info!(
+            "Recorded results for {} tool call(s) the batch never reached",
+            unanswered.len()
         );
         Ok(())
     }
@@ -585,11 +641,34 @@ where
             {
                 crate::agent::tool_logger::log_tool_call_request(
                     &self.app_handle,
+                    Some(tool_call.id.as_str()),
                     &tool_call.name,
                     tool_call.input.clone(),
                     Some(format!("Executing batched tool: {}", tool_call.name)),
                 );
             }
+
+            // The step's clock starts when its row opens, so the duration on
+            // the result row is what the person watched tick.
+            let step_started = std::time::Instant::now();
+
+            // The request row is open from here. Every request gets exactly one
+            // terminal result (LAC-9644), including when this future is dropped
+            // during the pre-check await or a `?` fires before the result is
+            // logged (LAC-9658). Not for `computer`, which self-logs and has no
+            // row of ours.
+            let mut open_step = if tool_call.name != "computer"
+                && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
+            {
+                Some(OpenStep::new(
+                    self.app_handle.clone(),
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    step_started,
+                ))
+            } else {
+                None
+            };
 
             // Look before claiming, and notice when the world changed under
             // this run. Either can decide the call must not run at all.
@@ -617,6 +696,8 @@ where
                             "Tool '{}' interrupted by cancellation signal during execution (tool {}/{} in batch)",
                             tool_call.name, i + 1, batch.len()
                         );
+                        // `open_step` still holds the row open, so returning
+                        // drops it and it closes as stopped (LAC-9644).
                         return Ok(false);
                     }
                 }
@@ -651,6 +732,10 @@ where
             if tool_call.name != "computer"
                 && tool_call.name != crate::agent::tools::anthropic_computer_use::APP_CONTROLS_TOOL
             {
+                // The result row is logged below, so the guard has nothing to say.
+                if let Some(step) = open_step.as_mut() {
+                    step.close();
+                }
                 match &tool_result {
                     Ok(result) => {
                         let success = !tool_failed;
@@ -682,21 +767,25 @@ where
 
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             result.output.clone(),
                             success,
                             Some(status_message),
                             screenshot_base64,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                     Err(error) => {
                         crate::agent::tool_logger::log_tool_call_result(
                             &self.app_handle,
+                            Some(tool_call.id.as_str()),
                             &tool_call.name,
                             serde_json::json!({"error": error.to_string()}),
                             false,
                             Some(format!("Batched tool {} failed: {}", tool_call.name, error)),
                             None,
+                            Some(step_started.elapsed().as_millis() as u64),
                         );
                     }
                 }
@@ -800,6 +889,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(false),
                 })
                 .await?;
                 skipped_count += 1;
@@ -1041,6 +1132,8 @@ where
                     tool_call_id: Some(tool_call.id.clone()),
                     name: Some(tool_call.name.clone()),
                     images: None,
+                    success: Some(false),
+                    stopped: Some(false),
                 })
                 .await?;
             }
@@ -1145,6 +1238,8 @@ where
                 tool_call_id: Some(tool_call.id.clone()),
                 name: Some(tool_call.name.clone()),
                 images: None,
+                success: Some(false),
+                stopped: Some(false),
             })
             .await?;
         }
@@ -1359,6 +1454,12 @@ where
                 level: "warning".to_string(),
                 important: Some(true),
                 timeout: None,
+                // This session is waiting on a person, so the click has to
+                // land on the session that is waiting. Unlike a finished one,
+                // it is still in the registry, so the focus takes.
+                action: crate::commands::notifications::ClickAction::ShowSession {
+                    session_id: session_id.as_str().to_string(),
+                },
             };
             if let Err(e) = crate::commands::notifications::send_notification(
                 self.app_handle.as_ref().clone(),
@@ -1393,6 +1494,8 @@ where
         tool_call: &crate::agent::core::ToolCall,
         tool_result: Result<crate::agent::core::ToolResult, AgentError>,
     ) -> Result<(), AgentError> {
+        let success = !tool_result_is_failure(&tool_result);
+        let stopped = matches!(&tool_result, Err(AgentError::Terminated));
         let mut mem = self.memory.lock().await;
         mem.add_message(crate::agent::core::Message {
             role: crate::agent::core::Role::Tool,
@@ -1417,6 +1520,8 @@ where
             tool_call_id: Some(tool_call.id.clone()),
             name: Some(tool_call.name.clone()),
             images: None,
+            success: Some(success && !stopped),
+            stopped: Some(stopped),
         })
         .await?;
 
@@ -1542,6 +1647,11 @@ where
             ));
         }
 
+        // This run's model may not have seen earlier element listings (a
+        // delegated specialist starts with empty memory), so it is told
+        // nothing as "changes since" them.
+        crate::agent::tools::ax_targeting::forget_listing_baselines();
+
         // Clone the receiver for the step function
         let step_cancel_rx = cancel_rx.clone();
 
@@ -1591,6 +1701,7 @@ where
                     self.current_step,
                     self.max_steps,
                     &self.app_handle,
+                    cancel_rx.clone(),
                 )
                 .await
                 {
@@ -1651,6 +1762,14 @@ where
                         .await;
                         return Err(AgentError::MaxStepsReached);
                     }
+                    Err(AgentError::Terminated) => {
+                        // Stopped while the question was waiting: a cancel,
+                        // not a failure, so no error sound and no error row.
+                        log::info!("Agent run cancelled while asking to continue.");
+                        self.transition_state(AgentState::Failed("Cancelled".to_string()))
+                            .await;
+                        return Err(AgentError::Terminated);
+                    }
                     Err(e) => {
                         log::error!("Failed to request continuation: {}. Terminating agent.", e);
                         self.transition_state(AgentState::Failed(
@@ -1698,6 +1817,8 @@ where
                             tool_call_id: None,
                             name: None,
                             images: None,
+                            success: None,
+                            stopped: None,
                         })
                         .await?;
                     }
@@ -1807,6 +1928,8 @@ where
                     tool_call_id: None,
                     name: None,
                     images: None,
+                    success: None,
+                    stopped: None,
                 };
 
                 {
@@ -1828,85 +1951,14 @@ where
                     Err(e) => {
                         log::error!("Tool batch execution failed: {}", e);
 
-                        // CRITICAL FIX: Only remove assistant message if NO tools were executed
-                        // If some tools executed (partial success), keep the assistant message
-                        // as handle_batch_cancellation will have added proper tool results/cancellations
-                        {
-                            let mut mem = self.memory.lock().await;
-                            let messages = mem.get_messages().await?;
-
-                            // Count how many tool result messages were added since our assistant message
-                            let mut tool_result_count = 0;
-                            let mut found_our_assistant_message = false;
-                            let mut assistant_tool_call_ids = Vec::new();
-
-                            // First pass: Find our assistant message and collect its tool call IDs
-                            for msg in messages.iter().rev() {
-                                if matches!(msg.role, Role::Assistant)
-                                    && msg
-                                        .tool_calls
-                                        .as_ref()
-                                        .map(|tc| tc.len() == tool_calls.len())
-                                        .unwrap_or(false)
-                                {
-                                    found_our_assistant_message = true;
-                                    // Collect all tool call IDs from this assistant message
-                                    if let Some(tool_calls) = &msg.tool_calls {
-                                        assistant_tool_call_ids =
-                                            tool_calls.iter().map(|tc| tc.id.clone()).collect();
-                                    }
-                                    break;
-                                }
-                            }
-
-                            // Second pass: Count tool results that match our assistant's tool call IDs
-                            if found_our_assistant_message {
-                                for msg in messages.iter().rev() {
-                                    if matches!(msg.role, Role::Tool)
-                                        && msg
-                                            .tool_call_id
-                                            .as_ref()
-                                            .map(|id| assistant_tool_call_ids.contains(id))
-                                            .unwrap_or(false)
-                                    {
-                                        tool_result_count += 1;
-                                    }
-                                }
-
-                                log::debug!(
-                                    "Found {} tool results out of {} expected for assistant message",
-                                    tool_result_count,
-                                    assistant_tool_call_ids.len()
-                                );
-                            }
-
-                            // Only remove assistant message if NO tool results were added (complete failure)
-                            if found_our_assistant_message && tool_result_count == 0 {
-                                let mut messages_vec = messages;
-                                // Remove the assistant message with tool calls
-                                if let Some(last_message) = messages_vec.last() {
-                                    if matches!(last_message.role, Role::Assistant)
-                                        && last_message
-                                            .tool_calls
-                                            .as_ref()
-                                            .map(|tc| tc.len() == tool_calls.len())
-                                            .unwrap_or(false)
-                                    {
-                                        messages_vec.pop();
-
-                                        // Clear and rebuild memory without the orphaned message
-                                        mem.clear_memory().await?;
-                                        for msg in messages_vec {
-                                            mem.add_message(msg).await?;
-                                        }
-
-                                        log::info!("Removed orphaned assistant message with tool calls (no tools executed)");
-                                    }
-                                }
-                            } else if found_our_assistant_message && tool_result_count > 0 {
-                                log::info!("Keeping assistant message as {} tool(s) were executed before failure", tool_result_count);
-                            }
-                        }
+                        // Every call the model asked for gets a result, so the
+                        // conversation stays valid for the next request. Memory
+                        // is append-only here on purpose: this used to drop the
+                        // assistant message by clearing memory and re-adding
+                        // every message, and each re-add was teed to the saved
+                        // history, so one Escape at an approval card wrote the
+                        // whole conversation into its file a second time.
+                        self.answer_unanswered_calls(&tool_calls, &e).await?;
 
                         // Return the original error
                         return Err(e);
@@ -1932,6 +1984,71 @@ where
                 self.transition_state(AgentState::Thinking).await;
                 Ok(AgentAction::Think)
             }
+        }
+    }
+}
+
+/// Called with (tool_use_id, tool_name, elapsed_ms) when a step is dropped open.
+type StopSink = Box<dyn Fn(&str, &str, u64) + Send>;
+
+/// A tool call's request row, open until its result is logged. Dropping it
+/// while still open (a dropped future, an early `?`, a cancel) emits the
+/// terminal `stopped` result, the way `PendingTools` does on the CLI path.
+struct OpenStep {
+    emit_stopped: StopSink,
+    tool_use_id: String,
+    tool_name: String,
+    started: std::time::Instant,
+    open: bool,
+}
+
+impl OpenStep {
+    fn new(
+        app: Arc<AppHandle>,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self::with_sink(
+            Box::new(move |id, name, ms| {
+                crate::agent::tool_logger::emit_step_stopped(&app, id, name, ms)
+            }),
+            tool_use_id,
+            tool_name,
+            started,
+        )
+    }
+
+    /// The sink is injectable so a test can observe the stop without an app.
+    fn with_sink(
+        emit_stopped: StopSink,
+        tool_use_id: String,
+        tool_name: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            emit_stopped,
+            tool_use_id,
+            tool_name,
+            started,
+            open: true,
+        }
+    }
+
+    /// The step got its own terminal result; the guard stands down.
+    fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for OpenStep {
+    fn drop(&mut self) {
+        if self.open {
+            (self.emit_stopped)(
+                &self.tool_use_id,
+                &self.tool_name,
+                self.started.elapsed().as_millis() as u64,
+            );
         }
     }
 }
@@ -2064,6 +2181,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         messages.push(Message {
@@ -2073,6 +2192,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Add an assistant message with tool calls
@@ -2096,6 +2217,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Add tool results for the first tool only (partial execution)
@@ -2106,6 +2229,8 @@ mod tests {
             tool_call_id: Some("tool1".to_string()),
             name: Some("test_tool".to_string()),
             images: None,
+            success: None,
+            stopped: None,
         });
 
         // Now manually implement the counting logic from our fix
@@ -2400,7 +2525,7 @@ mod tests {
 #[cfg(test)]
 mod batch_halt_tests {
     use super::*;
-    use crate::agent::core::ToolResult;
+    use crate::agent::core::{ToolCall, ToolResult};
 
     fn ok_result(output: serde_json::Value) -> Result<ToolResult, AgentError> {
         Ok(ToolResult {
@@ -2650,5 +2775,99 @@ mod batch_halt_tests {
         assert_eq!(tool_result_content(&serde_json::json!({})), "Empty result");
         assert_eq!(tool_result_content(&serde_json::json!([])), "Empty list");
         assert_eq!(tool_result_content(&serde_json::Value::Null), "No output");
+    }
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            input: serde_json::json!({}),
+        }
+    }
+
+    fn result_for(id: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: "ok".to_string(),
+            tool_calls: None,
+            tool_call_id: Some(id.to_string()),
+            name: Some("bash".to_string()),
+            images: None,
+            success: None,
+            stopped: None,
+        }
+    }
+
+    /// A batch that ended before writing anything leaves every call to be
+    /// answered; one that wrote some leaves only the rest.
+    #[test]
+    fn only_calls_without_a_result_are_answered() {
+        let calls = vec![call("a"), call("b"), call("c")];
+        let none: Vec<Message> = vec![Message::from_user("hi".to_string(), None)];
+        let ids: Vec<&str> = unanswered_calls(&none, &calls)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+
+        let some = vec![result_for("a"), result_for("c")];
+        let ids: Vec<&str> = unanswered_calls(&some, &calls)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["b"]);
+    }
+
+    /// The failed-batch path must never rebuild memory. Every message added
+    /// is teed to the saved conversation, so clearing and re-adding wrote the
+    /// whole history into the file a second time on one Escape.
+    #[test]
+    fn a_failed_batch_never_rebuilds_memory() {
+        let source = include_str!("agent_runner.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            !production.contains("clear_memory()"),
+            "the runner must keep memory append-only"
+        );
+    }
+
+    #[test]
+    fn open_step_dropped_open_emits_stopped_once() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = log.clone();
+        let step = OpenStep::with_sink(
+            Box::new(move |id, _, _| {
+                if let Ok(mut l) = sink.lock() {
+                    l.push(id.to_string());
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        drop(step);
+        assert_eq!(
+            log.lock().map(|l| l.clone()).unwrap_or_default(),
+            vec!["t1"]
+        );
+    }
+
+    #[test]
+    fn open_step_closed_emits_nothing() {
+        let log = Arc::new(std::sync::Mutex::new(0u32));
+        let sink = log.clone();
+        let mut step = OpenStep::with_sink(
+            Box::new(move |_, _, _| {
+                if let Ok(mut n) = sink.lock() {
+                    *n += 1;
+                }
+            }),
+            "t1".into(),
+            "bash".into(),
+            std::time::Instant::now(),
+        );
+        step.close();
+        drop(step);
+        assert_eq!(log.lock().map(|n| *n).unwrap_or(99), 0);
     }
 }

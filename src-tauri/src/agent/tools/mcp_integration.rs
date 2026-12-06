@@ -15,6 +15,12 @@ use uuid::Uuid;
 use crate::agent::core::{AgentError, ToolCall, ToolDefinition, ToolResult};
 use crate::constants::agent;
 
+/// How long [`MCPServerConnection::disconnect`] waits for a killed server to
+/// actually become a corpse before it leaves it to the kernel. It has already
+/// been sent SIGKILL by then, so this only runs long when the child is wedged
+/// in the kernel, and waiting longer would not help.
+const PROCESS_EXIT_BUDGET: Duration = Duration::from_secs(2);
+
 /// Configuration for an external MCP server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MCPServerConfig {
@@ -53,6 +59,16 @@ impl MCPServerConfig {
             max_retries: 3,
             approved: false,
         }
+    }
+
+    /// Whether `other` would start exactly the process this config starts.
+    /// What an approval covers: the name, timeouts and toggles can change
+    /// without it, the command line cannot.
+    pub fn spawns_same_process(&self, other: &MCPServerConfig) -> bool {
+        self.command == other.command
+            && self.args == other.args
+            && self.working_directory == other.working_directory
+            && self.environment_variables == other.environment_variables
     }
 
     pub fn with_description(mut self, description: String) -> Self {
@@ -282,14 +298,42 @@ impl MCPServerConnection {
             return Err(err);
         }
 
-        // Start the server process
-        let mut command = Command::new(&self.config.command);
+        // Start the server process. A GUI-launched app has launchd's minimal
+        // PATH, so resolve a bare command (npx, uvx, node) against the
+        // person's login-shell PATH and hand the child that PATH. A PATH in
+        // the server's own env still wins.
+        let login_path = crate::user_env::user_path().await;
+        let user_path =
+            crate::user_env::effective_path(&login_path, &self.config.environment_variables);
+        let program = crate::user_env::resolve_command(&self.config.command, &user_path)
+            .map(|p| p.into_os_string())
+            .unwrap_or_else(|| self.config.command.clone().into());
+        let mut command = Command::new(program);
+        command.env("PATH", &user_path);
         command.args(&self.config.args);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
 
-        if let Some(working_dir) = &self.config.working_directory {
+        // An empty working directory means none: `current_dir("")` fails the
+        // spawn with ENOENT, which reads as if the command were missing.
+        let working_dir = self
+            .config
+            .working_directory
+            .as_ref()
+            .and_then(|p| normalize_working_directory(&p.to_string_lossy()));
+        if let Some(working_dir) = &working_dir {
+            if !working_dir.is_dir() {
+                let err = format!(
+                    "Failed to start MCP server '{}': working directory '{}' does not exist",
+                    self.config.name,
+                    working_dir.display()
+                );
+                error!("{}", err);
+                self.record_failure();
+                self.status = MCPServerStatus::Error(err.clone());
+                return Err(err);
+            }
             command.current_dir(working_dir);
             info!(
                 "MCP server '{}' working directory: {:?}",
@@ -830,53 +874,38 @@ impl MCPServerConnection {
             .map_err(|e| format!("Failed to parse HTTP JSON-RPC response: {} - {}", e, text))
     }
 
-    /// Disconnect from the MCP server
+    /// Disconnect from the MCP server.
+    ///
+    /// Every step here is either synchronous or bounded, because this runs on
+    /// the way out of the app: an await that is never woken here hangs quitting
+    /// outright (LAC-8220).
     pub async fn disconnect(&mut self) {
         info!("🔌 Disconnecting from MCP server: {}", self.config.name);
 
-        // Try graceful termination first, then force kill if needed
+        // Drop our ends of the pipes first. The child sees EOF on stdin, and
+        // nothing is left holding a full pipe that the child is blocked
+        // writing into.
+        self.stdin_writer = None;
+        self.stdout_reader = None;
+        self.stderr_reader = None;
+
         if let Some(mut process) = self.process.take() {
-            // First attempt: try to terminate gracefully
-            match process.kill().await {
-                Ok(_) => {
-                    info!("✅ MCP server '{}' terminated gracefully", self.config.name);
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to terminate MCP server '{}' gracefully: {}",
-                        self.config.name, e
-                    );
-
-                    // Second attempt: Force kill with timeout
-                    let kill_future = async { process.kill().await };
-
-                    match tokio::time::timeout(Duration::from_secs(5), kill_future).await {
-                        Ok(Ok(_)) => {
-                            warn!(
-                                "✅ MCP server '{}' force-killed successfully",
-                                self.config.name
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            error!(
-                                "❌ Failed to force-kill MCP server '{}': {}",
-                                self.config.name, e
-                            );
-                        }
-                        Err(_) => {
-                            error!(
-                                "❌ Timeout while force-killing MCP server '{}'",
-                                self.config.name
-                            );
-                        }
-                    }
-                }
+            // `Child::kill()` is `start_kill()` followed by an *unbounded*
+            // `wait()`, and that wait is where quitting used to stop dead with
+            // a stdio server attached: the log ended one line above this and
+            // the process had to be SIGKILLed by hand. `start_kill` is the
+            // signal alone — a `libc::kill`, no await — so it either signals or
+            // says the child was already gone, and waiting for the corpse
+            // becomes a separate step that is allowed to give up.
+            if let Err(e) = process.start_kill() {
+                // Already reaped is the common case here, not a failure.
+                warn!(
+                    "Could not signal MCP server '{}' (it may have already exited): {}",
+                    self.config.name, e
+                );
             }
 
-            // Wait for process to actually exit (with timeout)
-            let wait_future = async { process.wait().await };
-
-            match tokio::time::timeout(Duration::from_secs(3), wait_future).await {
+            match tokio::time::timeout(PROCESS_EXIT_BUDGET, process.wait()).await {
                 Ok(Ok(exit_status)) => {
                     info!(
                         "MCP server '{}' exited with status: {}",
@@ -891,17 +920,14 @@ impl MCPServerConnection {
                 }
                 Err(_) => {
                     warn!(
-                        "Timeout waiting for MCP server '{}' to exit",
-                        self.config.name
+                        "Timeout waiting for MCP server '{}' to exit after {}s; leaving it",
+                        self.config.name,
+                        PROCESS_EXIT_BUDGET.as_secs()
                     );
                 }
             }
         }
 
-        // Clean up all resources
-        self.stdin_writer = None;
-        self.stdout_reader = None;
-        self.stderr_reader = None;
         self.status = MCPServerStatus::Disconnected;
 
         info!(
@@ -1015,7 +1041,7 @@ impl MCPManager {
                         server_id: server_id.clone(),
                         server_name: connection.get_config().name.clone(),
                         tool_definition: tool_def.clone(),
-                        enabled: true, // TODO: Get from configuration
+                        enabled: true, // overlaid from the tool configuration by the caller
                     });
                 }
             }
@@ -1199,6 +1225,30 @@ impl MCPManager {
     pub async fn get_server_configs(&self) -> Vec<MCPServerConfig> {
         let configs = self.configs.read().await;
         configs.values().cloned().collect()
+    }
+
+    /// Copy the flags the person can change without changing the process
+    /// (enabled, auto_start, approved, description) from the stored config
+    /// onto this manager's copy and its connection's copy. The tool
+    /// configuration is the persisted truth; this copy is what the UI and the
+    /// spawn gate read, so it must follow every change made there.
+    pub async fn apply_server_flags(&self, stored: &MCPServerConfig) {
+        {
+            let mut configs = self.configs.write().await;
+            if let Some(config) = configs.get_mut(&stored.id) {
+                config.enabled = stored.enabled;
+                config.auto_start = stored.auto_start;
+                config.approved = stored.approved;
+                config.description = stored.description.clone();
+            }
+        }
+        let mut servers = self.servers.write().await;
+        if let Some(connection) = servers.get_mut(&stored.id) {
+            connection.config.enabled = stored.enabled;
+            connection.config.auto_start = stored.auto_start;
+            connection.config.approved = stored.approved;
+            connection.config.description = stored.description.clone();
+        }
     }
 
     /// Approve a server (by name) to spawn its configured command.
@@ -1614,5 +1664,181 @@ impl MCPServerConnection {
                     timeout_duration.as_secs()
                 )
             })?
+    }
+}
+
+/// Whether approving a server should start it now: it is switched on and
+/// nothing is running or starting yet. (Approval is the last gate to open.)
+pub fn should_start_after_approval(config: &MCPServerConfig, status: &MCPServerStatus) -> bool {
+    config.enabled
+        && config.approved
+        && !matches!(
+            status,
+            MCPServerStatus::Connected | MCPServerStatus::Connecting
+        )
+}
+
+/// Empty or whitespace-only means no working directory.
+pub fn normalize_working_directory(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn empty_working_directory_is_none() {
+        assert_eq!(normalize_working_directory(""), None);
+        assert_eq!(normalize_working_directory("   "), None);
+        assert_eq!(
+            normalize_working_directory(" /tmp "),
+            Some(PathBuf::from("/tmp"))
+        );
+    }
+
+    use super::*;
+
+    /// LAC-8220: `disconnect` runs on the way out of the app, from the
+    /// `RunEvent::Exit` handler, so it has to come back. It used to call
+    /// `Child::kill().await`, which is `start_kill()` plus an *unbounded*
+    /// `wait()`, and quitting with a stdio server attached stopped dead on
+    /// that line.
+    ///
+    /// A long-lived child that would never exit on its own: `disconnect` must
+    /// kill it and return, well inside its own budget.
+    #[tokio::test]
+    async fn disconnect_kills_a_live_child_and_returns() {
+        let mut connection = MCPServerConnection::new(MCPServerConfig::new(
+            "sleeper".to_string(),
+            "sleep".to_string(),
+            vec!["3600".to_string()],
+        ));
+        let child = Command::new("sleep")
+            .arg("3600")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        connection.process = Some(child);
+        connection.status = MCPServerStatus::Connected;
+
+        let started = std::time::Instant::now();
+        connection.disconnect().await;
+        let took = started.elapsed();
+
+        // Inside `PROCESS_EXIT_BUDGET`, which is the point: returning before
+        // the budget means the `wait()` *completed* rather than timed out, so
+        // the child was signalled and reaped rather than abandoned. Asserted
+        // this way instead of by probing the pid, which another process could
+        // have been given by the time we look. The margin is three quarters
+        // rather than half so a loaded CI runner does not fail a correct fix —
+        // a SIGKILLed `sleep` is reaped in microseconds, so anything near the
+        // budget means the timeout arm ran.
+        assert!(
+            took < PROCESS_EXIT_BUDGET * 3 / 4,
+            "disconnect took {took:?}; a child it spawned itself should die at once"
+        );
+        assert!(matches!(connection.status, MCPServerStatus::Disconnected));
+        assert!(connection.process.is_none());
+    }
+
+    fn server() -> MCPServerConfig {
+        let mut config = MCPServerConfig::new("files".to_string(), "npx".to_string(), vec![]);
+        config.auto_start = false;
+        config
+    }
+
+    #[tokio::test]
+    async fn flags_follow_the_stored_config_both_ways() {
+        let manager = MCPManager::new();
+        let mut config = server();
+        let id = config.id.clone();
+        assert!(manager.add_server(config.clone()).await.is_ok());
+
+        config.enabled = false;
+        manager.apply_server_flags(&config).await;
+        let listed = manager.get_server_configs().await;
+        assert!(listed.iter().all(|c| c.id == id && !c.enabled));
+
+        config.enabled = true;
+        manager.apply_server_flags(&config).await;
+        let listed = manager.get_server_configs().await;
+        assert!(listed.iter().all(|c| c.id == id && c.enabled));
+    }
+
+    #[tokio::test]
+    async fn approval_reaches_the_listed_config() {
+        let manager = MCPManager::new();
+        let mut config = server();
+        assert!(manager.add_server(config.clone()).await.is_ok());
+        config.approved = true;
+        manager.apply_server_flags(&config).await;
+        assert!(manager
+            .get_server_configs()
+            .await
+            .iter()
+            .all(|c| c.approved));
+    }
+
+    #[test]
+    fn approving_an_enabled_server_starts_it() {
+        let mut config = server();
+        config.approved = true;
+        assert!(should_start_after_approval(
+            &config,
+            &MCPServerStatus::Disconnected
+        ));
+        assert!(should_start_after_approval(
+            &config,
+            &MCPServerStatus::Error("x".to_string())
+        ));
+        assert!(!should_start_after_approval(
+            &config,
+            &MCPServerStatus::Connected
+        ));
+        config.enabled = false;
+        assert!(!should_start_after_approval(
+            &config,
+            &MCPServerStatus::Disconnected
+        ));
+        config.enabled = true;
+        config.approved = false;
+        assert!(!should_start_after_approval(
+            &config,
+            &MCPServerStatus::Disconnected
+        ));
+    }
+
+    /// LAC-8221: the shape `MCPServerStatus` takes on the wire is a contract
+    /// with the Settings UI, which reads it to draw each server's badge.
+    ///
+    /// The enum is externally tagged (serde's default), so a unit variant
+    /// crosses as a bare JSON **string** and only `Error(String)` crosses as
+    /// an object. `NetworkSettings.tsx` had been reading `status.Connected`,
+    /// which is always `undefined` on a string, so every live server rendered
+    /// "Disconnected" and only the error state worked.
+    ///
+    /// This test is the tripwire: adding a `#[serde(tag = ...)]`, a
+    /// `rename_all`, or a field to a variant changes the payload the
+    /// frontend parses, and that change has to be made on both sides at once.
+    #[test]
+    fn status_wire_shape_is_externally_tagged() {
+        let wire = |status: &MCPServerStatus| -> Value {
+            serde_json::to_value(status).expect("MCPServerStatus serializes")
+        };
+
+        assert_eq!(wire(&MCPServerStatus::Disconnected), json!("Disconnected"));
+        assert_eq!(wire(&MCPServerStatus::Connecting), json!("Connecting"));
+        assert_eq!(wire(&MCPServerStatus::Connected), json!("Connected"));
+        assert_eq!(wire(&MCPServerStatus::Timeout), json!("Timeout"));
+        assert_eq!(
+            wire(&MCPServerStatus::Error("spawn failed".to_string())),
+            json!({ "Error": "spawn failed" })
+        );
     }
 }

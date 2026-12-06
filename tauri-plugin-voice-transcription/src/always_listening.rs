@@ -214,7 +214,9 @@ fn open_capture_stream(
     )?;
 
     Ok(OpenCapture {
-        keepalive: Box::new((stream, resolved.device)),
+        // Dropped in order: the stream stops, then the waiting dictation
+        // stream is told the wake microphone is gone.
+        keepalive: Box::new((stream, resolved.device, devices::WakeMicHeld::new())),
         sample_rate,
         device_name: resolved.name,
         substituted_for: resolved.substituted_for,
@@ -405,6 +407,7 @@ impl AlwaysListeningController {
             Err(e) => {
                 capture_failure::report(
                     &app_handle,
+                    capture_failure::CaptureSource::Wake,
                     &CaptureStartFailure::EngineUnavailable {
                         detail: e.to_string(),
                     },
@@ -421,7 +424,11 @@ impl AlwaysListeningController {
         let opened = match capture_opener(audio_data_tx) {
             Ok(opened) => opened,
             Err(failure) => {
-                capture_failure::report(&app_handle, &failure);
+                capture_failure::report(
+                    &app_handle,
+                    capture_failure::CaptureSource::Wake,
+                    &failure,
+                );
                 return;
             }
         };

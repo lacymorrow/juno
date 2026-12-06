@@ -236,6 +236,32 @@ pub async fn climb_chat_ladder(app: &AppHandle, surface: ChatSurface) {
     }
 }
 
+/// Someone opened Juno while it was running. The Dock icon climbs the same
+/// ladder as the tray icon, one rung per click; from hidden, Juno comes back as
+/// the bar's text input.
+pub async fn answer_reopen(app: &AppHandle) {
+    let surface = active_chat_surface(app);
+    climb_chat_ladder(app, surface).await;
+    // In menu-bar-only mode this is usually someone hunting for an app they
+    // cannot see. Count it, and say where Juno went.
+    crate::commands::dock_icon::handle_reopen(app);
+}
+
+/// A second launch: what a Dock click does, plus becoming the active app, which
+/// the Dock does by itself.
+pub fn come_forward(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Still starting: the bar is about to put itself up, and showing it
+        // early would skip its placing and its reveal.
+        if onboarding_is_open(&app) || crate::intro::bar_has_appeared() {
+            answer_reopen(&app).await;
+        }
+        #[cfg(target_os = "macos")]
+        crate::platform::app_activation::activate(&app);
+    });
+}
+
 /// Escape in the big chat: one rung down, to the floating chat.
 ///
 /// Returns whether it stepped. Running work comes off the stack first, and the
@@ -256,6 +282,8 @@ pub async fn escape_main_window(app: AppHandle) -> Result<bool, String> {
 /// tray icon brings her back.
 #[tauri::command]
 pub async fn hide_floating_bar(app: AppHandle) -> Result<(), String> {
+    // Put away by the person: not one for `bar_presence` to put away later.
+    crate::bar_presence::forget();
     WindowManager::hide_window(&app, window_labels::FLOATING_BAR).await
 }
 
@@ -406,35 +434,62 @@ impl WindowManager {
     }
 }
 
-/// Handle window menu events
-pub async fn handle_window_menu_event(app: &AppHandle, event_id: &str) {
-    match event_id {
-        constants::app_menu_ids::MINIMIZE => {
-            info!("[Menu] Minimize menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::MINIMIZE_WINDOW_REQUESTED, ()) {
-                error!("[Menu] Failed to emit minimize event: {}", e);
-            }
+/// How many times one window's page is reloaded after its web process dies,
+/// inside [`RELOAD_WINDOW`]. A page that dies on every load would otherwise
+/// reload for as long as Juno runs.
+const RELOADS_PER_WINDOW: usize = 5;
+const RELOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+static RELOADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record a reload at `now` and say whether it is within budget.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reload_allowed(history: &mut Vec<std::time::Instant>, now: std::time::Instant) -> bool {
+    history.retain(|at| now.duration_since(*at) < RELOAD_WINDOW);
+    if history.len() >= RELOADS_PER_WINDOW {
+        return false;
+    }
+    history.push(now);
+    true
+}
+
+/// A window's web process ended (a crash, or macOS reclaiming memory): load
+/// its page again. Without this the window stays blank until Juno is
+/// relaunched, because wry answers the callback itself and WebKit then leaves
+/// the page dead. The bar is also put back on screen at once, rather than
+/// waiting out the startup fallback.
+#[cfg(target_os = "macos")]
+pub fn recover_terminated_webview(webview: &tauri::Webview) {
+    let label = webview.label().to_string();
+    let allowed = {
+        let mut reloads = match RELOADS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        reload_allowed(
+            reloads.entry(label.clone()).or_default(),
+            std::time::Instant::now(),
+        )
+    };
+    if allowed {
+        warn!(
+            "[Webview] The {} window's web process ended; reloading it",
+            label
+        );
+        if let Err(e) = webview.reload() {
+            warn!("Could not reload the {} window: {}", label, e);
         }
-        constants::app_menu_ids::ZOOM => {
-            info!("[Menu] Zoom menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::ZOOM_WINDOW_REQUESTED, ()) {
-                error!("[Menu] Failed to emit zoom event: {}", e);
-            }
-        }
-        constants::app_menu_ids::BRING_ALL_TO_FRONT => {
-            info!("[Menu] Bring All to Front menu item clicked");
-            // This is handled automatically by macOS for most cases
-            info!("[Menu] Bring All to Front executed");
-        }
-        constants::app_menu_ids::TOGGLE_FULLSCREEN => {
-            info!("[Menu] Toggle Fullscreen menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::TOGGLE_FULLSCREEN_REQUESTED, ()) {
-                error!("[Menu] Failed to emit toggle fullscreen event: {}", e);
-            }
-        }
-        _ => {
-            info!("[Menu] Unhandled window menu event: {:?}", event_id);
-        }
+    } else {
+        warn!(
+            "[Webview] The {} window's web process keeps ending; not reloading it again",
+            label
+        );
+    }
+    if label == window_labels::FLOATING_BAR {
+        crate::intro::show_bar_with_reveal(webview.app_handle());
     }
 }
 
@@ -831,6 +886,38 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_keeps_dying_stops_being_reloaded_until_the_window_passes() {
+        let start = std::time::Instant::now();
+        let mut history = Vec::new();
+        for i in 0..RELOADS_PER_WINDOW {
+            let at = start + std::time::Duration::from_secs(i as u64);
+            assert!(reload_allowed(&mut history, at), "reload {i} is in budget");
+        }
+        let soon = start + std::time::Duration::from_secs(RELOADS_PER_WINDOW as u64);
+        assert!(!reload_allowed(&mut history, soon), "budget is spent");
+        // A page that died once a long time ago is not a crash loop.
+        let later =
+            start + RELOAD_WINDOW + std::time::Duration::from_secs(RELOADS_PER_WINDOW as u64);
+        assert!(reload_allowed(&mut history, later));
+    }
+
+    #[test]
+    fn the_process_terminate_hook_recovers_every_window_not_only_the_bar() {
+        let lib = include_str!("lib.rs");
+        let hook = lib
+            .split_once("on_web_content_process_terminate(")
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once("});"))
+            .map(|(body, _)| body)
+            .expect("lib.rs installs the hook");
+        assert!(hook.contains("recover_terminated_webview"));
+        assert!(
+            !hook.contains("FLOATING_BAR"),
+            "a label check in the hook leaves every other window blank after a crash"
+        );
+    }
+
+    #[test]
     fn the_icons_climb_one_rung_at_a_time() {
         assert_eq!(
             climb_step(ChatSurface::BarPane, false),
@@ -963,6 +1050,18 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn the_floating_panel_declares_its_own_window_flags() {
+        // The panel's page used to set these over IPC, which its capability
+        // refused (LAC-9349). The declared config is the only place now.
+        let windows = declared_windows();
+        let panel = find_declared_window(&windows, window_labels::FLOATING_PANEL)
+            .expect("floating panel should be declared");
+        assert!(panel.always_on_top);
+        assert!(panel.skip_taskbar);
+        assert!(!panel.resizable);
     }
 
     #[test]

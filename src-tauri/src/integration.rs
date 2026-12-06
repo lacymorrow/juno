@@ -54,6 +54,34 @@ fn is_duplicate_submission(query: &str) -> bool {
     false
 }
 
+/// The pictures in a query event's payload, as data URLs. `None` when there
+/// are none.
+fn images_in(payload: &serde_json::Value) -> Option<Vec<String>> {
+    payload
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+}
+
+/// What makes two submissions the same one: the words, and the pictures sent
+/// with them. Two different pictures with no words are two messages.
+fn submission_key(text: &str, images: Option<&[String]>) -> String {
+    use std::hash::{Hash, Hasher};
+    match images {
+        Some(images) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            images.hash(&mut hasher);
+            format!("{text}\u{1f}{:x}", hasher.finish())
+        }
+        None => text.to_string(),
+    }
+}
+
 /// Setup comprehensive application integration including plugins, event coordination, and component initialization
 pub fn setup_application_integration(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     info!("🔧 Setting up application integration...");
@@ -78,36 +106,46 @@ pub fn setup_application_integration(app: &tauri::App) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// The microphone is running: now, and only now, the person is shown and told.
+/// A voice session's start has asked for the microphone: show it, now.
 ///
-/// The plugin sends its started event from the audio thread once the device
-/// is open, so this is the first moment Juno is really listening. Everything
-/// a start shows follows it, for dictation and for Talk to Juno alike: the
-/// start cue, the bar (dictation mode, then listening), the tray and the
-/// `dictation-active` / capture announcements. Before, the bar expanded and
-/// the cue played on the press, and the microphone came up most of a second
-/// later, so the first words were spoken into a pill that looked ready and
-/// was not.
+/// Called by both start handlers the moment `start_dictation` returns, which
+/// is after the audio thread has been told to open the device and before it
+/// has. The microphone goes first and the rest runs beside it, on its own
+/// task, so nothing here holds the device up: the bar (dictation mode, then
+/// listening), the tray and the `dictation-active` / capture announcements.
+///
+/// It used to wait for the audio thread's started event, so the pill never
+/// said "listening" before the device was open. That put every surface
+/// 0.2 to 0.5 s behind the key, which reads as lag, not honesty. The device
+/// is open within that window (80 to 300 ms measured), before a person who
+/// just pressed a key starts talking, and a device that never opens ends the
+/// session through `voice_capture::FAILED`, which takes all of this down
+/// again (see `setup_capture_failure_listener`).
+///
+/// The start cue is not here. It plays when the gesture has decided (the tap,
+/// or the hold threshold) and the microphone is on, whichever is later (see
+/// `commands::sound::StartCueGate`), because it tells the person to talk.
 ///
 /// Only for a session still open and recording. A start whose session was
-/// ended while the microphone opened (a quick tap, the stop key) gets nothing:
-/// its start handler closes the microphone, and a cue or a pill for it would
-/// be announcing a recording that is already over.
-async fn show_live_microphone(app_handle: &AppHandle) {
+/// already ended (a quick tap, the stop key) gets nothing.
+pub(crate) fn announce_listening(app_handle: &AppHandle) {
+    let app_handle = app_handle.clone();
+    safe_spawn_async_task(move || async move {
+        show_listening(&app_handle).await;
+    });
+}
+
+async fn show_listening(app_handle: &AppHandle) {
     let app_state = app_handle.state::<state::AppState>();
     let Some(session) = app_state.current_voice_session().filter(|s| s.is_live()) else {
-        info!("[Voice] The microphone is live but no session is waiting for it; showing nothing");
+        info!("[Voice] Nothing is listening any more; showing nothing");
         return;
     };
     info!(
-        "[Voice] Microphone live for voice session {}",
+        "[Voice] Showing voice session {} as listening",
         session.describe()
     );
-
-    crate::commands::sound::play_cue(
-        app_handle,
-        crate::commands::sound::SoundType::NotificationAmbient,
-    );
+    crate::bar_presence::show_for_work(app_handle, session.target);
 
     // If it's dictation mode, set the flag in floating bar manager first
     if app_state.is_dictation_active() {
@@ -163,21 +201,20 @@ async fn show_live_microphone(app_handle: &AppHandle) {
     }
 }
 
+/// Text for the live bar from a raw Whisper partial, or `None` when the shared
+/// final-text filter (artifact strip, ellipsis strip, name correction) leaves
+/// only whitespace. `None` means "don't update the bar".
+fn partial_bar_text(raw: &str) -> Option<String> {
+    let filtered = tauri_plugin_voice_transcription::utils::filter_transcription_text(raw);
+    if filtered.trim().is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
 /// Setup voice transcription event listeners for specialized behavior
 fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
-    // Listen for voice transcription start events
-    let app_handle_for_listener = app_handle.clone();
-    app_handle.listen(
-        constants::events::voice_transcription::DICTATION_STARTED,
-        move |_event| {
-            info!("[Event] Received voice-transcription:started event");
-            let app_handle_clone = app_handle_for_listener.clone();
-            safe_spawn_async_task(move || async move {
-                show_live_microphone(&app_handle_clone).await;
-            });
-        },
-    );
-
     // Listen for app-dictation-finished events to trigger the agent (legacy UI path)
     let app_handle_for_agent_listener = app_handle.clone();
     app_handle.listen(constants::events::dictation::FINISHED, move |event| {
@@ -191,15 +228,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                 Ok(payload_json) => {
                     // Images ride in the same payload, so a pasted picture
                     // reaches the model with the sentence it belongs to.
-                    let images: Option<Vec<String>> = payload_json
-                        .get("images")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .filter(|v: &Vec<String>| !v.is_empty());
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
@@ -209,7 +238,7 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -222,9 +251,10 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
                                     images.clone(),
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -255,6 +285,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
 
     // Listen for unified agent query submission events (from agent mode voice transcription or UI)
     let app_handle_for_agent_query_listener = app_handle.clone();
+    // Trust boundary: the payload's `origin` is asserted by whoever emitted the
+    // event (the webview via `dispatch_query`, or the backend). Any code that
+    // can emit here, or call that command, can claim `person`. That is
+    // accepted: the webview is Juno's own bundled UI, and a line saved this
+    // way is still length-capped, whitespace-collapsed and shown in Settings
+    // > Memory, where the person can delete it.
     app_handle.listen(crate::constants::events::agent::QUERY_READY, move |event| {
         info!("[Event] Received agent-query-ready event - triggering agent from voice transcription");
 
@@ -264,16 +300,19 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
             let payload_str = event.payload();
             match serde_json::from_str::<serde_json::Value>(payload_str) {
                 Ok(payload_json) => {
+                    // A pasted picture arrives here too, typed or queued.
+                    let images = images_in(&payload_json);
                     if let Some(query_value) = payload_json.get("query") {
                         if let Some(query_text) = query_value.as_str() {
                             let trimmed_query = query_text.trim();
-                            if !trimmed_query.is_empty() {
+                            // A picture on its own is a message.
+                            if !trimmed_query.is_empty() || images.is_some() {
                                 // Check for duplicate submission
-                                if is_duplicate_submission(trimmed_query) {
+                                if is_duplicate_submission(&submission_key(trimmed_query, images.as_deref())) {
                                     return;
                                 }
 
-                                info!("[Agent Mode] Submitting query to agent: '{}'", trimmed_query);
+                                info!("[Agent Mode] Submitting query to agent ({} chars)", trimmed_query.chars().count());
 
                                 // Submit the query to the agent system
                                 let app_handle_for_state = app_handle_clone.clone();
@@ -286,9 +325,12 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                                 }
 
                                 // Submit the query to the agent system
-                                let query_result = crate::anthropic::submit_query(
+                                let query_result = crate::anthropic::submit_person_message(
                                     trimmed_query.to_string(),
-                                    None,
+                                    images,
+                                    crate::agent::local_intents::QueryOrigin::from_payload(
+                                        payload_json.get("origin").and_then(|v| v.as_str()),
+                                    ),
                                     app_state,
                                     app_handle_clone.clone()
                                 ).await;
@@ -333,7 +375,14 @@ fn setup_specialized_voice_listeners(app_handle: &AppHandle) {
                 if let Some(text_value) = payload_json.get("text") {
                     if let Some(text) = text_value.as_str() {
                         let app_handle_clone = app_handle_for_listener.clone();
-                        let partial_text = text.to_string();
+                        // Same filter the final text goes through (LAC-8264,
+                        // juno#1014). Nothing left means nothing to show: skip,
+                        // and the bar keeps whatever it already had ("Listening"
+                        // before the first words, the last partial after). The
+                        // freeze is intended.
+                        let Some(partial_text) = partial_bar_text(text) else {
+                            return;
+                        };
                         // Live streaming partials carry `provisional: true` so the
                         // bar can render them dimmed/italic. Absent = coarse (solid).
                         let provisional = payload_json
@@ -375,22 +424,6 @@ fn setup_force_stop_listeners(app_handle: &AppHandle) {
             });
         },
     );
-
-    // Listen for force cleanup events (stuck state recovery)
-    let app_handle_for_force_cleanup = app_handle.clone();
-    app_handle.listen(
-        constants::events::dictation::TRANSCRIPTION_FORCE_CLEANUP,
-        move |_event| {
-            warn!(
-            "[Event] Received dictation-transcription-force-cleanup event - recovering stuck state"
-        );
-
-            let app_handle_clone = app_handle_for_force_cleanup.clone();
-            safe_spawn_async_task(move || async move {
-                handle_dictation_state_cleanup(&app_handle_clone).await;
-            });
-        },
-    );
 }
 
 /// Handle voice controller force stop with timeout protection
@@ -399,16 +432,22 @@ async fn handle_voice_controller_force_stop(app_handle: &AppHandle) {
     // wrong. Claiming matters because this finalises the audio, and a
     // transcript with no session to own it is dropped rather than delivered.
     let app_state = app_handle.state::<state::AppState>();
-    match app_state.claim_voice_commit(SessionClaim::Current) {
-        Ok(session) => info!(
-            "[Dictation Mode] Force stop is finalising voice session {}",
-            session.describe()
-        ),
-        Err(rejection) => warn!(
-            "[Dictation Mode] Force stop with no session to claim: {}",
-            rejection.reason()
-        ),
-    }
+    let committed = match app_state.claim_voice_commit(SessionClaim::Current) {
+        Ok(session) => {
+            info!(
+                "[Dictation Mode] Force stop is finalising voice session {}",
+                session.describe()
+            );
+            Some(session.id)
+        }
+        Err(rejection) => {
+            warn!(
+                "[Dictation Mode] Force stop with no session to claim: {}",
+                rejection.reason()
+            );
+            None
+        }
+    };
 
     // Force stop the voice controller with timeout only if it exists
     match app_handle.try_state::<Arc<Mutex<VoiceController>>>() {
@@ -422,8 +461,22 @@ async fn handle_voice_controller_force_stop(app_handle: &AppHandle) {
             );
 
             match stop_with_timeout.await {
-                Ok(Ok(_)) => {
+                Ok(Ok(true)) => {
                     info!("[Dictation Mode] Force stop completed successfully");
+                }
+                Ok(Ok(false)) => {
+                    // Nothing was recording, so no result is coming for the
+                    // session this claimed. Left Finishing, it would refuse
+                    // every later start.
+                    if let Some(id) = committed {
+                        if app_state.claim_voice_discard(SessionClaim::Id(id)).is_ok() {
+                            crate::commands::dictation::end_dictation_session(
+                                app_handle,
+                                "force stop found nothing recording",
+                            )
+                            .await;
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     error!("[Dictation Mode] Force stop failed: {}", e);
@@ -458,44 +511,6 @@ async fn handle_voice_controller_force_stop(app_handle: &AppHandle) {
     }
 }
 
-/// Handle dictation state cleanup for stuck state recovery
-async fn handle_dictation_state_cleanup(app_handle: &AppHandle) {
-    // Reset dictation input monitor state
-    crate::dictation_monitor::force_reset_dictation_input_state().await;
-
-    // Force clean up app state
-    let app_state = app_handle.state::<state::AppState>();
-
-    // Recovering from a stuck state means nothing that was open is still
-    // wanted, so the session goes with it. Nothing here finalises audio, so
-    // there is no transcript to keep an owner for.
-    if let Ok(session) = app_state.claim_voice_discard(SessionClaim::Current) {
-        warn!(
-            "[Dictation Mode] Force cleanup is discarding voice session {}",
-            session.describe()
-        );
-    }
-    if let Err(e) = app_state.set_dictation_active(false) {
-        warn!("Failed to reset dictation active state: {}", e);
-    }
-
-    // Update floating bar manager
-    let app_handle_for_bar = app_handle.clone();
-    safe_spawn_async_task(move || async move {
-        commands::ui_commands::handle_dictation_mode_change(&app_handle_for_bar, false).await;
-    });
-
-    // Emit cleanup complete event
-    if let Err(e) = app_handle.emit(constants::events::dictation::ACTIVE, false) {
-        error!(
-            "[Dictation Mode] Failed to emit dictation-active event: {}",
-            e
-        );
-    }
-
-    info!("[Dictation Mode] Force cleanup completed");
-}
-
 /// Which target the current wake-word activation should route to. Set when the
 /// always-listening engine reports a matched phrase, read when the follow-up
 /// transcription arrives. Defaults to the agent.
@@ -523,6 +538,43 @@ fn voice_target_for_phrase(
         .unwrap_or(crate::triggers::TriggerTarget::Agent)
 }
 
+/// What a `voice-capture:failed` has to unwind, read from its `source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureFailureScope {
+    /// A recording's microphone (dictation or a spoken query) never opened.
+    recording: bool,
+    /// The wake-phrase engine's microphone never opened.
+    wake: bool,
+}
+
+/// Read the scope out of the event payload. A payload that does not say is
+/// treated as both, which is what every failure meant before it could say.
+fn capture_failure_scope(payload: &str) -> CaptureFailureScope {
+    let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
+    let source = parsed
+        .as_ref()
+        .and_then(|value| value.get("source"))
+        .and_then(|value| value.as_str());
+    match source {
+        Some("recording") => CaptureFailureScope {
+            recording: true,
+            wake: false,
+        },
+        Some("wake") => CaptureFailureScope {
+            recording: false,
+            wake: true,
+        },
+        _ => CaptureFailureScope {
+            recording: true,
+            wake: true,
+        },
+    }
+}
+
+/// The line for a microphone that would not open, when the plugin sent none.
+const MIC_FAILED_LINE: &str =
+    "Juno couldn't use the microphone. Check it's connected, then try again.";
+
 /// Stop claiming Juno is listening when the microphone never opened.
 ///
 /// The capture threads used to log an error and end, which left
@@ -530,52 +582,95 @@ fn voice_target_for_phrase(
 /// settings window: a switch on over a thread that no longer existed. The
 /// plugin now reports the failure, and this is what acts on it. The UI needs
 /// no change for the switch to go off: it reads the same state this corrects.
+///
+/// Only the side that failed is unwound. A dictation whose microphone would
+/// not open used to switch the wake phrase off too (while its own end was
+/// re-arming it), and a wake engine that would not open retired whatever
+/// recording was open, agent turns included.
 fn setup_capture_failure_listener(app_handle: &AppHandle) {
     let app_handle_for_failure = app_handle.clone();
     app_handle.listen(constants::events::voice_capture::FAILED, move |event| {
+        let scope = capture_failure_scope(event.payload());
         warn!(
-            "[VoiceCapture] Capture failed, switching listening off: {}",
+            "[VoiceCapture] Capture failed ({:?}): {}",
+            scope,
             event.payload()
         );
+        // Written for a person by the plugin (`CaptureStartFailure::message`).
+        let message = serde_json::from_str::<serde_json::Value>(event.payload())
+            .ok()
+            .and_then(|v| v.get("message")?.as_str().map(str::to_string));
         let app_handle_clone = app_handle_for_failure.clone();
         safe_spawn_async_task(move || async move {
             let app_state = app_handle_clone.state::<state::AppState>();
 
+            // The bar showed this session as listening when it started, not
+            // when the device opened (`announce_listening`), so a Talk to
+            // Juno capture has its own phase to take down as well.
+            let session = app_state
+                .current_voice_session()
+                .filter(|_| scope.recording);
+            let was_agent = session.is_some_and(|s| s.target == VoiceTarget::Agent);
+
             // A dictation whose microphone never opened leaves the controller
             // believing it is recording, and the next attempt is refused with
-            // "already dictating". Ending it here is what keeps one failure
-            // from costing every dictation after it. The thread has already
-            // exited, so this neither blocks nor transcribes anything.
-            //
-            // This used to cancel the controller and clear the dictation flag
-            // and stop there, which was half the list. The session itself
-            // stayed registered, and `begin` refuses while a session stands —
-            // so one microphone that would not open killed every later
-            // dictation for the life of the process, behind a bar still drawn
-            // in dictation mode, with Escape declining to help because nothing
-            // looked live. `end_dictation_session` is the whole list, in one
-            // place, for every exit path.
-            crate::commands::dictation::end_dictation_session(
+            // "already dictating". `end_dictation_session` is the whole list,
+            // in one place, for every exit path.
+            if scope.recording {
+                crate::commands::dictation::end_dictation_session(
+                    &app_handle_clone,
+                    "the microphone never opened",
+                )
+                .await;
+
+                if was_agent {
+                    if let Err(e) = crate::state_management::handle_agent_capture_state_transition(
+                        &app_handle_clone,
+                        false,
+                        CaptureBar::Follows,
+                    )
+                    .await
+                    {
+                        error!("[VoiceCapture] Could not close the capture phase: {e}");
+                    }
+                }
+            }
+
+            if scope.wake {
+                if let Err(e) = app_state.set_always_listening_active(false) {
+                    error!("[VoiceCapture] Could not clear the listening flag: {e}");
+                }
+                if let Err(e) = crate::commands::save_audio_settings_to_centralized_settings(
+                    &app_handle_clone,
+                    &app_state,
+                )
+                .await
+                {
+                    error!("[VoiceCapture] Could not persist the listening flag: {e}");
+                }
+                // The bar's dot and the triggers pane both read this, so one
+                // honest event is enough to stop every surface saying "listening".
+                crate::commands::triggers::emit_listening_outcome(&app_handle_clone, false);
+                commands::ui_commands::handle_always_listening_change(&app_handle_clone, false)
+                    .await;
+            }
+
+            // Say why. Someone pressed a key and heard "listening": without
+            // this the bar just dropped, and the press looked ignored. The one
+            // failure sound only for that press; a wake engine that could not
+            // start on its own gets the line without the alarm.
+            if session.is_some() {
+                crate::commands::sound::play_cue(
+                    &app_handle_clone,
+                    crate::commands::sound::Cue::Failed,
+                );
+            }
+            commands::ui_commands::handle_backend_response(
                 &app_handle_clone,
-                "the microphone never opened",
+                Some(message.unwrap_or_else(|| MIC_FAILED_LINE.to_string())),
+                constants::ui::agent_status::FAILED.to_string(),
             )
             .await;
-
-            if let Err(e) = app_state.set_always_listening_active(false) {
-                error!("[VoiceCapture] Could not clear the listening flag: {e}");
-            }
-            if let Err(e) = crate::commands::save_audio_settings_to_centralized_settings(
-                &app_handle_clone,
-                &app_state,
-            )
-            .await
-            {
-                error!("[VoiceCapture] Could not persist the listening flag: {e}");
-            }
-            // The bar's dot and the triggers pane both read this, so one
-            // honest event is enough to stop every surface saying "listening".
-            crate::commands::triggers::emit_listening_outcome(&app_handle_clone, false);
-            commands::ui_commands::handle_always_listening_change(&app_handle_clone, false).await;
         });
     });
 }
@@ -604,16 +699,27 @@ fn setup_always_listening_integration(app_handle: &AppHandle) {
 
         let app_handle_clone = app_handle_for_wake_word.clone();
         safe_spawn_async_task(move || async move {
-            // A gentle chime the moment the wake phrase lands, so Juno answers
-            // "I'm listening" before a word of the request is spoken (Siri's
-            // model: acknowledge, then capture).
-            crate::commands::sound::play_cue(
-                &app_handle_clone,
-                crate::commands::sound::SoundType::NotificationAmbient,
-            );
-
             let app_state = app_handle_clone.state::<state::AppState>();
             let target = voice_target_for_phrase(&app_state, &matched_phrase);
+
+            // A chime the moment the wake phrase lands, so Juno answers "I'm
+            // listening" before a word of the request is spoken (Siri's model:
+            // acknowledge, then capture). The phrase's own target's chime, so
+            // a dictation phrase ticks and a Juno phrase chimes.
+            crate::commands::sound::play_cue(
+                &app_handle_clone,
+                crate::commands::sound::Cue::Listening(match target {
+                    crate::triggers::TriggerTarget::Agent => VoiceTarget::Agent,
+                    crate::triggers::TriggerTarget::Dictation => VoiceTarget::Dictation,
+                }),
+            );
+            crate::bar_presence::show_for_work(
+                &app_handle_clone,
+                match target {
+                    crate::triggers::TriggerTarget::Agent => VoiceTarget::Agent,
+                    crate::triggers::TriggerTarget::Dictation => VoiceTarget::Dictation,
+                },
+            );
             if let Ok(mut pending) = PENDING_VOICE_TARGET.lock() {
                 *pending = Some(target);
             }
@@ -642,6 +748,23 @@ fn setup_always_listening_integration(app_handle: &AppHandle) {
             info!("[AlwaysListening] Wake word activation handled - waiting for follow-up transcription");
         });
     });
+
+    // The engine went back to waiting after a wake phrase that was followed by
+    // silence (a false wake, or "juno" and then nothing). Nothing else ends
+    // that activation: the bar stayed in the activated voice mode and the
+    // audio-level meter kept emitting about fourteen events a second until the
+    // next command or a restart.
+    let app_handle_for_deactivated = app_handle.clone();
+    app_handle.listen(
+        constants::events::always_listening::DEACTIVATED,
+        move |_event| {
+            let app_handle_clone = app_handle_for_deactivated.clone();
+            safe_spawn_async_task(move || async move {
+                commands::ui_commands::handle_always_listening_change(&app_handle_clone, false)
+                    .await;
+            });
+        },
+    );
 
     // Listen for always listening transcription results (after wake word)
     let app_handle_for_always_listening = app_handle.clone();
@@ -682,9 +805,11 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
             if let Some(text_value) = payload_json.get("text") {
                 if let Some(text) = text_value.as_str() {
                     let trimmed_text = text.trim();
+                    // Chars only: this can be a "remember ..." line, and a spoken
+                    // line must never reach the log.
                     info!(
-                        "[AlwaysListening] Activating agent with query: '{}'",
-                        trimmed_text
+                        "[AlwaysListening] Activating agent with query ({} chars)",
+                        trimmed_text.chars().count()
                     );
 
                     // A per-send approval sheet (LAC-4058) speaks its ask on
@@ -693,6 +818,22 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                     // likeliest answers, "no" and "ok", are 2 chars and would
                     // be dropped by it. The helper is a no-op when nothing is
                     // pending or the text is not a clear yes/no.
+                    //
+                    // Not while Juno is speaking or just finished (LAC-9596): a
+                    // send card reads a model-written body aloud, and a "send
+                    // it" the mic picks up from her own voice is not a person
+                    // approving. The capture mute covers playback; this covers
+                    // the tail and any path that missed the mute.
+                    //
+                    // The transcript is dropped, not passed on: `submit_query`
+                    // answers approvals too (as a deliberate reply), so a
+                    // fall-through would approve the same "send it".
+                    if crate::tts::heard_own_voice_recently()
+                        && !app_state.get_pending_tool_approvals().await.is_empty()
+                    {
+                        info!("[AlwaysListening] Dropped speech inside Juno's own speech window while an approval waits");
+                        return;
+                    }
                     if crate::agent::providers::cli_approval::try_answer_pending_approval(
                         &app_state,
                         trimmed_text,
@@ -715,8 +856,8 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // Voice dictation: type what was said after the
                                 // wake phrase, mirroring the dictation delivery path.
                                 info!(
-                                    "[AlwaysListening] Voice dictation -> typing: '{}'",
-                                    trimmed_text
+                                    "[AlwaysListening] Voice dictation -> typing ({} chars)",
+                                    trimmed_text.chars().count()
                                 );
                                 if let Err(e) = crate::commands::dictation::insert_dictation_text(
                                     app_handle,
@@ -738,12 +879,13 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                                 // already dedup; the always-listening path did not.
                                 if is_duplicate_submission(trimmed_text) {
                                     info!(
-                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring: '{}'",
-                                        trimmed_text
+                                        "[AlwaysListening] Duplicate voice query within 1s - ignoring ({} chars)",
+                                        trimmed_text.chars().count()
                                     );
-                                } else if let Err(e) = crate::anthropic::submit_query(
+                                } else if let Err(e) = crate::anthropic::submit_person_message(
                                     trimmed_text.to_string(),
                                     None,
+                                    crate::agent::local_intents::QueryOrigin::Person,
                                     app_state,
                                     app_handle.clone(),
                                 )
@@ -760,7 +902,7 @@ async fn handle_always_listening_transcription(app_handle: &AppHandle, payload_s
                             }
                         }
                     } else {
-                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring: '{}'", trimmed_text);
+                        info!("[AlwaysListening] Transcribed text was empty or too short - ignoring ({} chars)", trimmed_text.chars().count());
                     }
                 } else {
                     warn!("[AlwaysListening] Text field in transcription payload is not a string");
@@ -1020,7 +1162,10 @@ async fn handle_agent_transcription_start(
     // to rest while the first session's microphone was still open.
     let app_state = app_handle.state::<state::AppState>();
     let session = match app_state.begin_voice_session(VoiceTarget::Agent, method) {
-        Ok(session) => session,
+        Ok(session) => {
+            crate::commands::sound::play_start_cue(app_handle, session);
+            session
+        }
         Err(refused) => {
             // A no-op, deliberately. The microphone is already open and a
             // second press of the same control means "I am already talking".
@@ -1129,9 +1274,12 @@ async fn handle_agent_transcription_start(
             last_error = "Voice controller disappeared unexpectedly".to_string();
             break;
         };
+        // `None`: the agent's microphone is not a dictation key press, so it
+        // records no capture timing. See `capture_timing`.
         match tauri_plugin_voice_transcription::commands::start_dictation(
             app_handle.clone(),
             controller_state,
+            None,
         )
         .await
         {
@@ -1160,6 +1308,9 @@ async fn handle_agent_transcription_start(
                     return;
                 }
 
+                // The microphone has been asked for; show it now, beside it.
+                announce_listening(app_handle);
+
                 if attempt > 0 {
                     info!(
                         "[Agent Mode] Started agent transcription on retry {}",
@@ -1181,10 +1332,6 @@ async fn handle_agent_transcription_start(
                     warn!("[Agent Mode] Failed to register escape key for agent transcription: {} - continuing anyway", e);
                 }
 
-                // The capture phase (bar, tray, `agent-capture-active`) and
-                // the start cue are announced once the microphone is actually
-                // running, by `show_live_microphone`, not here: this returns
-                // while the device is still opening.
                 return;
             }
             Err(e) => {
@@ -1365,6 +1512,10 @@ async fn handle_agent_transcription_stop(app_handle: &AppHandle) {
                 "[Agent Mode] Committing voice session {}",
                 session.describe()
             );
+            // Here because every way an agent session is sent (key release,
+            // second tap, the bar's Send) lands on this claim, and only a real
+            // one does.
+            crate::commands::sound::play_release_cue(app_handle, VoiceTarget::Agent);
             session.id
         }
         Err(rejection) => {
@@ -1895,5 +2046,104 @@ pub mod utils {
         );
 
         Ok(serde_json::Value::Object(health_report))
+    }
+}
+
+#[cfg(test)]
+mod capture_failure_scope_tests {
+    use super::{capture_failure_scope, CaptureFailureScope};
+
+    #[test]
+    fn a_recording_failure_leaves_the_wake_phrase_alone() {
+        assert_eq!(
+            capture_failure_scope(r#"{"code":"stream_start_failed","source":"recording"}"#),
+            CaptureFailureScope {
+                recording: true,
+                wake: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_wake_failure_leaves_the_open_recording_alone() {
+        assert_eq!(
+            capture_failure_scope(r#"{"code":"engine_unavailable","source":"wake"}"#),
+            CaptureFailureScope {
+                recording: false,
+                wake: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_failure_that_does_not_say_unwinds_both() {
+        let both = CaptureFailureScope {
+            recording: true,
+            wake: true,
+        };
+        assert_eq!(capture_failure_scope(r#"{"code":"x"}"#), both);
+        assert_eq!(capture_failure_scope("not json"), both);
+    }
+}
+
+#[cfg(test)]
+mod partial_bar_text_tests {
+    use super::partial_bar_text;
+
+    #[test]
+    fn a_blank_audio_marker_is_skipped() {
+        assert_eq!(partial_bar_text("[BLANK_AUDIO]"), None);
+    }
+
+    #[test]
+    fn a_sound_description_is_skipped() {
+        assert_eq!(partial_bar_text("(music)"), None);
+    }
+
+    #[test]
+    fn a_marker_inside_speech_is_stripped() {
+        assert_eq!(
+            partial_bar_text("hello [BLANK_AUDIO] world"),
+            Some("hello world".to_string())
+        );
+    }
+
+    #[test]
+    fn plain_speech_passes_through() {
+        assert_eq!(partial_bar_text("hello"), Some("hello".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod query_payload_tests {
+    use super::{images_in, submission_key};
+    use serde_json::json;
+
+    /// The typed path dropped every pasted picture here (LAC-9339).
+    #[test]
+    fn a_query_payload_keeps_its_pictures() {
+        let payload = json!({ "query": "", "images": ["data:image/png;base64,AA=="] });
+        assert_eq!(
+            images_in(&payload),
+            Some(vec!["data:image/png;base64,AA==".to_string()])
+        );
+        assert_eq!(images_in(&json!({ "query": "hi" })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": null })), None);
+        assert_eq!(images_in(&json!({ "query": "hi", "images": [] })), None);
+    }
+
+    #[test]
+    fn different_pictures_with_no_words_are_different_messages() {
+        let one = ["data:image/png;base64,AA==".to_string()];
+        let two = ["data:image/png;base64,BB==".to_string()];
+        assert_ne!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&two))
+        );
+        assert_eq!(
+            submission_key("", Some(&one)),
+            submission_key("", Some(&one))
+        );
+        assert_eq!(submission_key("hi", None), "hi");
     }
 }

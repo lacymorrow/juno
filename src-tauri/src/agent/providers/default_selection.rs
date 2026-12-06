@@ -17,13 +17,22 @@
 //!   that, and every path a human can pick through sets it.
 //! - *no credentials*: somebody who pasted an Anthropic key wants that key
 //!   used. Free is not better than what they asked for.
+//! - *no credentials, anywhere*: a key for a provider other than the active
+//!   one counts too. With nothing picked and only an OpenAI key on the Mac,
+//!   Juno moves to OpenAI, never to a plan.
 //! - *installed and signed in*: an installed-but-logged-out CLI cannot
 //!   answer, and switching to it would trade an honest "add a key" for a
 //!   confusing "run `claude login`" they never asked to see.
 //! - *fixed order*: ties go to the first CLI in the list. Today that is
-//!   Claude first, Codex second. When one person has both signed in Juno
-//!   runs on Claude, because the Claude provider has further-along tool
-//!   integration and that is what their experience will depend on.
+//!   Claude first, Codex second, GitHub Copilot third. When one person has
+//!   both CLIs signed in Juno runs on Claude, because the Claude provider has
+//!   further-along tool integration and that is what their experience will
+//!   depend on. Copilot comes last because each request spends the person's
+//!   premium-request allowance, which they may be saving for their editor.
+//!
+//! GitHub Copilot is not a CLI, but it fits the same shape: "installed" is
+//! "a GitHub token was found" and "signed in" is "GitHub confirmed that token
+//! has Copilot". See [`super::copilot`].
 //!
 //! The same function walks it back. If Juno made the choice and the chosen
 //! CLI later disappears or signs out, Juno un-makes it rather than leaving
@@ -68,6 +77,10 @@ pub struct SelectionState {
     /// Whether the active provider has a key it could actually run with,
     /// from settings or from the environment.
     pub active_has_credential: bool,
+    /// A key provider other than the active one that has a key right now,
+    /// from settings or the environment. A key is something the person went
+    /// and got, so it outranks any plan Juno could pick for them.
+    pub keyed_provider: Option<&'static str>,
     /// Candidate CLIs, in preference order. The first usable one wins when
     /// the rule needs to switch; the first ``cli_id`` match decides whether
     /// the active provider is one of these CLIs.
@@ -104,7 +117,11 @@ pub fn decide(state: &SelectionState) -> Decision {
     // act on, rather than a sign-in error they cannot.
     if let Some(active) = state.active_candidate() {
         if !active.usable() {
-            return Decision::SwitchTo(super::config::DEFAULT_PROVIDER.id());
+            return Decision::SwitchTo(
+                state
+                    .keyed_provider
+                    .unwrap_or_else(|| super::config::DEFAULT_PROVIDER.id()),
+            );
         }
         return Decision::KeepCurrent;
     }
@@ -112,6 +129,12 @@ pub fn decide(state: &SelectionState) -> Decision {
     // The case this module exists for: nothing paid for, nothing picked, but
     // some CLI the person already has can answer.
     if !state.active_has_credential {
+        // A key for some other provider is still a key. It is used before
+        // any plan is, so nobody with `OPENAI_API_KEY` set finds Juno on
+        // their Copilot allowance instead.
+        if let Some(provider_id) = state.keyed_provider {
+            return Decision::SwitchTo(provider_id);
+        }
         if let Some(candidate) = state.cli_candidates.iter().find(|c| c.usable()) {
             return Decision::SwitchTo(candidate.provider_id);
         }
@@ -133,6 +156,14 @@ mod tests {
         }
     }
 
+    fn copilot_candidate(installed: bool, signed_in: bool) -> CliCandidate {
+        CliCandidate {
+            provider_id: Provider::Copilot.id(),
+            installed,
+            signed_in,
+        }
+    }
+
     fn codex_candidate(installed: bool, signed_in: bool) -> CliCandidate {
         CliCandidate {
             provider_id: Provider::CodexCli.id(),
@@ -147,6 +178,7 @@ mod tests {
             active_provider: super::super::config::DEFAULT_PROVIDER.id().to_string(),
             chosen_by_user: false,
             active_has_credential: false,
+            keyed_provider: None,
             cli_candidates: vec![
                 claude_candidate(false, false),
                 codex_candidate(false, false),
@@ -183,12 +215,97 @@ mod tests {
     }
 
     #[test]
+    fn copilot_is_the_default_when_it_is_all_there_is() {
+        let state = SelectionState {
+            cli_candidates: vec![
+                claude_candidate(false, false),
+                codex_candidate(false, false),
+                copilot_candidate(true, true),
+            ],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::SwitchTo("copilot"));
+    }
+
+    #[test]
+    fn a_signed_in_cli_wins_a_tie_with_copilot() {
+        let state = SelectionState {
+            cli_candidates: vec![
+                claude_candidate(false, false),
+                codex_candidate(true, true),
+                copilot_candidate(true, true),
+            ],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::SwitchTo("codex_cli"));
+    }
+
+    #[test]
+    fn a_github_token_without_copilot_is_not_good_enough() {
+        let state = SelectionState {
+            cli_candidates: vec![copilot_candidate(true, false)],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::KeepCurrent);
+    }
+
+    #[test]
+    fn copilot_juno_chose_is_given_up_when_the_sign_in_goes() {
+        let state = SelectionState {
+            active_provider: "copilot".to_string(),
+            cli_candidates: vec![copilot_candidate(true, false)],
+            ..fresh()
+        };
+        assert_eq!(
+            decide(&state),
+            Decision::SwitchTo(super::super::config::DEFAULT_PROVIDER.id())
+        );
+    }
+
+    #[test]
     fn an_api_key_the_person_already_has_wins_over_free() {
         // Paying for the API is a decision. Juno does not second-guess it just
         // because a subscription would be cheaper.
         let state = SelectionState {
             active_has_credential: true,
+            keyed_provider: None,
             cli_candidates: vec![claude_candidate(true, true), codex_candidate(true, true)],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::KeepCurrent);
+    }
+
+    #[test]
+    fn a_key_for_another_provider_wins_over_every_plan() {
+        let state = SelectionState {
+            keyed_provider: Some(Provider::OpenAI.id()),
+            cli_candidates: vec![
+                claude_candidate(true, true),
+                codex_candidate(true, true),
+                copilot_candidate(true, true),
+            ],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::SwitchTo("openai"));
+    }
+
+    #[test]
+    fn a_plan_that_went_away_falls_back_to_the_key_that_is_there() {
+        let state = SelectionState {
+            active_provider: "copilot".to_string(),
+            keyed_provider: Some(Provider::Gemini.id()),
+            cli_candidates: vec![copilot_candidate(true, false)],
+            ..fresh()
+        };
+        assert_eq!(decide(&state), Decision::SwitchTo("gemini"));
+    }
+
+    #[test]
+    fn a_working_plan_juno_chose_is_not_dropped_for_a_key_added_later() {
+        let state = SelectionState {
+            active_provider: "claude_cli".to_string(),
+            keyed_provider: Some(Provider::OpenAI.id()),
+            cli_candidates: vec![claude_candidate(true, true)],
             ..fresh()
         };
         assert_eq!(decide(&state), Decision::KeepCurrent);
@@ -224,6 +341,7 @@ mod tests {
             active_provider: "claude_cli".to_string(),
             chosen_by_user: false,
             active_has_credential: false,
+            keyed_provider: None,
             cli_candidates: vec![
                 claude_candidate(false, false),
                 codex_candidate(false, false),
@@ -241,6 +359,7 @@ mod tests {
             active_provider: "codex_cli".to_string(),
             chosen_by_user: false,
             active_has_credential: false,
+            keyed_provider: None,
             cli_candidates: vec![claude_candidate(false, false), codex_candidate(true, false)],
         };
         assert_eq!(
@@ -256,6 +375,7 @@ mod tests {
             active_provider: "claude_cli".to_string(),
             chosen_by_user: true,
             active_has_credential: false,
+            keyed_provider: None,
             cli_candidates: vec![
                 claude_candidate(false, false),
                 codex_candidate(false, false),
@@ -270,6 +390,7 @@ mod tests {
             active_provider: "codex_cli".to_string(),
             chosen_by_user: false,
             active_has_credential: false,
+            keyed_provider: None,
             cli_candidates: vec![claude_candidate(false, false), codex_candidate(true, true)],
         };
         assert_eq!(decide(&state), Decision::KeepCurrent);

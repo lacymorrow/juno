@@ -49,6 +49,7 @@ pub enum Pane {
     Audio,
     Providers,
     Models,
+    Memory,
     Tools,
     Automations,
     Network,
@@ -57,12 +58,13 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 10] = [
+    pub const ALL: [Pane; 11] = [
         Pane::General,
         Pane::Triggers,
         Pane::Audio,
         Pane::Providers,
         Pane::Models,
+        Pane::Memory,
         Pane::Tools,
         Pane::Automations,
         Pane::Network,
@@ -78,6 +80,7 @@ impl Pane {
             Pane::Audio => "voice",
             Pane::Providers => "ai",
             Pane::Models => "models",
+            Pane::Memory => "memory",
             Pane::Tools => "tools",
             Pane::Automations => "automations",
             Pane::Network => "network",
@@ -94,6 +97,7 @@ impl Pane {
             Pane::Audio => "Audio",
             Pane::Providers => "Providers",
             Pane::Models => "Models",
+            Pane::Memory => "Memory",
             Pane::Tools => "Tools",
             Pane::Automations => "Automations",
             Pane::Network => "Network",
@@ -107,7 +111,7 @@ impl Pane {
     pub fn advanced(self) -> bool {
         matches!(
             self,
-            Pane::Tools | Pane::Automations | Pane::Network | Pane::Advanced
+            Pane::Providers | Pane::Tools | Pane::Automations | Pane::Network | Pane::Advanced
         )
     }
 
@@ -152,6 +156,43 @@ pub fn resolve_target(name: &str) -> Option<Resolved> {
     SettingKey::resolve_lenient(name)
         .map(Resolved::Setting)
         .or_else(|| Pane::from_name(name).map(Resolved::Pane))
+}
+
+/// The option in `key`'s own [`SettingSpec::suggestible`] slice that `token`
+/// names, ignoring case and surrounding space. `None` when the setting does
+/// not opt in at all, or when it does and `token` is not one of its options.
+///
+/// **The answer is borrowed from the slice, never from `token`.** That is what
+/// makes a `?suggest=` link an index into a compiled set rather than a value:
+/// whatever a web page puts in the URL, the only strings that can come out of
+/// here are the ones in this file. `a_parsed_option_is_the_registrys_own_string`
+/// checks it by pointer.
+pub fn suggestible_option(key: SettingKey, token: &str) -> Option<&'static str> {
+    let wanted = token.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    key.spec()
+        .suggestible
+        .iter()
+        .copied()
+        .find(|option| option.eq_ignore_ascii_case(wanted))
+}
+
+/// The one setting on `pane` that offers `token`, so a link can name the pane
+/// instead of the setting (`juno://settings/models?suggest=balanced`).
+///
+/// `None` when no setting on the pane offers it, and also when more than one
+/// does: an ambiguous link navigates rather than guessing which row to offer.
+pub fn suggestible_on_pane(pane: Pane, token: &str) -> Option<SettingKey> {
+    let mut found = SettingKey::ALL
+        .iter()
+        .copied()
+        .filter(|key| key.spec().pane == pane && suggestible_option(*key, token).is_some());
+    match (found.next(), found.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// What a setting takes.
@@ -247,9 +288,28 @@ pub struct SettingSpec {
     /// features are on, because it is known to be broken for most voices and
     /// providers. The Settings window hides the row on the same condition.
     pub beta_only: bool,
-    /// The store field the UI's write path changes, as `section.field`. Read by
-    /// the tests that keep guardrails protected, so it must be the truth.
+    /// The store field the UI's write path changes, as `section.field`, or
+    /// `secrets.*` for a value kept in the credential store. Read by the tests
+    /// that keep guardrails protected, so it must be the truth.
     pub writes: &'static str,
+    /// The options a `juno://settings/<pane>?suggest=<option>` link may
+    /// **offer** for this row. Empty for every setting that does not opt in,
+    /// which is all but one.
+    ///
+    /// A link still only navigates. The option travels to the window as
+    /// display state, the window draws one button, and the write happens
+    /// through the window's own path when the person presses it. Nothing here
+    /// gives a link a way to change anything.
+    ///
+    /// **Opt-in is per setting and explicit, never derived from [`ValueKind`].**
+    /// `security.permission_mode` is a `V::Choice` too, so keying
+    /// suggestibility off the kind would let any web page offer to turn
+    /// auto-approval on. `permission_mode_is_never_suggestible` names it.
+    ///
+    /// The option strings a link can resolve to are exactly the members of
+    /// this slice, by identity: [`suggestible_option`] returns a borrow of the
+    /// slice and never of the URL.
+    pub suggestible: &'static [&'static str],
 }
 
 impl SettingSpec {
@@ -268,6 +328,11 @@ impl SettingSpec {
             "advanced": self.needs_advanced(),
             "protected": self.protected,
         });
+        if !self.suggestible.is_empty() {
+            // So the agent can offer the link instead of changing it: a
+            // suggest link lets the person decide with one press.
+            out["suggestible"] = json!(self.suggestible);
+        }
         if self.key == SettingKey::BetaFeatures {
             out["note"] = json!(format!(
                 "Beta features are still being finished and are not fully tested. Tell the \
@@ -331,6 +396,7 @@ setting_keys! {
     OutputDevice,
     PlaySounds,
     OpenAtLogin,
+    LaunchGreeting,
     CursorColor,
     AgentShortcut,
     DictationShortcut,
@@ -338,6 +404,7 @@ setting_keys! {
     PersistentSession,
     SmoothMouseMovement,
     MouseControl,
+    DictationModel,
     AccountConnectors,
     ToolCategories,
     McpServers,
@@ -378,6 +445,13 @@ impl SettingKey {
             SettingKey::InputDevice => &["mic", "input"],
             SettingKey::OutputDevice => &["output", "speakers"],
             SettingKey::PlaySounds => &["sounds"],
+            SettingKey::LaunchGreeting => &[
+                "greeting",
+                "welcome back",
+                "startup greeting",
+                "launch greeting",
+                "say hello",
+            ],
             _ => &[],
         }
     }
@@ -430,6 +504,7 @@ impl SettingKey {
             protected: false,
             beta_only: false,
             writes,
+            suggestible: &[],
         };
         match self {
             // The "Juno's voice" group in the Audio pane is behind the
@@ -499,6 +574,15 @@ impl SettingKey {
                 V::Bool,
                 "autostart_enabled",
             ),
+            K::LaunchGreeting => row(
+                self,
+                "general.launch_greeting",
+                "Say hello at launch",
+                Pane::General,
+                "launch-greeting",
+                V::Bool,
+                "audio.launch_greeting",
+            ),
             K::CursorColor => row(
                 self,
                 "general.cursor_color",
@@ -562,6 +646,38 @@ impl SettingKey {
                 V::Bool,
                 "tools.smooth_mouse_movement",
             ),
+            // The one suggestible setting, and the first use of the whole
+            // feature: a link can offer someone stuck on the Fast model this
+            // Mac's Balanced one.
+            //
+            // The options are tier keys, not model ids. `tier_for` resolves a
+            // tier to a different model per architecture (Balanced is
+            // Parakeet on Apple Silicon, large-v3-turbo on Intel), so one
+            // link in an email works on both kinds of Mac.
+            //
+            // Not protected, deliberately. In this table `protected` means
+            // "writes a guardrail" and two tests pin that equivalence in both
+            // directions, so marking a setting that sends nothing, spends
+            // nothing and never leaves this Mac would mean lying in
+            // `GUARDRAIL_FIELDS` or carving it out. The agent may change this
+            // one. `suggestible` is a separate question from `protected` and
+            // neither implies the other: a suggest link never writes,
+            // whatever either flag says.
+            K::DictationModel => SettingSpec {
+                suggestible: &crate::commands::stt_models::TIER_KEYS,
+                ..row(
+                    self,
+                    "models.dictation_model",
+                    "Dictation model",
+                    Pane::Models,
+                    "dictation-model",
+                    V::Choice(&crate::commands::stt_models::TIER_KEYS),
+                    // Every switch rewrites this; `model_path` and
+                    // `parakeet_model_dir` follow it, one or the other
+                    // depending on the engine behind the tier.
+                    "voice_transcription.stt_provider",
+                )
+            },
             K::MouseControl => row(
                 self,
                 "advanced.mouse_control",
@@ -661,7 +777,7 @@ impl SettingKey {
                     Pane::Providers,
                     "api-key",
                     V::Text,
-                    "providers.api_key",
+                    "secrets.provider_key",
                 )
             },
             K::SystemPrompt => SettingSpec {
@@ -958,6 +1074,8 @@ mod tests {
         "tools.tools",
         "cloud.",
         "updates.",
+        // The credential store (`crate::secrets`), where provider keys live.
+        "secrets.",
     ];
 
     /// Fields under a guardrail prefix that are deliberately not guardrails.
@@ -1100,6 +1218,132 @@ mod tests {
             "network.mcp_servers",
         ] {
             assert!(!protected.contains(id), "{id} was opened to the agent");
+        }
+    }
+
+    /// The setting the whole allowlist exists to keep out, named outright.
+    ///
+    /// It is a `V::Choice` row just like the dictation model, so a rule that
+    /// read suggestibility off the value kind would hand any web page, email
+    /// or chat reply a one-press button that turns auto-approval on. The
+    /// opt-in is per setting for exactly this reason.
+    #[test]
+    fn permission_mode_is_never_suggestible() {
+        let spec = SettingKey::PermissionMode.spec();
+        assert!(matches!(spec.kind, ValueKind::Choice(_)), "the premise");
+        assert!(spec.suggestible.is_empty());
+        for value in ["dont_ask", "ask_when_risky", "ask_first"] {
+            assert_eq!(suggestible_option(SettingKey::PermissionMode, value), None);
+            assert_eq!(suggestible_on_pane(Pane::Security, value), None);
+        }
+    }
+
+    /// Suggestibility is opt-in, and opting in is not something a value kind
+    /// can do for you: of the three `Choice` rows, exactly one opted in.
+    #[test]
+    fn suggestibility_is_not_derived_from_the_value_kind() {
+        let choices: Vec<&str> = all_specs()
+            .filter(|s| matches!(s.kind, ValueKind::Choice(_)))
+            .map(|s| s.id)
+            .collect();
+        let suggestible: Vec<&str> = all_specs()
+            .filter(|s| !s.suggestible.is_empty())
+            .map(|s| s.id)
+            .collect();
+        assert!(
+            choices.len() > suggestible.len(),
+            "every Choice row is suggestible ({choices:?}), so the two are no longer \
+             distinguishable and the opt-in has stopped meaning anything"
+        );
+        assert_eq!(suggestible, vec!["models.dictation_model"]);
+    }
+
+    /// Every offered option is a value the row would really accept, so a link
+    /// can never propose something the write path would then refuse.
+    #[test]
+    fn every_suggestible_option_is_a_legal_value() {
+        let mut checked = 0;
+        for spec in all_specs() {
+            for option in spec.suggestible {
+                assert!(
+                    check_value(&spec, &json!(option)).is_ok(),
+                    "{} offers {option}, which its own kind refuses",
+                    spec.id
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no option was checked");
+    }
+
+    /// The answer is the table's own string, not the caller's. This is what
+    /// makes a `?suggest=` link an index into a compiled set.
+    #[test]
+    fn a_suggestible_option_is_borrowed_from_the_table() {
+        for spec in all_specs() {
+            for option in spec.suggestible {
+                // An owned String with the same contents: a lookup that echoed
+                // its argument would return a pointer into this.
+                let asked = option.to_string();
+                let got = suggestible_option(spec.key, &asked).expect("its own option");
+                assert!(
+                    std::ptr::eq(got, *option),
+                    "{} echoed its argument",
+                    spec.id
+                );
+                // And trimming and case folding do not change that.
+                let padded = format!("  {}  ", option.to_ascii_uppercase());
+                let got = suggestible_option(spec.key, &padded).expect("case and space");
+                assert!(std::ptr::eq(got, *option));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_resolves_its_one_suggestible_setting() {
+        for option in crate::commands::stt_models::TIER_KEYS {
+            assert_eq!(
+                suggestible_on_pane(Pane::Models, option),
+                Some(SettingKey::DictationModel)
+            );
+        }
+        // Not an option the setting lists, and not a pane that offers anything.
+        assert_eq!(suggestible_on_pane(Pane::Models, "speedy"), None);
+        assert_eq!(suggestible_on_pane(Pane::Models, ""), None);
+        for pane in Pane::ALL {
+            if pane != Pane::Models {
+                assert_eq!(
+                    suggestible_on_pane(pane, "balanced"),
+                    None,
+                    "{} answered for a tier",
+                    pane.id()
+                );
+            }
+        }
+    }
+
+    /// The dictation model's options are tier keys, which is the whole reason
+    /// one link works on Intel and on Apple Silicon: the tier is resolved to a
+    /// different model per architecture. A model id here would break that, and
+    /// is a plausible edit.
+    #[test]
+    fn the_dictation_model_offers_tiers_not_model_ids() {
+        let spec = SettingKey::DictationModel.spec();
+        assert_eq!(
+            spec.suggestible,
+            &crate::commands::stt_models::TIER_KEYS[..]
+        );
+        for option in spec.suggestible {
+            assert!(
+                crate::commands::stt_models::find_def(option).is_none(),
+                "{option} is a model id, not a tier key"
+            );
+            for arch in ["aarch64", "x86_64"] {
+                assert!(
+                    crate::commands::stt_models::model_for_tier(arch, option).is_some(),
+                    "{option} names no model on {arch}"
+                );
+            }
         }
     }
 
@@ -1348,6 +1592,7 @@ mod tests {
             include_str!("../../../src/components/settings/sections/AssistantModelPicker.tsx"),
             include_str!("../../../src/components/settings/sections/SecuritySettings.tsx"),
             include_str!("../../../src/components/settings/sections/AdvancedSettings.tsx"),
+            include_str!("../../../src/components/settings/sections/ModelsSettings.tsx"),
             include_str!("../../../src/components/settings/sections/ToolsSettings.tsx"),
             include_str!("../../../src/components/settings/sections/NetworkSettings.tsx"),
             include_str!("../../../src/components/settings/sections/TriggersSettings.tsx"),

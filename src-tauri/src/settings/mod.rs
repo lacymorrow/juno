@@ -9,6 +9,7 @@ use crate::constants::ui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod island_default;
 pub mod manager;
 pub mod persist;
 pub mod registry;
@@ -54,6 +55,11 @@ pub struct AppSettings {
     /// not this field, so the answer stays in one place.
     #[serde(default = "defaults::beta_features_enabled")]
     pub beta_features_enabled: bool,
+    /// Whether Juno posts notifications at all. The switch in General. It is
+    /// kept here, not in memory, so it survives a relaunch and a reset puts it
+    /// back. Older stores lack the key, so it defaults on.
+    #[serde(default = "defaults::notifications_enabled")]
+    pub notifications_enabled: bool,
     /// CLI configuration settings
     pub cli: CLISettings,
     /// Voice transcription configuration
@@ -199,7 +205,8 @@ pub struct ProviderSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
-    pub api_key: Option<String>,
+    // The provider's key is not here: it is in the credential store
+    // (`crate::secrets::provider_key`).
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
@@ -233,7 +240,8 @@ pub struct CloudSettings {
     pub server_url: String,
     pub device_id: Option<String>,
     pub device_name: String,
-    pub api_key: Option<String>,
+    // The device key is not here: it is in the credential store
+    // (`crate::secrets::Secret::CloudDevice`).
     pub auto_connect: bool,
     /// Seconds between reconnection attempts. See `cloud/client.rs`, which
     /// feeds it straight to `Duration::from_secs`.
@@ -281,9 +289,9 @@ pub struct AudioSettings {
     /// `None` follows the system. See `input_device` for how the name and the
     /// UID relate.
     ///
-    /// Honoured by the macOS voice (`say -a`), which is the voice the Audio
-    /// pane offers. Audio that arrives from a cloud engine as a file is played
-    /// by `afplay`, which can only use the system output device.
+    /// Honoured by the macOS voice (`say -a`) and, for engines that hand back
+    /// audio (Kokoro, Supertonic, the cloud engines), by the in-process player
+    /// (`tts/rendered.rs`).
     #[serde(default)]
     pub output_device: Option<String>,
     /// The CoreAudio UID of the chosen speaker.
@@ -320,6 +328,10 @@ pub struct AudioSettings {
     #[serde(default = "AudioSettings::default_voice_rate")]
     pub voice_rate: f64,
     pub sound_enabled: bool,
+    /// Whether Juno says "Juno here. Welcome back." when she starts. The
+    /// first-run introduction is not governed by this.
+    #[serde(default = "defaults::launch_greeting")]
+    pub launch_greeting: bool,
     /// Legacy single clipboard knob, kept so older stores migrate cleanly.
     /// Read through [`AudioSettings::dictation_copy_to_clipboard`], which
     /// prefers the explicit `dictation_copy_to_clipboard` field.
@@ -337,6 +349,11 @@ pub struct AudioSettings {
     /// before typing it. Dictation only; never voice turns sent to the agent.
     #[serde(default = "defaults::dictation_cleanup")]
     pub dictation_cleanup: bool,
+    /// Words the speech model keeps misspelling, as the person wants them
+    /// written ("Juno", "Lacy"). Every dictation is checked against them by
+    /// sound and a match is typed in this spelling. Dictation only.
+    #[serde(default = "defaults::dictation_dictionary")]
+    pub dictation_dictionary: Vec<String>,
     pub dictation_trigger_mode: String, // "tap" or "hold"
     pub always_listening_active: bool,
     pub always_listening_sensitivity: f32,
@@ -567,12 +584,65 @@ pub struct VoiceTranscriptionSettings {
     /// The person answered "Not now" to the Parakeet offer in onboarding, or
     /// picked a model by hand. Either way the app never asks again; the Models
     /// pane still offers the download.
+    ///
+    /// **Not a record of a choice.** One piece of housekeeping used to set
+    /// this (LAC-6448), so it cannot be read as "this model is what they
+    /// want" — that is `stt_model_chosen_by_hand`, below.
     #[serde(default)]
     pub parakeet_download_declined: bool,
+    /// Who picked the dictation model. **Three states, and the third one is
+    /// the point.**
+    ///
+    /// - `Some(true)` — the person picked it, in the Models pane or by
+    ///   accepting the setup offer. Juno's self-heal
+    ///   (`commands::stt_models::self_heal_decision`) leaves it alone for
+    ///   good, however far below Recommended it scores.
+    /// - `Some(false)` — Juno picked it: a fallback, a deletion, or a heal.
+    ///   Juno may move dictation up off it later without asking.
+    /// - `None` — the settings file predates LAC-9296 and **cannot answer the
+    ///   question**. Every file written before this change is in this state.
+    ///
+    /// `None` is not a synonym for `Some(false)`, and collapsing the two with
+    /// a plain `#[serde(default)] bool` is a bug this field was changed to
+    /// fix. A pre-LAC-9296 file carries no record of who chose, so a Mac the
+    /// LAC-6448 trap dropped onto tiny.en and a Mac whose owner deliberately
+    /// picked a small model to save disk or CPU read identically. Healing
+    /// every `None` moves the second person against their wishes, which is
+    /// the exact thing LAC-6448 refused to do.
+    ///
+    /// So a `None` heals only while dictation is on the **bundled** model,
+    /// which is the one model Juno lands on with nobody choosing anything
+    /// (LAC-9296 item 3: "saved tiny-en ... counts as not chosen"). A `None`
+    /// on any other model is read as a choice and left alone.
+    ///
+    /// Only a write that *is* a choice records one: a tap on Use writes
+    /// `Some(true)`, a heal writes `Some(false)`, and housekeeping
+    /// (`Choice::Automatic` — a deletion, a missing path) leaves this field
+    /// exactly as it was. Housekeeping erasing a choice is the same bug as
+    /// LAC-6448's housekeeping inventing one.
+    #[serde(default)]
+    pub stt_model_chosen_by_hand: Option<bool>,
+    /// Which Parakeet model `stt_provider = "parakeet"` means, as the
+    /// directory it lives in (`"models/parakeet-tdt"`). Defaults to the CTC
+    /// directory, which is what every install before TDT had on disk.
+    #[serde(default = "default_parakeet_model_dir")]
+    pub parakeet_model_dir: String,
+    /// When the active dictation model first scored below this Mac's
+    /// Recommended row, in seconds since the epoch; `None` while it is at or
+    /// above it. Settings > Models says so once it has been true for a day,
+    /// so a downgrade someone just made on purpose is not read back at them
+    /// (LAC-6448). Owned by `commands::stt_models`, which sets it on the way
+    /// down and clears it on the way back up.
+    #[serde(default)]
+    pub below_recommended_since: Option<u64>,
 }
 
 fn default_stt_provider() -> String {
     "whisper".to_string()
+}
+
+fn default_parakeet_model_dir() -> String {
+    "models/parakeet-ctc".to_string()
 }
 
 impl Default for AppSettings {
@@ -590,6 +660,7 @@ impl Default for AppSettings {
             autostart_enabled: defaults::AUTOSTART_ENABLED,
             advanced_settings_enabled: defaults::ADVANCED_SETTINGS_ENABLED,
             beta_features_enabled: defaults::BETA_FEATURES_ENABLED,
+            notifications_enabled: defaults::NOTIFICATIONS_ENABLED,
             cli: CLISettings::default(),
             voice_transcription: VoiceTranscriptionSettings::default(),
             triggers: crate::triggers::default_triggers(),
@@ -660,7 +731,6 @@ impl Default for CloudSettings {
             server_url: crate::constants::api::endpoints::CLOUD_SERVER_URL.to_string(),
             device_id: None,
             device_name: "Juno-Desktop".to_string(),
-            api_key: None,
             auto_connect: defaults::AUTO_CONNECT,
             reconnect_interval: 30,
             heartbeat_interval: 60,
@@ -674,7 +744,7 @@ impl Default for CloudSettings {
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
-            tts_provider: defaults::TTS_PROVIDER.to_string(),
+            tts_provider: crate::demo::default_tts_engine().to_string(),
             input_device: None,
             input_device_uid: None,
             output_device: None,
@@ -691,10 +761,12 @@ impl Default for AudioSettings {
             supertonic_speed: Self::default_supertonic_speed(),
             voice_rate: Self::default_voice_rate(),
             sound_enabled: defaults::SOUND_ENABLED,
+            launch_greeting: defaults::LAUNCH_GREETING,
             dictation_clipboard_enabled: defaults::DICTATION_CLIPBOARD_ENABLED,
             dictation_insertion_mode: defaults::dictation_insertion_mode(),
             dictation_copy_to_clipboard: Some(defaults::DICTATION_CLIPBOARD_ENABLED),
             dictation_cleanup: defaults::DICTATION_CLEANUP,
+            dictation_dictionary: defaults::dictation_dictionary(),
             dictation_trigger_mode: "hold".to_string(),
             always_listening_active: defaults::ALWAYS_LISTENING_ACTIVE,
             always_listening_sensitivity: defaults::ALWAYS_LISTENING_SENSITIVITY,
@@ -764,6 +836,9 @@ impl Default for VoiceTranscriptionSettings {
             stt_provider: default_stt_provider(),
             live_partial_transcription: false,
             parakeet_download_declined: false,
+            stt_model_chosen_by_hand: None,
+            parakeet_model_dir: default_parakeet_model_dir(),
+            below_recommended_since: None,
         }
     }
 }
@@ -862,6 +937,19 @@ mod tests {
             .remove("beta_features_enabled");
         let old: AppSettings = serde_json::from_value(value).expect("old store parses");
         assert!(!old.beta_features_enabled);
+    }
+
+    #[test]
+    fn notifications_default_on_and_old_stores_still_parse() {
+        let settings = AppSettings::default();
+        assert!(settings.notifications_enabled);
+        let mut value = serde_json::to_value(&settings).expect("settings serialize");
+        value
+            .as_object_mut()
+            .expect("settings are an object")
+            .remove("notifications_enabled");
+        let old: AppSettings = serde_json::from_value(value).expect("old store parses");
+        assert!(old.notifications_enabled);
     }
 
     #[test]

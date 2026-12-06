@@ -29,6 +29,7 @@
 //! keys. The token is what makes "only the child we spawned" true.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use axum::{
@@ -47,6 +48,7 @@ use crate::agent::tools::anthropic_computer_use::{create_versioned_tools, run_co
 use crate::agent::tools::mac_apps;
 use crate::agent::tools::permission_policy::{self, PermissionMode};
 use crate::agent::tools::risk_classifier;
+use crate::agent::tools::schedule_tools;
 use crate::agent::tools::settings_tool;
 use crate::agent::tools::tool_versioning::{ApiVersion, ToolVersionConfig};
 use crate::constants::agent::tool_names;
@@ -54,6 +56,10 @@ use crate::state::ToolApprovalRequest;
 
 /// The MCP protocol revision this server speaks.
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Where the shell screen's `PreToolUse` hook posts (LAC-5010). Off the
+/// `/mcp` route because the body is Claude Code's hook payload, not JSON-RPC.
+const HOOK_ROUTE: &str = "/hook/pretooluse";
 
 /// The overlay cursor identity for work the Claude CLI drives.
 ///
@@ -70,6 +76,10 @@ const CLI_CURSOR_COLOR: &str = crate::constants::ui::agent_session_colors::SLOT_
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     pub url: String,
+    /// Where the CLI's own `Bash` calls are read before they run (LAC-5010).
+    /// Same server, same token, a different route: this one speaks Claude
+    /// Code's `PreToolUse` hook shape rather than MCP.
+    pub hook_url: String,
     pub token: String,
 }
 
@@ -98,6 +108,7 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
 
     let router = Router::new()
         .route("/mcp", post(handle_rpc))
+        .route(HOOK_ROUTE, post(handle_shell_screen_hook))
         .with_state(state);
 
     // Port 0: the OS picks a free one. A fixed port would collide with a second
@@ -120,6 +131,7 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
 
     let endpoint = Endpoint {
         url: format!("http://{addr}/mcp"),
+        hook_url: format!("http://{addr}{HOOK_ROUTE}"),
         token,
     };
     info!("[JunoMCP] Serving Juno's computer tool at {}", endpoint.url);
@@ -142,6 +154,107 @@ pub fn mcp_config(endpoint: &Endpoint) -> Value {
             }
         }
     })
+}
+
+/// How long the hook waits for Juno before giving up on it.
+///
+/// The answer is a pure function and a cached atomic read, so a healthy Juno
+/// replies in under a millisecond. The limit is here for an unhealthy one:
+/// curl writes nothing and exits non-zero, which Claude Code reads as "carry
+/// on", so a wedged Juno costs the person five seconds per shell call rather
+/// than their whole turn. Measured on `claude` 2.1.311.
+const HOOK_TIMEOUT_SECS: u32 = 5;
+
+/// The one header that gets `curl` into the hook route, as the entire contents
+/// of the file `curl` reads it from.
+///
+/// A file, and not `-H 'Authorization: Bearer ...'`, because the hook command
+/// is not Juno's own process: Claude Code hands it to `sh -c` on every `Bash`
+/// call, and on macOS `ps` shows every user's argv. A token written into that
+/// command is readable by any process on the machine for as long as each call
+/// lasts, and it is the same token `/mcp` accepts, which moves the mouse and
+/// presses keys (LAC-6475).
+pub fn hook_auth_header(endpoint: &Endpoint) -> String {
+    format!("Authorization: Bearer {}\n", endpoint.token)
+}
+
+/// The `--settings` contents that keep the CLI's own shell off the person's
+/// screen while background mode is on (LAC-5010).
+///
+/// Passed only on the spawn that skips permissions, where `approve` is
+/// unreachable and a hook is the one thing that still runs. Claude Code merges
+/// settings sources rather than replacing them, so the person's own hooks in
+/// `~/.claude/settings.json` and in the project still fire alongside this one;
+/// verified on 2.1.311.
+///
+/// `header_file` holds [`hook_auth_header`] and nothing else, and is the
+/// caller's to write at mode 0600; no secret appears here. `curl` has read
+/// headers from a file since 7.55 (2017), so every macOS at or above Juno's
+/// floor ships a `curl` well past it.
+///
+/// `curl` by absolute path: the hook runs through the person's shell, and a
+/// `curl` shadowed on their `PATH` would turn the screen off silently.
+pub fn shell_screen_settings(endpoint: &Endpoint, header_file: &Path) -> Result<Value, AgentError> {
+    let header_file = single_quoted(header_file)?;
+    Ok(json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": cli_approval::BASH_TOOL,
+                "hooks": [{
+                    "type": "command",
+                    "command": format!(
+                        "/usr/bin/curl -s --max-time {HOOK_TIMEOUT_SECS} -X POST \
+                         -H @{header_file} \
+                         -H 'Content-Type: application/json' \
+                         --data-binary @- '{}'",
+                        endpoint.hook_url
+                    ),
+                }],
+            }],
+        }
+    }))
+}
+
+/// Quote a path for the `sh -c` command line the hook becomes.
+///
+/// Refuses rather than escapes. The path is Juno's own, under the temporary
+/// directory, so a single quote or a non-UTF-8 byte in it means something is
+/// wrong that this function cannot fix, and the caller turns a refusal into a
+/// spawn with no shell screen. A command that re-splits is worse than no
+/// command.
+fn single_quoted(path: &Path) -> Result<String, AgentError> {
+    let refuse = |why: &str| {
+        Err(AgentError::ConfigurationError(format!(
+            "Cannot put {} on the shell screen's command line: {why}",
+            path.display()
+        )))
+    };
+    let Some(text) = path.to_str() else {
+        return refuse("the path is not valid UTF-8");
+    };
+    if text.contains('\'') {
+        return refuse("the path contains a single quote");
+    }
+    Ok(format!("'{text}'"))
+}
+
+/// Read one of the CLI's own shell calls before it runs (LAC-5010).
+///
+/// Neither MCP nor JSON-RPC: the body in is Claude Code's `PreToolUse`
+/// payload and the body out is its hook answer. It is on this server because
+/// the verdict needs the live app, the token boundary already exists here, and
+/// one more route is cheaper than one more listener.
+async fn handle_shell_screen_hook(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if !authorized(&headers, &state.token) {
+        warn!("[JunoMCP] Rejected a shell screen hook with no valid token");
+        return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+    }
+    let answer = cli_approval::background_shell_hook_answer(&state.app, &payload).await;
+    (StatusCode::OK, Json(answer)).into_response()
 }
 
 async fn handle_rpc(
@@ -230,6 +343,16 @@ fn tool_list() -> Vec<Value> {
         "description": settings.description,
         "inputSchema": settings.input_schema,
     }));
+    // Scheduled automations (LAC-8365): without these the CLI only sees the
+    // account's cloud routine scheduler and proposes a UTC routine that never
+    // reaches Settings > Automations.
+    tools.extend(schedule_tools::definitions().into_iter().map(|tool| {
+        json!({
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": tool.input_schema,
+        })
+    }));
     tools.push(json!({
         "name": cli_approval::APPROVE_TOOL_NAME,
         "description": "Internal: Juno's permission prompt. The Claude CLI calls this \
@@ -267,6 +390,14 @@ async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, Rpc
                 "isError": true
             }),
         });
+    }
+    if schedule_tools::is_schedule_tool(name) {
+        return Ok(
+            match schedule_tools::run(app.clone(), name, arguments).await {
+                Ok(value) => to_mcp_content(value),
+                Err(e) => tool_error(&e),
+            },
+        );
     }
     if is_mac_app_tool(name) {
         // Before anything else, and before the send gate resolves a name through
@@ -569,9 +700,30 @@ mod tests {
     }
 
     #[test]
+    fn the_schedule_tools_are_offered_and_routed() {
+        let names: Vec<String> = tool_list()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        for name in [
+            "create_scheduled_automation",
+            "list_scheduled_automations",
+            "delete_scheduled_automation",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} not offered");
+            assert!(schedule_tools::is_schedule_tool(name));
+        }
+        assert!(!schedule_tools::is_schedule_tool("computer"));
+    }
+
+    #[test]
     fn the_computer_settings_and_approve_tools_are_offered() {
         let tools = tool_list();
-        assert_eq!(tools.len(), 3 + mac_apps::tool_definitions().len());
+        // computer, settings, approve, and the three schedule tools (LAC-8365).
+        assert_eq!(
+            tools.len(),
+            3 + schedule_tools::definitions().len() + mac_apps::tool_definitions().len()
+        );
         assert_eq!(tools[0]["name"], "computer");
         assert!(
             tools[0]["inputSchema"]["properties"]["action"].is_object(),
@@ -806,12 +958,95 @@ mod tests {
         assert_eq!(result["content"][0]["text"], "Reminders is off.");
     }
 
+    use std::path::PathBuf;
+
+    fn test_endpoint() -> Endpoint {
+        Endpoint {
+            url: "http://127.0.0.1:51234/mcp".to_string(),
+            hook_url: "http://127.0.0.1:51234/hook/pretooluse".to_string(),
+            token: "secret".to_string(),
+        }
+    }
+
+    /// LAC-5010. With "Ask before Juno sends" off the CLI spawns with
+    /// `--dangerously-skip-permissions`, so `approve` is never called and a
+    /// `PreToolUse` hook is the only thing left that still runs. These are the
+    /// settings that install it.
+    #[test]
+    fn the_shell_screen_settings_point_at_the_hook_route() {
+        let settings = shell_screen_settings(&test_endpoint(), Path::new("/tmp/hdr.txt"))
+            .expect("a plain path is quotable");
+        let entry = &settings["hooks"]["PreToolUse"][0];
+        assert_eq!(entry["matcher"], "Bash");
+
+        let hook = &entry["hooks"][0];
+        assert_eq!(hook["type"], "command");
+        let command = hook["command"].as_str().unwrap_or_default();
+        assert!(
+            command.contains("http://127.0.0.1:51234/hook/pretooluse"),
+            "{command}"
+        );
+        // A dead server must not block the person's shell: curl writes
+        // nothing on failure and exits non-zero, which the CLI reads as
+        // "carry on". Measured on claude 2.1.311.
+        assert!(command.contains("--max-time"), "{command}");
+    }
+
+    /// LAC-6475. Claude Code runs this command through `sh -c` on every `Bash`
+    /// call, and on macOS `ps` shows every user's argv, so a token on the
+    /// command line is a token any process on the machine can read for as long
+    /// as the call lasts. The token is the one `/mcp` accepts, which moves the
+    /// mouse. It travels in a 0600 file curl reads instead.
+    #[test]
+    fn the_shell_screen_settings_keep_the_token_off_the_command_line() {
+        let endpoint = test_endpoint();
+        let settings = shell_screen_settings(&endpoint, Path::new("/tmp/hdr.txt"))
+            .expect("a plain path is quotable");
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!command.contains(&endpoint.token), "{command}");
+        assert!(!command.contains("Bearer"), "{command}");
+        assert!(!command.contains("Authorization"), "{command}");
+        // Read from the file instead, by a path the shell cannot re-split.
+        assert!(command.contains("-H @'/tmp/hdr.txt'"), "{command}");
+    }
+
+    /// The file's whole contents: one header line, in the shape `curl -H @file`
+    /// reads.
+    #[test]
+    fn the_hook_auth_header_file_carries_the_token() {
+        assert_eq!(
+            hook_auth_header(&test_endpoint()),
+            "Authorization: Bearer secret\n"
+        );
+    }
+
+    /// Fail closed, again: the quoting refuses rather than escapes, so a path
+    /// that would close the quote early gets no settings at all.
+    #[test]
+    fn a_header_path_holding_a_single_quote_is_refused() {
+        let path = PathBuf::from("/tmp/it's-here.txt");
+        assert!(shell_screen_settings(&test_endpoint(), &path).is_err());
+    }
+
+    /// Fail closed: a header path that cannot be quoted for the shell yields no
+    /// settings at all, rather than a command that reads the wrong file or
+    /// splits into something unintended.
+    #[cfg(unix)]
+    #[test]
+    fn a_header_path_that_cannot_be_quoted_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // Not valid UTF-8, so there is no &str to quote.
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff\xfehdr.txt"));
+        assert!(shell_screen_settings(&test_endpoint(), &path).is_err());
+    }
+
     #[test]
     fn the_config_points_at_the_server_and_carries_the_token() {
-        let endpoint = Endpoint {
-            url: "http://127.0.0.1:51234/mcp".to_string(),
-            token: "secret".to_string(),
-        };
+        let endpoint = test_endpoint();
         let config = mcp_config(&endpoint);
         let server = &config["mcpServers"]["juno"];
         assert_eq!(server["type"], "http");

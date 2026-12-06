@@ -30,6 +30,11 @@ pub mod store_keys {
     pub const AUTOSTART_ENABLED: &str = "autostart_enabled";
     pub const ADVANCED_SETTINGS_ENABLED: &str = "advanced_settings_enabled";
     pub const BETA_FEATURES_ENABLED: &str = "beta_features_enabled";
+    /// Set once the one-time move from the Pill to the Island has run, so a
+    /// person who picks the Pill again afterwards keeps it. See
+    /// `settings::island_default`.
+    pub const ISLAND_DEFAULT_APPLIED: &str = "island_default_applied";
+    pub const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
     pub const BACKGROUND_MODE: &str = "background_mode";
     pub const MOUSE_CONTROL: &str = "mouse_control";
     pub const PERMISSION_MODE: &str = "permission_mode";
@@ -47,6 +52,12 @@ pub mod store_keys {
     /// permission prompts into Juno's approval sheet instead of
     /// dangerously-skip-permissions; off restores the old behaviour.
     pub const CLI_ASK_BEFORE_SEND_ENABLED: &str = "cli_ask_before_send_enabled";
+    /// Advanced, off unless explicitly set, no UI. Append one line per model
+    /// request to `~/Library/Caches/Juno/cost-log.ndjson` with that turn's
+    /// tokens and dollars, which is what pricing is measured from (LAC-4124).
+    /// Off by default: it is a measurement instrument, not a feature.
+    /// See `cost_log.rs`; headless paths use the `JUNO_COST_LOG` env var.
+    pub const COST_LOGGING_ENABLED: &str = "cost_logging_enabled";
     /// Beta, off unless explicitly set. Smart routing: a quick classifier call
     /// picks the model for each request and whether it needs the computer.
     /// See agent/router.rs
@@ -86,7 +97,6 @@ pub mod cloud_keys {
     pub const SERVER_URL: &str = "server_url";
     pub const DEVICE_ID: &str = "device_id";
     pub const DEVICE_NAME: &str = "device_name";
-    pub const API_KEY: &str = "api_key";
     pub const AUTO_CONNECT: &str = "auto_connect";
     pub const RECONNECT_INTERVAL: &str = "reconnect_interval";
     pub const HEARTBEAT_INTERVAL: &str = "heartbeat_interval";
@@ -102,6 +112,7 @@ pub mod audio_keys {
     pub const DICTATION_INSERTION_MODE: &str = "dictation_insertion_mode";
     pub const DICTATION_COPY_TO_CLIPBOARD: &str = "dictation_copy_to_clipboard";
     pub const DICTATION_CLEANUP: &str = "dictation_cleanup";
+    pub const DICTATION_DICTIONARY: &str = "dictation_dictionary";
     pub const ALWAYS_LISTENING_ACTIVE: &str = "always_listening_active";
     pub const ALWAYS_LISTENING_SENSITIVITY: &str = "always_listening_sensitivity";
     pub const ALWAYS_LISTENING_WAKE_WORDS: &str = "always_listening_wake_words";
@@ -127,7 +138,6 @@ pub mod tool_keys {
 pub mod provider_keys {
     pub const ACTIVE_PROVIDER: &str = "active_provider";
     pub const PROVIDERS: &str = "providers";
-    pub const API_KEY: &str = "api_key";
     pub const MODEL: &str = "model";
     pub const MAX_TOKENS: &str = "max_tokens";
     pub const TEMPERATURE: &str = "temperature";
@@ -165,9 +175,32 @@ pub mod validation {
 
 /// Default values for settings
 pub mod defaults {
-    /// Kokoro speaks unless somebody picks otherwise. Its chain ends in the
-    /// Mac's own voice (`tts::fallback_chain`), so a model that has not
-    /// downloaded, or will not load, still speaks.
+    /// The Mac's own voice speaks unless somebody picks otherwise. It is the
+    /// one engine that needs nothing at all: no download, no account key, no
+    /// network, no server (`tts::voices::engine_needs`), so a fresh install
+    /// says its first sentence immediately.
+    ///
+    /// Kokoro held this default from #783 until LAC-7987. It sounds better,
+    /// and it stays one tap away in Settings, but as the default it charged
+    /// every new install an 82 MB first download before Juno could speak, and
+    /// a measured 2557 ms median from first text to first audio against 58 ms
+    /// for the Mac (LAC-5009, n=29 and n=37 in Lacy's own logs). The
+    /// Siri-parity target for first audio is 1500 ms, which Kokoro's
+    /// synthesis floor misses on its own.
+    ///
+    /// Nobody who has chosen an engine is moved. `AudioSettings::tts_provider`
+    /// is a plain `String` with no serde default, so it is always present in a
+    /// stored settings file; this constant is only read for a fresh install, a
+    /// Reset, and the in-memory `AudioSettings::default`.
+    ///
+    /// Off macOS there is no `say`: `tts::system::speak_with_say` returns an
+    /// error on every other platform, so Kokoro remains the default there.
+    /// The cfg pair is deliberate. It is the only platform form
+    /// `scripts/generate-ts-constants.js` understands, and it emits
+    /// `isMac ? 'system' : 'kokoro'` for the frontend.
+    #[cfg(target_os = "macos")]
+    pub const TTS_PROVIDER: &str = "system";
+    #[cfg(not(target_os = "macos"))]
     pub const TTS_PROVIDER: &str = "kokoro";
     pub const SOUND_ENABLED: bool = true;
     /// The persistent Claude CLI session is on for anyone who has not turned it
@@ -175,6 +208,10 @@ pub mod defaults {
     /// of the gap between a key release and the first spoken word on this
     /// provider. An explicit `false` in the store still wins.
     pub const CLI_PERSISTENT_SESSION_ENABLED: bool = true;
+    /// Per-turn cost logging is off until somebody switches it on. It writes
+    /// what the person asked Juno to do, in token counts, to a file on disk;
+    /// that is a measurement someone opts into, not a default.
+    pub const COST_LOGGING_ENABLED: bool = false;
     pub const DICTATION_CLIPBOARD_ENABLED: bool = true;
     /// Dictation gets a grammar and punctuation pass from Apple's on-device
     /// model before it is typed. Off by default: it rewrites what the person
@@ -183,6 +220,18 @@ pub mod defaults {
 
     pub fn dictation_cleanup() -> bool {
         DICTATION_CLEANUP
+    }
+    /// Juno says hello on every launch, as she always has. Turning it off is
+    /// the person's choice, so an install that never made one keeps the greeting.
+    pub const LAUNCH_GREETING: bool = true;
+
+    pub fn launch_greeting() -> bool {
+        LAUNCH_GREETING
+    }
+    /// The personal dictionary starts with the one word every speech model
+    /// misspells in this app: its name. The person adds their own.
+    pub fn dictation_dictionary() -> Vec<String> {
+        vec!["Juno".to_string()]
     }
     /// Paste stays the default while clipboard-free proves itself in the field.
     /// Literal (not a re-export of `dictation_insertion_modes::PASTE`) because
@@ -219,6 +268,8 @@ pub mod defaults {
     pub const ADVANCED_SETTINGS_ENABLED: bool = false;
     /// Features still being finished stay hidden until the user opts in.
     pub const BETA_FEATURES_ENABLED: bool = false;
+    /// Juno may post notifications until the person says otherwise.
+    pub const NOTIFICATIONS_ENABLED: bool = true;
     pub const ONBOARDING_COMPLETED: bool = false;
     /// The agent works without taking the cursor or the frontmost app from the
     /// user. On by default: a person can keep typing while Juno works.
@@ -312,6 +363,10 @@ pub mod defaults {
 
     pub fn beta_features_enabled() -> bool {
         BETA_FEATURES_ENABLED
+    }
+
+    pub fn notifications_enabled() -> bool {
+        NOTIFICATIONS_ENABLED
     }
     /// The floating bar follows the cursor to whichever display it is on, so the
     /// user never hunts for it. On by default; older stores lack the key.

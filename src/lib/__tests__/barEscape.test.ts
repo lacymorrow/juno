@@ -8,6 +8,7 @@ import {
   escapeHidesBar,
   escapeOutcome,
   isRestingState,
+  outsidePressStep,
   type BarEscapeState,
   type LadderStep,
 } from "@/lib/barEscape";
@@ -165,5 +166,54 @@ describe("barEscape: the visibility ladder", () => {
     expect(climbTarget(UI.LADDER_STEPS_FLOATING as LadderStep, rest)).toBe("floating");
     // Rust asks a look that holds the big chat itself for it by name.
     expect(climbTarget(UI.LADDER_STEPS_FULL as LadderStep, rest)).toBe("full");
+  });
+});
+
+describe("barEscape: a press outside the bar", () => {
+  const rest: BarEscapeState = {
+    barState: UI.BAR_STATES_DEFAULT,
+    working: false,
+    overlayOpen: false,
+    composerOpen: false,
+    popupOpen: false,
+  };
+  const chat = { ...rest, overlayOpen: true };
+  const fresh = { draftPresent: false, spared: false };
+
+  it("walks a draft-holding chat down in two clicks: stay, idle, and no further", () => {
+    expect(outsidePressStep(chat, { draftPresent: true, spared: false })).toBe("spare");
+    expect(outsidePressStep(chat, { draftPresent: true, spared: true })).toBe("collapse");
+    expect(outsidePressStep(rest, { draftPresent: true, spared: true })).toBe("nothing");
+  });
+
+  it("walks an empty chat or composer down to the idle bar, never off the screen", () => {
+    expect(outsidePressStep(chat, fresh)).toBe("collapse");
+    expect(outsidePressStep({ ...rest, composerOpen: true }, fresh)).toBe("collapse");
+    expect(outsidePressStep(rest, fresh)).toBe("nothing");
+  });
+
+  it("puts the chat away while Juno works, but never hides the brake", () => {
+    expect(outsidePressStep({ ...chat, working: true }, fresh)).toBe("collapse");
+    expect(outsidePressStep({ ...rest, working: true }, fresh)).toBe("nothing");
+    expect(outsidePressStep({ ...rest, barState: UI.BAR_STATES_LISTENING }, fresh)).toBe(
+      "nothing",
+    );
+  });
+
+  it("never touches an open microphone: a click in another app is where the words go", () => {
+    // The looks draw a live mic as their text box, so the composer reads open.
+    for (const barState of [
+      UI.BAR_STATES_LISTENING,
+      UI.BAR_STATES_DICTATING,
+      UI.BAR_STATES_TRANSCRIBING,
+      UI.BAR_STATES_FINISHING,
+    ]) {
+      expect(outsidePressStep({ ...rest, barState, composerOpen: true }, fresh)).toBe("nothing");
+      expect(outsidePressStep({ ...chat, barState, composerOpen: true }, fresh)).toBe("nothing");
+    }
+  });
+
+  it("leaves a popup to close itself", () => {
+    expect(outsidePressStep({ ...chat, popupOpen: true }, fresh)).toBe("nothing");
   });
 });

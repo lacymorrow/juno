@@ -15,7 +15,10 @@ import { COMMANDS, EVENTS, UI, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { MixedContentRenderer } from "@/components/ui/mixed-content-renderer";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
@@ -255,11 +258,10 @@ export function ShaderOrbBar(_props: ShaderOrbBarProps) {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
+  useReturnedText(setInput);
   const composerRef = useRef<HTMLInputElement>(null);
   const typing = isInputState(bar.barState);
-  useEffect(() => {
-    if (bar.inputValue === "" && isRestState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -323,15 +325,7 @@ export function ShaderOrbBar(_props: ShaderOrbBarProps) {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(composerRef));
 
   // One click, one idea: give me the words. With something to read that is
   // the sheet; with nothing to read it is the composer.

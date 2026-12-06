@@ -21,16 +21,20 @@ import { toast } from "sonner";
 import { LOCAL_STORAGE_KEYS } from "@/lib/constants.generated";
 const VisualizationSettings = () => {
   const [showKeyPressOverlay, setShowKeyPressOverlay] = useState(
+    // eslint-disable-next-line no-restricted-globals -- Boundary debt, LAC-4501: move to Tauri Store.
     localStorage.getItem(LOCAL_STORAGE_KEYS.SHOW_KEY_PRESS_OVERLAY) === "true"
   );
   const [showCommandOverlay, setShowCommandOverlay] = useState(
+    // eslint-disable-next-line no-restricted-globals -- Boundary debt, LAC-4501: move to Tauri Store.
     localStorage.getItem(LOCAL_STORAGE_KEYS.SHOW_COMMAND_OVERLAY) === "true"
   );
   const [showClickVisualization, setShowClickVisualization] = useState(
+    // eslint-disable-next-line no-restricted-globals -- Boundary debt, LAC-4501: move to Tauri Store.
     localStorage.getItem(LOCAL_STORAGE_KEYS.SHOW_CLICK_VISUALIZATION) !== "false" // Default to true
   );
   const [showDesktopCursorVisualization, setShowDesktopCursorVisualization] =
     useState(
+      // eslint-disable-next-line no-restricted-globals -- Boundary debt, LAC-4501: move to Tauri Store.
       localStorage.getItem(LOCAL_STORAGE_KEYS.SHOW_DESKTOP_CURSOR_VISUALIZATION) !== "false" // Default to true
     );
 
@@ -82,6 +86,7 @@ const VisualizationSettings = () => {
     setting: (typeof visualizationSettings)[0],
     enabled: boolean
   ) => {
+    // eslint-disable-next-line no-restricted-globals -- Boundary debt, LAC-4501: move to Tauri Store.
     localStorage.setItem(setting.storageKey, enabled.toString());
     setting.setValue(enabled);
     toast.success(`${setting.title} ${enabled ? "enabled" : "disabled"}`);
@@ -125,7 +130,7 @@ const VisualizationSettings = () => {
               className="flex items-center justify-between p-3 border rounded-lg"
             >
               <div className="flex items-start gap-3">
-                <div className="text-blue-600 mt-1">{setting.icon}</div>
+                <div className="text-blue-600 dark:text-blue-400 mt-1">{setting.icon}</div>
                 <div>
                   <div className="font-medium flex items-center gap-2">
                     {setting.title}
@@ -200,7 +205,7 @@ const VisualizationSettings = () => {
               <strong>Desktop Cursor Overlay:</strong> Shows desktop-level
               cursor visualization with pulsing circles and ripple effects
             </p>
-            <p className="text-xs text-amber-600 mt-2">
+            <p className="text-xs text-amber-600 dark:text-amber-400 mt-2">
               <AlertCircle className="h-3 w-3 inline mr-1" />
               These settings are for development and testing purposes only
             </p>

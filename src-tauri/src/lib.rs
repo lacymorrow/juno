@@ -1,4 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// "Zero `.unwrap()` in production Rust" (CLAUDE.md) is a gate, not a convention.
+// `unwrap_used` and `expect_used` sit in clippy's `restriction` group, which
+// `cargo clippy -D warnings` does not enable, so CI never saw them (LAC-8436).
+// `not(test)` leaves `#[cfg(test)]` modules and the lib's own test build alone,
+// where unwrap is fine. Integration tests under `tests/` are separate crates and
+// never see this attribute. Do not add `#[allow]` to land a branch: a violation
+// means the code needs `?`, `ok_or`, or `unwrap_or_else`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 // Import necessary external crates and standard library items
 use tauri::{AppHandle, Listener, Manager};
@@ -25,6 +33,7 @@ pub mod agent;
 pub mod agent_monitor; // Module for intelligent agent input handling (tap vs hold)
 pub mod agents; // Multi-agent system with specialized agents
 pub mod anthropic;
+pub mod bar_presence; // The bar shows for voice work while hidden, and leaves after
 pub mod bar_stacking; // Where the floating bar sits in the window stack, and why
 pub mod build_info; // Which build this is: version, commit, branch, demo cohort
 pub mod cleanup; // Application cleanup and resource management
@@ -34,12 +43,16 @@ pub mod commands;
 pub mod connectivity; // Can Juno answer right now: network and provider health, for the dot and submit_query
 pub mod constants;
 pub mod conversation_history; // Persist/list/load past conversations across restart
+pub mod conversation_seen; // Which messages arrived while you were away: the "New" line
+pub mod cost_log; // What one turn cost, in tokens and dollars: NDJSON for pricing measurement
+pub mod crash_marker; // Panics in the log, and whether the last run quit or died
 pub mod cursor_overlay; // Juno's cursor on screen: glow behind the real one, or a ghost in the background
 pub mod cursor_scale_migration; // Undo a pointer an older build left enlarged
 pub mod deep_link; // juno:// links: navigation only, never a change
 pub mod demo; // Golden demo builds that carry their own Anthropic key
 pub mod dictation_cleanup; // On-device grammar pass for dictation (Apple FoundationModels)
 pub mod dictation_monitor; // Module for intelligent dictation input handling
+pub mod drafts; // Half-typed messages, kept per conversation
 pub mod error_handling; // Error handling, recovery mechanisms, and graceful degradation
 pub mod events; // Event handling system for shortcuts and voice transcription
 pub mod export; // A response as a document: copy, share sheet, Save as Markdown/HTML
@@ -50,15 +63,20 @@ pub mod input_control; // Background operation and consent for taking the physic
 pub mod integration; // Application integration patterns, component coordination, and event listeners
 pub mod intro; // How Juno first appears: the smoke reveal around the bar
 pub mod menu; // Menu management for app and tray menus
+pub mod message_queue; // Messages sent while Juno works, waiting their turn
+pub mod model_host; // Can Juno fetch a model from Hugging Face on this network: one answer for every download
+pub mod model_mirror; // Juno's own copy of the speech models, for networks that block Hugging Face
 pub mod path_gate; // The one place that answers "may this path be touched, for this purpose"
 pub mod permission_gate; // Asking for a macOS permission at the moment it is needed
 pub mod persistent_memory; // Cross-session persistent user memory
 pub mod platform; // Platform-specific functionality (macOS, Windows, Linux)
 pub mod readiness; // What is still warming up after launch, for the bar's status dot
 pub mod scheduler; // User-facing scheduled automations (cron-based agent tasks)
+pub mod secrets; // API keys and the cloud device key, in the OS credential store
 pub mod settings; // Centralized settings management with reactive updates
 pub mod shell_command; // The one place that parses a shell command string
 pub mod shortcuts; // Shortcut string parsing utilities
+pub mod single_instance; // a second launch brings the running Juno forward
 pub mod startup; // Application startup, initialization, and bootstrapping
 pub mod startup_timing; // [Startup] log lines: milliseconds to each launch milestone
 pub mod startup_windows; // Which windows are built at launch, in what order, and the rest after
@@ -71,6 +89,7 @@ pub mod triggers; // Unified activation model (methods x targets)
 pub mod tts;
 pub mod turn_timing; // One log line per voice turn: where the time between key release and first sound went
 pub mod updater; // Auto-update: which feed, when to look, what to do with it
+pub mod user_env; // The person's login-shell PATH for tools Juno spawns (GUI apps get launchd's)
 pub mod utils;
 pub mod window_management; // Window operations, state management, and positioning
 
@@ -91,21 +110,14 @@ pub fn parse_shortcut_string(shortcut_str: &str) -> Option<Shortcut> {
 use commands::{
     accessibility_click, accessibility_scan, always_listening::*, app_url::*, autostart::*,
     computer, core::*, dictation::*, element::*, error_recovery::*, execute_accessibility_tool,
-    execute_safari_tool, filesystem::*, get_accessibility_tool_definitions, keyboard::*, media::*,
-    memory::*, mouse::*, permission_diagnostics::*, permissions::*, persistent_memory::*,
-    providers::*, safari_clear_cache, safari_click_element, safari_execute_javascript,
-    safari_extract_dom, safari_get_url, safari_is_active, safari_list_clickable_elements,
-    safari_navigate, safari_type_text, shell::*, sound::*, starters::*,
+    execute_safari_tool, filesystem::*, get_accessibility_tool_definitions, issue_report::*,
+    keyboard::*, media::*, memory::*, mouse::*, permission_diagnostics::*, permissions::*,
+    persistent_memory::*, providers::*, safari_clear_cache, safari_click_element,
+    safari_execute_javascript, safari_extract_dom, safari_get_url, safari_is_active,
+    safari_list_clickable_elements, safari_navigate, safari_type_text, sound::*, starters::*,
     test_accessibility_permissions, text_editor::*, ui_commands::*, window::*,
 };
 
-// Import specific sound commands from sound.rs
-use crate::commands::sound::{
-    play_agent_attention_sound, play_agent_error_sound, play_agent_start_sound,
-    play_agent_success_sound, play_boot_sound, play_connection_sound, play_dictation_end_sound,
-    play_dictation_start_sound, play_disconnection_sound, play_system_ready_sound,
-    play_tts_audio_backend, play_voice_end_sound, play_voice_error_sound, play_voice_start_sound,
-};
 pub use anthropic::submit_query; // Re-export the submit_query command
 
 // Import dictation reset commands
@@ -286,11 +298,32 @@ pub fn install_crypto_provider() {
     }
 }
 
+/// The most quitting will wait for the Claude CLI's persistent sessions to be
+/// killed. `kill()` is a signal and returns at once; the only thing that can
+/// take time here is the session map's lock, and a turn still holding it is
+/// not a reason to refuse to quit.
+const CLI_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The process exit status for `main`: 1 when a CLI command failed, else 0.
+pub fn exit_code() -> u8 {
+    cli::output::exit_code()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();
+    startup::init_logging();
+    let context = get_tauri_context();
+    // Only one Juno runs. A second launch hands itself over and stops here,
+    // before it touches the Keychain, the hotkeys or the microphone.
+    if !single_instance::preflight(&context.config().identifier) {
+        return;
+    }
+    // Every saved key, read out of the credential store once, here on the main
+    // thread before any async work, so no request ever waits on the Keychain.
+    secrets::load();
 
     // --- Execute Startup Sequence ---
     let (_desktop_arc, app_state) = match startup::StartupSequence::run() {
@@ -301,8 +334,34 @@ pub fn run() {
         }
     };
 
+    // After the CLI's early return, so only the app marks itself as running.
+    crash_marker::start(env!("CARGO_PKG_VERSION"));
+
     // --- Tauri Application Builder ---
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows' half of `single_instance`. First, so a second launch exits before
+    // the other plugins set up.
+    //
+    // The plugin keeps its mutex in managed state (`MutexHandle`), not in the
+    // resource table, so `cleanup_before_exit` does not release it. A restart
+    // from off the main thread (both Juno restart commands) goes through
+    // `RunEvent::Exit`, where the plugin's own `on_event` releases it before
+    // Tauri starts the new process. A restart on the main thread releases
+    // nothing, and is safe only because the old process exits right after
+    // spawning the new one. The release also comes before Juno's exit cleanup,
+    // so Windows has no `single_instance::quitting()` guard.
+    #[cfg(windows)]
+    let builder = if single_instance::BuildKind::current() == single_instance::BuildKind::Release {
+        builder.plugin(tauri_plugin_single_instance::init(|_app, args, _cwd| {
+            single_instance::receive(single_instance::Launch {
+                parent_pid: 0,
+                args,
+            });
+        }))
+    } else {
+        builder
+    };
+    let builder = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -340,6 +399,12 @@ pub fn run() {
             get_starters,
             check_server_status,
             submit_query,
+            commands::message_queue::get_message_queue,
+            commands::message_queue::remove_queued_message,
+            commands::message_queue::edit_queued_message,
+            commands::message_queue::move_queued_message_up,
+            commands::message_queue::send_queued_message_now,
+            commands::message_queue::take_returned_draft,
             anthropic::clear_conversation_history, // Add conversation history clearing
             commands::test_system_context,         // Test system context gathering
             // The fourteen orchestrator commands that used to sit here are gone.
@@ -377,8 +442,7 @@ pub fn run() {
             configure_screenshot_compression,
             // Persistent Cross-Session Memory Commands
             get_persistent_memory,
-            add_persistent_memory,
-            update_persistent_memory,
+            get_memory_pane_note,
             delete_persistent_memory,
             clear_persistent_memory,
             preview_memory_injection,
@@ -414,6 +478,8 @@ pub fn run() {
             tts::set_chatterbox_settings_command, // Chatterbox TTS settings
             tts::get_supertonic_settings_command, // Supertonic TTS settings
             tts::set_supertonic_settings_command, // Supertonic TTS settings
+            tts::set_tts_account_key_command, // ElevenLabs / Replicate key, from the Voice pane
+            tts::has_tts_account_key_command, // Whether that key is saved, never the key
             tts::stop_tts,                 // Added for stopping TTS via escape key
             commands::stop_operations::stop_all_operations, // Added for stop button functionality
             agent_monitor::agent_voice, // Floating bar mic button
@@ -434,6 +500,8 @@ pub fn run() {
             // Production app functions with debug capabilities
             open_application,
             open_url,
+            // "Report Issue...": the prefilled GitHub issue form (LAC-5069)
+            open_issue_report,
             // Live media state for agent-rendered <NowPlayingCard>
             media_get_state,
             media_control,
@@ -458,8 +526,10 @@ pub fn run() {
             // mouse_move → computer tool with action: "mouse_move"
             // This eliminates redundancy and ensures 100% compliance with the official specification.
 
-            // Production shell function with debug capabilities
-            bash_command,
+            // `bash_command` is deliberately not registered. The agent and the
+            // cloud path call it as a Rust function behind the approval gate;
+            // no window calls it, and exposed over IPC it was a shell any
+            // webview could reach with no gate at all.
             // Production filesystem functions with debug capabilities
             list_files,
             get_file_content,
@@ -477,13 +547,18 @@ pub fn run() {
             get_active_provider,
             set_active_provider,
             validate_provider_model,
-            get_provider_models,
             get_provider_settings,
             update_provider_api_key,
+            clear_provider_api_key,
             check_api_keys_available,
+            get_copilot_status,
+            import_copilot_cli_sign_in,
+            check_provider_api_key,
             crate::demo::get_demo_info,
             crate::build_info::get_build_info,
             crate::connectivity::get_connectivity,
+            crate::model_host::recheck_model_host,
+            crate::model_host::get_model_host_status,
             crate::readiness::get_startup_readiness,
             update_provider_model,
             update_provider_max_tokens,
@@ -503,6 +578,8 @@ pub fn run() {
             set_dictation_clipboard_enabled,
             commands::dictation::get_dictation_cleanup_status,
             commands::dictation::set_dictation_cleanup_enabled,
+            commands::dictation::get_dictation_dictionary,
+            commands::dictation::set_dictation_dictionary,
             commands::dictation::open_apple_intelligence_settings,
             commands::dictation::get_dictation_insertion_mode,
             commands::dictation::set_dictation_insertion_mode,
@@ -532,6 +609,10 @@ pub fn run() {
             permission_moment,
             // Juno's own Automation moment, in place of the OS asking cold
             allow_automation_permission,
+            // The ask already made, for a surface that mounted after the event
+            // announced it, and the way to put that ask down
+            standing_permission_ask,
+            dismiss_permission_ask,
             // Permission diagnostics: the live answer, and the reset for a stale grant
             get_permission_diagnostics,
             reset_permission_grant,
@@ -557,36 +638,14 @@ pub fn run() {
 
             // Dock icon / menu-bar-only mode
             commands::dock_icon::get_dock_icon_visible,
+            commands::frontend_log::frontend_log,
             commands::dock_icon::set_dock_icon_visible,
 
+            greeting::set_launch_greeting,
             // Sound Commands
-            play_sound_by_type,
-            play_sound_file,
-            play_notification_sound,
-            play_success_sound,
             play_error_sound,
-            play_alert_sound,
-            get_available_sounds,
             get_sound_enabled,
             set_sound_enabled,
-            // Specific Agent Sound Commands
-            play_agent_start_sound,
-            play_agent_success_sound,
-            play_agent_error_sound,
-            play_agent_attention_sound,
-            // Voice Sound Commands
-            play_voice_start_sound,
-            play_voice_end_sound,
-            play_dictation_start_sound,
-            play_dictation_end_sound,
-            play_voice_error_sound,
-            // System Sound Commands
-            play_boot_sound,
-            play_system_ready_sound,
-            play_connection_sound,
-            play_disconnection_sound,
-            // TTS Backend Audio Playback Command
-            play_tts_audio_backend,
             // Tool Configuration Commands
             get_tool_configurations,
             get_tool_config,
@@ -646,10 +705,14 @@ pub fn run() {
             validate_keyboard_shortcut,
             commands::conversations::list_conversations,
             commands::conversations::get_current_conversation_id,
+            commands::conversations::conversation_seen_commit,
+            commands::conversations::conversation_unseen_since,
             commands::conversations::load_conversation,
             commands::conversations::open_claude_turn_conversation,
             commands::conversations::new_conversation,
             commands::conversations::delete_conversation,
+            drafts::get_draft,
+            drafts::save_draft,
             commands::escape_key_coordinator::set_bar_pane_open,
             commands::escape_key_coordinator::get_escape_key_coordinator_status,
             commands::escape_key_coordinator::force_unregister_escape_key,
@@ -741,7 +804,6 @@ pub fn run() {
             load_bundled_environment,
             test_environment_variables,
             // TTS Commands
-            anthropic::handle_tts_completion,
             // Window Management Commands
             window_management::open_settings_window,
             agent::local_intents::settings_follow::run_reply_chip,
@@ -750,8 +812,6 @@ pub fn run() {
             window_management::close_main_window,
             window_management::escape_main_window,
             window_management::hide_floating_bar,
-            platform::file_panels::save_chat_export,
-            platform::file_panels::load_chat_import,
             window_management::open_onboarding_window,
             window_management::close_onboarding_window,
             window_management::open_desktop_cursor_overlay,
@@ -816,20 +876,26 @@ pub fn run() {
             // Off by default — docs/plans/cli-persistent-session-spike.md
             agent::providers::claude_cli_session::get_cli_persistent_session_enabled,
             agent::providers::claude_cli_session::set_cli_persistent_session_enabled,
+            agent::providers::cli_setup::cli_setup_run,
             // Ask before Juno sends (LAC-4058): per-send approval for connector writes.
             agent::providers::cli_approval::get_cli_ask_before_send_enabled,
             agent::providers::cli_approval::set_cli_ask_before_send_enabled,
             agent::router::get_smart_routing_enabled,
             agent::router::set_smart_routing_enabled,
+            commands::cost_log::get_cost_logging_enabled,
+            commands::cost_log::set_cost_logging_enabled,
+            commands::cost_log::export_cost_log_csv,
             commands::bar_position::get_bar_position,
             commands::bar_position::set_bar_position,
             commands::bar_position::set_bar_frame,
             commands::bar_position::set_bar_hit_regions,
             commands::bar_position::set_bar_over_menu_bar,
+            commands::bar_position::set_bar_chat_open,
             commands::bar_position::bar_pointer_held,
             commands::bar_position::bar_drag_released,
             commands::bar_position::bar_order_above_snap_wells,
             commands::bar_position::ensure_snap_wells_overlays,
+            commands::bar_position::place_snap_wells_overlay,
             commands::bar_position::show_bar_when_ready,
             // Auto-update commands (the whole bridge; policy lives in `updater`)
             commands::updates::get_update_status,
@@ -936,6 +1002,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Resolve the login-shell PATH off the main thread so spawned tools find npx/claude.
+            crate::user_env::prewarm();
             let app_handle = app.handle().clone();
             startup_timing::mark("setup start");
 
@@ -946,17 +1014,28 @@ pub fn run() {
             // juno:// links: the one that launched the app, and later ones.
             deep_link::register(&app_handle);
 
+            // Before the bar reads its look: anyone saved on the Pill moves
+            // to the Island, once.
+            crate::settings::island_default::run(&app_handle);
+
             // The bar first, alone: every other declared window waits until it
             // is on screen (`startup_windows`). Each window is named for a demo
             // build as it is built.
             if let Err(e) = startup_windows::create_bar(&app_handle) {
                 tracing::error!("Could not build the floating bar: {}", e);
             }
+            // There is a window to bring forward now: take any launch that
+            // arrived while this one was starting.
+            single_instance::open(&app_handle);
 
             // Juno's speaking level goes to every window from here on.
             tts::speech_level::bind(app_handle.clone());
+            // And a sentence nothing could speak can say so (LAC-8231).
+            tts::no_voice::remember_app(&app_handle);
             // The launch greeting, rendered in parallel with the rest of
-            // startup so it plays the moment the bar appears.
+            // startup so it plays the moment the bar appears. It renders in
+            // the engine that will actually speak, which depends on the
+            // account keys `secrets::load` already read (LAC-6340).
             greeting::refresh_cache(&app_handle);
 
             // --- Initialize Settings Manager ---
@@ -1082,6 +1161,12 @@ pub fn run() {
             // the background and runs the next time Juno starts.
             crate::updater::spawn_schedule(app_handle.clone());
 
+            // --- Per-turn cost logging (off unless switched on) ---
+            // Read once here into an atomic, because it is consulted on every
+            // model request from code with no `AppHandle` to reach a store
+            // with — including the headless paths, which have no store at all.
+            crate::commands::cost_log::sync_from_store(&app_handle);
+
             // --- Initialize Rate Limiter Cleanup Task ---
             let rate_limiter_app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -1124,9 +1209,10 @@ pub fn run() {
             // never comes up.
             startup_windows::schedule_fallback(&app_handle);
 
-            // Banners while Juno is frontmost. Set early so the first
-            // notification already goes through the delegate.
-            commands::notifications::install_presenter();
+            // Banners while Juno is frontmost, and somewhere for a click on
+            // one to land. Set early so the first notification already goes
+            // through the delegate.
+            commands::notifications::install_presenter(&app_handle);
 
             #[cfg(target_os = "linux")]
             platform::apply_linux_setup(&app_handle);
@@ -1183,6 +1269,7 @@ pub fn run() {
                 let follow_app = app.handle().clone();
                 crate::platform::cursor_follow::start(follow_app.clone());
                 crate::platform::app_activation::watch(&follow_app);
+                crate::platform::session_lock::watch(&follow_app);
                 tauri::async_runtime::spawn(async move {
                     if let Ok(mgr) = crate::settings::manager::SettingsManager::new(follow_app) {
                         let enabled = mgr
@@ -1209,43 +1296,39 @@ pub fn run() {
             // NOTE: All specialized event listeners (dictation, always listening, agent mode)
             // are now handled by the integration module to prevent code duplication
 
+            crash_marker::breadcrumb("ready");
             Ok(())
         });
 
-    // The bar's web process died (a crash, or macOS reclaiming memory). Load
-    // the page again, and put the bar up now rather than waiting out the
-    // startup fallback: a bar that is coming back beats no bar.
+    // A web process died (a crash, or macOS reclaiming memory). Load the page
+    // again; for the bar, put it up now rather than waiting out the startup
+    // fallback: a bar that is coming back beats no bar.
+    //
+    // Every window, not only the bar. wry's delegate answers this callback
+    // itself and WebKit then does nothing, so a chat window hidden for hours
+    // (the likeliest victim when macOS reclaims memory) came back blank until
+    // Juno was relaunched.
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
-        if webview.label() != constants::window_labels::FLOATING_BAR {
-            return;
-        }
-        warn!("[Startup] The floating bar's web process ended; reloading it");
-        if let Err(e) = webview.reload() {
-            warn!("Could not reload the floating bar: {}", e);
-        }
-        intro::show_bar_with_reveal(webview.app_handle());
+        crash_marker::breadcrumb(&format!(
+            "the web process of window '{}' ended",
+            webview.label()
+        ));
+        window_management::recover_terminated_webview(webview);
     });
 
     // Build the app, then run with event callback for dock click (RunEvent::Reopen) support
-    match builder.build(get_tauri_context()) {
+    match builder.build(context) {
         Ok(app) => {
             // Run with callback to handle macOS dock icon click and window lifecycle events
             app.run(|app_handle, event| {
                 match event {
                     tauri::RunEvent::Reopen { .. } => {
-                        // macOS: the Dock icon climbs the same ladder as the
-                        // tray icon, one rung per click. From hidden, Juno
-                        // comes back as the bar's text input.
+                        // macOS: a Dock click.
                         let app = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            let surface = window_management::active_chat_surface(&app);
-                            window_management::climb_chat_ladder(&app, surface).await;
+                            window_management::answer_reopen(&app).await;
                         });
-                        // In menu-bar-only mode this click is usually someone
-                        // hunting for an app they cannot see. Count it, and
-                        // say where Juno went.
-                        commands::dock_icon::handle_reopen(app_handle);
                     }
                     // The red X on the chat window means "put it away", not
                     // "destroy it". Destroying loses its React state and its
@@ -1254,8 +1337,8 @@ pub fn run() {
                     //
                     // This comment used to also claim the chat window holds the
                     // audio element that plays TTS for the whole app. It does
-                    // not: TTS is played by the Rust backend, which spawns
-                    // afplay (src-tauri/src/tts/mod.rs). The HTMLAudioElement in
+                    // not: TTS is played by the Rust backend
+                    // (src-tauri/src/tts/mod.rs). The HTMLAudioElement in
                     // the React tree is fed by an event Rust never emits. The
                     // hide is left as it is because the other reasons still
                     // hold, but the TTS one is not one of them.
@@ -1326,15 +1409,39 @@ pub fn run() {
                     // `kill_on_drop` covers a drop on a live runtime, not the app
                     // being torn down around the children (their conversations
                     // survive via their session ids on disk).
+                    // The quit has begun, well before `Exit`. A launch that
+                    // arrives in between must wait for this process rather
+                    // than be accepted by a copy that is about to go (LAC-9538).
+                    // Nothing in Juno calls `prevent_exit`, so this is final.
+                    tauri::RunEvent::ExitRequested { .. } => {
+                        single_instance::quitting();
+                    }
                     tauri::RunEvent::Exit => {
-                        // The only moment a downloaded update is swapped in:
-                        // the process is ending, so no TCC check can run
-                        // against a bundle that changed under it.
-                        updater::install_pending();
-                        tauri::async_runtime::block_on(
+                        crash_marker::breadcrumb("quitting");
+                        // Again, for an exit that skipped `ExitRequested`.
+                        single_instance::quitting();
+                        // Bounded, like the cleanup below it and for the same
+                        // reason: this runs on the main thread inside AppKit's
+                        // terminate, so an await here that is never woken (the
+                        // session map's lock, held by a turn that is still
+                        // going) is a Juno that never quits. See
+                        // `cleanup::run_bounded`.
+                        cleanup::run_bounded(
+                            "Claude CLI session shutdown",
+                            CLI_SHUTDOWN_BUDGET,
                             agent::providers::claude_cli_session::shutdown_all(),
                         );
                         agent::providers::codex_session::shutdown();
+                        // The browser Juno launched, armed timers, temp files.
+                        // Bounded, so a stuck Chrome cannot hold up quitting.
+                        cleanup::run_exit_cleanup(app_handle);
+                        // The only moment a downloaded update is swapped in:
+                        // the process is ending, so no TCC check can run
+                        // against a bundle that changed under it. Last, so
+                        // everything Juno started is already stopped.
+                        updater::install_pending();
+                        // After everything that could still go wrong.
+                        crash_marker::clean_exit();
                     }
                     _ => {}
                 }
@@ -1343,6 +1450,8 @@ pub fn run() {
         }
         Err(e) => {
             // Use centralized error handling for application startup errors
+            // No clean exit from here: the next launch reports this run.
+            crash_marker::breadcrumb("the app failed to start");
             let startup_error = error_handling::handle_application_startup_error(e);
             error!("Application startup failed: {}", startup_error);
 
@@ -1375,17 +1484,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_focused_element_info_placeholder() {
-        // This test ensures focused element info structure is correct
-        let info = serde_json::json!({
-            "element": "input",
-            "value": "test",
-            "placeholder": "Enter text"
-        });
-        assert!(info.is_object());
-    }
 
     // --- Regression Tests for Permission System Crashes ---
 
@@ -1470,185 +1568,15 @@ mod tests {
 
     #[test]
     fn test_shortcut_parsing_safety() {
-        // Test that shortcut parsing is memory-safe
-        let test_shortcuts = vec![
-            "Option+D",
-            "Option+Space",
-            "Escape",
-            "InvalidShortcut",
-            "",
-            "🚀+Space", // Unicode test
-        ];
-
-        for shortcut_str in test_shortcuts {
-            // This should never crash, only return None for invalid shortcuts
-            let result = parse_shortcut_string(shortcut_str);
-            println!(
-                "Shortcut '{}' parsed safely: {:?}",
-                shortcut_str,
-                result.is_some()
+        // Nonsense, including multi-byte text, is refused rather than
+        // panicking; a real combo parses.
+        assert!(parse_shortcut_string("Option+D").is_some());
+        for nonsense in ["InvalidShortcut", "", "🚀+Space", "🚀"] {
+            assert!(
+                parse_shortcut_string(nonsense).is_none(),
+                "{nonsense:?} is not a shortcut"
             );
         }
-
-        println!("✅ Shortcut parsing is memory-safe");
-    }
-
-    // --- Window Management Safety Tests ---
-
-    #[test]
-    fn test_window_focus_no_infinite_loops() {
-        // Test that window focus operations don't create infinite loops
-        // This is a mock test - in reality we'd need a test window
-
-        // The regression we fixed: infinite `for _ in 0..3` loops with unsafe NSWindow calls
-        // This test ensures we use single, safe focus attempts
-
-        // Simulate safe focus operation (no actual window operations in unit tests)
-        let mut focus_attempts = 0;
-        let max_attempts = 1; // Should be 1, not 3+ which caused crashes
-
-        while focus_attempts < max_attempts {
-            focus_attempts += 1;
-            // Simulate safe focus operation
-            println!("Safe focus attempt: {}", focus_attempts);
-        }
-
-        assert_eq!(
-            focus_attempts, 1,
-            "Should only attempt focus once to avoid infinite loops"
-        );
-        println!("✅ Window focus operations are bounded and safe");
-    }
-
-    #[test]
-    fn test_floating_bar_initialization_safety() {
-        // Test that floating bar initialization doesn't use unsafe operations
-
-        // The regression we fixed: aggressive NSWindow API calls causing segfaults
-        // This test ensures we avoid unsafe Objective-C message sending
-
-        // Mock the safe initialization pattern
-        struct MockFloatingBar {
-            initialized: bool,
-            focus_count: u32,
-        }
-
-        let mut mock_bar = MockFloatingBar {
-            initialized: false,
-            focus_count: 0,
-        };
-
-        // Safe initialization (no unsafe msg_send! macros)
-        mock_bar.initialized = true;
-        mock_bar.focus_count = 1; // Single focus attempt, not multiple
-
-        assert!(mock_bar.initialized);
-        assert_eq!(mock_bar.focus_count, 1, "Should only focus once");
-
-        println!("✅ Floating bar initialization avoids unsafe operations");
-    }
-
-    // --- Memory Safety Tests ---
-
-    #[test]
-    fn test_global_shortcut_handler_memory_safety() {
-        // Test that global shortcut handlers don't cause memory issues
-
-        // The regression we fixed: async spawn with borrowed data escapes
-        // This test ensures we clone necessary data before async operations
-
-        // Simulate the safe pattern
-        let mock_app_data = "test_data".to_string();
-        let cloned_data = mock_app_data.clone(); // Safe: data is cloned, not borrowed
-
-        // This would be safe to pass to async spawn
-        tokio_test::block_on(async move {
-            // Use cloned_data instead of borrowed references
-            println!("Using cloned data safely: {}", cloned_data);
-        });
-
-        println!("✅ Global shortcut handlers use safe memory patterns");
-    }
-
-    #[test]
-    fn test_permission_system_no_circular_dependencies() {
-        // Test that permission checking doesn't create circular dependencies
-
-        // The regression we fixed: permission check called Desktop::new() internally
-        // This creates circular dependency: need permissions to check permissions
-
-        // Mock safe permission check pattern
-        fn mock_safe_permission_check() -> Result<bool, String> {
-            // Safe: uses platform APIs directly, not Desktop::new()
-            #[cfg(target_os = "macos")]
-            {
-                // Would use check_accessibility_permissions() directly
-                // Not Desktop::new() which requires the permissions we're checking
-                Ok(true) // Mock result
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                Ok(true) // Safe default for other platforms
-            }
-        }
-
-        let result = mock_safe_permission_check();
-        assert!(result.is_ok());
-
-        println!("✅ Permission system avoids circular dependencies");
-    }
-
-    // --- Error Handling Tests ---
-
-    #[test]
-    fn test_error_propagation_no_panics() {
-        // Test that all error paths use Result<T, E> not panics/exits
-
-        // Mock various error scenarios that should return errors, not crash
-        let error_scenarios = vec![
-            "Permission denied",
-            "Desktop unavailable",
-            "Window not found",
-            "Invalid shortcut",
-            "TTS unavailable",
-        ];
-
-        for scenario in error_scenarios {
-            // All should be represented as Result::Err, not panics
-            let mock_result: Result<(), String> = Err(scenario.to_string());
-            assert!(mock_result.is_err());
-            println!("Error scenario '{}' handled safely", scenario);
-        }
-
-        println!("✅ All error scenarios use proper Result types");
-    }
-
-    // --- Integration Safety Tests ---
-
-    #[test]
-    fn test_app_initialization_with_missing_permissions() {
-        // Test that app can start even when permissions are missing
-
-        // The key insight: app should degrade gracefully, not crash
-        struct MockAppState {
-            desktop_available: bool,
-            ui_functional: bool,
-        }
-
-        // Simulate app starting without permissions
-        let app_state = MockAppState {
-            desktop_available: false, // No permissions
-            ui_functional: true,      // But UI still works
-        };
-
-        assert!(!app_state.desktop_available);
-        assert!(
-            app_state.ui_functional,
-            "UI should work even without desktop permissions"
-        );
-
-        println!("✅ App initializes safely with missing permissions");
     }
 }
 

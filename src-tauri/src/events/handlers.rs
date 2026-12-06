@@ -70,6 +70,16 @@ fn setup_voice_transcription_listeners(app: &AppHandle) {
         },
     );
 
+    // The microphone just opened. Sent from the audio thread, so this runs
+    // inline and only plays a cue that was waiting for it (`play_start_cue`).
+    let app_handle_for_listener = app.clone();
+    app.listen(
+        constants::events::voice_transcription::DICTATION_STARTED,
+        move |_event| {
+            crate::commands::sound::mic_is_on(&app_handle_for_listener);
+        },
+    );
+
     // Listen for dictation stopped events
     let app_handle_for_listener = app.clone();
     app.listen(
@@ -115,13 +125,19 @@ fn setup_dictation_listeners(app: &AppHandle) {
             // arrived while the microphone was still opening (see
             // `hold_gate`).
             let hold = crate::hold_gate::hold_from_payload(event.payload());
+            // Which capture's timing line this start belongs to, carried
+            // beside the hold id. Absent for anything that is not a dictation
+            // key press (a tap, the agent, the mode manager), and absent means
+            // this start records no timing rather than writing its stages into
+            // some other press's line. See `capture_timing`.
+            let capture = capture_from_payload(event.payload());
             tauri::async_runtime::spawn(async move {
                 let _settle = crate::hold_gate::SettleOnDrop::new(
                     app_handle.clone(),
                     VoiceTarget::Dictation,
                     hold,
                 );
-                handle_dictation_transcription_start(app_handle, method, hold).await;
+                handle_dictation_transcription_start(app_handle, method, hold, capture).await;
             });
         },
     );
@@ -146,18 +162,6 @@ fn setup_dictation_listeners(app: &AppHandle) {
             handle_dictation_stop(app_handle).await;
         });
     });
-
-    // Listen for force stop events
-    let app_handle_for_force_stop = app.clone();
-    app.listen(
-        constants::events::force_stop::TRANSCRIPTION,
-        move |_event| {
-            let app_handle = app_handle_for_force_stop.clone();
-            tauri::async_runtime::spawn(async move {
-                handle_force_stop_transcription(app_handle).await;
-            });
-        },
-    );
 }
 
 /// Setup timer event listeners for processing timer-expired events
@@ -327,8 +331,10 @@ async fn handle_agent_mode_result(
                     return;
                 }
 
+                // A spoken message is the person's own words.
                 let transformed_payload = serde_json::json!({
-                    "query": text_value
+                    "query": text_value,
+                    "origin": "person"
                 });
 
                 // Use a different event for agent mode to avoid confusion with dictation mode
@@ -439,19 +445,33 @@ async fn handle_voice_transcription_error(app_handle: AppHandle) {
         }
     }
 
-    // Play voice error sound automatically when transcription fails
-    let app_state = app_handle.state::<crate::state::AppState>();
-    if let Err(e) =
-        crate::commands::sound::play_voice_error_sound(app_handle.clone(), app_state).await
-    {
-        warn!("Failed to play voice error sound: {}", e);
-    }
+    // What was said is lost: the one failure sound, and one line saying so.
+    crate::commands::sound::play_cue(&app_handle, crate::commands::sound::Cue::Failed);
+    crate::commands::ui_commands::handle_backend_response(
+        &app_handle,
+        Some("Juno couldn't make out what you said. Try again.".to_string()),
+        constants::ui::agent_status::FAILED.to_string(),
+    )
+    .await;
+}
+
+/// The capture id a dictation start carries, if a key press opened one.
+///
+/// Mirrors `hold_gate::hold_from_payload`: same payload, same shape, and the
+/// same reason for being an `Option` rather than a default. A start with no
+/// capture records no timing at all.
+fn capture_from_payload(payload: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()?
+        .get("capture")?
+        .as_u64()
 }
 
 async fn handle_dictation_transcription_start(
     app_handle: AppHandle,
     method: VoiceStartMethod,
     hold: Option<crate::hold_gate::HoldId>,
+    capture: Option<u64>,
 ) {
     let app_state = app_handle.state::<state::AppState>();
 
@@ -465,7 +485,10 @@ async fn handle_dictation_transcription_start(
     // listening pause, the bar's dictation mode) describes a session that would
     // never exist.
     let session = match app_state.begin_voice_session(VoiceTarget::Dictation, method) {
-        Ok(session) => session,
+        Ok(session) => {
+            crate::commands::sound::play_start_cue(&app_handle, session);
+            session
+        }
         Err(refused) => {
             info!(
                 "[Dictation Mode] Ignoring a dictation start: {}",
@@ -495,18 +518,18 @@ async fn handle_dictation_transcription_start(
         warn!("Failed to set dictation active state: {}", e);
     }
 
-    // The microphone comes first. Nothing the person can see or hear happens
-    // before it is running: the bar, the tray, `dictation-active` and the
-    // start cue all follow the plugin's started event, which the audio thread
-    // sends once the device is open (`show_live_microphone` in
-    // integration.rs). Everything else this start does waits until after the
-    // call below.
+    // The microphone comes first: the call below hands the device to the
+    // audio thread, and only then is the bar, the tray and `dictation-active`
+    // shown (`announce_listening` in integration.rs), beside the device
+    // opening rather than after it. Everything else this start does waits
+    // until after the call below too.
     //
     // Use the plugin command to start dictation only if controller exists
     if let Some(controller_state) = app_handle.try_state::<Arc<Mutex<VoiceController>>>() {
         match tauri_plugin_voice_transcription::commands::start_dictation(
             app_handle.clone(),
             controller_state,
+            capture,
         )
         .await
         {
@@ -516,26 +539,63 @@ async fn handle_dictation_transcription_start(
                 // to close, and the one just opened belongs to nobody. Close
                 // it and put the app back to rest, silently, the way the agent
                 // start already does.
-                let still_ours = app_state
-                    .current_voice_session()
-                    .is_some_and(|open| open.id == session_id);
-                if !still_ours {
-                    info!(
-                        "[Dictation Mode] Voice session {} ended while it was starting; closing the microphone it opened",
-                        session_id
-                    );
-                    crate::integration::close_unowned_audio_stream(&app_handle).await;
-                    if app_state.current_voice_session().is_none() {
-                        crate::commands::dictation::end_dictation_session(
-                            &app_handle,
-                            "ended while starting",
-                        )
-                        .await;
+                //
+                // Ours but committed is the other half: a stop (a second tap,
+                // the bar) claimed it while this start waited on microphone
+                // access or the engine. Treating that as live is what left a
+                // session Finishing forever with the microphone open behind
+                // it. Finalise what was opened instead: the engine is
+                // recording now, so the stop below emits the result the
+                // session is owed (empty if nothing was said), and if the
+                // stop that committed it already reached the engine this is a
+                // no-op. Nothing here is armed for a session that is ending.
+                match state::start_landing(app_state.current_voice_session(), session_id) {
+                    state::StartLanding::Live => {}
+                    state::StartLanding::Committed => {
+                        info!(
+                            "[Dictation Mode] Voice session {} was committed while it was starting; finalising what it opened",
+                            session_id
+                        );
+                        if let Some(controller_state) =
+                            app_handle.try_state::<Arc<Mutex<VoiceController>>>()
+                        {
+                            let _ = tauri_plugin_voice_transcription::commands::stop_dictation(
+                                app_handle.clone(),
+                                controller_state,
+                            )
+                            .await;
+                        }
+                        return;
                     }
-                    return;
+                    state::StartLanding::Gone => {
+                        info!(
+                            "[Dictation Mode] Voice session {} ended while it was starting; closing the microphone it opened",
+                            session_id
+                        );
+                        crate::integration::close_unowned_audio_stream(&app_handle).await;
+                        if app_state.current_voice_session().is_none() {
+                            crate::commands::dictation::end_dictation_session(
+                                &app_handle,
+                                "ended while starting",
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                 }
 
                 info!("[Dictation Mode] Started immediate transcription successfully");
+                crate::integration::announce_listening(&app_handle);
+
+                // Remember whether the wake-phrase engine was on before any
+                // await below, so an end that lands while this start is still
+                // arming finds it and brings the engine back.
+                let was_always_listening_active =
+                    app_state.get_always_listening_active().unwrap_or(false);
+                if let Ok(mut audio_settings) = app_state.audio_settings.lock() {
+                    audio_settings.was_always_listening_active_before_dictation =
+                        was_always_listening_active;
+                }
 
                 // Register escape key to cancel dictation
                 {
@@ -558,17 +618,14 @@ async fn handle_dictation_transcription_start(
                 // Pause always listening mode if it's active. After the
                 // dictation microphone is asked for, not before: stopping the
                 // wake-phrase engine joins its thread, and the person is
-                // already talking.
-                let was_always_listening_active =
-                    app_state.get_always_listening_active().unwrap_or(false);
-
-                // Store the state so we can restore it later
-                if let Ok(mut audio_settings) = app_state.audio_settings.lock() {
-                    audio_settings.was_always_listening_active_before_dictation =
-                        was_always_listening_active;
-                }
-
-                if was_always_listening_active {
+                // already talking. Only for a session that is still live: one
+                // that ended during the await above has already run its
+                // unwind and its resume, and nobody would resume it again.
+                let mut paused_wake = false;
+                if was_always_listening_active
+                    && state::start_landing(app_state.current_voice_session(), session_id)
+                        == state::StartLanding::Live
+                {
                     info!("[Dictation Mode] Pausing always listening mode");
                     if let Err(e) = crate::commands::always_listening::stop_always_listening_mode(
                         app_handle.clone(),
@@ -581,16 +638,49 @@ async fn handle_dictation_transcription_start(
                             e
                         );
                     }
+                    paused_wake = true;
+                }
+
+                // Did the session end while this start was arming? Its unwind
+                // already ran, so what was armed above has nobody left to
+                // undo it: the stop-key claim would outlive the session and
+                // the wake-phrase engine would stay paused until relaunch.
+                // Undo both here. The session's own end (a stop finalising, a
+                // transcript arriving) carries on as it was.
+                if state::start_landing(app_state.current_voice_session(), session_id)
+                    != state::StartLanding::Live
+                {
+                    info!(
+                        "[Dictation Mode] Voice session {} ended while it was arming; releasing what this start took",
+                        session_id
+                    );
+                    let coordinator =
+                        crate::commands::escape_key_coordinator::get_escape_key_coordinator();
+                    if let Err(e) = coordinator
+                        .unregister_escape_user(
+                            &app_handle,
+                            crate::commands::dictation::DICTATION_ESCAPE_USER,
+                        )
+                        .await
+                    {
+                        warn!("[Dictation Mode] Could not release the stop key: {}", e);
+                    }
+                    if paused_wake {
+                        // The end's resume may already have consumed the
+                        // flag before this start paused the engine. Put it
+                        // back so the resume below re-checks the triggers.
+                        if let Ok(mut audio_settings) = app_state.audio_settings.lock() {
+                            audio_settings.was_always_listening_active_before_dictation = true;
+                        }
+                    }
+                    crate::commands::triggers::resume_voice_after_dictation(&app_handle).await;
+                    return;
                 }
 
                 // Warm Apple's on-device model now, while the person is still
                 // talking, so the release only pays for generation. No-op
                 // where it cannot run.
                 crate::dictation_cleanup::prewarm(&app_handle);
-
-                // The start cue is not played here, nor on the key-down edge:
-                // it follows the live microphone, with the bar (see the
-                // started listener in integration.rs).
             }
             Err(e) => {
                 error!("[Dictation Mode] Failed to start dictation: {}", e);
@@ -621,6 +711,20 @@ async fn handle_dictation_transcription_start(
                     "dictation failed to start",
                 )
                 .await;
+
+                // A start refused because Juno may not use the microphone is
+                // something the person can fix: ask, with the button, the way
+                // Talk to Juno does before it starts. Asked only here, after a
+                // failure, so a press never waits on the check.
+                if let Err(message) = crate::permission_gate::require_for_user(
+                    &app_handle,
+                    crate::permission_gate::Capability::Microphone,
+                    "dictation",
+                )
+                .await
+                {
+                    info!("[Dictation Mode] {}", message);
+                }
             }
         }
     } else {
@@ -720,12 +824,13 @@ async fn handle_dictation_stop(app_handle: AppHandle) {
     // that is already gone (a key released after a cancel, a doubled stop
     // event) finds nothing to claim and does nothing at all, rather than
     // finalising and typing a session somebody else already ended.
-    match app_state.claim_voice_commit(SessionClaim::Current) {
+    let committed = match app_state.claim_voice_commit(SessionClaim::Current) {
         Ok(session) => {
             info!(
                 "[Dictation Stop] Committing voice session {}",
                 session.describe()
             );
+            session
         }
         Err(rejection) => {
             info!("[Dictation Stop] Nothing to stop: {}", rejection.reason());
@@ -745,7 +850,7 @@ async fn handle_dictation_stop(app_handle: AppHandle) {
             }
             return;
         }
-    }
+    };
 
     // Reset visible state FIRST, before the speech-to-text finalization below.
     // `stop_dictation()` blocks for however long the final transcription takes
@@ -775,45 +880,38 @@ async fn handle_dictation_stop(app_handle: AppHandle) {
 
     // Now finalize transcription (this is the slow part — it produces the text)
     if let Some(controller_state) = app_handle.try_state::<Arc<Mutex<VoiceController>>>() {
-        let _ = tauri_plugin_voice_transcription::commands::stop_dictation(
+        let stopped = tauri_plugin_voice_transcription::commands::stop_dictation(
             app_handle.clone(),
             controller_state,
         )
         .await;
+        // Nothing was recording: the stop landed while the start was still
+        // waiting on microphone access or the engine. No final result will
+        // ever arrive, so the committed session would stand in Finishing
+        // forever and refuse every later start. Retire it here, through the
+        // one unwind. The start then finds it gone and closes whatever it
+        // opens.
+        if matches!(stopped, Ok(false))
+            && app_state
+                .claim_voice_discard(SessionClaim::Id(committed.id))
+                .is_ok()
+        {
+            info!(
+                "[Dictation Stop] Voice session {} was not recording yet; ending it",
+                committed.id
+            );
+            crate::commands::dictation::end_dictation_session(
+                &app_handle,
+                "stopped before the microphone opened",
+            )
+            .await;
+        }
     }
 
     // Bring the wake-phrase engine back if this dictation paused it and voice
     // is still wanted. Not from the remembered flag alone: that is how voice
     // switched off mid-dictation came back on (see the function).
     crate::commands::triggers::resume_voice_after_dictation(&app_handle).await;
-}
-
-async fn handle_force_stop_transcription(app_handle: AppHandle) {
-    info!("[Event] Force stopping transcription");
-
-    // A force path runs precisely when the rest of the state is not to be
-    // trusted, so it is not gated on owning a session: it tears the controller
-    // down either way. It does claim the session when there is one, because
-    // this finalises the audio and an unowned transcript is dropped.
-    let app_state = app_handle.state::<state::AppState>();
-    match app_state.claim_voice_commit(SessionClaim::Current) {
-        Ok(session) => info!(
-            "[Force Stop] Finalising voice session {}",
-            session.describe()
-        ),
-        Err(rejection) => warn!(
-            "[Force Stop] Tearing down the controller with no session to claim: {}",
-            rejection.reason()
-        ),
-    }
-
-    if let Some(controller_state) = app_handle.try_state::<Arc<Mutex<VoiceController>>>() {
-        let _ = tauri_plugin_voice_transcription::commands::stop_dictation(
-            app_handle.clone(),
-            controller_state,
-        )
-        .await;
-    }
 }
 
 /// Handle timer-expired events with comprehensive processing

@@ -99,6 +99,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { ShaderOrbBar } from "../../shader-orb-bar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -429,4 +430,11 @@ describe("ShaderOrbBar", () => {
       expect(bar().textContent, state).toBe("");
     }
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<ShaderOrbBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

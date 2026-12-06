@@ -16,6 +16,9 @@ name: Demo build
 #   JUNO_DEMO_ANTHROPIC_KEY   Anthropic key for the demo workspace, compiled
 #                             into the binary. Give the demo its own workspace
 #                             with a spend cap, one key per cohort. Required.
+#   JUNO_DEMO_ELEVENLABS_KEY  Optional. An ElevenLabs key compiled in so the
+#                             demo speaks with ElevenLabs by default. Use its
+#                             own key with a character limit, one per cohort.
 #   BLOB_READ_WRITE_TOKEN     Vercel Blob read/write token for the private demo
 #                             store. Only needed when the "upload" input is
 #                             true. Same token the juno-www project uses.
@@ -24,9 +27,16 @@ name: Demo build
 #   APPLE_CERTIFICATE            base64 of the Developer ID Application .p12
 #   APPLE_CERTIFICATE_PASSWORD   password for the .p12
 #   APPLE_SIGNING_IDENTITY       e.g. "Developer ID Application: Name (TEAMID)"
-#   APPLE_ID                     Apple ID email for notarization
-#   APPLE_PASSWORD               app-specific password for that Apple ID
 #   APPLE_TEAM_ID                10-character team ID
+# and the notarization API key (the Apple ID + password pair was removed in
+# LAC-8494; APPLE_PASSWORD existed at no scope):
+#   APPLE_API_ISSUER             App Store Connect issuer UUID
+#   APPLE_API_KEY                the 10-character Key ID
+#   APPLE_API_KEY_P8_B64         base64 of the AuthKey_<KeyID>.p8 itself
+#
+# As in release-tauri.yml, the notary profile is backed by the API key, which
+# signs a JWT on the runner and never calls
+# appstoreconnect.apple.com/notary/v2/asp (LAC-6333).
 #
 # Unlike release-tauri.yml, this workflow does NOT go through tauri-action.
 # The demo build runs scripts/tauri-build.sh directly (bun run tauri:build
@@ -42,7 +52,7 @@ on:
   workflow_dispatch:
     inputs:
       cohort:
-        description: 'Demo cohort tag, lowercase letters, digits and hyphens (e.g. "alpha-2"). Compiled into the build and shown in Settings.'
+        description: 'Demo cohort tag, lowercase letters, digits and hyphens. Name it after the release the build came from (e.g. "v0-8-112"), so the label says which Anthropic key to revoke with it. Compiled into the build and shown in Settings.'
         required: true
         type: string
       upload:
@@ -54,6 +64,11 @@ on:
 jobs:
   build-demo:
     runs-on: macos-latest
+    # Reads the notarization credentials, so it runs in the `release`
+    # environment (deployment branches: `main` only, LAC-7145). Every demo
+    # build so far has run on main, and main is the right constraint anyway for
+    # the build most likely to be handed to someone outside the team.
+    environment: release
 
     steps:
       - uses: actions/checkout@v6
@@ -104,12 +119,35 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
         run: |
           set -euo pipefail
-          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+
+          # All three API-key secrets are required; there is no password
+          # fallback. Mirrors release-tauri.yml.
+          api_present=0
+          for var in APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8_B64; do
+            if [ -n "${!var:-}" ]; then
+              api_present=$((api_present + 1))
+            fi
+          done
+          if [ "$api_present" != 3 ]; then
+            missing=""
+            for var in APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8_B64; do
+              if [ -z "${!var:-}" ]; then
+                missing="$missing $var"
+              fi
+            done
+            echo "App Store Connect API key notarization is not fully configured; missing secret(s):$missing" >&2
+            exit 1
+          fi
+          notary_mode=api_key
+          required="APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_TEAM_ID"
+
+          for var in $required; do
             if [ -z "${!var:-}" ]; then
               echo "missing required secret: $var" >&2
               exit 1
@@ -139,14 +177,39 @@ jobs:
           rm -f "$cert_path"
 
           # notarytool reads this profile from the keychain when the build
-          # notarizes. Stored into the same keychain, non-interactively.
-          xcrun notarytool store-credentials juno \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_PASSWORD" \
-            --keychain "$keychain"
+          # notarizes. Stored into the same keychain, non-interactively. The
+          # credential baked in here is what decides whether notarization goes
+          # through notary/v2/asp or a locally signed JWT.
+          if [ "$notary_mode" = api_key ]; then
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            ( umask 077; : > "$key_path" )
+            # openssl rather than `base64 --decode`: the long option is not in
+            # every macOS runner image's base64, and -A accepts the single line
+            # a GitHub secret stores.
+            if ! printf '%s' "$APPLE_API_KEY_P8_B64" | tr -d '\r\n ' | openssl base64 -d -A > "$key_path"; then
+              echo "APPLE_API_KEY_P8_B64 could not be base64-decoded." >&2
+              exit 1
+            fi
+            # The real guard: openssl base64 -d is lenient and exits 0 on
+            # garbage. Also catches storing the key's path, not its contents.
+            if ! grep -q 'BEGIN PRIVATE KEY' "$key_path"; then
+              echo "APPLE_API_KEY_P8_B64 did not decode to a PKCS#8 private key. It must be the base64 of the AuthKey_<KeyID>.p8 file's CONTENTS, not its path." >&2
+              exit 1
+            fi
+            # The key is removed whether or not store-credentials succeeds:
+            # under `set -e` a bare rm after the call would be skipped on
+            # failure, leaving private key material on the runner.
+            store_rc=0
+            xcrun notarytool store-credentials juno \
+              --key "$key_path" \
+              --key-id "$APPLE_API_KEY" \
+              --issuer "$APPLE_API_ISSUER" \
+              --keychain "$keychain" || store_rc=$?
+            rm -f "$key_path"
+            [ "$store_rc" -eq 0 ] || exit "$store_rc"
+          fi
 
-          echo "Imported signing identity and stored notary profile 'juno'."
+          echo "Imported signing identity and stored notary profile 'juno' (${notary_mode})."
 
       # The build wrapper reads JUNO_DEMO_ANTHROPIC_KEY and JUNO_DEMO_COHORT,
       # signs with APPLE_SIGNING_IDENTITY, and notarizes + staples through the
@@ -155,6 +218,7 @@ jobs:
       - name: Build the demo (signed, notarized, stapled)
         env:
           JUNO_DEMO_ANTHROPIC_KEY: ${{ secrets.JUNO_DEMO_ANTHROPIC_KEY }}
+          JUNO_DEMO_ELEVENLABS_KEY: ${{ secrets.JUNO_DEMO_ELEVENLABS_KEY }}
           JUNO_DEMO_COHORT: ${{ inputs.cohort }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           JUNO_NOTARY_PROFILE: juno
@@ -173,9 +237,11 @@ jobs:
           set -euo pipefail
           dmg="$(find "$GITHUB_WORKSPACE" -path '*/bundle/dmg/Juno-Demo-*.dmg' -type f | head -1)"
           [ -n "$dmg" ] || { echo "no demo DMG found" >&2; exit 1; }
-          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
-          echo "name=$(basename "$dmg")" >> "$GITHUB_OUTPUT"
-          echo "manifest=${dmg%.dmg}.json" >> "$GITHUB_OUTPUT"
+          {
+            echo "dmg=$dmg"
+            echo "name=$(basename "$dmg")"
+            echo "manifest=${dmg%.dmg}.json"
+          } >> "$GITHUB_OUTPUT"
           echo "Found $dmg"
 
       # Always attach the DMG (and its manifest) to the run, so it is

@@ -56,6 +56,7 @@ const INLINE_COMPONENTS = new Set([
   "OpenButton",
   "QueryButton",
   "CopyButton",
+  "CliSetupButton",
   "Actions",
 ]);
 

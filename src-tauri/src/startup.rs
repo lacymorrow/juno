@@ -6,12 +6,16 @@
 use clap::Parser;
 use computer_use_ai_sdk::Desktop;
 use std::env;
+use std::ffi::OsString;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
+use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+use crate::single_instance::{self, Request};
 use crate::{agent, cli, commands, state};
 
 /// Whether ONNX Runtime's own logging should be turned down.
@@ -28,26 +32,61 @@ fn should_quiet_onnx_runtime(rust_log: &str) -> bool {
     !rust_log.contains("ort")
 }
 
-/// Initialize enhanced tracing with optimized formatting
-pub fn init_tracing() {
-    let mut filter = EnvFilter::from_default_env().add_directive(
-        "info"
-            .parse()
-            .unwrap_or_else(|_| tracing::level_filters::LevelFilter::INFO.into()),
-    );
+/// The log filter for a given `RUST_LOG` value.
+///
+/// `info` is only the fallback for when `RUST_LOG` sets no global level.
+/// Adding it unconditionally replaces a bare `debug`, `trace` or `warn`,
+/// because two directives without a target count as the same directive.
+fn log_filter(rust_log: &str) -> EnvFilter {
+    let mut filter = EnvFilter::builder().parse_lossy(rust_log);
 
-    // More specific than the blanket `info` above, so this wins for `ort`
-    // and leaves every other target alone.
-    if should_quiet_onnx_runtime(&std::env::var("RUST_LOG").unwrap_or_default()) {
+    // `with_default_directive` would not do here: it applies only when there
+    // are no directives at all, so `juno=debug` would silence everything else.
+    let has_global_level = rust_log
+        .split(',')
+        .any(|part| !part.is_empty() && part.parse::<LevelFilter>().is_ok());
+    if !has_global_level {
+        filter = filter.add_directive(LevelFilter::INFO.into());
+    }
+
+    // More specific than any global level, so this wins for `ort` and leaves
+    // every other target alone.
+    if should_quiet_onnx_runtime(rust_log) {
         if let Ok(quiet_ort) = "ort=warn".parse() {
             filter = filter.add_directive(quiet_ort);
         }
     }
 
+    filter
+}
+
+/// Whether this process was started as a headless CLI command. Quiet on a bad
+/// command line: `handle_cli_processing` parses it again and reports that.
+fn headless_invocation() -> bool {
+    cli::Cli::try_parse().is_ok_and(|cli| cli.is_headless())
+}
+
+/// Initialize enhanced tracing with optimized formatting
+pub fn init_tracing() {
+    let filter = log_filter(&std::env::var("RUST_LOG").unwrap_or_default());
+
+    // A headless command's stdout is its result, and `juno ... -o json | jq`
+    // has to parse it, so the log lines go to stderr there. The app and the
+    // legacy flags keep them on stdout.
+    let log_writer = if headless_invocation() {
+        BoxMakeWriter::new(std::io::stderr)
+    } else {
+        BoxMakeWriter::new(std::io::stdout)
+    };
+
     let stdout_layer = fmt::layer()
+        .with_writer(log_writer)
         .with_target(false) // Hide target module names for cleaner output
         .with_thread_ids(false) // Hide thread IDs for cleaner output
         .with_ansi(true) // Enable colors for better readability
+        // Otherwise a closed stdout is reported with `eprintln!`, which panics
+        // when stderr went down the same pipe. The file layer still reports.
+        .log_internal_errors(false)
         .compact(); // Use compact format instead of full
 
     // The same lines, uncolored, in ~/Library/Logs/Juno. A Dock launch has no stdout.
@@ -65,6 +104,9 @@ pub fn init_tracing() {
         .with(stdout_layer)
         .with(file_layer)
         .init();
+
+    // As soon as there is a log for a panic to go to.
+    crate::crash_marker::install_panic_hook();
 }
 
 /// Enhanced environment variable loading for both development and production builds
@@ -262,11 +304,37 @@ pub fn clear_permission_cache() {
     }
 }
 
+/// Read the command line. `Ok(None)`: this launch is a `juno://` link, so
+/// there is no command to read and the app starts.
+///
+/// Windows hands links over as arguments, and [`cli::Cli`] takes no positional,
+/// so parsing one would end the launch before the link reached anyone. Only a
+/// lone link counts, which is what the OS sends and all the deep-link plugin
+/// follows. A link among other arguments is part of a command.
+fn parse_command_line(args: Vec<OsString>) -> Result<Option<cli::Cli>, clap::Error> {
+    let text: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if text.len() == 2 && matches!(single_instance::request(&text), Request::Follow(_)) {
+        return Ok(None);
+    }
+    cli::Cli::try_parse_from(args).map(Some)
+}
+
 /// Handle CLI command processing and determine if app should continue
 pub fn handle_cli_processing(
     desktop_arc: &Option<Arc<Desktop>>,
 ) -> Result<bool, crate::error_handling::JunoError> {
-    let cli = cli::Cli::parse();
+    let cli = match parse_command_line(env::args_os().collect()) {
+        Ok(Some(cli)) => cli,
+        Ok(None) => {
+            info!("Launched with a juno:// link, launching GUI application...");
+            return Ok(true);
+        }
+        // Prints help, the version or the mistake, and exits.
+        Err(e) => e.exit(),
+    };
 
     // Check if this is a headless operation
     if cli.is_headless() {
@@ -290,7 +358,7 @@ async fn handle_headless_cli_async(
     cli: &cli::Cli,
     _desktop_arc: &Option<Arc<Desktop>>,
 ) -> Result<bool, crate::error_handling::JunoError> {
-    use crate::cli::headless::HeadlessRuntime;
+    use crate::cli::headless::{HeadlessResult, HeadlessRuntime};
 
     // Create minimal Tauri app for CLI operations if needed
     let app_handle = create_minimal_tauri_app().await?;
@@ -298,17 +366,25 @@ async fn handle_headless_cli_async(
     // Create runtime with app handle and CLI options
     let runtime = HeadlessRuntime::new(app_handle.clone(), cli);
 
-    // Execute the CLI command using the headless runtime
-    match runtime.execute_command(cli).await {
-        Ok(result) => {
-            runtime.output_result(&result);
-            Ok(false) // Exit after processing
-        }
-        Err(e) => {
-            eprintln!("Error executing headless command: {}", e);
-            Ok(false) // Exit after error
-        }
+    // The one place a headless result is printed. A failure goes through the
+    // same formatter, so `--output json` still yields exactly one document.
+    let started = Instant::now();
+    let result = match runtime.execute_command(cli).await {
+        Ok(result) => result,
+        Err(e) => HeadlessResult {
+            success: false,
+            output: String::new(),
+            error: Some(e.to_string()),
+            execution_time: started.elapsed(),
+            agent_state: None,
+            screenshot: None,
+        },
+    };
+    runtime.output_result(&result);
+    if !result.success {
+        cli::output::mark_failed();
     }
+    Ok(false) // Exit after processing
 }
 
 /// Synchronous wrapper for headless CLI handling
@@ -413,25 +489,29 @@ pub fn init_app_state(desktop_arc: Option<Arc<Desktop>>) -> state::AppState {
     app_state
 }
 
+/// Logging, first: everything after it, the single-instance check included, has
+/// something to say. Call once, before [`StartupSequence::run`].
+pub fn init_logging() {
+    init_tracing();
+    info!("🚀 Starting Juno application...");
+}
+
 /// Startup sequence coordinator
 pub struct StartupSequence;
 
 impl StartupSequence {
     /// Execute the complete startup sequence
     pub fn run() -> Result<(Option<Arc<Desktop>>, state::AppState), String> {
-        // Step 1: Initialize logging
-        Self::init_logging();
-
-        // Step 2: Load environment variables
+        // Step 1: Load environment variables
         Self::init_environment();
 
-        // Step 3: Initialize desktop engine
+        // Step 2: Initialize desktop engine
         let desktop_arc = Self::init_desktop();
 
-        // Step 4: Initialize AI providers
+        // Step 3: Initialize AI providers
         Self::init_providers();
 
-        // Step 5: Handle CLI commands (may exit early)
+        // Step 4: Handle CLI commands (may exit early)
         match Self::handle_cli(&desktop_arc) {
             Ok(should_continue) => {
                 if !should_continue {
@@ -439,19 +519,15 @@ impl StartupSequence {
                 }
             }
             Err(e) => {
+                cli::output::mark_failed();
                 return Err(format!("CLI command failed: {}", e));
             }
         }
 
-        // Step 6: Initialize application state
+        // Step 5: Initialize application state
         let app_state = Self::init_state(desktop_arc.clone());
 
         Ok((desktop_arc, app_state))
-    }
-
-    fn init_logging() {
-        init_tracing();
-        info!("🚀 Starting Juno application...");
     }
 
     fn init_environment() {
@@ -533,6 +609,39 @@ mod tests {
         );
     }
 
+    fn command_line(args: &[&str]) -> Result<Option<cli::Cli>, clap::Error> {
+        parse_command_line(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn a_link_launch_starts_the_app() {
+        // What Windows runs for a clicked link: `"<exe>" "%1"`.
+        for link in ["juno://settings", "juno://settings/voice?highlight=voice"] {
+            let parsed = command_line(&["juno.exe", link]);
+            assert!(matches!(parsed, Ok(None)), "{link} should start the app");
+        }
+    }
+
+    #[test]
+    fn a_link_inside_a_command_is_still_parsed() {
+        assert!(matches!(
+            command_line(&["juno", "query", "juno://settings"]),
+            Ok(Some(cli)) if cli.is_headless()
+        ));
+        assert!(command_line(&["juno", "--no-such-flag", "juno://settings"]).is_err());
+    }
+
+    #[test]
+    fn a_launch_without_a_link_is_still_parsed() {
+        assert!(matches!(command_line(&["juno"]), Ok(Some(_))));
+        assert!(matches!(
+            command_line(&["juno", "agent", "status"]),
+            Ok(Some(cli)) if cli.is_headless()
+        ));
+        assert!(command_line(&["juno", "https://example.com"]).is_err());
+        assert!(command_line(&["juno", "--no-such-flag"]).is_err());
+    }
+
     #[test]
     fn test_legacy_cli_detection() {
         // Test legacy CLI flag detection
@@ -551,46 +660,60 @@ mod tests {
             "Should not detect legacy flags in modern CLI"
         );
     }
-
-    #[test]
-    fn test_create_minimal_tauri_app_logic() {
-        // Test that the create_minimal_tauri_app function logic is sound
-        // We can't run the actual async function in a unit test, but we can verify
-        // the synchronization primitives work correctly
-        use crate::error_handling::JunoError;
-        use std::sync::{Arc, Mutex};
-        use tokio::sync::oneshot;
-
-        // Test the container pattern we use for app handle storage
-        let app_handle_container = Arc::new(Mutex::new(None::<String>)); // Use String as a simple test type
-        let container_clone = app_handle_container.clone();
-
-        // Simulate storing a value
-        {
-            let mut container = container_clone.lock().unwrap();
-            *container = Some("test_handle".to_string());
-        }
-
-        // Simulate retrieving the value
-        {
-            let container = app_handle_container.lock().unwrap();
-            assert!(
-                container.is_some(),
-                "Container should hold the stored value"
-            );
-            assert_eq!(container.as_ref().unwrap(), "test_handle");
-        }
-
-        // Test the channel pattern
-        let (tx, _rx) = oneshot::channel::<Result<String, JunoError>>();
-        let send_result = tx.send(Ok("test".to_string()));
-        assert!(send_result.is_ok(), "Channel send should succeed");
-    }
 }
 
 #[cfg(test)]
 mod tracing_filter_tests {
-    use super::should_quiet_onnx_runtime;
+    use super::{log_filter, should_quiet_onnx_runtime};
+
+    /// The filter's directives, in a stable order.
+    fn directives(rust_log: &str) -> Vec<String> {
+        let mut all: Vec<String> = log_filter(rust_log)
+            .to_string()
+            .split(',')
+            .map(str::to_ascii_lowercase)
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn info_is_the_default() {
+        assert_eq!(directives(""), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_bare_level_survives() {
+        for level in ["trace", "debug", "warn", "error", "off"] {
+            let mut expected = [level, "ort=warn"];
+            expected.sort_unstable();
+            assert_eq!(directives(level), expected);
+        }
+        assert_eq!(directives("DEBUG"), ["debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_target_only_filter_keeps_info_for_everything_else() {
+        assert_eq!(directives("juno=debug"), ["info", "juno=debug", "ort=warn"]);
+    }
+
+    #[test]
+    fn a_global_level_beside_a_target_survives() {
+        assert_eq!(
+            directives("juno=trace,warn"),
+            ["juno=trace", "ort=warn", "warn"]
+        );
+    }
+
+    #[test]
+    fn an_invalid_directive_falls_back_to_info() {
+        assert_eq!(directives("juno=loud"), ["info", "ort=warn"]);
+    }
+
+    #[test]
+    fn naming_ort_keeps_the_requested_level() {
+        assert_eq!(directives("debug,ort=trace"), ["debug", "ort=trace"]);
+    }
 
     #[test]
     fn onnx_runtime_is_quiet_by_default() {

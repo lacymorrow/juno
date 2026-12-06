@@ -1,4 +1,5 @@
 use crate::always_listening::AlwaysListeningController;
+use crate::capture_timing;
 use crate::config::VoiceTranscriptionConfig;
 use crate::constants;
 use crate::controller::VoiceController;
@@ -109,28 +110,49 @@ pub async fn get_initialization_status(
 /// How long a recording started at launch waits for the speech engine before
 /// it gives up and reports the engine missing, as it always did.
 const ENGINE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-const ENGINE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Wait while the launch-time engine load is still running and the controller
 /// has no engine yet. Returns at once in every other case: an engine that is
-/// ready, or a load that already ended without one. No lock is held across a
-/// sleep.
+/// ready, or a load that already ended without one.
+///
+/// Woken by the load ending ([`crate::engine_settled`]), not by a 50 ms poll
+/// of the flag. The wait is registered before the flag is read, so a load
+/// that ends in between still wakes it.
 async fn wait_for_engine(controller: &Arc<Mutex<VoiceController>>) {
-    let deadline = std::time::Instant::now() + ENGINE_WAIT;
-    let mut said = false;
-    while crate::engine_loading() && std::time::Instant::now() < deadline {
-        let ready = controller
-            .try_lock()
-            .map(|c| c.is_initialized())
-            .unwrap_or(false);
-        if ready {
-            return;
-        }
-        if !said {
-            info!("[Plugin] Speech engine still loading; the recording waits for it");
-            said = true;
-        }
-        tokio::time::sleep(ENGINE_POLL).await;
+    let settled = crate::engine_settled().notified();
+    tokio::pin!(settled);
+    settled.as_mut().enable();
+
+    if !crate::engine_loading() {
+        return;
+    }
+    let ready = controller
+        .try_lock()
+        .map(|c| c.is_initialized())
+        .unwrap_or(false);
+    if ready {
+        return;
+    }
+    info!("[Plugin] Speech engine still loading; the recording waits for it");
+    if tokio::time::timeout(ENGINE_WAIT, settled).await.is_err() {
+        info!("[Plugin] Speech engine still loading after {ENGINE_WAIT:?}; going ahead without it");
+    }
+}
+
+/// Which refusal closed the capture, in one word for the timing line.
+///
+/// `VoiceController::start_dictation` has five exits before the microphone
+/// opens and they are not interchangeable: `already_dictating` is the double
+/// press, `mic_permission_denied` is a person who has not granted access, and
+/// `no_input_device` is a microphone that went away. One close site, but the
+/// line still says which.
+fn refusal_outcome(e: &Error) -> &'static str {
+    match e {
+        Error::NotInitialized | Error::InitializationError(_) => "controller_not_initialized",
+        Error::AlreadyDictating => "already_dictating",
+        Error::MicrophonePermissionDenied => "mic_permission_denied",
+        Error::AudioDevice(_) => "no_input_device",
+        _ => "start_refused",
     }
 }
 
@@ -138,16 +160,34 @@ async fn wait_for_engine(controller: &Arc<Mutex<VoiceController>>) {
 pub async fn start_dictation<R: tauri::Runtime + 'static>(
     app: AppHandle<R>,
     controller: State<'_, Arc<Mutex<VoiceController>>>,
+    capture: Option<u64>,
 ) -> Result<(), Error> {
     info!("[Plugin] start_dictation command called");
+    // `capture` says which press's timing line this start belongs to, or
+    // `None` for a start no dictation key press began. Every mark and close
+    // below is scoped to it, because this function can still be inside
+    // `wait_for_engine` (up to 15 s) while later presses open captures of
+    // their own. See `capture_timing`.
+    capture_timing::mark_for(capture, capture_timing::Stage::StartCmd);
 
-    // Check microphone permissions first
-    match crate::mic_permissions::ensure_microphone_ready().await {
+    // Check microphone permissions first. A test build dictating from a file
+    // opens no microphone, so it needs none.
+    let permission = match crate::clip_source::env_clip_path() {
+        Some(_) => {
+            info!("[Plugin] Microphone permission not checked: dictating from a file");
+            Ok(())
+        }
+        None => crate::mic_permissions::ensure_microphone_ready()
+            .await
+            .inspect(|()| info!("[Plugin] Microphone permissions verified")),
+    };
+    match permission {
         Ok(()) => {
-            info!("[Plugin] Microphone permissions verified");
+            capture_timing::mark_for(capture, capture_timing::Stage::MicReady);
         }
         Err(e) => {
             error!("[Plugin] Microphone permission check failed: {}", e);
+            capture_timing::finish_for(capture, "permission_denied");
             return Err(Error::PermissionError(e));
         }
     }
@@ -155,23 +195,32 @@ pub async fn start_dictation<R: tauri::Runtime + 'static>(
     // The engine loads in the background at launch, off the path to the
     // first pixel. A recording asked for in that window waits for it.
     wait_for_engine(&controller).await;
+    capture_timing::mark_for(capture, capture_timing::Stage::EngineReady);
 
     // Check initialization status before proceeding
-    check_voice_controller_availability(&app)?;
+    if let Err(e) = check_voice_controller_availability(&app) {
+        capture_timing::finish_for(capture, "controller_unavailable");
+        return Err(e);
+    }
 
     // Use try_lock to avoid blocking if another operation is in progress
     let mut voice_controller = match controller.try_lock() {
-        Ok(guard) => guard,
+        Ok(guard) => {
+            capture_timing::mark_for(capture, capture_timing::Stage::Locked);
+            guard
+        }
         Err(std::sync::TryLockError::WouldBlock) => {
             info!(
                 "[Plugin] VoiceController is busy - dictation may already be starting or stopping"
             );
+            capture_timing::finish_for(capture, "controller_busy");
             return Err(Error::LockError(
                 "VoiceController is busy - please try again".to_string(),
             ));
         }
         Err(std::sync::TryLockError::Poisoned(e)) => {
             error!("[Plugin] VoiceController mutex is poisoned: {}", e);
+            capture_timing::finish_for(capture, "controller_poisoned");
             return Err(Error::LockError(format!(
                 "VoiceController mutex is poisoned: {}",
                 e
@@ -179,7 +228,14 @@ pub async fn start_dictation<R: tauri::Runtime + 'static>(
         }
     };
 
-    voice_controller.start_dictation(&app)?;
+    // One close for every refusal inside `VoiceController::start_dictation`,
+    // which is five of them and includes `AlreadyDictating` - the double press.
+    // Without this the press stayed open and the next one reported it as
+    // `superseded`, which reads like a race rather than a refusal.
+    if let Err(e) = voice_controller.start_dictation(&app, capture) {
+        capture_timing::finish_for(capture, refusal_outcome(&e));
+        return Err(e);
+    }
 
     // The started events come from the audio thread once the microphone is
     // actually running, not from here: this returns while it is still opening.
@@ -372,7 +428,11 @@ pub async fn toggle_dictation<R: tauri::Runtime + 'static>(
         };
 
         // Announced by the audio thread once the microphone is running.
-        voice_controller.start_dictation(&app)?;
+        //
+        // `None`: a toggle is not a dictation key press, so it records no
+        // timing. Passing a capture here would write this start's stages into
+        // the line of a press that is still waiting for its microphone.
+        voice_controller.start_dictation(&app, None)?;
         Ok(true)
     }
 }
@@ -1106,21 +1166,10 @@ pub async fn set_stt_provider<R: tauri::Runtime>(
     let provider_name = engine.name().to_string();
     info!("[Plugin] STT engine switched to '{}'", provider_name);
 
-    // Push new engine to VoiceController
+    // Push new engine to VoiceController. A busy or recording controller
+    // takes it at its next start rather than losing it.
     if let Some(vc_state) = app.try_state::<Arc<Mutex<VoiceController>>>() {
-        match vc_state.try_lock() {
-            Ok(mut vc) => {
-                if let Err(e) = vc.update_engine(engine.clone()) {
-                    error!("[Plugin] Failed to update VoiceController engine: {}", e);
-                }
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                error!("[Plugin] VoiceController busy - engine swap will take effect on next recording");
-            }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                error!("[Plugin] VoiceController mutex poisoned: {}", e);
-            }
-        }
+        crate::controller::offer_engine(&vc_state, engine.clone());
     }
 
     // Push new engine to AlwaysListeningController

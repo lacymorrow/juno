@@ -39,7 +39,7 @@ import { BarHost } from "../BarHost";
 /** What a person has in their settings store, and what they must still see. */
 const STORED: readonly { value: string; name: string; look: string }[] = [
   { value: "persona", name: "Avatar", look: "avatar" },
-  { value: "dynamic", name: "Island", look: "island" },
+  { value: "dynamic", name: "Dynamic", look: "island" },
   { value: "floating", name: "Pill", look: "pill" },
   { value: "app", name: "Bar", look: "bar" },
   { value: "voice_ai", name: "Studio", look: "studio" },
@@ -84,7 +84,7 @@ describe("a stored appearance after the rename", () => {
     for (const hidden of UI.BAR_APPEARANCES_HIDDEN) {
       expect(offered).not.toContain(hidden);
     }
-    expect(UI.BAR_APPEARANCES_HIDDEN).toEqual(["app", "voice_ai"]);
+    expect(UI.BAR_APPEARANCES_HIDDEN).toEqual(["floating", "app", "voice_ai"]);
     expect(offered).toHaveLength(STORED.length - UI.BAR_APPEARANCES_HIDDEN.length);
   });
 
@@ -123,12 +123,19 @@ describe("a stored appearance after the rename", () => {
     expect(appearanceEntry("halo").value).toBe(UI.BAR_APPEARANCES_DEFAULT);
     expect(appearanceEntry(null).value).toBe(UI.BAR_APPEARANCES_DEFAULT);
     await mount("react_bits_orb");
-    expect(screen.getByTestId("look").textContent).toBe("pill");
+    expect(screen.getByTestId("look").textContent).toBe("island");
   });
 
-  it("starts a new install on the Pill, first in the picker", () => {
-    expect(UI.BAR_APPEARANCES_DEFAULT).toBe(UI.BAR_APPEARANCES_FLOATING);
+  it("starts a new install on the Island, first in the picker", () => {
+    expect(UI.BAR_APPEARANCES_DEFAULT).toBe(UI.BAR_APPEARANCES_DYNAMIC);
     expect(APPEARANCE_CATALOG[0].value).toBe(UI.BAR_APPEARANCES_DEFAULT);
     expect(APPEARANCE_CATALOG[0].descriptor).toMatch(/The default\.$/);
+  });
+
+  it("no longer offers the Pill, in Settings or in setup, which share this catalog", () => {
+    const offered = APPEARANCE_CATALOG.map((e) => e.value) as string[];
+    expect(offered).not.toContain(UI.BAR_APPEARANCES_FLOATING);
+    expect(APPEARANCE_CATALOG.map((e) => e.name)).not.toContain("Pill");
+    expect(APPEARANCE_CATALOG[0].name).toBe("Dynamic");
   });
 });

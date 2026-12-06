@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { EVENTS, COMMANDS } from "@/lib/constants.generated";
+import { findPastedKey } from "@/lib/pastedKey";
 import { Eye, EyeOff, AlertCircle, Loader2, ExternalLink } from "lucide-react";
 import {
   useCallback,
@@ -9,8 +10,11 @@ import {
   useState,
   type CSSProperties,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useCopilotStatus } from "@/hooks/useCopilotStatus";
+import { describeCopilotStatus, type CopilotStatus } from "@/lib/copilot-status";
 import {
   DOWNLOAD_WAITING_FOR_NETWORK,
   type SttDownloadProgress,
@@ -136,20 +140,6 @@ const KeyboardGlyph: GlyphComponent = (props) => (
       <rect key={`b${x}`} x={x - 0.75} y="11.6" width="1.5" height="1.5" rx="0.35" fill="currentColor" />
     ))}
     <rect x="7.6" y="14.3" width="8.8" height="1.5" rx="0.75" fill="currentColor" />
-  </svg>
-);
-
-/** Vertical key with round bow and two teeth (SF key style). */
-const KeyGlyph: GlyphComponent = (props) => (
-  <svg viewBox="0 0 24 24" aria-hidden {...props}>
-    <circle cx="12" cy="7" r="3.5" fill="none" stroke="currentColor" strokeWidth="2.1" />
-    <path
-      d="M12 10.5v8.4M12 15.1h2.7M12 18.7h2.2"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.1"
-      strokeLinecap="round"
-    />
   </svg>
 );
 
@@ -334,7 +324,7 @@ function firstPendingIndex(state: PermissionsState | null): number {
   return idx === -1 ? PERMISSION_FLOW.length : idx;
 }
 
-/** What the local Claude CLI can do right now, from the backend. */
+/** What the Claude CLI can do right now, from the backend. */
 interface ClaudeCliStatus {
   available: boolean;
   authenticated: boolean;
@@ -354,6 +344,15 @@ interface DictationOffer {
   tierName: string;
   sizeMb: number;
 }
+
+/**
+ * What `check_provider_api_key` says, plus the two waits before it: `typing`
+ * until the person pauses, then `checking` until the provider answers.
+ */
+type KeyCheck = "typing" | "checking" | "ok" | "rejected" | "no_credit" | "unknown";
+
+/** How long a hand-typed key sits still before it is tried. */
+const KEY_CHECK_TYPING_PAUSE_MS = 600;
 
 const getOnboardingSteps = (
   permissionsAlreadyGranted: boolean,
@@ -391,8 +390,8 @@ const getOnboardingSteps = (
           id: "api-key",
           title: "Connect Your AI",
           description:
-            "Use your Claude subscription, or paste an API key from Anthropic, OpenAI, or Google.",
-          icon: <IconTile icon={KeyGlyph} tint="#8E8E93" tintDark="#98989D" size={48} />,
+            "Use the Claude plan you already have, or paste a key someone sent you.",
+          icon: null, // The ways in are the content; a key tile above them pushed Skip off the window.
           action: "Continue",
         },
       ]),
@@ -434,6 +433,29 @@ const getOnboardingSteps = (
     action: "Start Using Juno",
   },
 ];
+
+/** Every step setup can show, in the order it shows them. */
+const STEP_ORDER = ["welcome", "appearance", "api-key", "permissions", "dictation-model", "complete"];
+
+/**
+ * Where to reopen setup after a quit, given the steps this launch has and the
+ * step that was on screen last time.
+ *
+ * macOS asks for a quit and reopen partway through granting permissions, so
+ * coming back mid-setup is the normal path, not an accident. The step itself
+ * if it is still here; otherwise it was finished in the meantime (a granted
+ * permission removes its step), so the next one that remains. The start only
+ * when nothing was recorded.
+ */
+export function resumeStepIndex(stepIds: readonly string[], lastPhase: string | null): number {
+  if (!lastPhase) return 0;
+  const same = stepIds.indexOf(lastPhase);
+  if (same !== -1) return same;
+  const was = STEP_ORDER.indexOf(lastPhase);
+  if (was === -1) return 0;
+  const next = stepIds.findIndex((id) => STEP_ORDER.indexOf(id) > was);
+  return next === -1 ? 0 : next;
+}
 
 /**
  * The stop key, drawn the same way a trigger key is.
@@ -511,6 +533,29 @@ export function demoPressEvent(hints: TriggerHints | null): string | null {
   return null;
 }
 
+/**
+ * The one line the finish screen says about a CLI plan Juno is running on.
+ * Null means say nothing: an API key, no provider, or a CLI the backend has
+ * not confirmed all leave the line absent rather than guessing. Claude also
+ * needs a confirmed sign-in, because it is the one CLI whose status this
+ * screen reads.
+ */
+export function cliPlanLine(
+  activeProvider: string | null,
+  claudeSignedIn: boolean
+): string | null {
+  switch (activeProvider) {
+    case "claude_cli":
+      return claudeSignedIn ? "Juno is using your Claude subscription." : null;
+    case "codex_cli":
+      return "Juno is using your Codex subscription.";
+    case "copilot":
+      return "Juno is using your Copilot subscription.";
+    default:
+      return null;
+  }
+}
+
 /** The one step that teaches the trigger. Presses anywhere else do not count. */
 export const TRIGGER_LESSON_STEP_ID = "complete";
 
@@ -574,11 +619,13 @@ function KeyboardShortcutDisplay({
 }
 
 // ── Animated System Settings illustration ────────────────────────────────────
-// A Codex-style instructional loop: a mock Settings row where the macOS
-// pointer glides in and flips the "Juno" toggle. Shown while Accessibility is
-// the active row — the one switch a human must flip — so the user sees the
-// exact gesture before Settings even opens. Pure illustration (aria-hidden);
-// with Reduce Motion on it renders the final frame, no cursor, switch on.
+// An instructional loop: a mock Settings row where the macOS pointer glides
+// in and flips the "Juno" toggle. It is a picture of System Settings, so it
+// only appears once System Settings is open (the Accessibility row is
+// waiting), under the checklist and under a caption that says where the
+// switch is. It used to sit above the checklist from the start, where it read
+// as a switch to click in this window. Pure illustration (aria-hidden); with
+// Reduce Motion on it renders the final frame, no cursor, switch on.
 function SettingsToggleDemo() {
   const prefersReducedMotion = useReducedMotion() ?? false;
   // One shared timeline keeps the cursor and the switch in sync.
@@ -586,7 +633,8 @@ function SettingsToggleDemo() {
   const TIMES = [0, 0.1, 0.45, 0.52, 0.58, 0.86, 1];
 
   return (
-    <div aria-hidden className="mb-4 flex justify-center">
+    <div aria-hidden className="pointer-events-none mt-4 flex select-none flex-col items-center gap-1.5">
+      <p className="text-[11px] text-muted-foreground">In System Settings, switch Juno on</p>
       <div className="w-[300px] rounded-xl border border-border bg-card px-3 py-2.5 shadow-sm">
         <div className="relative flex items-center gap-2.5">
           <img src="/juno.png" alt="" className="h-5 w-5 object-contain" />
@@ -653,6 +701,107 @@ function SettingsToggleDemo() {
   );
 }
 
+// ── One "use the plan you already have" card on the Connect step ─────────────
+// Selectable only when the CLI is installed and signed in; otherwise it says
+// the one thing that would make it so.
+function CliCard({
+  title,
+  detail,
+  loginCommand,
+  installLabel,
+  installUrl,
+  checking,
+  installed,
+  signedIn,
+  selected,
+  onToggle,
+  notReady,
+}: {
+  title: string;
+  detail: string;
+  loginCommand: string;
+  installLabel: string;
+  installUrl: string;
+  checking: boolean;
+  installed: boolean;
+  signedIn: boolean;
+  selected: boolean;
+  onToggle: () => void;
+  /** Said instead of "run the login command" when there is a better next
+   * step than the terminal. */
+  notReady?: ReactNode;
+}) {
+  const ready = installed && signedIn;
+  return (
+    <div
+      className={`rounded-xl border p-4 transition-colors ${
+        selected
+          ? "border-[#007AFF] bg-[#007AFF]/[0.06] dark:border-[#0A84FF] dark:bg-[#0A84FF]/[0.10] cursor-pointer"
+          : ready
+            ? "border-border bg-card hover:bg-muted/40 cursor-pointer"
+            : "border-border bg-card"
+      }`}
+      onClick={ready ? onToggle : undefined}
+      role={ready ? "button" : undefined}
+      aria-pressed={ready ? selected : undefined}
+      tabIndex={ready ? 0 : undefined}
+      onKeyDown={
+        ready
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") onToggle();
+            }
+          : undefined
+      }
+    >
+      <div className="flex items-start gap-3">
+        <IconTile icon={TerminalGlyph} tint="#2C2C2E" tintDark="#3A3A3C" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-medium text-foreground">{title}</span>
+            {selected && (
+              <span role="img" aria-label="Selected">
+                <CheckGlyph className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+              </span>
+            )}
+          </div>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">{detail}</p>
+          <div className="mt-1.5 text-[12px]">
+            {checking ? (
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <Loader2 className="h-3 w-3 animate-spin" /> Checking
+              </span>
+            ) : ready ? (
+              // Green check beside gray text — how System Settings marks
+              // status; green text itself is not native.
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <CheckGlyph className={`h-3 w-3 ${GREEN}`} /> Detected and signed in
+              </span>
+            ) : notReady ? (
+              notReady
+            ) : installed ? (
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <AlertCircle className="h-3 w-3" /> Installed but not signed in. Run{" "}
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+                  {loginCommand}
+                </code>
+              </span>
+            ) : (
+              <a
+                href={installUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <ExternalLink className="h-3 w-3" /> {installLabel}
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── One row of the permission checklist ──────────────────────────────────────
 // Exactly one row is "active" at a time and it carries the only button on the
 // screen. Granted rows collapse to a green check; upcoming rows sit dimmed
@@ -681,63 +830,68 @@ function PermissionRow({
 
   return (
     <div
-      className={`flex items-start gap-3 px-4 py-3 text-left transition-opacity duration-200 ${
+      className={`px-4 py-3 text-left transition-opacity duration-200 ${
         upcoming ? "opacity-40" : ""
       }`}
     >
-      <IconTile icon={def.icon} tint={def.tint} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2">
-          <span className="text-[13px] font-medium text-foreground">{def.title}</span>
-          {!def.required && (
-            <span className="text-[11px] text-muted-foreground">Optional</span>
-          )}
+      <div className="flex items-start gap-3">
+        <IconTile icon={def.icon} tint={def.tint} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-baseline gap-2">
+            <span className="text-[13px] font-medium text-foreground">{def.title}</span>
+            {!def.required && (
+              <span className="text-[11px] text-muted-foreground">Optional</span>
+            )}
+          </div>
+          <p className="mt-px text-[12px] leading-[1.4] text-muted-foreground">{def.why}</p>
         </div>
-        <p className="mt-px text-[12px] leading-[1.4] text-muted-foreground">{def.why}</p>
-        {active && waiting && !granted && (
-          <p className="mt-1.5 flex items-center gap-1.5 text-[12px] text-muted-foreground">
-            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-            Waiting. Switch Juno on in System Settings and this updates automatically.
-          </p>
-        )}
-        {autoStage && !granted && (
-          <p className="mt-1.5 flex items-center gap-1.5 text-[12px] text-muted-foreground">
-            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-            {AUTO_STAGE_COPY[autoStage] ?? "Working…"}
-          </p>
-        )}
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+          {granted ? (
+            <span role="img" aria-label="Granted">
+              <CheckGlyph className={`h-[18px] w-[18px] ${GREEN}`} />
+            </span>
+          ) : active ? (
+            <>
+              {/* Every row can be passed over, including the two Juno leans on
+                  most. Onboarding is not the moment to make someone trade
+                  Accessibility for a promise; the ask returns when Juno actually
+                  reaches for it, with the reason attached. */}
+              <button onClick={onSkip} className={LINK_QUIET}>
+                Later
+              </button>
+              <button
+                onClick={onRequest}
+                disabled={isRequesting}
+                className={waiting ? BTN_ROW_QUIET : BTN_ROW}
+                aria-label={`${def.hasPrompt && !waiting ? "Allow" : "Open Settings for"} ${def.title}`}
+              >
+                {isRequesting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : waiting || !def.hasPrompt ? (
+                  "Open Settings"
+                ) : (
+                  "Allow"
+                )}
+              </button>
+            </>
+          ) : null}
+        </div>
       </div>
-      <div className="flex shrink-0 items-center gap-2 pt-0.5">
-        {granted ? (
-          <span role="img" aria-label="Granted">
-            <CheckGlyph className={`h-[18px] w-[18px] ${GREEN}`} />
-          </span>
-        ) : active ? (
-          <>
-            {/* Every row can be passed over, including the two Juno leans on
-                most. Onboarding is not the moment to make someone trade
-                Accessibility for a promise; the ask returns when Juno actually
-                reaches for it, with the reason attached. */}
-            <button onClick={onSkip} className={LINK_QUIET}>
-              Later
-            </button>
-            <button
-              onClick={onRequest}
-              disabled={isRequesting}
-              className={waiting ? BTN_ROW_QUIET : BTN_ROW}
-              aria-label={`${def.hasPrompt && !waiting ? "Allow" : "Open Settings for"} ${def.title}`}
-            >
-              {isRequesting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-              ) : waiting || !def.hasPrompt ? (
-                "Open Settings"
-              ) : (
-                "Allow"
-              )}
-            </button>
-          </>
-        ) : null}
-      </div>
+      {/* Status sits under the whole row, at the text's left edge, so it gets
+          the row's full width. Inside the text column it shared the line with
+          the buttons and wrapped to five lines. */}
+      {active && waiting && !granted && (
+        <p className="mt-1.5 flex items-start gap-1.5 pl-10 text-[12px] leading-[1.4] text-muted-foreground">
+          <Loader2 className="mt-[2px] h-3 w-3 shrink-0 animate-spin" aria-hidden />
+          Waiting. Switch Juno on in System Settings and this updates automatically.
+        </p>
+      )}
+      {autoStage && !granted && (
+        <p className="mt-1.5 flex items-center gap-1.5 pl-10 text-[12px] text-muted-foreground">
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden />
+          {AUTO_STAGE_COPY[autoStage] ?? "Working…"}
+        </p>
+      )}
     </div>
   );
 }
@@ -784,8 +938,14 @@ export default function OnboardingFlow({
   const [cliAvailable, setCliAvailable] = useState(false);
   const [cliAuthenticated, setCliAuthenticated] = useState(false);
   const [cliChecking, setCliChecking] = useState(true);
-  const [cliSelected, setCliSelected] = useState(false);
-  const [cliEmail, setCliEmail] = useState<string | null>(null);
+  // Which "plan you already have" card was picked on the Connect step.
+  const [selectedCli, setSelectedCli] = useState<"claude_cli" | "copilot" | null>(null);
+  const cliSelected = selectedCli !== null;
+  const copilot = useCopilotStatus();
+  const setCopilotStatus = copilot.setStatus;
+  const copilotText = describeCopilotStatus(copilot.status);
+  const [copilotImporting, setCopilotImporting] = useState(false);
+  const [, setCliEmail] = useState<string | null>(null);
   // Which provider Juno is actually on. Read rather than assumed, because
   // when the Claude CLI is signed in the backend selects it on launch and the
   // "Connect Your AI" step never appears — so this screen is the only place
@@ -804,6 +964,9 @@ export default function OnboardingFlow({
   // The step list changes shape once these land, so resuming before then would
   // jump to a position that means something different a moment later.
   const [stepsSettled, setStepsSettled] = useState(false);
+  // True once the saved step has been read and applied (or there was none).
+  // Nothing records a step before this: see the resume effect.
+  const [resumeSettled, setResumeSettled] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [detectedProvider, setDetectedProvider] = useState<{
     id: string;
@@ -813,6 +976,11 @@ export default function OnboardingFlow({
   const [apiKeySaving, setApiKeySaving] = useState(false);
   const [apiKeySaved, setApiKeySaved] = useState(false);
   const [apiKeyError, setApiKeyError] = useState<string | null>(null);
+  // What the provider said about the pasted key. "unknown" (offline, no
+  // verdict) is never shown as a failure.
+  const [keyCheck, setKeyCheck] = useState<KeyCheck | null>(null);
+  const keyCheckRun = useRef(0);
+  const keyCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // New state for granular permissions
   const [permissionsState, setPermissionsState] =
@@ -870,6 +1038,10 @@ export default function OnboardingFlow({
   const phaseEnteredAtMsRef = useRef<number>(Date.now());
   const recordedStepIdsRef = useRef<Set<string>>(new Set());
   const completedRecordedRef = useRef<boolean>(false);
+  // Setup is finished once. Enter finishes the last screen as well as its
+  // button, the window outlives the first press by a beat, and a second press
+  // (or a held key) used to finish it again: Juno introduced herself twice.
+  const finishedRef = useRef<boolean>(false);
   // Tracks which optional permissions were never granted by the time the user
   // advanced past the permissions step — emitted as `onboarding_permission_skipped`.
   const previouslyGrantedRef = useRef<{ accessibility: boolean; screen_recording: boolean; microphone: boolean; input_monitoring: boolean }>(
@@ -1124,35 +1296,50 @@ export default function OnboardingFlow({
     }
   };
 
-  // Auto-detect provider from API key prefix
-  const detectProvider = useCallback(
-    (key: string): { id: string; name: string } | null => {
-      const trimmed = key.trim();
-      // Anthropic keys: sk-ant-api03-...
-      if (trimmed.startsWith("sk-ant-")) {
-        return { id: "anthropic", name: "Anthropic" };
-      }
-      // OpenAI keys: sk-proj-... (current) or sk-... (legacy, but not sk-ant-)
-      if (trimmed.startsWith("sk-proj-") || (trimmed.startsWith("sk-") && !trimmed.startsWith("sk-ant-"))) {
-        return { id: "openai", name: "OpenAI" };
-      }
-      // Google Gemini keys: AIza...
-      if (trimmed.startsWith("AIza")) {
-        return { id: "gemini", name: "Google Gemini" };
-      }
-      return null;
-    },
-    []
-  );
+  // The box takes whatever was pasted, the whole message included, and keeps
+  // only the key. The key is tried against its provider so the person learns
+  // here, in plain words, whether it works. A paste is tried at once; a key
+  // typed or edited by hand waits for a pause, so each keystroke is not a
+  // request to the provider, and nothing is said about a half-typed one.
+  const handleApiKeyChange = useCallback((value: string, pasted = false) => {
+    const found = findPastedKey(value);
+    setApiKey(found ? found.key : value);
+    setApiKeySaved(false);
+    setApiKeyError(null);
+    setDetectedProvider(found ? found.provider : null);
 
-  const handleApiKeyChange = useCallback(
-    (value: string) => {
-      setApiKey(value);
-      setApiKeySaved(false);
-      setApiKeyError(null);
-      setDetectedProvider(detectProvider(value));
+    const run = ++keyCheckRun.current;
+    if (keyCheckTimer.current) clearTimeout(keyCheckTimer.current);
+    if (!found && !value.trim()) {
+      setKeyCheck(null);
+      return;
+    }
+    setKeyCheck(found && pasted ? "checking" : "typing");
+    keyCheckTimer.current = setTimeout(
+      () => {
+        if (!found) {
+          setKeyCheck(null);
+          return;
+        }
+        setKeyCheck("checking");
+        invoke<KeyCheck>(COMMANDS.PROVIDERS_CHECK_PROVIDER_API_KEY, {
+          providerId: found.provider.id,
+          apiKey: found.key,
+        })
+          .catch(() => "unknown" as const)
+          .then((verdict) => {
+            if (keyCheckRun.current === run) setKeyCheck(verdict);
+          });
+      },
+      pasted ? 0 : KEY_CHECK_TYPING_PAUSE_MS,
+    );
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (keyCheckTimer.current) clearTimeout(keyCheckTimer.current);
     },
-    [detectProvider]
+    [],
   );
 
   const saveApiKey = useCallback(async () => {
@@ -1176,25 +1363,43 @@ export default function OnboardingFlow({
     }
   }, [detectedProvider, apiKey]);
 
-  const selectClaudeCli = useCallback(async () => {
+  const selectCli = useCallback(async (providerId: "claude_cli" | "copilot") => {
     try {
       setApiKeySaving(true);
       setApiKeyError(null);
-      await invoke(COMMANDS.PROVIDERS_SET_ACTIVE_PROVIDER, {
-        providerId: "claude_cli",
-      });
-      setCliSelected(true);
+      await invoke(COMMANDS.PROVIDERS_SET_ACTIVE_PROVIDER, { providerId });
+      setSelectedCli(providerId);
+      setActiveProvider(providerId);
     } catch (error) {
-      console.error("Failed to set Claude CLI as active provider:", error);
+      console.error(`Failed to set ${providerId} as active provider:`, error);
       setApiKeyError(error as string);
     } finally {
       setApiKeySaving(false);
     }
   }, []);
 
-  const deselectClaudeCli = useCallback(() => {
-    setCliSelected(false);
+  const deselectCli = useCallback(() => {
+    setSelectedCli(null);
   }, []);
+
+  // The Copilot CLI keeps its sign-in in the Keychain, which macOS guards
+  // with a prompt, so it is only read when the person asks.
+  const importCopilotSignIn = useCallback(async () => {
+    try {
+      setCopilotImporting(true);
+      setApiKeyError(null);
+      const status = await invoke<CopilotStatus>(
+        COMMANDS.PROVIDERS_IMPORT_COPILOT_CLI_SIGN_IN
+      );
+      setCopilotStatus(status);
+      // They asked for this sign-in, so use it.
+      if (status.signed_in) await selectCli("copilot");
+    } catch (error) {
+      setApiKeyError(String(error));
+    } finally {
+      setCopilotImporting(false);
+    }
+  }, [setCopilotStatus, selectCli]);
 
   useEffect(() => {
     let mounted = true;
@@ -1363,6 +1568,10 @@ export default function OnboardingFlow({
   // Use the step ID (not the index) so phase names are stable when the step
   // list shrinks/grows based on `permissionsAlreadyGranted` and `apiKeysAvailable`.
   useEffect(() => {
+    // Entering a step is also what saves the resume point, and this effect
+    // runs on mount with the welcome step. Recording that before the saved
+    // step was read overwrote it, so every reopen started setup over.
+    if (!resumeSettled) return;
     const currentId = onboardingSteps[currentStep]?.id;
     if (!currentId) return;
     if (recordedStepIdsRef.current.has(currentId)) return;
@@ -1372,7 +1581,7 @@ export default function OnboardingFlow({
       phase: currentId,
       t_ms_since_start: Date.now() - analyticsStartMsRef.current,
     });
-  }, [currentStep, onboardingSteps, recordEvent]);
+  }, [currentStep, onboardingSteps, recordEvent, resumeSettled]);
 
   // ── Seed the permission sub-flow to the first pending permission ─────────────
   // Runs once when we first land on the permissions step with state in hand, so
@@ -1552,6 +1761,11 @@ export default function OnboardingFlow({
   // list then shrank as the checks came back, and index 2 became the final
   // step, so a force quit during setup resumed straight to "You're all set"
   // with permissions still ungranted and no way back to them.
+  //
+  // It also has to finish before any step is recorded (`resumeSettled`),
+  // because recording a step is what saves the resume point: the welcome step
+  // on mount used to overwrite it before this read. That is why granting
+  // Accessibility, quitting and reopening as macOS asks started setup over.
   const resumeAttemptedRef = useRef(false);
   useEffect(() => {
     if (!stepsSettled || resumeAttemptedRef.current) return;
@@ -1559,15 +1773,17 @@ export default function OnboardingFlow({
     (async () => {
       try {
         const lastPhase = await invoke<string | null>(COMMANDS.ONBOARDING_GET_LAST_ONBOARDING_PHASE);
-        if (!lastPhase || !mountedRef.current) return;
-        const idx = onboardingSteps.findIndex((s) => s.id === lastPhase);
-        // Don't resume to the welcome step (always start there if no progress)
-        // or to the complete step (avoid skipping the user past final guidance).
-        if (idx > 0 && idx < onboardingSteps.length - 1 && currentStep === 0) {
-          setCurrentStep(idx);
-        }
+        if (!mountedRef.current) return;
+        const idx = resumeStepIndex(
+          onboardingSteps.map((s) => s.id),
+          lastPhase ?? null
+        );
+        // Only if the person has not already moved on by themselves.
+        if (idx > 0 && currentStep === 0) setCurrentStep(idx);
       } catch (err) {
         console.debug("[Onboarding] resume read failed:", err);
+      } finally {
+        if (mountedRef.current) setResumeSettled(true);
       }
     })();
     // Only run after steps are known and on initial mount.
@@ -1684,6 +1900,8 @@ export default function OnboardingFlow({
     if (currentStep < onboardingSteps.length - 1) {
       setCurrentStep(currentStep + 1);
     } else {
+      if (finishedRef.current) return;
+      finishedRef.current = true;
       if (!completedRecordedRef.current) {
         completedRecordedRef.current = true;
         recordEvent("onboarding_completed", {
@@ -1704,6 +1922,8 @@ export default function OnboardingFlow({
 
   const handleSkip = () => {
     // Skip the current step by jumping to the end
+    if (finishedRef.current) return;
+    finishedRef.current = true;
     if (!completedRecordedRef.current) {
       completedRecordedRef.current = true;
       recordEvent("onboarding_completed", {
@@ -1744,6 +1964,8 @@ export default function OnboardingFlow({
       setCurrentStep(currentStep + 1);
     } else {
       // If this is the last step, complete onboarding
+      if (finishedRef.current) return;
+      finishedRef.current = true;
       if (!completedRecordedRef.current) {
         completedRecordedRef.current = true;
         recordEvent("onboarding_completed", {
@@ -1795,11 +2017,15 @@ export default function OnboardingFlow({
     .join(" and ");
 
   const handleRelaunch = async () => {
-    // Record completion first: a restart must not reopen setup.
-    try {
-      await onComplete();
-    } catch (error) {
-      console.warn("[Onboarding] could not record completion before restart:", error);
+    // Record completion first: a restart must not reopen setup. Once: a second
+    // press only retries the restart.
+    if (!finishedRef.current) {
+      finishedRef.current = true;
+      try {
+        await onComplete();
+      } catch (error) {
+        console.warn("[Onboarding] could not record completion before restart:", error);
+      }
     }
     try {
       await invoke(COMMANDS.PERMISSIONS_RESTART_AFTER_PERMISSIONS);
@@ -1826,11 +2052,22 @@ export default function OnboardingFlow({
   // While the checklist is running, its active row owns the primary action, so
   // we hide the footer to keep exactly one primary action on screen.
   const inActivePermFlow = step.id === "permissions" && !permSubFlowComplete;
+  // After choosing to do it by hand (or stopping a run), Juno can still take
+  // over: Accessibility is on and something it can switch remains.
+  const canHandBackToJuno =
+    autoGrantMode === "manual" &&
+    !!permissionsState?.accessibility.granted &&
+    AUTOMATABLE.some((k) => !permissionsState[k].granted);
 
   // Determine if continue button should be disabled
   // Role step is intentionally optional — no guard here; handleNext saves only when a role is selected
   const isContinueDisabled =
     (step.id === "api-key" && !detectedProvider && !cliSelected) ||
+    // A key its provider turned down is not one to save and move on with, and
+    // neither is one it has not answered about yet.
+    (step.id === "api-key" &&
+      (keyCheck === "typing" || keyCheck === "checking" || keyCheck === "rejected") &&
+      !cliSelected) ||
     (step.id === "api-key" && apiKeySaving);
 
   // Skip stays available on the permissions step however little is granted:
@@ -1947,7 +2184,7 @@ export default function OnboardingFlow({
                           </>
                         ) : (
                           <p className="my-8 text-[13px] text-muted-foreground">
-                            No key is set up yet. Pick one in Settings, Triggers,
+                            No key is set up yet. Pick one in Settings, Shortcuts,
                             whenever you like.
                           </p>
                         )}
@@ -1991,11 +2228,16 @@ export default function OnboardingFlow({
                       they are connected to. One line, and where to change it.
                       Shown only once the backend confirms it, so it can never
                       claim a subscription that is not being used. */}
-                  {activeProvider === "claude_cli" && cliAuthenticated && (
+                  {cliPlanLine(activeProvider, cliAuthenticated) && (
                     <p className="mt-4 text-[12px] leading-snug text-muted-foreground">
-                      {cliEmail
-                        ? `Using your Claude subscription (${cliEmail}). No API key needed. You can change this in Settings.`
-                        : "Using your Claude subscription. No API key needed. You can change this in Settings."}
+                      {cliPlanLine(activeProvider, cliAuthenticated)}
+                    </p>
+                  )}
+                  {activeProvider === "copilot" && copilot.status?.signed_in && (
+                    <p className="mt-4 text-[12px] leading-snug text-muted-foreground">
+                      {copilot.status.login
+                        ? `Using your GitHub Copilot plan (${copilot.status.login}). No API key needed. You can change this in Settings.`
+                        : "Using your GitHub Copilot plan. No API key needed. You can change this in Settings."}
                     </p>
                   )}
                 </div>
@@ -2050,73 +2292,67 @@ export default function OnboardingFlow({
                 </div>
               )}
 
-              {/* Connect step: Claude CLI + API key dual path */}
+              {/* Connect step: a plan already paid for (Claude, Copilot), or an API key */}
               {step.id === "api-key" && (
                 <div className="space-y-3 pt-4 text-left">
-                  {/* Claude CLI card */}
-                  <div
-                    className={`rounded-xl border p-4 transition-colors ${
-                      cliSelected
-                        ? "border-[#007AFF] bg-[#007AFF]/[0.06] dark:border-[#0A84FF] dark:bg-[#0A84FF]/[0.10] cursor-pointer"
-                        : cliAvailable && cliAuthenticated
-                          ? "border-border bg-card hover:bg-muted/40 cursor-pointer"
-                          : "border-border bg-card"
-                    }`}
-                    onClick={cliAvailable && cliAuthenticated ? (cliSelected ? deselectClaudeCli : selectClaudeCli) : undefined}
-                    role={cliAvailable && cliAuthenticated ? "button" : undefined}
-                    tabIndex={cliAvailable && cliAuthenticated ? 0 : undefined}
-                    onKeyDown={cliAvailable && cliAuthenticated ? (e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        cliSelected ? deselectClaudeCli() : selectClaudeCli();
-                      }
-                    } : undefined}
-                  >
-                    <div className="flex items-start gap-3">
-                      <IconTile icon={TerminalGlyph} tint="#2C2C2E" tintDark="#3A3A3C" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[13px] font-medium text-foreground">
-                            Use your Claude subscription
-                          </span>
-                          {cliSelected && (
-                            <span role="img" aria-label="Selected">
-                              <CheckGlyph className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-0.5 text-[12px] text-muted-foreground">
-                          No API key needed. Uses Claude Code CLI authentication.
-                        </p>
-                        <div className="mt-1.5 text-[12px]">
-                          {cliChecking ? (
-                            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                              <Loader2 className="h-3 w-3 animate-spin" /> Checking
-                            </span>
-                          ) : cliAvailable && cliAuthenticated ? (
-                            // Green check beside gray text — how System Settings
-                            // marks status; green text itself is not native.
-                            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                              <CheckGlyph className={`h-3 w-3 ${GREEN}`} /> Detected and signed in
-                            </span>
-                          ) : cliAvailable ? (
-                            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                              <AlertCircle className="h-3 w-3" /> Installed but not signed in. Run{" "}
-                              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">claude login</code>
-                            </span>
-                          ) : (
-                            <a
-                              href="https://claude.ai/code"
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
-                            >
-                              <ExternalLink className="h-3 w-3" /> Not installed. Get Claude Code
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  {/* A plan the person already pays for, through its CLI. */}
+                  <CliCard
+                    title="Use your Claude subscription"
+                    detail="No key needed. Uses Claude Code on this Mac."
+                    loginCommand="claude login"
+                    installLabel="Not installed. Get Claude Code"
+                    installUrl="https://claude.ai/code"
+                    checking={cliChecking}
+                    installed={cliAvailable}
+                    signedIn={cliAuthenticated}
+                    selected={selectedCli === "claude_cli"}
+                    onToggle={() =>
+                      selectedCli === "claude_cli" ? deselectCli() : selectCli("claude_cli")
+                    }
+                  />
+
+                  {/* GitHub Copilot, through the GitHub sign-in already here. */}
+                  <CliCard
+                    title="Use your GitHub Copilot plan"
+                    detail={
+                      copilot.status?.signed_in && copilot.status.login
+                        ? `No API key needed. Signed in to GitHub as ${copilot.status.login}.`
+                        : "No API key needed. Uses your GitHub sign-in on this Mac."
+                    }
+                    loginCommand="gh auth login"
+                    installLabel="Not signed in. Get the GitHub CLI"
+                    installUrl="https://cli.github.com"
+                    checking={copilot.status === null}
+                    installed={
+                      !!copilot.status?.token_found || !!copilot.status?.copilot_cli_login
+                    }
+                    signedIn={!!copilot.status?.signed_in}
+                    selected={selectedCli === "copilot"}
+                    onToggle={() =>
+                      selectedCli === "copilot" ? deselectCli() : selectCli("copilot")
+                    }
+                    notReady={
+                      copilotText.canImport ? (
+                        <button
+                          type="button"
+                          onClick={importCopilotSignIn}
+                          disabled={copilotImporting}
+                          className={`inline-flex items-center gap-1.5 rounded text-[#007AFF] hover:underline disabled:opacity-60 dark:text-[#0A84FF] ${FOCUS_RING}`}
+                        >
+                          {copilotImporting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : null}
+                          {copilotImporting
+                            ? "Waiting for macOS…"
+                            : `Use the Copilot CLI sign-in (${copilot.status?.copilot_cli_login})`}
+                        </button>
+                      ) : copilot.status?.problem ? (
+                        <span className="inline-flex items-start gap-1.5 text-muted-foreground">
+                          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" /> {copilot.status.problem}
+                        </span>
+                      ) : undefined
+                    }
+                  />
 
                   {/* Divider */}
                   <div className="flex items-center gap-3 px-2">
@@ -2131,18 +2367,28 @@ export default function OnboardingFlow({
                       type={showApiKey ? "text" : "password"}
                       value={apiKey}
                       onChange={(e) => handleApiKeyChange(e.target.value)}
-                      placeholder="Paste your API key"
+                      // A one-line box glues pasted lines together, which would run
+                      // the key into the next line of the message. Read the paste
+                      // itself, line breaks intact.
+                      onPaste={(e) => {
+                        const text = e.clipboardData.getData("text");
+                        if (findPastedKey(text)) {
+                          e.preventDefault();
+                          handleApiKeyChange(text, true);
+                        }
+                      }}
+                      placeholder="Paste your key, or the whole message it came in"
                       className={`h-10 w-full rounded-[10px] border border-border bg-card px-3 pr-10 font-mono text-[13px] text-foreground placeholder:font-sans placeholder:text-muted-foreground transition-colors focus:border-[#007AFF] dark:focus:border-[#0A84FF] ${FOCUS_RING}`}
                       spellCheck={false}
                       autoComplete="off"
-                      aria-label="API key"
+                      aria-label="Key"
                       disabled={cliSelected}
                     />
                     <button
                       type="button"
                       onClick={() => setShowApiKey(!showApiKey)}
                       className={`absolute right-2.5 top-1/2 -translate-y-1/2 rounded text-muted-foreground transition-colors hover:text-foreground ${FOCUS_RING}`}
-                      aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                      aria-label={showApiKey ? "Hide key" : "Show key"}
                     >
                       {showApiKey ? (
                         <EyeOff className="h-4 w-4" />
@@ -2156,21 +2402,34 @@ export default function OnboardingFlow({
                   <div className="min-h-[18px] text-center text-[12px]">
                     {apiKeyError ? (
                       <span className="text-red-600 dark:text-red-400">Couldn't save: {apiKeyError}</span>
+                    ) : keyCheck === "rejected" ? (
+                      <span className="text-red-600 dark:text-red-400">
+                        This key isn't working. Copy all of it and paste again, or ask for a new one.
+                      </span>
+                    ) : keyCheck === "no_credit" ? (
+                      <span className="text-red-600 dark:text-red-400">
+                        This key's account has no credit left or has hit its spending limit. Ask whoever sent it to check billing.
+                      </span>
                     ) : apiKeySaved ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                        <CheckGlyph className={`h-3 w-3 ${GREEN}`} /> Saved. {detectedProvider?.name} is your active provider
+                        <CheckGlyph className={`h-3 w-3 ${GREEN}`} /> Saved. Juno is connected.
                       </span>
-                    ) : detectedProvider ? (
+                    ) : keyCheck === "checking" ? (
+                      <span className="text-muted-foreground">Checking your key…</span>
+                    ) : detectedProvider && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                        <CheckGlyph className={`h-3 w-3 ${GREEN}`} /> {detectedProvider.name} key detected
+                        <CheckGlyph className={`h-3 w-3 ${GREEN}`} />{" "}
+                        {keyCheck === "ok"
+                          ? `Your ${detectedProvider.name} key works.`
+                          : `${detectedProvider.name} key found.`}
                       </span>
-                    ) : apiKey.trim().length > 0 ? (
+                    ) : apiKey.trim().length > 0 && keyCheck !== "typing" ? (
                       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                        <AlertCircle className="h-3 w-3" /> Unrecognized key format
+                        <AlertCircle className="h-3 w-3" /> Juno can't find a key in that. Paste the whole message you were sent.
                       </span>
                     ) : (
                       <span className="text-muted-foreground">
-                        Anthropic (sk-ant-), OpenAI (sk-proj-), or Google (AIza)
+                        Works with keys from Anthropic, OpenAI and Google.
                       </span>
                     )}
                   </div>
@@ -2194,11 +2453,6 @@ export default function OnboardingFlow({
                     </div>
                   ) : (
                     <>
-                      {/* Instructional loop for the one toggle only a human can
-                          flip. Disappears the moment Accessibility is granted. */}
-                      {PERMISSION_FLOW[permIndex]?.stateKey === "accessibility" &&
-                        !permissionsState.accessibility.granted && <SettingsToggleDemo />}
-
                       {/* The inset group, matching the Settings window. */}
                       <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
                         {PERMISSION_FLOW.map((def, i) => (
@@ -2229,6 +2483,11 @@ export default function OnboardingFlow({
                           />
                         ))}
                       </div>
+                      {/* What to do over in System Settings, shown only once it
+                          is open. Gone the moment Accessibility is granted. */}
+                      {PERMISSION_FLOW[permIndex]?.stateKey === "accessibility" &&
+                        attemptedPerms.has("accessibility") &&
+                        !permissionsState.accessibility.granted && <SettingsToggleDemo />}
                       {autoGrantMode === "offer" && (
                         <div className="mt-4 flex flex-col items-center gap-2">
                           <p className="text-[12px] leading-[1.4] text-muted-foreground">
@@ -2275,6 +2534,16 @@ export default function OnboardingFlow({
                         <div className="mt-4 flex justify-center">
                           <button onClick={skipPermissionsStep} className={LINK_QUIET}>
                             I'll do this later
+                          </button>
+                        </div>
+                      )}
+                      {/* "I'll do it myself" is not a one-way door: while there
+                          is still something Juno could switch on, the offer
+                          stays within reach, quietly, at the bottom. */}
+                      {canHandBackToJuno && (
+                        <div className="mt-1 flex justify-center">
+                          <button onClick={startAutoGrant} className={LINK_QUIET}>
+                            Let Juno switch these on instead
                           </button>
                         </div>
                       )}

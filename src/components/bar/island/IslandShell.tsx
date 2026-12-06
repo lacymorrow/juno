@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "@/lib/utils";
+import type { Size } from "@/lib/steadyFrame";
 import type { DotLook, ShapeSize, Words } from "./islandModel";
 import { VOICE_TRANSITION, voiceScale } from "../voiceLevel";
 import { BarFlameBorder } from "../BarFlameBorder";
@@ -66,6 +67,8 @@ interface IslandShellProps {
   flame?: ReturnType<typeof flameForState>;
   onClick?: () => void;
   className?: string;
+  /** The shape has reached this size, or null while it is still moving. */
+  onSettled?: (reached: Size | null) => void;
 }
 
 export function IslandShell({
@@ -78,10 +81,31 @@ export function IslandShell({
   flame = null,
   onClick,
   className,
+  onSettled,
 }: IslandShellProps) {
   const m = layerMotion(reducedMotion);
+  const shellRef = useRef<HTMLDivElement>(null);
+  // Measured, not timed: the spring's length depends on where it started, and
+  // an interrupted one has no end of its own to wait for.
+  const onSettledRef = useRef(onSettled);
+  onSettledRef.current = onSettled;
+  useEffect(() => {
+    const el = shellRef.current;
+    if (!el) return;
+    const target = { width: size.width, height: size.height };
+    const check = () => {
+      const there = Math.abs(el.offsetWidth - target.width) < 1 && Math.abs(el.offsetHeight - target.height) < 1;
+      onSettledRef.current?.(there ? target : null);
+    };
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(check);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [size.width, size.height]);
   return (
     <motion.div
+      ref={shellRef}
       data-testid="island-shell"
       data-face={layerKey}
       onClick={onClick}
@@ -123,7 +147,7 @@ export function IslandShell({
 
 // === THE DOT ===
 
-const DOT_KEYFRAMES = `
+export const DOT_KEYFRAMES = `
 @keyframes isl-slow {
   0%, 100% { opacity: 0.4; transform: scale(1); }
   50%      { opacity: 0.6; transform: scale(1.08); }
@@ -167,6 +191,20 @@ const DOT_KEYFRAMES = `
 .island-scroll::-webkit-scrollbar { width: 6px; }
 .island-scroll::-webkit-scrollbar-track { background: transparent; }
 .island-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.22); border-radius: 3px; }
+/*
+ * A table in the small answer pane: the rows and nothing around them, tight
+ * enough that a short plan fits with its buttons. Columns that cannot fit are
+ * reached by scrolling sideways. Streamdown's scroller is overflow-x/y auto, so
+ * the sideways bar eats into its height and a second, vertical bar appears beside
+ * the pane's: the scroller never needs to scroll vertically (its height is its
+ * content), so it is clipped to x only. The frame's copy, download and fullscreen
+ * controls stay in the full conversation, which has the room for them.
+ */
+[data-surface="island"] [data-streamdown="table-wrapper"] { margin-block: 0; padding: 0; gap: 0; border: 0; background: transparent; }
+[data-surface="island"] [data-streamdown="table-wrapper"] > div:not(:last-child) { display: none; }
+[data-surface="island"] [data-streamdown="table-wrapper"] > div:last-child { background: transparent; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; }
+[data-surface="island"] [data-streamdown="table-header-cell"],
+[data-surface="island"] [data-streamdown="table-cell"] { padding: 5px 8px; font-size: 12px; line-height: 1.4; vertical-align: top; }
 `;
 
 function useDotKeyframes() {

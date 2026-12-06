@@ -41,7 +41,9 @@ import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { BarFlameBorder } from "@/components/bar/BarFlameBorder";
 import { flameForState, useShowGlowBorder } from "@/components/bar/barFlame";
 
@@ -96,6 +98,7 @@ function warmChatPane() {
   void loadChatPane().catch((error) => console.debug("FloatingBar: pane preload failed:", error));
 }
 import type { BarAppearance } from "@/components/bar/barAppearance";
+import { shapeOf } from "@/lib/logShape";
 
 /**
  * UI State enumeration — values emitted by the backend UIManager in
@@ -778,7 +781,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       if (payload && typeof payload === "object" && "barState" in payload) {
         setBarState(payload);
       } else {
-        console.error("❌ FloatingBar: Invalid state data received:", payload);
+        // The shape is the diagnostic here; the value is unknown bar state and
+        // an error flushes to disk at once (LAC-9338).
+        console.error(
+          "❌ FloatingBar: Invalid state data received:",
+          shapeOf(payload),
+        );
       }
     };
 
@@ -975,6 +983,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // the mic from the idle pill left that card with nowhere to render, so the
   // button did nothing visible at all. Open the pane so the question is where
   // the person is already looking.
+  //
+  // Opening the pane is half of it. The pane is lazy and conditional, so the
+  // card mounts a tick after this event was delivered and never heard it: for
+  // a while this showed an empty pane, which is the same bug wearing a pane
+  // (juno#946). The card now reads the standing ask from Rust on mount, so
+  // this listener only has to put a surface on screen.
   useEventListener(EVENTS.PERMISSIONS_NEEDED, () => setPaneShown(true));
 
   const dismissPane = useCallback(() => setPaneShown(false), []);
@@ -1164,8 +1178,10 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setComposerGrowth((prev) => (prev === grown ? prev : grown));
   }, [composer.height]);
 
+  // Rust emptying its copy as the bar shrinks is not the person clearing the
+  // box, so only text it holds is shown.
   useEffect(() => {
-    setLocalInputValue(barState.inputValue);
+    if (barState.inputValue) setLocalInputValue(barState.inputValue);
   }, [barState.inputValue]);
 
   /** The type button: open the input and make sure typing lands in it. */
@@ -1174,13 +1190,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setInputOpen(true);
   }, [activateWindow]);
 
-  /** Escape / empty blur: back to the pill. */
+  /** Escape / empty blur: back to the pill. What was typed stays in the box. */
   const closeInput = useCallback(() => {
     setInputOpen(false);
-    setLocalInputValue("");
   }, []);
 
-  /** The X in the input: drop what was typed and go back to the idle pill. */
+  /** The X in the input: close it and go back to the idle pill. */
   const abandonInput = useCallback(() => {
     closeInput();
     // Without this the input reopens immediately, because an open pane keeps
@@ -1244,8 +1259,13 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   const {
     images: pastedImages,
     onPaste: handlePaste,
+    replace: replacePastedImages,
     clear: clearPastedImages,
   } = usePastedImages();
+  useDraft(localInputValue, setLocalInputValue, {
+    images: pastedImages,
+    replace: replacePastedImages,
+  });
 
   /**
    * The one way a message leaves the bar. Typed follow-ups and the empty
@@ -1400,7 +1420,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // follows the focused session so parallel agents read apart.
   const focusedSessionColor =
     agentSessions.find((s) => s.focused)?.display_color ?? "#0A84FF";
-  const flame = flameForState(currentUiState, isWorking, focusedSessionColor);
+  const flame = flameForState(
+    currentUiState,
+    isWorking,
+    focusedSessionColor,
+    barState.isDictationMode,
+  );
 
   const showGlowBorder = useShowGlowBorder();
 
@@ -1497,8 +1522,8 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       void chat.stop();
       return;
     }
-    // Nothing is running. The only thing left to put down is the draft, and
-    // the pane with it, because an open pane keeps the composer up.
+    // Nothing is running. Close the composer, and the pane with it, because
+    // an open pane keeps the composer up. The draft stays.
     abandonInput();
   }, [
     currentUiState,
@@ -1536,12 +1561,16 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     },
     [reopenPane, openInput],
   );
+  useBarChatOpen(paneOpen);
   useEscapeToIdle({
     barState: currentUiState,
     working: isWorking,
     overlayOpen: paneOpen,
     composerOpen: inputOpen,
     popupOpen: false,
+    draftPresent:
+      (inputOpen || paneOpen) &&
+      (localInputValue.trim() !== "" || pastedImages.length > 0),
     collapse: collapseToIdle,
     report: reportEscape,
     climb: climbLadder,

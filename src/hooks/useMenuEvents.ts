@@ -5,39 +5,32 @@ import { safeCleanupEventListener } from "@/lib/safeEventCleanup";
 
 interface MenuEventsProps {
 	// Navigation
-	setCurrentView: (view: "chat" | "devtools" | "permissions") => void;
+	setCurrentView: (view: "chat" | "devtools") => void;
 	setIsDevPanelOpen: (value: boolean | ((current: boolean) => boolean)) => void;
-
-	// Modal management
-	setActiveModal: (modal: "help" | "feedback" | "export" | "import" | null) => void;
-	setFeedbackData: (data: any) => void;
 
 	// Chat actions
 	startNewChat: () => void;
 
 	// System message
 	addSystemMessage: (message: string) => void;
-
-	// Update check
-	handleUpdateCheck: () => Promise<void>;
 }
 
 export function useMenuEvents({
 	setCurrentView,
 	setIsDevPanelOpen,
-	setActiveModal,
-	setFeedbackData,
 	startNewChat,
 	addSystemMessage,
-	handleUpdateCheck,
 }: MenuEventsProps) {
 	useEffect(() => {
 		let mounted = true;
 		let unlistenCallbacks: (() => void)[] = [];
 
-		const addListener = async (event: string, handler: () => void) => {
-			const unlisten = await listen(event, () => {
-				if (mounted) handler();
+		const addListener = async <T = unknown>(
+			event: string,
+			handler: (payload: T) => void,
+		) => {
+			const unlisten = await listen<T>(event, (e) => {
+				if (mounted) handler(e.payload);
 			});
 			if (mounted) unlistenCallbacks.push(unlisten);
 			else safeCleanupEventListener(unlisten);
@@ -55,39 +48,6 @@ export function useMenuEvents({
 				setCurrentView("devtools");
 			});
 
-			await addListener(EVENTS.MENU_VIEW_PERMISSIONS, () => {
-				console.log("🔒 Menu: Switching to permissions view");
-				setCurrentView("permissions");
-			});
-
-			// Modal management
-			await addListener(EVENTS.MENU_SHOW_HELP, () => {
-				console.log("❓ Menu: Opening help modal");
-				setActiveModal("help");
-			});
-
-			await addListener(EVENTS.MENU_SHOW_FEEDBACK, () => {
-				console.log("📝 Menu: Opening feedback modal");
-				setFeedbackData({
-					type: "general",
-					title: "",
-					description: "",
-					email: "",
-					priority: "medium",
-				});
-				setActiveModal("feedback");
-			});
-
-			await addListener(EVENTS.MENU_EXPORT_CHAT, () => {
-				console.log("📤 Menu: Opening export modal");
-				setActiveModal("export");
-			});
-
-			await addListener(EVENTS.MENU_IMPORT_CHAT, () => {
-				console.log("📥 Menu: Opening import modal");
-				setActiveModal("import");
-			});
-
 			// Chat management
 			await addListener(EVENTS.MENU_NEW_CHAT_REQUESTED, () => {
 				console.log("🆕 Menu: Starting new chat");
@@ -99,12 +59,6 @@ export function useMenuEvents({
 				console.log("🗑️ Menu: Clearing chat (using new chat)");
 				startNewChat();
 				addSystemMessage("🗑️ Chat history cleared");
-			});
-
-			// Update management
-			await addListener(EVENTS.MENU_UPDATE_CHECK_REQUESTED, () => {
-				console.log("🔄 Menu: Checking for updates");
-				handleUpdateCheck();
 			});
 
 			// Application events
@@ -195,12 +149,9 @@ export function useMenuEvents({
 	}, [
 		setCurrentView,
 		setIsDevPanelOpen,
-		setActiveModal,
-		setFeedbackData,
-		startNewChat,
+				startNewChat,
 		addSystemMessage,
-		handleUpdateCheck,
-	]);
+		]);
 }
 
 /**

@@ -559,7 +559,7 @@ constraint and crashed Juno on the first drag (`EXC_BAD_ACCESS at 0x8` in
 
 ### Escape Key Management
 - Register escape key ONLY during agent execution
-- Register at start of `submit_query`, which is the only agent entry point
+- The run registers it in `execute_agent_internal` (`anthropic.rs`). Every run gets there through `run_turn`, whether it came from `submit_query`, `submit_person_message` or the message queue, so do not register in an entry point
 - Always unregister on **every** exit path — completion, error, cancellation, AND early returns
 
 ### Deadlock Prevention
@@ -591,6 +591,8 @@ let client = Client::builder()
 3. Write back the merged result
 
 Never construct a fresh `ToolSettings` and save it — this clobbers fields owned by other subsystems. See `ToolConfigManager::save_to_centralized_settings()` for the correct pattern.
+
+The same rule holds for every section, and `get_x_settings()` then `set_x_settings()` is not enough: the writer's turn only wraps the second call, so two callers that each change one field both start from the old copy and the later write undoes the earlier. Use `SettingsManager::update_agent_settings` / `update_audio_settings` / `update_floating_bar_settings` / `update_onboarding_settings` (`|section| section.field = value`), which read inside the turn. Anything that rewrites settings behind the running app's back (a reset) must also hand the new values to what cached them at launch; see `settings::reset::refresh_running_app`.
 
 ### Code Deduplication
 - `parse_shortcut_string` lives in `src/shortcuts.rs` — do not duplicate in `lib.rs`
