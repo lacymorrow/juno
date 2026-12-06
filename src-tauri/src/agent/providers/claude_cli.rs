@@ -1314,15 +1314,16 @@ impl ClaudeCliBrain {
 
         let (mcp_config, shell_screen, ask_before_send) =
             turn_environment(app_handle.as_ref()).await?;
-        // Arm the pin tripwire for this turn. `turn_environment` also serves
-        // the warm spare, which is no turn, so it cannot be armed there.
+        // Whether this turn is under the pin tripwire (LAC-8393). The watch is
+        // built per turn from this, never from shared state, so another
+        // conversation starting a turn cannot change it. `turn_environment`
+        // also serves the warm spare, which is no turn.
         let ask_first = match app_handle.as_ref() {
             Some(handle) => cli_approval::asks_before_every_change(
                 juno_mcp::permission_mode_known(handle).await,
             ),
             None => false,
         };
-        cli_gate_watch::arm(ask_first);
 
         // A spoken turn runs at a lower effort than a typed one, unless the
         // person chose a level. Logged on the [TurnTiming] line for A/B.
@@ -1367,6 +1368,7 @@ impl ClaudeCliBrain {
                     app_handle: handle,
                     message_id: message_id.clone(),
                     cancel_rx: cancel_rx.clone(),
+                    ask_first,
                 };
 
                 // The session the turn actually ran in, which is not `session_id`
@@ -1762,6 +1764,7 @@ impl ClaudeCliBrain {
         let mut saw_text_delta = false;
         // Announced tools with no result yet: tool_use_id -> display label.
         let mut pending_tools: PendingTools = PendingTools::new(app_handle.clone());
+        pending_tools.gate = cli_gate_watch::GateWatch::for_turn(ask_first);
         // Which assistant message `previous_char_count` is counting. A run of
         // tool calls produces several, each starting from zero.
         let mut fallback_message_id: Option<String> = None;

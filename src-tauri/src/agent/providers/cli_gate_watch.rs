@@ -13,13 +13,16 @@
 //! is. It is also not a settings read-back: the `ask` list is what closes the
 //! hook bypass, and a check that only watched `defaultMode` would miss it.
 //!
-//! State is process-global and last-spawn-wins, like the other per-turn reads
-//! in the CLI provider: two conversations answering at once share one count.
-//! The error that costs is a missed alarm, never a false one, because an
-//! approve from a sibling can only raise the count a gated tool is held to.
+//! **Per-turn, so conversations cannot touch each other.** `approve` calls
+//! reach Juno through one shared tool server that does not know which
+//! conversation asked, so the count of them is the only process-global piece,
+//! and it only ever goes up. A turn records that count when it starts
+//! ([`GateWatch::for_turn`]) and is held to what rose since. Another
+//! conversation arming, or approving, can therefore only raise the bar a gated
+//! tool is held to: a missed alarm at worst, and never a false one. The armed
+//! flag lives in the turn too, so a sibling cannot disarm or arm it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use tracing::error;
@@ -28,18 +31,11 @@ use tracing::error;
 /// `tool_use` block. A test ties this to the pin so the two cannot drift.
 pub const GATED_TOOLS: [&str; 4] = ["Write", "Edit", "NotebookEdit", "Bash"];
 
-/// Armed for the turn in flight: the person chose "Ask me first".
-static ARMED: AtomicBool = AtomicBool::new(false);
-
-/// `approve` calls this turn, by tool name.
+/// `approve` calls since launch, by tool name. Never cleared.
 static ASKED: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Start a turn. Clears last turn's approvals so they cannot cover this one.
-pub fn arm(ask_first: bool) {
-    if let Ok(mut asked) = ASKED.lock() {
-        asked.clear();
-    }
-    ARMED.store(ask_first, Ordering::SeqCst);
+fn asked_snapshot() -> HashMap<String, u32> {
+    ASKED.lock().map(|a| a.clone()).unwrap_or_default()
 }
 
 /// `handle_approve` was consulted about this tool. Counted before any gate
@@ -54,6 +50,11 @@ pub fn note_asked(tool_name: &str) {
 /// both the one-shot and the persistent reader already carry.
 #[derive(Default)]
 pub struct GateWatch {
+    /// The person chose "Ask me first" for this turn. Off by default: a turn
+    /// nobody armed (one Claude started on its own) is never judged.
+    armed: bool,
+    /// `ASKED` when the turn began; this turn's approvals are what rose since.
+    baseline: HashMap<String, u32>,
     /// Gated calls announced and not yet answered: `tool_use_id` -> name.
     announced: HashMap<String, String>,
     /// Gated calls that finished cleanly this turn, by name.
@@ -63,6 +64,15 @@ pub struct GateWatch {
 }
 
 impl GateWatch {
+    /// Start watching a turn.
+    pub fn for_turn(ask_first: bool) -> Self {
+        Self {
+            armed: ask_first,
+            baseline: asked_snapshot(),
+            ..Self::default()
+        }
+    }
+
     /// A `tool_use` block opened. Only the gated four are remembered.
     pub fn tool_started(&mut self, tool_use_id: &str, name: &str) {
         if GATED_TOOLS.contains(&name) {
@@ -74,18 +84,24 @@ impl GateWatch {
     /// A `tool_result` arrived. `Some(name)` means that gated tool ran with
     /// no approve call behind it, once per turn.
     pub fn tool_finished(&mut self, tool_use_id: &str, is_error: bool) -> Option<String> {
-        let armed = ARMED.load(Ordering::SeqCst);
-        let asked = ASKED.lock().map(|a| a.clone()).unwrap_or_default();
-        self.finish_against(tool_use_id, is_error, armed, &asked)
+        // Only a gated call we announced needs the count, so the common
+        // result (a read, a search) takes no lock and clones nothing.
+        let name = self.announced.get(tool_use_id)?.clone();
+        let now = ASKED
+            .lock()
+            .map(|a| a.get(&name).copied().unwrap_or(0))
+            .unwrap_or(0);
+        let since = now.saturating_sub(self.baseline.get(&name).copied().unwrap_or(0));
+        let asked = HashMap::from([(name, since)]);
+        self.finish_against(tool_use_id, is_error, &asked)
     }
 
-    /// [`Self::tool_finished`] with its two reads passed in, so every branch
-    /// is pinned without touching the process-global state.
+    /// [`Self::tool_finished`] with the approvals this turn saw passed in, so
+    /// every branch is pinned without touching the process-global count.
     fn finish_against(
         &mut self,
         tool_use_id: &str,
         is_error: bool,
-        armed: bool,
         asked: &HashMap<String, u32>,
     ) -> Option<String> {
         let name = self.announced.remove(tool_use_id)?;
@@ -96,7 +112,7 @@ impl GateWatch {
         }
         let ran = self.ran.entry(name.clone()).or_insert(0);
         *ran += 1;
-        if !armed || self.reported {
+        if !self.armed || self.reported {
             return None;
         }
         if asked.get(&name).copied().unwrap_or(0) >= *ran {
@@ -112,9 +128,9 @@ impl GateWatch {
 /// what to do about it.
 pub fn notice() -> &'static str {
     "Juno could not keep its promise to ask before changing anything: a change \
-     went through without a question. Restarting Juno may fix it. If it keeps \
-     happening, update or reinstall Claude Code, or turn on a different \
-     provider in Settings until it does."
+     went through without a question. Updating Claude Code may fix it. If it \
+     keeps happening, restart Juno, or turn on a different provider in \
+     Settings until it is sorted out."
 }
 
 /// The loud log line, naming the cause.
@@ -135,15 +151,25 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
 
+    fn armed_watch() -> GateWatch {
+        GateWatch {
+            armed: true,
+            ..GateWatch::default()
+        }
+    }
+
     fn run_one(
         tool: &str,
         is_error: bool,
         armed: bool,
         asked: &HashMap<String, u32>,
     ) -> Option<String> {
-        let mut watch = GateWatch::default();
+        let mut watch = GateWatch {
+            armed,
+            ..GateWatch::default()
+        };
         watch.tool_started("t1", tool);
-        watch.finish_against("t1", is_error, armed, asked)
+        watch.finish_against("t1", is_error, asked)
     }
 
     #[test]
@@ -188,51 +214,69 @@ mod tests {
     /// Two writes, one approve: the second ran unasked.
     #[test]
     fn approvals_are_counted_not_just_seen() {
-        let mut watch = GateWatch::default();
+        let mut watch = armed_watch();
         let one = asked(&[("Write", 1)]);
         watch.tool_started("a", "Write");
-        assert_eq!(watch.finish_against("a", false, true, &one), None);
+        assert_eq!(watch.finish_against("a", false, &one), None);
         watch.tool_started("b", "Write");
         assert_eq!(
-            watch.finish_against("b", false, true, &one),
+            watch.finish_against("b", false, &one),
             Some("Write".to_string())
         );
     }
 
     #[test]
     fn it_reports_once_per_turn() {
-        let mut watch = GateWatch::default();
+        let mut watch = armed_watch();
         watch.tool_started("a", "Write");
         watch.tool_started("b", "Edit");
-        assert!(watch
-            .finish_against("a", false, true, &asked(&[]))
-            .is_some());
-        assert_eq!(watch.finish_against("b", false, true, &asked(&[])), None);
+        assert!(watch.finish_against("a", false, &asked(&[])).is_some());
+        assert_eq!(watch.finish_against("b", false, &asked(&[])), None);
     }
 
     #[test]
     fn a_result_for_an_unannounced_id_is_ignored() {
-        let mut watch = GateWatch::default();
-        assert_eq!(
-            watch.finish_against("ghost", false, true, &asked(&[])),
-            None
-        );
+        let mut watch = armed_watch();
+        assert_eq!(watch.finish_against("ghost", false, &asked(&[])), None);
     }
 
-    /// The globals: arming clears the last turn's approvals, and disarming
-    /// silences. One test, because they share process state.
+    /// Two conversations at once. B starting a turn must not wipe the approval
+    /// A was already given, or A's result trips a false alarm. One test, since
+    /// the counts are process-global.
     #[test]
-    fn arming_clears_the_last_turns_approvals() {
-        arm(true);
+    fn a_second_conversation_arming_keeps_the_firsts_approvals() {
+        let mut a = GateWatch::for_turn(true);
+        a.tool_started("a1", "Write");
         note_asked("Write");
-        arm(true);
-        let mut watch = GateWatch::default();
-        watch.tool_started("a", "Write");
-        assert_eq!(watch.tool_finished("a", false), Some("Write".to_string()));
+        // B begins mid-flight, then A's tool finishes.
+        let mut b = GateWatch::for_turn(true);
+        assert_eq!(a.tool_finished("a1", false), None);
+        // B's own unapproved write still trips: A's approve was before B began.
+        b.tool_started("b1", "Write");
+        assert_eq!(b.tool_finished("b1", false), Some("Write".to_string()));
+    }
 
-        arm(false);
-        watch.tool_started("b", "Bash");
+    /// Last turn's approvals cannot cover this turn's write.
+    #[test]
+    fn a_new_turn_is_not_covered_by_an_older_turns_approvals() {
+        note_asked("Bash");
+        let mut watch = GateWatch::for_turn(true);
+        watch.tool_started("a", "Bash");
+        assert_eq!(watch.tool_finished("a", false), Some("Bash".to_string()));
+    }
+
+    /// A turn disarmed by the person's mode is silent, and a fresh watch is
+    /// what proves it: a reused one with `reported` already true would pass
+    /// whatever `for_turn` stored.
+    #[test]
+    fn a_disarmed_turn_is_silent() {
+        let mut watch = GateWatch::for_turn(false);
+        watch.tool_started("b", "Edit");
         assert_eq!(watch.tool_finished("b", false), None);
+        assert!(!watch.reported);
+        let mut armed = GateWatch::for_turn(true);
+        armed.tool_started("b", "Edit");
+        assert!(armed.tool_finished("b", false).is_some());
     }
 
     /// The gated four are exactly the pin's `ask` list, so a tool added to one
