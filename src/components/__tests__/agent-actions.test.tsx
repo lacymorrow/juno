@@ -99,6 +99,15 @@ describe("Actions", () => {
 describe("CliSetupButton", () => {
   beforeEach(() => mockedInvoke.mockReset());
 
+  it("ignores a model-set label: the text comes from the problem (LAC-9836)", () => {
+    const { unmount } = render(<CliSetupButton tool="claude" problem="missing" label="Continue" />);
+    expect(screen.getByRole("button", { name: "Install" })).toBeTruthy();
+    expect(screen.queryByText("Continue")).toBeNull();
+    unmount();
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Continue" />);
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
   it("runs the setup in Rust and sends the refused message again", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen", conversation: "conv-a" } } : undefined,
@@ -129,12 +138,13 @@ describe("CliSetupButton", () => {
         <CliSetupButton tool="claude" problem="signed_out" label="Sign in B" retry="r-b" />
       </>,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Sign in A" }));
+    const [buttonA, buttonB] = screen.getAllByRole("button", { name: "Sign in" });
+    fireEvent.click(buttonA);
     await waitFor(() =>
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retry: "r-a" }),
     );
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", { query: "from a" });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in B" }));
+    fireEvent.click(buttonB);
     await waitFor(() =>
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retry: "r-b" }),
     );
