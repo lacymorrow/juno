@@ -152,6 +152,8 @@ pub fn setup_reply(
     conversation: Option<&str>,
 ) -> Reply {
     let retry_id = uuid::Uuid::new_v4().to_string();
+    #[cfg(test)]
+    RETRIES_REGISTERED.with(|c| c.set(c.get() + 1));
     if let Ok(mut retries) = PENDING_RETRIES.lock() {
         retries.push_back((
             retry_id.clone(),
@@ -218,6 +220,28 @@ pub fn refusal_card(
     let tool = CliTool::from_id(tool_id)?;
     let problem = CliProblem::from_id(problem_id)?;
     Some(setup_reply(tool, problem, query, conversation))
+}
+
+/// What a refusal says, with no card and no entry on the retry list. For text
+/// that no button will ever act on (the unfocused-session notification), where
+/// `refusal_card` would leave a retry nothing can spend. `None` for an id this
+/// build does not know.
+pub fn refusal_text(tool_id: &str, problem_id: &str) -> Option<String> {
+    let tool = CliTool::from_id(tool_id)?;
+    let problem = CliProblem::from_id(problem_id)?;
+    Some(problem_line(tool, problem))
+}
+
+#[cfg(test)]
+thread_local! {
+    static RETRIES_REGISTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Retries the calling thread has registered. Per thread, so tests running in
+/// parallel cannot disturb each other's count. Tests only.
+#[cfg(test)]
+pub fn retries_registered_here() -> usize {
+    RETRIES_REGISTERED.with(|c| c.get())
 }
 
 /// The conversation whose turn was just refused: the one that owns the running
@@ -676,5 +700,18 @@ mod tests {
         assert!(refusal_card("codex", "missing", "hello", None).is_some());
         assert!(refusal_card("gemini", "missing", "hello", None).is_none());
         assert!(refusal_card("claude", "on_fire", "hello", None).is_none());
+    }
+
+    #[test]
+    fn refusal_text_is_the_card_line_and_leaves_no_retry() {
+        let before = retries_registered_here();
+        let line = refusal_text("claude", "missing").expect("a line");
+        assert_eq!(
+            line,
+            problem_line(CliTool::from_id("claude").unwrap(), CliProblem::Missing)
+        );
+        assert!(refusal_text("gemini", "missing").is_none());
+        assert!(refusal_text("claude", "on_fire").is_none());
+        assert_eq!(retries_registered_here(), before);
     }
 }
