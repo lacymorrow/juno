@@ -25,4 +25,4 @@ printf '\n[workspace]\n' >> "$copy/Cargo.toml"
 
 CARGO_TARGET_DIR="$work/any-tts-target" \
   cargo test --release --manifest-path "$copy/Cargo.toml" --lib \
-  --no-default-features --features kokoro,download "$@" layers::
+  --no-default-features --features kokoro,vibevoice,voxtral,download "$@" layers:: zip_names::

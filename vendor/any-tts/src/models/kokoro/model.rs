@@ -445,10 +445,7 @@ impl KokoroModel {
         let pkl_name = {
             // JUNO PATCH (LAC-9858, LAC-9911): zip 9 file_names() yields Result;
             // a bad entry name fails the load instead of being skipped.
-            let names: Vec<String> = zip
-                .file_names()
-                .map(|s| s.map(|n| n.into_owned()))
-                .collect::<Result<_, _>>()
+            let names: Vec<String> = crate::zip_names::collect_entry_names(zip.file_names())
                 .map_err(|e| {
                     TtsError::WeightLoadError(format!("Invalid entry name in .pt ZIP: {}", e))
                 })?;
@@ -824,11 +821,8 @@ impl KokoroModel {
         })?;
         // JUNO PATCH (LAC-9858, LAC-9911): zip 9 file_names() yields Result;
         // a bad entry name fails the load instead of being skipped.
-        let zip_file_names = zip
-            .file_names()
-            .map(|name| name.map(|n| n.into_owned()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
+        let zip_file_names =
+            crate::zip_names::collect_entry_names(zip.file_names()).map_err(|e| {
                 TtsError::WeightLoadError(format!("Invalid entry name in .pth archive: {}", e))
             })?;
 
