@@ -196,6 +196,18 @@ pub struct LaunchConfig {
     pub include_partial_messages: bool,
     pub system_prompt: Option<String>,
     pub mcp_config: Option<PathBuf>,
+    /// The `--settings` file carrying background mode's shell screen, for a
+    /// spawn that skips permissions (LAC-5010).
+    ///
+    /// Whether it is there is in the session signature; the path is not. The
+    /// path is fixed for the app's life, so it cannot differ between two
+    /// spawns. Whether it is there can: the write that produces it has its own
+    /// failures, and a spare primed without a screen was being adopted by a
+    /// turn that had one, since `ask_before_send` and `mcp_config` were the
+    /// same on both and nothing else looked. A live process cannot be handed
+    /// a `--settings` file after the fact, so this has to replace it
+    /// (LAC-7421).
+    pub shell_screen: Option<PathBuf>,
     /// Extra system-prompt guidance, appended only when `mcp_config` is present.
     pub mcp_guidance: &'static str,
     /// Whether the CLI may load the MCP servers on the person's own Claude
@@ -348,6 +360,10 @@ struct CliSession {
     /// The effort the process is running at now: born with `--effort`, then
     /// whatever the last [`effort_request`] set.
     live_effort: std::sync::Mutex<String>,
+    /// The model this process was spawned with. Spawn-time like the rest of
+    /// the signature, so it cannot change under a live process. Needed to
+    /// price a turn Claude starts on its own, which has no `TurnRequest`.
+    model: String,
 }
 
 impl CliSession {
@@ -729,11 +745,11 @@ fn signature_parts(
 }
 
 fn signature_of(launch: &LaunchConfig) -> String {
-    // Effort, the partial-messages flag, the binary and the MCP guidance are
-    // spawn-time too. Appended rather than threaded through `signature_parts`,
-    // whose shape the tests pin.
+    // Effort, the partial-messages flag, the binary, the MCP guidance and
+    // whether a shell screen is passed are spawn-time too. Appended rather
+    // than threaded through `signature_parts`, whose shape the tests pin.
     format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
         signature_parts(
             &launch.model,
             launch.system_prompt.as_deref(),
@@ -744,14 +760,16 @@ fn signature_of(launch: &LaunchConfig) -> String {
         launch.effort,
         launch.include_partial_messages,
         launch.binary.to_string_lossy(),
-        launch.mcp_guidance
+        launch.mcp_guidance,
+        // Presence only, not the path: see `LaunchConfig::shell_screen`.
+        launch.shell_screen.is_some()
     )
 }
 
 /// Names the first spawn-time setting that differs between two signatures, in
 /// the order `signature_of` writes them.
 fn signature_change(old: &str, new: &str) -> &'static str {
-    const PARTS: [&str; 9] = [
+    const PARTS: [&str; 10] = [
         "the model changed",
         "the system prompt changed",
         "the MCP config changed",
@@ -761,6 +779,7 @@ fn signature_change(old: &str, new: &str) -> &'static str {
         "the partial-messages flag changed",
         "the CLI binary changed",
         "the MCP guidance changed",
+        "the shell screen changed",
     ];
     let mut old_parts = old.split('\u{1f}');
     let mut new_parts = new.split('\u{1f}');
@@ -1024,6 +1043,7 @@ fn spawn_session(
         turns_waiting: AtomicUsize::new(0),
         turn_wanted: Notify::new(),
         live_effort: std::sync::Mutex::new(launch.effort.clone()),
+        model: launch.model.clone(),
     })
 }
 
@@ -1076,6 +1096,7 @@ fn spawn_args(launch: &LaunchConfig, session_id: &str, session_is_new: bool) -> 
     args.extend(super::cli_approval::permission_args(
         launch.ask_before_send,
         launch.mcp_config.is_some(),
+        launch.shell_screen.as_deref(),
     ));
 
     // A fresh id is pinned; one that already exists must be resumed. Getting this
@@ -1146,7 +1167,10 @@ fn user_content_blocks(query: &str, images: &[String]) -> Vec<Value> {
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    blocks.push(json!({ "type": "text", "text": query }));
+    // A picture on its own carries no text block: the API rejects an empty one.
+    if !query.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": query }));
+    }
     blocks
 }
 
@@ -1214,15 +1238,23 @@ async fn run_in_session(
     // The message has already been written to its stdin, so a process left alive
     // could still run it — after the one-shot fallback has answered the same query,
     // to a user who asked once. Killing the process is what makes the fallback safe.
+    //
+    // The one exception is a turn the CLI closed itself after an interrupt
+    // (`survives`). Nothing falls back after a stop, and the process is idle,
+    // so killing it would only make the next message pay a cold boot.
     match outcome {
         Ok(TurnOutcome::Completed(text)) => Ok(TurnOutcome::Completed(text)),
         Ok(TurnOutcome::Unavailable) => {
             evict(req.conversation_id).await;
             Ok(TurnOutcome::Unavailable)
         }
-        Err(e) => {
-            evict(req.conversation_id).await;
-            Err(e)
+        Err(failure) => {
+            if survives(&failure) && !session.is_dead() {
+                info!("[CliSession] Turn interrupted; the process stays for the next message");
+            } else {
+                evict(req.conversation_id).await;
+            }
+            Err(failure.error)
         }
     }
 }
@@ -1324,7 +1356,7 @@ struct TurnRenderer {
     // Partial-message bookkeeping, exactly as the one-shot `process_stream`
     // keeps it. Fresh per turn: block indices and message ids restart.
     blocks: HashMap<u64, super::claude_cli::StreamBlock>,
-    pending_tools: HashMap<String, String>,
+    pending_tools: super::claude_cli::PendingTools,
     streamed_messages: std::collections::HashSet<String>,
     partial_message_id: Option<String>,
     saw_text_delta: bool,
@@ -1338,15 +1370,20 @@ struct TurnRenderer {
     /// The person asked the turn to stop. Nothing more reaches the screen or
     /// the speaker; tool indicators still come down.
     muted: bool,
+    /// Which model this turn ran on, for the cost log. Empty when the renderer
+    /// was built without one, in which case the turn is not priced — better a
+    /// missing row than one attributed to the wrong model.
+    model: String,
 }
 
 impl TurnRenderer {
     fn new(app: Option<tauri::AppHandle>, msg_id: String) -> Self {
+        let pending_tools = super::claude_cli::PendingTools::new(app.clone());
         Self {
             app,
             msg_id,
             blocks: HashMap::new(),
-            pending_tools: HashMap::new(),
+            pending_tools,
             streamed_messages: std::collections::HashSet::new(),
             partial_message_id: None,
             saw_text_delta: false,
@@ -1356,7 +1393,14 @@ impl TurnRenderer {
             tts: crate::agent::tts_tags::TtsTagStream::new(),
             spoken: Vec::new(),
             muted: false,
+            model: String::new(),
         }
+    }
+
+    /// Name the model this turn runs on, so its `result` frame can be priced.
+    fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
     }
 
     /// Render one frame. Returns how the turn ended when `frame` is its `result`.
@@ -1405,6 +1449,11 @@ impl TurnRenderer {
                 if already_streamed {
                     return None;
                 }
+                super::claude_cli::begin_whole_message_tool_steps(
+                    message,
+                    &self.app,
+                    &mut self.pending_tools,
+                );
                 if self.fallback_message_id != message_id {
                     self.fallback_message_id = message_id;
                     self.previous_chars = 0;
@@ -1445,8 +1494,8 @@ impl TurnRenderer {
                 if let Some(ms) = frame.get("duration_ms").and_then(Value::as_u64) {
                     info!("[CliSession] Turn duration: {ms}ms");
                 }
-                if let Some(cost) = frame.get("total_cost_usd").and_then(Value::as_f64) {
-                    info!("[CliSession] Turn cost: ${cost:.4}");
+                if !self.model.is_empty() {
+                    super::claude_cli::record_cli_turn_cost(&self.model, frame);
                 }
                 // `terminal_reason` is a closed protocol field, not an error
                 // message (LAC-3697).
@@ -1528,7 +1577,12 @@ struct OwnTurn {
 }
 
 impl OwnTurn {
-    async fn begin(app: &tauri::AppHandle, conversation_id: &str, nested: bool) -> Self {
+    async fn begin(
+        app: &tauri::AppHandle,
+        conversation_id: &str,
+        nested: bool,
+        model: &str,
+    ) -> Self {
         let stage = Stage::begin(app, conversation_id, nested).await;
         let msg_id = uuid::Uuid::new_v4().to_string();
         // Off screen the bubble is not opened: the chat on screen belongs to
@@ -1538,7 +1592,7 @@ impl OwnTurn {
         surface.open();
         Self {
             stage,
-            renderer: TurnRenderer::new(Some(app.clone()), msg_id),
+            renderer: TurnRenderer::new(Some(app.clone()), msg_id).with_model(model),
             surface,
         }
     }
@@ -1647,7 +1701,7 @@ async fn run_own_turn(
     conversation_id: &str,
     first: Value,
 ) {
-    let mut turn = OwnTurn::begin(app, conversation_id, false).await;
+    let mut turn = OwnTurn::begin(app, conversation_id, false, &session.model).await;
 
     // The roster row's stop (Escape on the focused row), and the global stop
     // for when there is no row. A never-firing channel stands in for either.
@@ -1734,6 +1788,10 @@ struct TurnFailure {
     error: AgentError,
     /// What the bubble is left showing.
     shown: &'static str,
+    /// The CLI itself closed the turn (its aborted `result`, or a `cancelled`
+    /// lifecycle for a turn it had not started), so the process is idle and
+    /// can take the next message. False when the process died or was killed.
+    process_idle: bool,
 }
 
 impl TurnFailure {
@@ -1741,6 +1799,7 @@ impl TurnFailure {
         Self {
             error: AgentError::Terminated,
             shown: "Cancelled",
+            process_idle: true,
         }
     }
 
@@ -1751,8 +1810,29 @@ impl TurnFailure {
                 TURN_IDLE_TIMEOUT.as_secs() / 60
             )),
             shown: "Claude Code stopped responding",
+            process_idle: true,
         }
     }
+
+    /// The same ending, with the process killed on the way out.
+    fn killed(self) -> Self {
+        Self {
+            process_idle: false,
+            ..self
+        }
+    }
+}
+
+/// Whether a session survives a turn that ended this way.
+///
+/// Only a turn the CLI closed itself leaves a process worth keeping. That is
+/// the whole point of interrupting rather than killing (module doc, section
+/// 1): the next message lands in a warm process instead of paying a cold boot
+/// and a `--resume`. A failure the CLI did not close is the opposite case: the
+/// message may still be sitting on its stdin, so a live process could run it
+/// after the one-shot fallback already has.
+fn survives(failure: &TurnFailure) -> bool {
+    failure.process_idle
 }
 
 /// Read the turn off the stream, emitting as it goes.
@@ -1768,7 +1848,7 @@ async fn stream_turn(
     inbox: &mut mpsc::UnboundedReceiver<Value>,
     req: &TurnRequest<'_>,
     command_uuid: &str,
-) -> Result<TurnOutcome, AgentError> {
+) -> Result<TurnOutcome, TurnFailure> {
     // Prefer the run's own cancellation channel. For session-tracked runs that is
     // the merged session+global receiver — escape cancels only the focused session,
     // whose token the global channel never sees (LAC-3697) — and the global AppState
@@ -1796,7 +1876,8 @@ async fn stream_turn(
     // The bubble. Opened only at our `started` frame, and closed however this
     // function is left once it is open, including a process that dies mid-turn.
     let mut surface = TurnSurface::new(req.app_handle, msg_id.clone(), true);
-    let mut renderer = TurnRenderer::new(Some(req.app_handle.clone()), msg_id);
+    let mut renderer =
+        TurnRenderer::new(Some(req.app_handle.clone()), msg_id).with_model(&req.launch.model);
     let mut correlator = Correlator::new(command_uuid);
     // A turn Claude started on its own, in progress ahead of ours.
     let mut own: Option<OwnTurn> = None;
@@ -1861,6 +1942,7 @@ async fn stream_turn(
                         "The Claude CLI session ended mid-turn".to_string(),
                     ),
                     shown: "Error: The Claude CLI session ended mid-turn",
+                    process_idle: false,
                 });
             }
             Err(_elapsed) => {
@@ -1872,11 +1954,14 @@ async fn stream_turn(
                     if let Some(turn) = own.take() {
                         turn.finish(OwnTurnEnd::Cancelled).await;
                     }
-                    break Some(if timed_out {
-                        TurnFailure::timed_out()
-                    } else {
-                        TurnFailure::cancelled()
-                    });
+                    break Some(
+                        if timed_out {
+                            TurnFailure::timed_out()
+                        } else {
+                            TurnFailure::cancelled()
+                        }
+                        .killed(),
+                    );
                 }
                 if !ours {
                     // No lifecycle frame for our uuid within the window: an older CLI
@@ -1943,7 +2028,13 @@ async fn stream_turn(
                     }
                     // Inside our turn: it already owns the bar and Escape, and
                     // its conversation owns this process.
-                    let mut turn = OwnTurn::begin(req.app_handle, req.conversation_id, true).await;
+                    let mut turn = OwnTurn::begin(
+                        req.app_handle,
+                        req.conversation_id,
+                        true,
+                        &req.launch.model,
+                    )
+                    .await;
                     turn.renderer.muted = cancel_deadline.is_some();
                     own = Some(turn);
                 }
@@ -1989,7 +2080,7 @@ async fn stream_turn(
 
     if let Some(failure) = failure {
         surface.close(failure.shown.to_string());
-        return Err(failure.error);
+        return Err(failure);
     }
 
     let complete = renderer.complete(final_result);
@@ -2161,6 +2252,14 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_with_no_words_sends_no_empty_text_block() {
+        let images = vec!["data:image/jpeg;base64,YQ==".to_string()];
+        let blocks = user_content_blocks("", &images);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
+    }
+
+    #[test]
     fn user_frame_without_attachments_is_text_only() {
         let blocks = user_content_blocks("hello", &[]);
         assert_eq!(blocks.len(), 1);
@@ -2253,6 +2352,7 @@ mod tests {
             include_partial_messages: true,
             system_prompt: Some("be Juno".to_string()),
             mcp_config: Some(PathBuf::from("/tmp/juno-mcp-1.json")),
+            shell_screen: Some(PathBuf::from("/tmp/juno-cli-hooks-1.json")),
             mcp_guidance: "use the computer tool",
             load_account_mcp: true,
             ask_before_send: true,
@@ -2289,6 +2389,7 @@ mod tests {
             turns_waiting: AtomicUsize::new(0),
             turn_wanted: Notify::new(),
             live_effort: std::sync::Mutex::new("high".to_string()),
+            model: "opus".to_string(),
         })
     }
 
@@ -2327,6 +2428,12 @@ mod tests {
             },
             LaunchConfig {
                 binary: PathBuf::from("/opt/homebrew/bin/claude"),
+                ..base.clone()
+            },
+            // A spare born with no shell screen is a different process from
+            // one born with it, and no other field says so (LAC-7421).
+            LaunchConfig {
+                shell_screen: None,
                 ..base.clone()
             },
         ];
@@ -2642,6 +2749,53 @@ mod tests {
         assert_eq!(display, "Shown.");
     }
 
+    /// Escape sends an `interrupt`; the CLI closes the turn itself with an
+    /// aborted `result`. A tool that was mid-flight has no `tool_result` and
+    /// never will: the wind-down gives it its one terminal result, `stopped`.
+    #[test]
+    fn an_interrupt_on_the_persistent_session_stops_the_step_in_flight() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "s-done", "name": "Read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a/b.rs\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block":
+                {"type": "tool_use", "id": "s-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-done", "content": "ok" }] } }));
+
+        // Escape: the renderer is muted, the CLI ends the turn aborted.
+        turn.muted = true;
+        let end = turn
+            .feed(
+                &json!({ "type": "result", "subtype": "error_during_execution",
+                "terminal_reason": "aborted_streaming" }),
+            )
+            .expect("ended");
+        assert!(end.aborted);
+        turn.wind_down();
+
+        assert_eq!(
+            turn.pending_tools.terminals,
+            vec![("s-done".to_string(), false), ("s-live".to_string(), true)],
+            "one terminal result each; the unanswered one is stopped"
+        );
+        // A frame the dying process still flushes adds nothing.
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
+        assert_eq!(turn.pending_tools.terminals.len(), 2);
+    }
+
     #[test]
     fn a_stopped_turn_shows_nothing_more_and_ends_aborted() {
         let mut turn = TurnRenderer::new(None, "m".to_string());
@@ -2687,6 +2841,7 @@ mod tests {
             turns_waiting: AtomicUsize::new(0),
             turn_wanted: Notify::new(),
             live_effort: std::sync::Mutex::new("high".to_string()),
+            model: "opus".to_string(),
         };
         // Same effort as the process was born with: nothing is written.
         align_effort(&session, "high");
@@ -2702,6 +2857,17 @@ mod tests {
         align_effort(&session, "high");
         let line = outbox.try_recv().expect("switch back written");
         assert!(line.contains("\"high\""));
+    }
+
+    /// Escape interrupts; it must not also kill. A turn the CLI closed itself
+    /// keeps its process, so the next message lands warm. A process that had
+    /// to be killed, or died, is gone either way.
+    #[test]
+    fn an_interrupted_turn_keeps_its_process() {
+        assert!(survives(&TurnFailure::cancelled()));
+        assert!(survives(&TurnFailure::timed_out()));
+        assert!(!survives(&TurnFailure::cancelled().killed()));
+        assert!(!survives(&TurnFailure::timed_out().killed()));
     }
 
     #[test]

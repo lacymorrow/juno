@@ -1,9 +1,10 @@
 //! # Trigger commands
 //!
-//! The frontend Triggers screen reads and writes the unified activation model
-//! through these two commands. `triggers` is the source of truth; the legacy
-//! shortcut / trigger-mode / wake-word fields are derived from it so existing
-//! runtime consumers keep working (see [`crate::triggers::derive_legacy`]).
+//! The frontend Shortcuts screen (`TriggersSettings.tsx`) reads and writes the
+//! unified activation model through these two commands. `triggers` is the
+//! source of truth; the legacy shortcut / trigger-mode / wake-word fields are
+//! derived from it so existing runtime consumers keep working (see
+//! [`crate::triggers::derive_legacy`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,6 +15,12 @@ use crate::constants::events;
 use crate::settings::manager::SettingsManager;
 use crate::state::{self, AppState};
 use crate::triggers::{self, Trigger};
+
+/// One save at a time. A save writes memory, then the store, then re-registers
+/// the keys, awaiting between each step, and the keyboard-detection retry saves
+/// too. Two interleaved saves could leave the store holding one list and the
+/// running app (and its registered keys) the other.
+static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether voice triggers may arm the microphone in this run.
 ///
@@ -239,6 +246,7 @@ pub async fn set_triggers(
     // Hold rows pointing at dictation are a legitimate pair of keys, on
     // different keys. What is normalized here is only the identity itself: a
     // row the window has just created arrives with a blank id and is given one.
+    let _saving = SAVE_LOCK.lock().await;
     let mut normalized = triggers;
     triggers::ensure_ids(&mut normalized);
 
@@ -248,7 +256,8 @@ pub async fn set_triggers(
     // their key, greyed out, doing nothing. Compared against what was stored a
     // moment ago, by id, because only the first binding counts: rebinding a row
     // somebody deliberately switched off leaves it off.
-    let previous = app_state.get_triggers().unwrap_or_default();
+    let stored = app_state.get_triggers().ok();
+    let previous = stored.clone().unwrap_or_default();
     triggers::enable_newly_bound(&previous, &mut normalized);
 
     // And the reverse: a row with no binding cannot fire, so it must not come
@@ -279,8 +288,19 @@ pub async fn set_triggers(
     // 2. Keep the legacy in-memory fields coherent for peripheral consumers.
     sync_state_legacy(&app_state, &normalized, &ks);
 
-    // 3. Persist to the store (triggers + derived legacy fields).
-    persist(&app, &normalized).await?;
+    // 3. Persist to the store (triggers + derived legacy fields). A failed
+    // write puts memory back: the caller is told the save failed, and the keys
+    // registered and the wake phrase armed are still the old list's, so the
+    // running app must not claim the new one.
+    if let Err(e) = persist(&app, &normalized).await {
+        if let Some(stored) = stored {
+            if let Err(restore) = app_state.set_triggers(stored.clone()) {
+                error!("[Triggers] Could not restore the triggers after a failed save: {restore}");
+            }
+            sync_state_legacy(&app_state, &stored, &ks);
+        }
+        return Err(e);
+    }
 
     // 4. Re-register global shortcuts from the new triggers.
     if let Err(e) = crate::commands::shortcuts::update_global_shortcuts(&app, &app_state).await {
@@ -348,6 +368,68 @@ pub(crate) async fn reapply_voice_triggers(app: &AppHandle) {
     };
     let app_state = app.state::<AppState>();
     sync_voice_listener(app, &app_state, &triggers).await;
+}
+
+/// Make the running triggers match the store again.
+///
+/// The triggers the app acts on live in `AppState` (and the global shortcuts
+/// are registered from them), loaded once at startup and changed after that
+/// only by [`set_triggers`]. Anything that rewrites the store on its own, a
+/// reset to defaults, therefore changed the file and nothing else: the old
+/// keys went on working, the Shortcuts pane went on showing them, and the next
+/// launch quietly swapped them for the defaults. This is the startup load run
+/// again: state first, then the registrations that read it.
+pub(crate) async fn reload_from_store(app: &AppHandle) {
+    let app_state = app.state::<AppState>();
+    let manager = match SettingsManager::new(app.clone()) {
+        Ok(manager) => manager,
+        Err(e) => {
+            warn!("[Triggers] Could not open settings to reload triggers: {e}");
+            return;
+        }
+    };
+    let all = match manager.get_all_settings().await {
+        Ok(all) => all,
+        Err(e) => {
+            warn!("[Triggers] Could not read settings to reload triggers: {e}");
+            return;
+        }
+    };
+    if let Err(e) = app_state.set_triggers(all.triggers) {
+        warn!("[Triggers] Could not load the stored triggers: {e}");
+        return;
+    }
+    if let Err(e) =
+        crate::commands::shortcuts::load_shortcuts_from_centralized_settings(app, &app_state).await
+    {
+        warn!("[Triggers] Could not reload the shortcuts: {e}");
+    }
+    if let Err(e) = crate::commands::core::load_agent_trigger_mode_from_store(app, &app_state).await
+    {
+        warn!("[Triggers] Could not reload the agent trigger mode: {e}");
+    }
+    if let Err(e) =
+        crate::commands::core::load_dictation_trigger_mode_from_store(app, &app_state).await
+    {
+        warn!("[Triggers] Could not reload the dictation trigger mode: {e}");
+    }
+
+    // Wake phrases follow the advanced switch, which the store may also have
+    // just changed.
+    set_voice_triggers_allowed(all.advanced_settings_enabled);
+
+    if let Err(e) = crate::commands::shortcuts::update_global_shortcuts(app, &app_state).await {
+        error!("[Triggers] Failed to re-register shortcuts: {}", e);
+    }
+    reapply_voice_triggers(app).await;
+
+    // The stored defaults name the globe key. A keyboard without one moves
+    // them, exactly as it does at launch.
+    apply_keyboard_detection(app.clone()).await;
+
+    if let Err(e) = app.emit(events::triggers::CHANGED, ()) {
+        warn!("[Triggers] Could not announce the reloaded triggers: {e}");
+    }
 }
 
 /// Apply the voice triggers again once the speech engine has finished loading.
@@ -536,30 +618,37 @@ fn sync_state_legacy(app_state: &AppState, triggers: &[Trigger], prev: &state::K
 }
 
 /// Write the triggers and their derived legacy fields to the centralized store.
+///
+/// This used to read every section of the settings and write every section
+/// back, so any save of another section that landed in between was undone by
+/// this one. Each section is now changed where it lives, under the settings
+/// writer's turn, and only the fields a trigger save owns are touched.
 async fn persist(app: &AppHandle, triggers: &[Trigger]) -> Result<(), String> {
     let settings_manager = SettingsManager::new(app.clone())
         .map_err(|e| format!("Failed to create settings manager: {}", e))?;
-    let mut all = settings_manager.get_all_settings().await?;
+    let mut shortcuts = settings_manager.get_keyboard_shortcuts().await?;
 
     let (agent_combo, agent_mode, dictation_combo, dictation_mode, always_listening, wake_words) =
-        triggers::derive_legacy(
-            triggers,
-            &all.keyboard_shortcuts.agent_mode,
-            &all.keyboard_shortcuts.dictation_input,
-        );
-    all.keyboard_shortcuts.agent_mode = agent_combo;
-    all.keyboard_shortcuts.dictation_input = dictation_combo;
-    all.agent.trigger_mode = agent_mode;
-    all.audio.dictation_trigger_mode = dictation_mode;
+        triggers::derive_legacy(triggers, &shortcuts.agent_mode, &shortcuts.dictation_input);
+    shortcuts.agent_mode = agent_combo;
+    shortcuts.dictation_input = dictation_combo;
     // `always_listening_active` is owned by the engine, not derived here.
     // Writing the desired value first meant `start_always_listening_mode` read
     // its own "already active" early-return and returned success without ever
     // starting the controller, so a saved voice trigger never listened.
     let _ = always_listening;
-    all.audio.always_listening_wake_words = wake_words;
-    all.triggers = triggers.to_vec();
 
-    settings_manager.save_all_settings(&all).await
+    settings_manager.set_keyboard_shortcuts(&shortcuts).await?;
+    settings_manager
+        .update_agent_settings(|agent| agent.trigger_mode = agent_mode)
+        .await?;
+    settings_manager
+        .update_audio_settings(|audio| {
+            audio.dictation_trigger_mode = dictation_mode;
+            audio.always_listening_wake_words = wake_words;
+        })
+        .await?;
+    settings_manager.set_triggers(triggers).await
 }
 
 #[cfg(test)]

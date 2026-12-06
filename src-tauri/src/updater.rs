@@ -37,6 +37,14 @@
 //! until relaunch. Nothing restarts on its own: Juno is a dictation tool, and
 //! a relaunch it chose itself would land mid-sentence.
 //!
+//! # Why some updates are not taken
+//!
+//! A release can require a newer macOS than this Mac runs, and neither the
+//! plugin nor macOS says so until the swapped bundle refuses to open. The
+//! release workflow writes the build's floor into `latest.json`
+//! ([`FEED_MACOS_FLOOR_KEY`]), and a build this Mac cannot be shown to meet is
+//! never downloaded ([`macos_hold_line`]), so it can never be installed.
+//!
 //! A build that is not a published release (a CI branch build installed with
 //! `juno-build <branch>`) is never replaced by the schedule at all; see
 //! [`is_branch_build`].
@@ -64,6 +72,23 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
 /// Six hours is a compromise between a laptop that is closed most of the day
 /// and a release cadence of several per day. A check costs one small GET.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The longest the feed read may take. A connection that hangs (a network that
+/// dropped mid-request, a Mac waking onto a dead socket) never errors on its
+/// own, and the check would sit in `Checking` for good.
+const FEED_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest a whole check, download included, may take before it is given
+/// up as failed. Generous because the download is the bulk of it.
+const CHECK_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// The UI hears about download progress at most this often, in bytes. Chunks
+/// are small; one event per chunk is thousands of events for one download.
+const PROGRESS_STEP: u64 = 512 * 1024;
+
+/// The `latest.json` field naming the oldest macOS the offered build opens on.
+/// Written by `scripts/stamp-macos-floor.sh` from the built app's Info.plist.
+const FEED_MACOS_FLOOR_KEY: &str = "macosMinimumSystemVersion";
 
 /// Which builds this install accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +147,8 @@ pub enum UpdateStage {
     Checking,
     /// Checked, and this is the newest build on the channel.
     UpToDate,
+    /// A newer build exists and this Mac must not take it. `detail` says why.
+    Held,
     /// A newer build exists and is coming down.
     Downloading,
     /// Downloaded and verified, waiting in memory. It installs when Juno
@@ -181,6 +208,29 @@ fn status_cell() -> &'static Mutex<UpdateStatus> {
 /// start a second download of the same bytes.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Holds the one-check-at-a-time flag and gives it back when dropped, on every
+/// path out including a panic. Clearing it by hand at the end of the check
+/// left it set for good if the check ever unwound, and every later check,
+/// scheduled or pressed, then returned "already running" without doing
+/// anything.
+struct InFlightClaim<'a>(&'a AtomicBool);
+
+impl<'a> InFlightClaim<'a> {
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        if flag.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self(flag))
+        }
+    }
+}
+
+impl Drop for InFlightClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A downloaded, signature-verified update waiting for Juno to quit.
 struct PendingInstall {
     update: Update,
@@ -219,6 +269,83 @@ pub fn ready_line(version: Option<&str>) -> String {
     }
 }
 
+/// `major[.minor[.patch]]` as numbers, missing parts zero. `None` for anything
+/// else, major version 0 included: no macOS is numbered that.
+fn parse_macos_version(text: &str) -> Option<[u32; 3]> {
+    let mut parsed = [0u32; 3];
+    let mut parts = text.trim().split('.');
+    for (slot, part) in parsed.iter_mut().zip(parts.by_ref()) {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    (parts.next().is_none() && parsed[0] > 0).then_some(parsed)
+}
+
+/// Why this Mac must not take build `version`, or `None` when it may.
+///
+/// `floor` is what the feed declares, `host` what this Mac reports. A feed with
+/// no floor (every release before the field existed) holds nothing. Once a
+/// floor is declared it has to be proven met: if either side cannot be read the
+/// build is held, because a wrong hold is undone by a later check and a wrong
+/// install leaves an app that will not open.
+pub fn macos_hold_line(version: &str, floor: Option<&str>, host: Option<&str>) -> Option<String> {
+    let floor = floor?.trim();
+    let Some(required) = parse_macos_version(floor) else {
+        return Some(format!(
+            "Juno {version} is available, but Juno couldn't tell which macOS it needs, so it was not downloaded."
+        ));
+    };
+    let host = host.and_then(|text| Some((text.trim(), parse_macos_version(text)?)));
+    match host {
+        Some((_, running)) if running >= required => None,
+        Some((running, _)) => Some(format!(
+            "Juno {version} needs macOS {floor} or later. This Mac has macOS {running}."
+        )),
+        None => Some(format!(
+            "Juno {version} needs macOS {floor} or later. Juno couldn't read this Mac's version."
+        )),
+    }
+}
+
+/// [`macos_hold_line`] for an offered update on this machine. The floor is a
+/// macOS one, so other platforms hold nothing.
+fn hold_for_this_mac(update: &Update) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // A field that is present but not a string reads as unreadable, not absent.
+    let floor = update
+        .raw_json
+        .get(FEED_MACOS_FLOOR_KEY)
+        .map(|value| value.as_str().unwrap_or_default());
+    let host = crate::commands::issue_report::macos_version();
+    macos_hold_line(&update.version, floor, host.as_deref())
+}
+
+/// Report a build that will not be downloaded. An earlier build already waiting
+/// for quit stays waiting, and the status keeps offering it.
+fn announce_hold(app: &AppHandle, version: String, notes: Option<String>, line: String) {
+    let waiting = pending_slot()
+        .as_ref()
+        .map(|p| (p.update.version.clone(), p.update.body.clone()));
+    update_status(app, |status| match waiting {
+        Some((ready, ready_notes)) => {
+            status.stage = UpdateStage::ReadyToRestart;
+            status.detail = Some(format!("{} {line}", ready_line(Some(&ready))));
+            status.available_version = Some(ready);
+            status.notes = ready_notes;
+        }
+        None => {
+            status.stage = UpdateStage::Held;
+            status.available_version = Some(version);
+            status.notes = notes;
+            status.detail = Some(line);
+        }
+    });
+}
+
 /// Install the waiting update, if any. Called when Juno quits, and before a
 /// relaunch. Synchronous: the exit path cannot await. Takes the update out of
 /// the slot first, so it can never install twice. Returns whether it installed.
@@ -250,19 +377,32 @@ pub fn current_status() -> UpdateStatus {
     }
 }
 
-/// Apply `mutate` to the status and tell the UI, in that order.
-fn update_status<F: FnOnce(&mut UpdateStatus)>(app: &AppHandle, mutate: F) {
-    let snapshot = {
-        let mut guard = match status_cell().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        mutate(&mut guard);
-        guard.clone()
+/// Apply `mutate` to the status without telling anyone. Returns the result.
+fn mutate_status<F: FnOnce(&mut UpdateStatus)>(mutate: F) -> UpdateStatus {
+    let mut guard = match status_cell().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
-    if let Err(e) = app.emit(events::updates::STATUS, &snapshot) {
+    mutate(&mut guard);
+    guard.clone()
+}
+
+fn announce_status(app: &AppHandle, snapshot: &UpdateStatus) {
+    if let Err(e) = app.emit(events::updates::STATUS, snapshot) {
         debug!("[Updater] no listener for the status event: {e}");
     }
+}
+
+/// Apply `mutate` to the status and tell the UI, in that order.
+fn update_status<F: FnOnce(&mut UpdateStatus)>(app: &AppHandle, mutate: F) {
+    let snapshot = mutate_status(mutate);
+    announce_status(app, &snapshot);
+}
+
+/// Whether enough of the download has arrived since the UI last heard to be
+/// worth another event. The last bytes always are.
+fn progress_worth_announcing(seen: u64, announced: u64, total: Option<u64>) -> bool {
+    seen.saturating_sub(announced) >= PROGRESS_STEP || total.is_some_and(|total| seen >= total)
 }
 
 /// Look for a newer build, and download it if there is one. It installs when
@@ -272,12 +412,21 @@ fn update_status<F: FnOnce(&mut UpdateStatus)>(app: &AppHandle, mutate: F) {
 /// immediately rather than queueing. Errors land in the status rather than
 /// propagating, because most callers are timers with nobody to tell.
 pub async fn check_and_install(app: &AppHandle, channel: UpdateChannel) {
-    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+    let Some(_claim) = InFlightClaim::take(&IN_FLIGHT) else {
         debug!("[Updater] a check is already running; skipping this one");
         return;
-    }
+    };
 
-    let outcome = run_check(app, channel).await;
+    // A check that never answers must not hold the slot: it ends as a failure
+    // and the next one, scheduled or pressed, gets to run.
+    let outcome = match tokio::time::timeout(CHECK_DEADLINE, run_check(app, channel)).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(format!(
+            "the {} check did not finish in {} minutes",
+            channel.as_str(),
+            CHECK_DEADLINE.as_secs() / 60
+        )),
+    };
 
     if let Err(message) = outcome {
         warn!("[Updater] {message}");
@@ -286,8 +435,6 @@ pub async fn check_and_install(app: &AppHandle, channel: UpdateChannel) {
             status.error = Some(failure_line(&message).to_string());
         });
     }
-
-    IN_FLIGHT.store(false, Ordering::SeqCst);
 }
 
 /// What Settings shows after a check that did not finish. The raw reason
@@ -330,9 +477,15 @@ async fn run_check(app: &AppHandle, channel: UpdateChannel) -> Result<(), String
         .build()
         .map_err(|e| format!("could not build the updater: {e}"))?;
 
-    let found = updater
-        .check()
+    let found = tokio::time::timeout(FEED_TIMEOUT, updater.check())
         .await
+        .map_err(|_| {
+            format!(
+                "the {} feed did not answer in {}s",
+                channel.as_str(),
+                FEED_TIMEOUT.as_secs()
+            )
+        })?
         .map_err(|e| format!("could not read the {} feed: {e}", channel.as_str()))?;
 
     let Some(update) = found else {
@@ -367,6 +520,13 @@ async fn run_check(app: &AppHandle, channel: UpdateChannel) -> Result<(), String
         return Ok(());
     }
 
+    // Before the download: what is never downloaded can never be installed.
+    if let Some(line) = hold_for_this_mac(&update) {
+        warn!("[Updater] holding {version}: {line}");
+        announce_hold(app, version, notes, line);
+        return Ok(());
+    }
+
     info!("[Updater] {version} is available; downloading");
     update_status(app, |status| {
         status.stage = UpdateStage::Downloading;
@@ -377,15 +537,23 @@ async fn run_check(app: &AppHandle, channel: UpdateChannel) -> Result<(), String
 
     // `on_chunk` is called per chunk with the chunk's length, so the running
     // total is ours to keep. The closure is synchronous and must stay cheap:
-    // it runs between reads of the socket.
+    // it runs between reads of the socket. The status always holds the true
+    // count; the UI is told every `PROGRESS_STEP` bytes.
     let progress_app = app.clone();
+    let mut seen: u64 = 0;
+    let mut announced: u64 = 0;
     let bytes = update
         .download(
             move |chunk, total| {
-                update_status(&progress_app, |status| {
-                    status.downloaded_bytes += chunk as u64;
+                seen += chunk as u64;
+                let snapshot = mutate_status(|status| {
+                    status.downloaded_bytes = seen;
                     status.total_bytes = total;
                 });
+                if progress_worth_announcing(seen, announced, total) {
+                    announced = seen;
+                    announce_status(&progress_app, &snapshot);
+                }
             },
             || debug!("[Updater] download finished and verified"),
         )
@@ -556,6 +724,113 @@ mod tests {
             "{endpoint}"
         );
         assert!(!endpoint.contains("/releases/latest/"), "{endpoint}");
+    }
+
+    #[test]
+    fn one_check_at_a_time_and_the_slot_comes_back_when_it_ends() {
+        let flag = AtomicBool::new(false);
+        let first = InFlightClaim::take(&flag);
+        assert!(first.is_some());
+        assert!(InFlightClaim::take(&flag).is_none(), "a second check waits");
+        drop(first);
+        assert!(
+            InFlightClaim::take(&flag).is_some(),
+            "the slot is free again"
+        );
+    }
+
+    #[test]
+    fn the_slot_comes_back_when_a_check_panics() {
+        let flag = AtomicBool::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _claim = InFlightClaim::take(&flag);
+            panic!("the check blew up");
+        }));
+        assert!(result.is_err());
+        assert!(
+            InFlightClaim::take(&flag).is_some(),
+            "a panic must not strand every later check as already running"
+        );
+    }
+
+    #[test]
+    fn download_progress_is_announced_in_steps_and_at_the_end() {
+        assert!(!progress_worth_announcing(16 * 1024, 0, Some(50_000_000)));
+        assert!(progress_worth_announcing(
+            PROGRESS_STEP,
+            0,
+            Some(50_000_000)
+        ));
+        assert!(!progress_worth_announcing(
+            PROGRESS_STEP + 10,
+            PROGRESS_STEP,
+            None
+        ));
+        // The last chunk is announced however small.
+        assert!(progress_worth_announcing(1_000, 900, Some(1_000)));
+    }
+
+    #[test]
+    fn a_hung_check_is_bounded() {
+        assert!(FEED_TIMEOUT < CHECK_DEADLINE);
+        assert!(CHECK_DEADLINE < CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn a_mac_below_the_declared_floor_is_held_and_told_which_macos() {
+        let line = macos_hold_line("0.9.0", Some("14.0"), Some("12.7.6")).unwrap_or_default();
+        assert!(line.contains("0.9.0"), "{line}");
+        assert!(line.contains("macOS 14.0 or later"), "{line}");
+        assert!(line.contains("12.7.6"), "{line}");
+        assert!(!line.contains('\u{2014}'), "{line}");
+    }
+
+    #[test]
+    fn a_mac_at_or_above_the_floor_takes_the_update() {
+        for host in ["14", "14.0", "14.0.0", "14.6.1", "15.0", "26.1"] {
+            assert_eq!(
+                macos_hold_line("0.9.0", Some("14.0"), Some(host)),
+                None,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_compare_as_numbers_not_text() {
+        assert!(macos_hold_line("0.9.0", Some("12.3"), Some("12.10")).is_none());
+        assert!(macos_hold_line("0.9.0", Some("12.10"), Some("12.3")).is_some());
+        assert!(macos_hold_line("0.9.0", Some("10.15"), Some("9.0")).is_some());
+        assert!(macos_hold_line("0.9.0", Some("14.0.1"), Some("14.0")).is_some());
+    }
+
+    /// Every release published before the floor was written into the feed.
+    #[test]
+    fn a_feed_that_declares_no_floor_holds_nothing() {
+        assert_eq!(macos_hold_line("0.9.0", None, Some("12.0")), None);
+        assert_eq!(macos_hold_line("0.9.0", None, None), None);
+    }
+
+    /// A wrong hold is undone by the next check; a wrong install leaves an app
+    /// that will not open. So a declared floor has to be proven met.
+    #[test]
+    fn an_unreadable_host_version_holds_when_a_floor_is_declared() {
+        for host in [None, Some(""), Some("sonoma"), Some("0.0")] {
+            let line = macos_hold_line("0.9.0", Some("14.0"), host).unwrap_or_default();
+            assert!(line.contains("macOS 14.0 or later"), "{host:?}: {line}");
+            assert!(line.contains("couldn't read"), "{host:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_floor_holds_and_is_not_repeated_to_the_person() {
+        for floor in ["", "14.x", "14..0", "14.0.0.1", "+14", "latest"] {
+            let line = macos_hold_line("0.9.0", Some(floor), Some("26.0")).unwrap_or_default();
+            assert!(
+                line.contains("couldn't tell which macOS"),
+                "{floor:?}: {line}"
+            );
+        }
     }
 
     #[test]

@@ -48,6 +48,12 @@ pub struct Navigation {
     pub row: Option<&'static str>,
     /// Re-read every setting from Rust before drawing: the agent changed one.
     pub reload: bool,
+    /// One option to **offer** on `row`, from a `juno://settings/<pane>?suggest=`
+    /// link. Display state only: the window draws a single button for it and
+    /// the write runs through the window's own path when it is pressed. Always
+    /// a string borrowed from the setting's registry allowlist, never from the
+    /// URL. `None` on every other navigation.
+    pub suggest: Option<&'static str>,
 }
 
 /// A navigation asked for while the window did not exist. The window takes it
@@ -107,6 +113,22 @@ pub fn definition() -> ToolDefinition {
         api_type: None,
         beta_flag: None,
     }
+}
+
+/// Offer the settings tool to the API providers (Anthropic, OpenAI, Gemini,
+/// Copilot). The CLI providers get it through `juno_mcp`; without this the
+/// API paths never saw it, so "stop saying hello" could not work there
+/// (LAC-9893). Same definition, same `run`, same guardrails.
+pub async fn register_settings_tool(
+    provider: &crate::agent::implementations::tool_provider::LocalToolProvider,
+    app_handle: AppHandle,
+) {
+    let executor = move |input: Value| {
+        let handle = app_handle.clone();
+        async move { run(&handle, input).await }
+    };
+    provider.register_async_tool(definition(), executor).await;
+    info!("Registered settings tool");
 }
 
 /// Run one call. An `Err` is a message for the model to read and act on.
@@ -240,6 +262,7 @@ async fn set(app: &AppHandle, key: SettingKey, raw: &Value) -> Result<Value, Str
                 pane: row_visible.then_some(spec.pane.id()),
                 row: row_visible.then_some(spec.row),
                 reload: true,
+                suggest: None,
             },
         );
     }
@@ -279,6 +302,7 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
             pane: pane.map(registry::Pane::id),
             row: None,
             reload: false,
+            suggest: None,
         },
     )
     .await?;
@@ -287,6 +311,28 @@ pub async fn open_pane(app: &AppHandle, pane: Option<registry::Pane>) -> Result<
         "turned_on_advanced_settings": turned_on_advanced,
         "link": crate::deep_link::settings_link(pane, None),
     }))
+}
+
+/// Open the window on a pane and, with `row`, point at that row. For rows that
+/// are not a setting, so have no [`SettingKey`] to highlight.
+pub(crate) async fn show_pane(
+    app: &AppHandle,
+    pane: registry::Pane,
+    row: Option<&'static str>,
+) -> Result<(), String> {
+    if pane.advanced() && !advanced_on(app).await {
+        set_advanced(app, true).await?;
+    }
+    show(
+        app,
+        Navigation {
+            pane: Some(pane.id()),
+            row,
+            reload: false,
+            suggest: None,
+        },
+    )
+    .await
 }
 
 /// The tool's `highlight`: the name is resolved leniently (exact id, then an id's
@@ -312,6 +358,30 @@ pub async fn follow_name(app: &AppHandle, name: &str) -> Result<Value, String> {
 /// Open the window on a setting's pane, scroll to its row and flash it. The one
 /// path for the tool's `highlight` and for `juno://settings?highlight=` links.
 pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String> {
+    point_at(app, key, None).await
+}
+
+/// The same, with one of the setting's own options **offered**: the row gets a
+/// single button for it and nothing changes until the person presses it. The
+/// one path for `juno://settings/<pane>?suggest=` links.
+///
+/// `option` is a string from that setting's [`registry::suggestible_option`]
+/// allowlist, which is the only way to obtain one, so an option a link merely
+/// asked for cannot reach here. Writing is not this function's job and it does
+/// none: the button the window draws runs the window's own write path.
+pub async fn suggest(
+    app: &AppHandle,
+    key: SettingKey,
+    option: &'static str,
+) -> Result<Value, String> {
+    point_at(app, key, Some(option)).await
+}
+
+async fn point_at(
+    app: &AppHandle,
+    key: SettingKey,
+    offer: Option<&'static str>,
+) -> Result<Value, String> {
     let spec = key.spec();
     // A beta-only row is not on screen without beta features: open its pane.
     if !offered(&spec, beta_on(app)) {
@@ -330,16 +400,24 @@ pub async fn highlight(app: &AppHandle, key: SettingKey) -> Result<Value, String
             pane: Some(spec.pane.id()),
             row: Some(spec.row),
             reload: false,
+            suggest: offer,
         },
     )
     .await?;
-    Ok(json!({
+    let mut result = json!({
         "highlighted": spec.label,
         "pane": spec.pane.name(),
         "link": crate::deep_link::settings_link(Some(spec.pane), Some(key)),
         "protected": spec.protected,
         "turned_on_advanced_settings": turned_on_advanced,
-    }))
+    });
+    if let Some(option) = offer {
+        // Said plainly, because "offered" and "changed" are the whole
+        // distinction this feature rests on.
+        result["offered"] = json!(option);
+        result["changed"] = json!(false);
+    }
+    Ok(result)
 }
 
 /// The sidebar switch's own write path, which also tells an open window.
@@ -385,6 +463,19 @@ fn shortcut_row(triggers: &[crate::triggers::Trigger], target: TriggerTarget) ->
     triggers
         .iter()
         .position(|t| t.target == target && t.gesture != Gesture::Say)
+}
+
+/// What Juno says when it is asked to rebind a shortcut and there is no key or
+/// mouse row to rebind. The pane is named from [`registry::Pane::name`] rather
+/// than typed out, because a typed-out label drifts: the sidebar has read
+/// "Shortcuts" since #870 while this message still sent people to "Triggers"
+/// (LAC-7989). `Pane::Triggers` is the variant; "Shortcuts" is what it shows.
+fn no_shortcut_row_message() -> String {
+    format!(
+        "There is no key or mouse trigger for that yet. \
+         Ask the person to add one in Settings > {}.",
+        registry::Pane::Triggers.name()
+    )
 }
 
 fn binding_value(binding: Option<&Binding>) -> Value {
@@ -456,6 +547,7 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
             return Ok((current, Some(json!(choices))));
         }
         K::PlaySounds => json!(manager(app)?.get_audio_settings().await?.sound_enabled),
+        K::LaunchGreeting => json!(manager(app)?.get_audio_settings().await?.launch_greeting),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }
@@ -488,6 +580,19 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
                     .smooth_mouse_movement
             )
         }
+        K::DictationModel => {
+            use crate::commands::stt_models as stt;
+            // The status call is the one source of truth for which model the
+            // engine is really running; the pane reads the same thing.
+            let status = stt::get_stt_models_status(app.clone()).await?;
+            let current = stt::tier_for(&status.arch, &status.active_id)
+                .map(|tier| json!(tier.key))
+                // An Advanced row outside the three tiers has no tier to
+                // name, so name the model. `set` still only takes a tier.
+                .unwrap_or_else(|| json!(status.active_id));
+            let choices: Vec<Value> = stt::TIER_KEYS.iter().map(|key| json!(key)).collect();
+            return Ok((current, Some(json!(choices))));
+        }
         K::PermissionMode => json!(manager(app)?.get_agent_settings().await?.permission_mode),
         K::AskBeforeSend => json!(crate::agent::providers::cli_approval::is_enabled(app)),
         K::MouseControl => json!(manager(app)?.get_agent_settings().await?.mouse_control),
@@ -502,9 +607,8 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
                 K::Model => json!(active.and_then(|p| p.model.clone())),
                 // Never the key or the prompt themselves: only whether there is one.
                 K::ApiKey => set_or_not(
-                    active
-                        .and_then(|p| p.api_key.as_deref())
-                        .is_some_and(|k| !k.trim().is_empty()),
+                    crate::agent::providers::Provider::from_str(&providers.active_provider)
+                        .is_some_and(|p| crate::secrets::provider_key(&p).is_some()),
                 ),
                 K::SystemPrompt => set_or_not(
                     active
@@ -659,6 +763,9 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
             )
             .await?;
         }
+        K::LaunchGreeting => {
+            crate::greeting::set_launch_greeting(app.clone(), want_bool(change)?).await?;
+        }
         K::BetaFeatures => {
             // Saves, and announces `beta-features-changed` so an open window follows.
             crate::commands::settings::set_beta_features(app.clone(), want_bool(change)?).await?;
@@ -679,10 +786,7 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
             let shortcut = want_text(change)?.to_string();
             let target = shortcut_target(key);
             let mut triggers = app_state(app)?.get_triggers()?;
-            let index = shortcut_row(&triggers, target).ok_or(
-                "There is no key or mouse trigger for that yet. Ask the person to add one in \
-                 Settings > Triggers.",
-            )?;
+            let index = shortcut_row(&triggers, target).ok_or_else(no_shortcut_row_message)?;
             if let Some(row) = triggers.get_mut(index) {
                 row.binding = Some(Binding::Keyboard { shortcut });
             }
@@ -713,6 +817,46 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
                 app.clone(),
             )
             .await?;
+        }
+        K::DictationModel => {
+            use crate::commands::stt_models as stt;
+            // A tier, resolved to this Mac's model for it. The tier is what
+            // the registry declares and what a link can name, because the
+            // model behind a tier differs between Intel and Apple Silicon.
+            let tier = want_text(change)?;
+            let arch = stt::current_arch();
+            let model_id = stt::model_for_tier(&arch, tier)
+                .ok_or_else(|| format!("There is no {tier} dictation model on this Mac."))?;
+            // The pane's own path. It refuses a model that is not downloaded
+            // yet rather than starting a download of hundreds of megabytes
+            // that nobody asked for.
+            if let Err(e) = stt::use_stt_model(model_id.to_string(), app.clone()).await {
+                // Name the next step, but only for the one refusal it answers.
+                // An unreadable file or an engine fault is not something a
+                // link helps with, and telling the agent to send one would be
+                // a wrong next step rather than no next step. Which case this
+                // is comes from the catalog, never from the error text, which
+                // `detect-string-error-patterns.sh` exists to keep out.
+                let not_on_disk = stt::get_stt_models_status(app.clone())
+                    .await
+                    .ok()
+                    .and_then(|status| status.models.into_iter().find(|m| m.id == model_id))
+                    .is_some_and(|m| !m.downloaded);
+                // The link comes from `suggest_link`, the inverse of the
+                // `?suggest=` parser, rather than a `format!` here: a URL
+                // written by hand is one the parser can drift away from, and
+                // it returns `None` for anything the allowlist would refuse
+                // to read back, so an unofferable option names no link.
+                let offer = crate::deep_link::suggest_link(K::DictationModel, tier);
+                return Err(match (not_on_disk, offer) {
+                    (true, Some(link)) => format!(
+                        "{e} I cannot start a download. To offer it instead, send the \
+                         person {link} - that opens Settings with one button and \
+                         changes nothing until they press it."
+                    ),
+                    _ => e,
+                });
+            }
         }
         K::AccountConnectors => {
             let provider = manager(app)?.get_provider_settings().await?.active_provider;
@@ -817,6 +961,26 @@ async fn apply_mcp(app: &AppHandle, change: McpChange) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message that sends someone to the pane must name the pane the way
+    /// the sidebar does. It said "Settings > Triggers" while the sidebar read
+    /// "Shortcuts" (LAC-7989, the same drift as the onboarding hint in #991).
+    #[test]
+    fn the_missing_shortcut_message_names_the_pane_as_the_sidebar_does() {
+        let msg = no_shortcut_row_message();
+        // Pinned as one substring, so the pane has to be named in the place
+        // that actually routes the person, not merely mentioned somewhere.
+        let route = format!("Settings > {}", registry::Pane::Triggers.name());
+        assert!(
+            msg.contains(&route),
+            "must route to the pane as the sidebar shows it (\"{route}\"): {msg}"
+        );
+        assert!(
+            !msg.contains("Triggers"),
+            "\"Triggers\" is the enum variant and the store key, never a label \
+             shown to a person; the sidebar has read \"Shortcuts\" since #870: {msg}"
+        );
+    }
 
     #[test]
     fn the_definition_offers_every_action_and_names_the_tool() {
@@ -923,6 +1087,7 @@ mod tests {
                 pane: Some("voice"),
                 row: Some("juno-voice"),
                 reload: false,
+                suggest: None,
             });
         }
         assert!(take_pending_navigation().is_some());
@@ -966,5 +1131,17 @@ mod tests {
         for key in SettingKey::ALL.iter().filter(|k| k.spec().protected) {
             assert!(registry::authorize_set(*key, &json!(true)).is_err());
         }
+    }
+
+    /// The API providers must be offered the tool: the factory that builds
+    /// every provider's tool set has to register it (LAC-9893).
+    #[test]
+    fn factory_registers_the_settings_tool_for_api_providers() {
+        let factory = include_str!("../providers/factory.rs");
+        assert!(
+            factory.contains("settings_tool::register_settings_tool("),
+            "providers/factory.rs must register the settings tool"
+        );
+        assert_eq!(definition().name, tool_names::SETTINGS);
     }
 }

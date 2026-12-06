@@ -67,6 +67,7 @@ pub mod core {
 pub mod agent {
     pub const SUBMIT_QUERY: &str = "submit_query";
     pub const DISPATCH_QUERY: &str = "dispatch_query";
+    pub const CLI_SETUP_RUN: &str = "cli_setup_run";
     pub const GET_AGENT_MODE: &str = "get_agent_mode";
     pub const SET_AGENT_MODE: &str = "set_agent_mode";
     pub const GET_AGENT_TRIGGER_MODE: &str = "get_agent_trigger_mode";
@@ -84,8 +85,8 @@ pub mod providers {
     pub const GET_ACTIVE_PROVIDER: &str = "get_active_provider";
     pub const SET_ACTIVE_PROVIDER: &str = "set_active_provider";
     pub const VALIDATE_PROVIDER_MODEL: &str = "validate_provider_model";
-    pub const GET_PROVIDER_MODELS: &str = "get_provider_models";
     pub const UPDATE_PROVIDER_API_KEY: &str = "update_provider_api_key";
+    pub const CLEAR_PROVIDER_API_KEY: &str = "clear_provider_api_key";
     pub const UPDATE_PROVIDER_MODEL: &str = "update_provider_model";
     pub const UPDATE_PROVIDER_MAX_TOKENS: &str = "update_provider_max_tokens";
     pub const UPDATE_PROVIDER_TEMPERATURE: &str = "update_provider_temperature";
@@ -93,6 +94,9 @@ pub mod providers {
     pub const UPDATE_PROVIDER_LOAD_ACCOUNT_MCP: &str = "update_provider_load_account_mcp";
     pub const GET_PROVIDER_SETTINGS: &str = "get_provider_settings";
     pub const CHECK_API_KEYS_AVAILABLE: &str = "check_api_keys_available";
+    pub const GET_COPILOT_STATUS: &str = "get_copilot_status";
+    pub const IMPORT_COPILOT_CLI_SIGN_IN: &str = "import_copilot_cli_sign_in";
+    pub const CHECK_PROVIDER_API_KEY: &str = "check_provider_api_key";
 }
 
 /// Always listening command names
@@ -125,6 +129,14 @@ pub mod stt_models {
     pub const SET_LIVE_PARTIAL_TRANSCRIPTION: &str = "set_live_partial_transcription";
 }
 
+/// Whether model weights can be fetched from Hugging Face on this network.
+pub mod model_host {
+    /// Ask again. The Retry button in Models.
+    pub const RECHECK: &str = "recheck_model_host";
+    /// What is known, without asking.
+    pub const GET_STATUS: &str = "get_model_host_status";
+}
+
 /// Microphone and speaker choices, and Juno's voice.
 pub mod audio {
     pub const LIST_AUDIO_DEVICES: &str = "list_audio_devices";
@@ -155,6 +167,8 @@ pub mod tts {
     pub const SET_CHATTERBOX_SETTINGS: &str = "set_chatterbox_settings_command";
     pub const GET_SUPERTONIC_SETTINGS: &str = "get_supertonic_settings_command";
     pub const SET_SUPERTONIC_SETTINGS: &str = "set_supertonic_settings_command";
+    pub const SET_ACCOUNT_KEY: &str = "set_tts_account_key_command";
+    pub const HAS_ACCOUNT_KEY: &str = "has_tts_account_key_command";
 }
 
 /// Dictation command names
@@ -167,6 +181,8 @@ pub mod dictation {
     pub const SET_DICTATION_INSERTION_MODE: &str = "set_dictation_insertion_mode";
     pub const GET_DICTATION_CLEANUP_STATUS: &str = "get_dictation_cleanup_status";
     pub const SET_DICTATION_CLEANUP_ENABLED: &str = "set_dictation_cleanup_enabled";
+    pub const GET_DICTATION_DICTIONARY: &str = "get_dictation_dictionary";
+    pub const SET_DICTATION_DICTIONARY: &str = "set_dictation_dictionary";
     pub const OPEN_APPLE_INTELLIGENCE_SETTINGS: &str = "open_apple_intelligence_settings";
     pub const FORCE_RESET_DICTATION_STATE: &str = "force_reset_dictation_state";
     pub const GET_DICTATION_COMPREHENSIVE_STATUS: &str = "get_dictation_comprehensive_status";
@@ -196,6 +212,12 @@ pub mod permissions {
     pub const PERMISSION_MOMENT: &str = "permission_moment";
     /// Lets macOS raise its Automation dialog, after Juno has explained it
     pub const ALLOW_AUTOMATION: &str = "allow_automation_permission";
+    /// The ask Juno has already made and nobody has answered yet, so a surface
+    /// that was not on screen when it was made can still show the question
+    pub const STANDING_ASK: &str = "standing_permission_ask";
+    /// Not now: forget the standing ask, so opening another surface does not
+    /// put the same question back
+    pub const DISMISS_ASK: &str = "dismiss_permission_ask";
     pub const GET_PERMISSION_DIAGNOSTICS: &str = "get_permission_diagnostics";
     pub const RESET_PERMISSION_GRANT: &str = "reset_permission_grant";
     pub const OPEN_SYSTEM_PREFERENCES: &str = "open_system_preferences";
@@ -355,6 +377,8 @@ pub mod agent_sessions {
 /// App-level commands: build info, config directory, diagnostics
 pub mod app {
     pub const GET_BUILD_INFO: &str = "get_build_info";
+    /// A page's console output and uncaught errors, into Juno's log.
+    pub const FRONTEND_LOG: &str = "frontend_log";
     /// Network and provider health, for the bar's status dot.
     pub const GET_CONNECTIVITY: &str = "get_connectivity";
     /// What is still loading after launch, for the bar's status dot.
@@ -377,10 +401,12 @@ pub mod bar {
     pub const SET_BAR_FRAME: &str = "set_bar_frame";
     pub const SET_BAR_HIT_REGIONS: &str = "set_bar_hit_regions";
     pub const SET_BAR_OVER_MENU_BAR: &str = "set_bar_over_menu_bar";
+    pub const SET_BAR_CHAT_OPEN: &str = "set_bar_chat_open";
     pub const POINTER_HELD: &str = "bar_pointer_held";
     pub const DRAG_RELEASED: &str = "bar_drag_released";
     pub const ORDER_ABOVE_SNAP_WELLS: &str = "bar_order_above_snap_wells";
     pub const ENSURE_SNAP_WELLS_OVERLAYS: &str = "ensure_snap_wells_overlays";
+    pub const PLACE_SNAP_WELLS_OVERLAY: &str = "place_snap_wells_overlay";
     pub const SHOW_BAR_WHEN_READY: &str = "show_bar_when_ready";
     pub const SET_BAR_PANE_OPEN: &str = "set_bar_pane_open";
     pub const UI_GET_BAR_CONFIG: &str = "ui_get_bar_config";
@@ -396,9 +422,25 @@ pub mod conversations {
     pub const NEW_CONVERSATION: &str = "new_conversation";
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
     pub const GET_CURRENT_CONVERSATION_ID: &str = "get_current_conversation_id";
+    pub const CONVERSATION_SEEN_COMMIT: &str = "conversation_seen_commit";
+    pub const CONVERSATION_UNSEEN_SINCE: &str = "conversation_unseen_since";
     pub const OPEN_CLAUDE_TURN_CONVERSATION: &str = "open_claude_turn_conversation";
-    pub const SAVE_CHAT_EXPORT: &str = "save_chat_export";
-    pub const LOAD_CHAT_IMPORT: &str = "load_chat_import";
+}
+
+/// What is typed in a message box and not sent yet
+pub mod drafts {
+    pub const GET_DRAFT: &str = "get_draft";
+    pub const SAVE_DRAFT: &str = "save_draft";
+}
+
+/// Messages queued while Juno works
+pub mod message_queue {
+    pub const GET: &str = "get_message_queue";
+    pub const REMOVE: &str = "remove_queued_message";
+    pub const EDIT: &str = "edit_queued_message";
+    pub const MOVE_UP: &str = "move_queued_message_up";
+    pub const SEND_NOW: &str = "send_queued_message_now";
+    pub const TAKE_RETURNED: &str = "take_returned_draft";
 }
 
 /// Developer tools panel
@@ -418,6 +460,11 @@ pub mod desktop {
     pub const GLOBAL_TYPE_TEXT: &str = "global_type_text";
     pub const GET_FOCUSED_ELEMENT_INFO: &str = "get_focused_element_info";
     pub const GET_SELECTED_TEXT: &str = "get_selected_text";
+}
+
+/// Filing a bug or a feature request from inside Juno
+pub mod issue_report {
+    pub const OPEN: &str = "open_issue_report";
 }
 
 /// File access from the developer tools panel
@@ -468,6 +515,14 @@ pub mod intro {
     pub const REPLAY: &str = "replay_intro";
 }
 
+/// What Juno remembers about the person
+pub mod persistent_memory {
+    pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const GET_MEMORY_PANE_NOTE: &str = "get_memory_pane_note";
+    pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
+    pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
+}
+
 /// Scheduled automations
 pub mod scheduler {
     pub const LIST_SCHEDULED_TASKS: &str = "list_scheduled_tasks";
@@ -484,30 +539,16 @@ pub mod shortcuts {
     pub const VALIDATE_KEYBOARD_SHORTCUT: &str = "validate_keyboard_shortcut";
 }
 
+/// Launch greeting
+pub mod greeting {
+    pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
+}
+
 /// Sound effects
 pub mod sound {
     pub const GET_SOUND_ENABLED: &str = "get_sound_enabled";
     pub const SET_SOUND_ENABLED: &str = "set_sound_enabled";
-    pub const GET_AVAILABLE_SOUNDS: &str = "get_available_sounds";
-    pub const PLAY_SOUND_BY_TYPE: &str = "play_sound_by_type";
-    pub const PLAY_SOUND_FILE: &str = "play_sound_file";
-    pub const PLAY_NOTIFICATION_SOUND: &str = "play_notification_sound";
-    pub const PLAY_SUCCESS_SOUND: &str = "play_success_sound";
     pub const PLAY_ERROR_SOUND: &str = "play_error_sound";
-    pub const PLAY_ALERT_SOUND: &str = "play_alert_sound";
-    pub const PLAY_AGENT_START_SOUND: &str = "play_agent_start_sound";
-    pub const PLAY_AGENT_SUCCESS_SOUND: &str = "play_agent_success_sound";
-    pub const PLAY_AGENT_ERROR_SOUND: &str = "play_agent_error_sound";
-    pub const PLAY_AGENT_ATTENTION_SOUND: &str = "play_agent_attention_sound";
-    pub const PLAY_VOICE_START_SOUND: &str = "play_voice_start_sound";
-    pub const PLAY_VOICE_END_SOUND: &str = "play_voice_end_sound";
-    pub const PLAY_VOICE_ERROR_SOUND: &str = "play_voice_error_sound";
-    pub const PLAY_DICTATION_START_SOUND: &str = "play_dictation_start_sound";
-    pub const PLAY_DICTATION_END_SOUND: &str = "play_dictation_end_sound";
-    pub const PLAY_BOOT_SOUND: &str = "play_boot_sound";
-    pub const PLAY_SYSTEM_READY_SOUND: &str = "play_system_ready_sound";
-    pub const PLAY_CONNECTION_SOUND: &str = "play_connection_sound";
-    pub const PLAY_DISCONNECTION_SOUND: &str = "play_disconnection_sound";
 }
 
 /// Tool approval and configuration

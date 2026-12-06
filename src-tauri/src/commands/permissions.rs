@@ -102,6 +102,24 @@ pub async fn check_permissions_status_native(app: AppHandle) -> Result<Permissio
         }
     }
 
+    // Behind the lock screen the OS reports Accessibility and Screen Recording
+    // as untrusted whatever is granted. Answer with the last reading we have, even
+    // a stale one, and never store this one: it would read as "missing" for the
+    // whole cache window after the unlock (LAC-9311). Known gap: with an empty
+    // cache (launched or invalidated while locked) there is nothing to return,
+    // so the OS reading is passed through uncached; the unlock notification
+    // re-reads it. Gates (`permission_gate::require`) are unaffected: they
+    // probe the lock themselves and never show a card while locked.
+    let locked = crate::platform::session_lock::is_locked();
+    if locked {
+        if let Ok(cache) = PERMISSIONS_CACHE.lock() {
+            if let Some((_, ref state)) = *cache {
+                debug!("Screen is locked; returning the last permissions reading");
+                return Ok(state.clone());
+            }
+        }
+    }
+
     debug!("Checking macOS permissions status using native APIs (no password prompts)");
 
     let app_name = app.package_info().name.clone();
@@ -135,10 +153,13 @@ pub async fn check_permissions_status_native(app: AppHandle) -> Result<Permissio
     debug!("Native permissions checked - no password prompts required");
     debug!("Permissions state: {:?}", permissions_state);
 
-    // Store result in cache for subsequent calls within the TTL window.
-    match PERMISSIONS_CACHE.lock() {
-        Ok(mut cache) => *cache = Some((Instant::now(), permissions_state.clone())),
-        Err(_) => warn!("Failed to update permissions cache — lock poisoned"),
+    // Store result in cache for subsequent calls within the TTL window, unless
+    // it was read behind the lock screen (or the screen locked mid-read).
+    if !locked && !crate::platform::session_lock::is_locked() {
+        match PERMISSIONS_CACHE.lock() {
+            Ok(mut cache) => *cache = Some((Instant::now(), permissions_state.clone())),
+            Err(_) => warn!("Failed to update permissions cache — lock poisoned"),
+        }
     }
 
     Ok(permissions_state)
@@ -190,6 +211,11 @@ pub async fn get_permissions_state(app: AppHandle) -> Result<PermissionsState, S
 /// Subsequent calls: opens System Settings directly (dialog already shown this launch).
 #[tauri::command]
 pub async fn request_accessibility_permission_native(app: AppHandle) -> Result<bool, String> {
+    // A locked screen reads as "untrusted"; opening Settings now would be for nothing.
+    if crate::platform::session_lock::is_locked() {
+        info!("Screen is locked; not asking for accessibility");
+        return Ok(false);
+    }
     // Juno is about to send them somewhere to answer a prompt, and the
     // bar floats above ordinary windows. Get out of the way first.
     step_aside_for_prompt(&app);
@@ -318,6 +344,11 @@ pub async fn request_microphone_permission_native(app: AppHandle) -> Result<bool
 /// Subsequent calls: opens System Settings directly (dialog already shown this launch).
 #[tauri::command]
 pub async fn request_screen_recording_permission_native(app: AppHandle) -> Result<bool, String> {
+    // A locked screen reads as "untrusted"; opening Settings now would be for nothing.
+    if crate::platform::session_lock::is_locked() {
+        info!("Screen is locked; not asking for screen recording");
+        return Ok(false);
+    }
     // Juno is about to send them somewhere to answer a prompt, and the
     // bar floats above ordinary windows. Get out of the way first.
     step_aside_for_prompt(&app);
@@ -703,7 +734,13 @@ pub async fn restart_app_after_permissions(app: AppHandle) -> Result<(), String>
     // Give a moment for the user to see any completion messages
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
-    app.restart();
+    // `request_restart`, not `restart()`: it always delivers `RunEvent::Exit`,
+    // so exit cleanup and `crash_marker::clean_exit` run. The command resolves
+    // just before the app exits.
+    // Mark the quit first so a launch landing before the exit waits (LAC-9538).
+    crate::single_instance::quitting();
+    app.request_restart();
+    Ok(())
 }
 
 /// Prompt user about app restart after permissions
@@ -858,6 +895,26 @@ pub async fn permission_moment(
     permission: String,
 ) -> Result<crate::permission_gate::PermissionMoment, String> {
     crate::permission_gate::moment_for(&permission)
+}
+
+/// The ask Juno has already made and nobody has answered yet, if there is one.
+///
+/// Every surface that can draw the card mounts after the `permission-needed`
+/// event it would have been drawn by: the Pill opens its pane *on* the event,
+/// and the Island mounts the conversation only on its chat face. So the card
+/// reads this once on mount, and the question survives being asked into a
+/// surface that was not there (juno#946).
+#[tauri::command]
+pub async fn standing_permission_ask(
+) -> Result<Option<crate::permission_gate::PermissionAsk>, String> {
+    Ok(crate::permission_gate::standing_ask())
+}
+
+/// Not now. Take the ask away so another surface does not put it back.
+#[tauri::command]
+pub async fn dismiss_permission_ask() -> Result<(), String> {
+    crate::permission_gate::forget_standing_ask();
+    Ok(())
 }
 
 /// Let macOS raise its Automation dialog, because the person pressed Allow.

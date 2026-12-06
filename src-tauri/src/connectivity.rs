@@ -39,6 +39,7 @@ pub enum Answerer {
     OpenAi,
     Gemini,
     Codex,
+    Copilot,
 }
 
 impl Answerer {
@@ -48,6 +49,7 @@ impl Answerer {
             Provider::OpenAI | Provider::Rig => Self::OpenAi,
             Provider::Gemini => Self::Gemini,
             Provider::CodexCli => Self::Codex,
+            Provider::Copilot => Self::Copilot,
         }
     }
 
@@ -57,6 +59,7 @@ impl Answerer {
             Self::OpenAi => "OpenAI",
             Self::Gemini => "Gemini",
             Self::Codex => "Codex",
+            Self::Copilot => "GitHub Copilot",
         }
     }
 
@@ -66,6 +69,9 @@ impl Answerer {
             Self::Claude => "api.anthropic.com",
             Self::OpenAi | Self::Codex => "api.openai.com",
             Self::Gemini => "generativelanguage.googleapis.com",
+            // Business and enterprise plans are served from a sibling host,
+            // but they share this one's network path.
+            Self::Copilot => "api.githubcopilot.com",
         }
     }
 }
@@ -262,6 +268,28 @@ pub fn blocked_reply(blocked: Blocked, query: &str, had_images: bool) -> Reply {
     }
 }
 
+pub fn signed_out_reply_line(answerer: Answerer) -> String {
+    format!(
+        "You're not signed in to {}, so I can't answer that. Sign in, then ask again.",
+        answerer.name()
+    )
+}
+
+/// The reply for a turn the provider refused because nobody is signed in:
+/// something the person can fix, so it says how, with the button that does.
+pub fn signed_out_reply(health: &Health) -> Reply {
+    let line = signed_out_reply_line(health.answerer);
+    Reply::card(
+        format!("{line}\n\n<OpenButton url=\"juno://settings/ai\" label=\"Sign in\" primary />"),
+        line,
+    )
+}
+
+/// Whether the person is signed in to the provider, as far as Juno knows.
+pub fn signed_out() -> bool {
+    current().status() == Status::SignedOut
+}
+
 /// The reply for a turn a lost connection ended partway.
 pub fn lost_mid_turn_reply(health: &Health, query: &str, had_images: bool) -> Reply {
     if health.network_up() {
@@ -311,8 +339,13 @@ pub fn network_up() -> bool {
     current().network_up()
 }
 
+/// Called on every path change the monitor reports, whether or not it changes
+/// what a surface shows. Model downloads care about a move from one usable
+/// network to another, which is not a change of status here but is a change
+/// of answer there.
 pub fn record_network(up: bool) {
     update(|h| h.network_changed(up));
+    crate::model_host::on_network_change(up);
 }
 
 pub fn record_provider_failure() {
@@ -371,6 +404,9 @@ async fn refresh_provider(app: &AppHandle) {
                 && claude_cli::last_known_sign_in() != SignIn::SignedOut
         }
         Provider::CodexCli => crate::agent::providers::codex_cli::is_codex_cli_available(),
+        Provider::Copilot => {
+            crate::agent::providers::copilot::last_known_sign_in() != SignIn::SignedOut
+        }
         _ => crate::agent::providers::startup_default::active_has_credential(&config),
     };
     let answerer = Answerer::for_provider(&provider);
@@ -536,6 +572,19 @@ mod tests {
         assert_eq!(health.status(), Status::SignedOut);
         assert_eq!(health.snapshot().label, "Not signed in to OpenAI");
         assert_eq!(health.blocked(), None);
+    }
+
+    #[test]
+    fn signed_out_says_how_to_fix_it() {
+        let mut health = Health::default();
+        health.provider_changed(Answerer::OpenAi, false);
+        let reply = signed_out_reply(&health);
+        assert_eq!(
+            reply.spoken,
+            "You're not signed in to OpenAI, so I can't answer that. Sign in, then ask again."
+        );
+        assert!(reply.display.contains("juno://settings/ai"));
+        assert!(!reply.failed, "being signed out is not a failure");
     }
 
     #[test]

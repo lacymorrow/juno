@@ -14,6 +14,7 @@ pub mod core;
 pub mod debug_utils;
 pub mod dev;
 pub mod dictation;
+pub mod frontend_log;
 pub mod safari_tools;
 pub mod starters;
 // Removed deprecated dictation_reset module
@@ -28,6 +29,7 @@ pub mod cloud_test;
 pub mod collaborative_ai_commands;
 pub mod config_file;
 pub mod conversations; // Conversation history: list/load/delete/new past chats
+pub mod cost_log; // Per-turn cost logging switch and CSV export (LAC-4127)
 pub mod debug_tools;
 pub mod dictation_state_manager;
 pub mod dock_icon; // Dock icon visibility and menu-bar-only mode recovery
@@ -36,7 +38,9 @@ pub mod enhanced_visual_reasoning_commands;
 pub mod error_recovery;
 pub mod escape_key_coordinator;
 pub mod filesystem;
+pub mod message_queue;
 // floating_bar and floating_panel modules removed - functionality migrated to ui_commands
+pub mod issue_report; // "Report Issue...": the prefilled GitHub issue form (LAC-5069)
 pub mod keyboard;
 pub mod mcp;
 pub mod media; // Live player state/control for <NowPlayingCard> (no fake state)

@@ -59,6 +59,8 @@ juno-cua get-clipboard
 juno-cua set-clipboard --content "copied text"
 
 # UI tree (accessibility tree)
+# `serve-mcp` also offers listElements / pressElement: controls by id, with ids
+# that stay put and repeat listings that send only what changed.
 juno-cua ui-tree
 juno-cua ui-tree --app "Safari"
 

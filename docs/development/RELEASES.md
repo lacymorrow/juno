@@ -27,8 +27,35 @@ downloads the signed `.app`, replaces `/Applications/Juno.app` (old copy goes
 to the Trash) and opens it. `--no-install` just downloads. A commit already
 built is downloaded again instead of rebuilt.
 
-**Pushing a `v*` tag by hand** (for example `bun run release minor` from a
-checkout) still builds a full release directly, skipping the prerelease step.
+**Pushing a `v*` tag by hand no longer builds.** Since LAC-7145 `build-tauri`
+runs in a `release` GitHub Environment whose deployment branch policy allows
+`main` and nothing else, so a build on a tag ref is refused before its first
+step. The gate fails such a push rather than building it. To build a tag shipx
+already cut, dispatch it on main:
+
+```bash
+gh workflow run release-tauri.yml --ref main -f tag=v0.9.0 -f prerelease=false
+```
+
+Note that only the *ref restriction* is live. Moving the credentials themselves
+into that environment is still outstanding and needs Lacy; see
+[Which of them belong in the `release` environment](#which-of-them-belong-in-the-release-environment)
+and LAC-7194.
+
+**That works only for a tag main already carries, at a `release:` commit.** The
+`release` environment restricts the ref the build *runs* on, not the ref it
+*checks out*, so `-f tag=` would otherwise have been a way to build any tree at
+all from an allowed ref. The gate therefore validates the input before anything
+is signed: it must be a real tag, pointing at a commit main already contains
+(`identical` or `behind` in `compare/main...<tag>`), whose message starts with
+`release:`. It is then resolved to a SHA once and the build checks out that SHA,
+so re-pointing the tag afterwards changes nothing. Anything else fails the gate
+by name (LAC-7166).
+
+In practice that means you dispatch a tag shipx already cut. To release a tree
+that has no such tag, merge it to main and let `release-every-merge.yml` cut
+one; `bun run release` (shipx) is unaffected either way, because it writes a
+`release:` commit that the gate skips in favour of that dispatch.
 
 **Latest is pinned to the highest version.** Builds finish out of order, and
 GitHub marks whichever full release was created last as Latest. After a full
@@ -80,11 +107,17 @@ mentions signing, so the failure looks like a corrupt download.
 
 ### In CI
 
-`.github/workflows/release-tauri.yml` exports whichever of `APPLE_CERTIFICATE`,
-`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-`APPLE_PASSWORD` and `APPLE_TEAM_ID` exist as repo secrets, and `tauri-action`
-signs and notarizes with them. With no secrets set the step exports nothing and
-the release build comes out unsigned.
+`.github/workflows/release-tauri.yml` signs with `APPLE_CERTIFICATE`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` and `APPLE_TEAM_ID`, and
+notarizes with an **App Store Connect API key**: all three of
+`APPLE_API_ISSUER`, `APPLE_API_KEY` and `APPLE_API_KEY_P8_B64`, which live in
+the `release` environment (LAC-6333). It is the only notarization path in CI.
+The app-specific-password path (`APPLE_ID` + `APPLE_PASSWORD`) was removed in
+LAC-8494.
+
+With none of the three API secrets and no signing identity, the release build
+comes out unsigned. Any other incomplete combination fails the signing step and
+names the missing secrets.
 
 ### Locally
 
@@ -142,9 +175,74 @@ is to ask for one by name.
 |--------|---------|--------|
 | `TAURI_SIGNING_PRIVATE_KEY` | Sign updater artifacts in CI | `cat ~/.tauri/juno.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Decrypt the private key | What you typed when generating the key |
-| `HOMEBREW_TAP_TOKEN` | Push to lacymorrow/homebrew-tap from CI | GitHub PAT with `repo` scope |
+| `HOMEBREW_TAP_TOKEN` | Push to lacymorrow/homebrew-tap from CI | GitHub PAT with `repo` scope. Move to `release` env |
+| `RELEASE_SSH_KEY` | Deploy key that pushes the release commit past the main ruleset | `scripts/apply-branch-protection.sh`. Move to `release` env |
+| `NPM_TOKEN` | Publish juno-cua | npm automation token. Move to `release` env |
 | `GITHUB_TOKEN` | Create releases | Automatic |
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Code sign and notarize the release build | See [Code signing and notarization](#code-signing-and-notarization-apple) |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID` | Code sign the release build | See [Code signing and notarization](#code-signing-and-notarization-apple) |
+| `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8_B64` | Notarize the release build (App Store Connect key). All three or none | See [Code signing and notarization](#code-signing-and-notarization-apple) |
+
+### Which of them belong in the `release` environment
+
+This repo is public and every fleet agent pushes with admin-level credentials,
+and **admins bypass rulesets**. There is no admin bypass for an environment's
+deployment branch policy, which is why the `release` environment (deployment
+branches: `main` only) is the instrument here rather than another rule. A secret
+held there cannot be read by a workflow on any other branch; a repo-scoped
+secret on a public repo can be read by anyone who can push a workflow file.
+
+Move these into **Settings → Environments → release → Environment
+secrets**, then **delete the repository-scoped copy** — step two is the one that
+closes anything. Moving a value needs the plaintext, so it is Lacy's to do;
+nothing breaks in the meantime, because a job naming an environment still
+resolves a repo-scoped secret (measured, run 42114623977).
+
+Of the ten names first listed here, three are done, six still hold a real value
+at repo scope, and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` holds an empty one, so
+it has nothing to move. Deleting the repo-scoped copy of any of the six breaks
+no workflow job except the guard itself, which reddens by design until the guard is updated to match: every consumer of every name in the table declares
+`environment: release`, re-verified against `origin/main` on 2026-11-09
+(`build-tauri`, `build-demo`, `release`, `homebrew`). Read the per-row status
+below rather than this count, and the guard rather than either.
+
+That last property is also why the first attempt at this was inert with no
+failing check anywhere (LAC-7194): the environment was attached and documented
+as done, none of the seven actually moved, the only value that did move was
+`APPLE_TEAM_ID` which was meant to stay, and every build kept resolving the rest
+from repo scope exactly as before. The exposure itself is not new -- these have
+been repo-scoped since September -- but believing it closed is.
+`.github/workflows/secret-scope-guard.yml` is the executable form of this
+table — it runs a job that names no environment, so a secret it can still read
+is a secret that is still repo-scoped, and it fails when reality stops matching
+what is declared here. After moving a secret, move its name from `PENDING` to
+`ENV_ONLY` in that file; the guard reddens until you do.
+
+| Secret | Why it moves |
+|--------|--------------|
+| `TAURI_SIGNING_PRIVATE_KEY` | **The updater trust root.** The app verifies only the minisign `pubkey` in `tauri.conf.json`, so this key alone can hand every install a malicious update. Read only by `release-tauri.yml`. |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Decrypts the above. **Nothing to move**: the stored value is empty, so the updater key carries no passphrase (unchanged since 2026-09-21). Already `ENV_ONLY` in the guard, which still bites the case that matters — a real passphrase stored at repo scope reddens rung 1. Deleting the empty repo-scoped copy is optional and changes nothing to the build: `release-tauri.yml` maps it into `env:` with `${{ secrets.… }}`, and an undefined secret evaluates to the empty string, so the bundler sees the same empty variable either way. It is left in place only because there is no material here to protect. |
+| `APPLE_ID` | **Not moving.** An Apple ID email address, not secret material (LAC-8701). No workflow reads it since LAC-8494 except the guard, which asserts the repo-scoped copy is present (`REPO_SCOPED_NOT_SECRET`). Deleting the secret reddens rung 2 until the name and its probe are removed from the guard. |
+| `APPLE_PASSWORD` | **Done** (LAC-7723, PR #982): **deleted**, not moved. The App Store Connect API key replaced it, and the value that had been stored could not authenticate anyway — seven consecutive 401s, and the signing step's shape check printed `APPLE_PASSWORD is 18 characters` on four runs, where an app-specific password is always exactly 19. `ENV_ONLY` in the guard so that storing a value under this name at repo scope again reddens rung 1, which would otherwise silently re-arm a notarization path nobody watches. |
+| `RELEASE_SSH_KEY` | **A direct write to `main`.** The deploy key provisioned to bypass the `main` ruleset (see `docs/rules/branch-protection.md`). Read only by the `release` job of `release-every-merge.yml`, which now declares `environment: release` (LAC-7170). |
+| `NPM_TOKEN` | Publishes `juno-cua`. Same job, same reason. |
+| `HOMEBREW_TAP_TOKEN` | Single-repo PAT that pushes `lacymorrow/homebrew-tap`. Read only by the `homebrew` job of `release-cua.yml`, which names `environment: release`. That became possible when the CLI release moved from a `cua-v*` tag push (a tag ref the main-only environment refuses, and a tag policy would protect nothing with no tag ruleset) to a dispatch from main that `release-every-merge.yml` starts (LAC-7267). |
+| `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_P8_B64` | Notarization (App Store Connect key). **Done 2026-11-09** (LAC-7193): created directly in the environment. They are `ENV_ONLY` in the guard, and no guard run has reddened, so no readable repo-scoped copy existed at any run since 2026-11-05; a copy added later reddens rung 1. Worth noting what that bought: the guard listed these three by name while they existed at neither scope, so creating them at repo scope would have failed a check on the next push to main. |
+
+Staying at repo scope, deliberately:
+
+- `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` —
+  `build-branch.yml` imports the certificate on arbitrary branches and `exit 1`s
+  without it, so scoping these would take "run Juno from a branch" with them. A
+  leaked certificate with no notarization credential cannot produce a build that
+  opens on a stranger's Mac, and it is revocable.
+- `APPLE_TEAM_ID` — not a secret. It is embedded in the public signing identity
+  string.
+- `GITHUB_TOKEN` — minted per run, already scoped.
+
+**Never add required reviewers to `release`.** `release-every-merge.yml`'s
+release job runs on every merge, so a reviewer rule would hold every merge
+behind a manual approval. Checked 2026-11-05: the environment's only protection
+rule is the branch policy.
 
 ## Local prerequisites
 
@@ -181,11 +279,15 @@ Builds `juno-cua` for `aarch64-apple-darwin` and `x86_64-apple-darwin`, then `li
 
 ### 4. Tag + push
 
-Tags both `v0.X.Y` (main app) and `cua-v0.X.Y` (CLI). Pushes triggers two workflows in parallel.
+Tags both `v0.X.Y` (main app) and `cua-v0.X.Y` (CLI). A tag push starts nothing: `release-every-merge.yml` dispatches `release-tauri.yml` and `release-cua.yml` from main, because only a main run can use the `release` environment (LAC-7267).
 
 ### 5. npm + homebrew (juno-cua only)
 
 `npm publish --access public` from `packages/juno-cua`. Updates `lacymorrow/homebrew-tap/Formula/juno-cua.rb` with new SHAs and version, commits, pushes.
+
+The formula rewrite is three pattern substitutions against a file in a repo this one does not control, so `scripts/update-homebrew-formula.sh` proves on disk that all three landed (version, both `cua-v*` download urls, both checksums) **before** anything is committed. It also proves each checksum is in the *right* platform block, which presence alone cannot: the two checksums are keyed to the `juno-cua-darwin-arm64.tar.gz` / `-x64.tar.gz` url above each one rather than to the order they appear in, so reordering the tap's `if Hardware::CPU.*` blocks keeps working instead of silently swapping the two SHAs (LAC-7748). A red `checksum in the wrong place` means a url no longer names the archive its block installs. A pattern that matches nothing — the formula reformatted, renamed, or grown a third platform block — fails the job rather than publishing a release whose tap still serves the previous version (LAC-7401). A red `Update Homebrew formula` step naming one of those means the formula's shape changed and the script needs updating, not that the release is broken; nothing was pushed to the tap. Tested by `scripts/__tests__/update-homebrew-formula.test.sh` in CI. The suite runs twice: on ubuntu in `release-report`, and on `macos-latest` in `homebrew-formula-macos`, because the release's own `homebrew` job runs on macOS and "the pattern matched nothing" is exactly where BSD and GNU tools diverge.
+
+The `homebrew` job reads that script from the **run's ref** (main), not from the built tree, because the rewriter is release *tooling* versioned with the workflow that calls it. A release dispatched from a branch that does not have the script therefore fails with `No such file`, which is the intended failure: pinning the rewriter to an older built tree would silently run that tree's version of it against today's tap.
 
 ### 6. CI Tauri build
 

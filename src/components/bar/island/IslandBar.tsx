@@ -30,17 +30,22 @@ import { cn } from "@/lib/utils";
 import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useTypeToFocus } from "@/hooks/useTypeToFocus";
+import { useDraft } from "@/hooks/useDraft";
+import { useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
+import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { isSendKey, useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
 import { MixedContentRenderer, splitHeroContent } from "@/components/ui/mixed-content-renderer";
+import { InlineMarkdown } from "@/components/ui/inline-markdown";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
 import { drivingLabel, type InputControlStatePayload } from "@/lib/inputControl";
 import { safeCleanupEventListener } from "@/lib/safeEventCleanup";
 import { cancelVoiceTurn, sendVoiceTurn } from "@/lib/voiceTurn";
-import { contentPlacement, contentRect, roomForContent } from "@/lib/steadyFrame";
+import { contentPlacement, contentRect, roomForContent, type Size } from "@/lib/steadyFrame";
 import type { ChatMessage } from "@/types/chat";
 import { IslandDot, IslandShell, IslandWords, ISLAND_EASE, ISLAND_GLOW } from "./IslandShell";
 import { LingerRing } from "./LingerRing";
@@ -54,6 +59,10 @@ import { useBarDragging } from "@/hooks/useBarSnapWells";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { useStartupReadiness } from "@/hooks/useStartupReadiness";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
+import { useMessageQueue } from "@/hooks/useMessageQueue";
+import { useScrollFade } from "@/hooks/useScrollFade";
+import { QueuedMessages } from "@/components/chat/QueuedMessages";
+import { joinDrafts, queuedHeight } from "@/lib/queuedMessages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { dotLabel } from "@/lib/pillStatus";
 import { ChatContainerV2 } from "@/components/chat/ChatContainerV2";
@@ -73,8 +82,12 @@ import {
   chatSizeInWindow,
   escapeIsRusts,
   islandEscapeStep,
+  islandFrameFor,
   rosterShown,
   rosterWidthFor,
+  SUGGESTION_GAP,
+  SUGGESTION_LIST_PAD,
+  SUGGESTION_ROW_H,
   ISLAND_WIDTH,
   LINGER_MS,
   SHADOW_PAD,
@@ -88,8 +101,9 @@ import {
   faceFor,
   isInputState,
   isRecording,
-  isRestingState,
   isWorkingState,
+  miniVoiceFor,
+  MINI_LABELS,
   latestTurn,
   lingerShouldRun,
   shapeFor,
@@ -105,7 +119,8 @@ import {
  * a capsule at rest (its controls under the pointer); past rest the island is
  * the text box, whatever Rust is doing, its placeholder saying what that is;
  * an answer streams in above the box, which stays as the follow-up field; a
- * component answer is the hero, edge to edge. The composer is one element for
+ * component with at most a one-paragraph caption is the hero, edge to edge
+ * (more prose than that and the whole answer is shown). The composer is one element for
  * the life of the island, so a draft or a dictation landing in it can never
  * lose its field to a state change (LAC-4240).
  *
@@ -121,10 +136,6 @@ const COMPONENT_ID = UI.ELEMENT_IDS_DYNAMIC_BAR;
 const HEADER_H = 36;
 /** Room under the answer body, above the composer's hairline. */
 const BODY_PAD_BOTTOM = 12;
-/** One row of the skill suggestions, and the list's own padding. */
-const SUGGESTION_ROW_H = 29;
-const SUGGESTION_LIST_PAD = 20;
-const SUGGESTION_GAP = 8;
 
 interface BarStateData {
   barState: string;
@@ -252,6 +263,21 @@ function LevelBars({ level }: { level: number }) {
   );
 }
 
+/** Three dots breathing in turn: Juno is working on it, and says nothing. Still under reduced motion. */
+function QuietWork() {
+  return (
+    <div className="flex h-6 w-6 shrink-0 items-center justify-center gap-[3px]" aria-hidden="true" data-testid="island-quiet-work">
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          className="block size-[3px] rounded-full bg-white/70 motion-safe:animate-pulse"
+          style={{ animationDelay: `${i * 160}ms` }}
+        />
+      ))}
+    </div>
+  );
+}
+
 const CONTROL =
   "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-white/55 transition-colors hover:bg-white/[0.14] hover:text-white";
 /** A control the native tracking area says is under the cursor, where CSS :hover cannot see. */
@@ -317,7 +343,7 @@ export function IslandBar() {
   const { sessions: agentSessions, focusSession } = useAgentSessions();
   const showGlowBorder = useShowGlowBorder();
   const sessionColor = agentSessions.find((s) => s.focused)?.display_color ?? "#0A84FF";
-  const flame = showGlowBorder ? flameForState(bar.barState, working, sessionColor) : null;
+  const flame = showGlowBorder ? flameForState(bar.barState, working, sessionColor, bar.isDictationMode) : null;
   const hero = useMemo(
     () => (visibleText ? splitHeroContent(visibleText, streaming) : null),
     [visibleText, streaming],
@@ -348,6 +374,28 @@ export function IslandBar() {
   draftRef.current = draft;
   const barRef = useRef(bar);
   barRef.current = bar;
+  // The draft is Rust's to keep, so it outlives this page. One put back (after
+  // a restart, or from another window) waits out of sight like a put-away one,
+  // unless the person is at the box.
+  useDraft(draft, setDraft, pasted, () => {
+    if (!composerFocused) setDismissed(true);
+  });
+  // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
+  // hands the text back here.
+  const showReturnedEndRef = useRef(false);
+  const queued = useMessageQueue("bar", (returned) => {
+    showReturnedEndRef.current = true;
+    changeDraft(joinDrafts(returned.text, draftRef.current));
+    pasted.add(returned.images);
+    setDismissed(false);
+    setComposerHeld(true);
+  });
+  // A message joining the queue brings a put-away box back, so it is seen.
+  const queuedCountRef = useRef(0);
+  useEffect(() => {
+    if (queued.length > queuedCountRef.current) setDismissed(false);
+    queuedCountRef.current = queued.length;
+  }, [queued.length]);
 
   // A reply that arrives while the island is up opens the answer. One that was
   // already there when it mounted (history) does not.
@@ -374,6 +422,10 @@ export function IslandBar() {
   // the follow-up under the answer).
   const dictatingNow = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   const spokenTurnRef = useRef(false);
+  const workingTurnRef = useRef(chat.isProcessing);
+  useLayoutEffect(() => {
+    workingTurnRef.current = chat.isProcessing;
+  }, [chat.isProcessing]);
   useEffect(() => {
     const state = bar.barState;
     if (dictatingNow) spokenTurnRef.current = false;
@@ -382,6 +434,9 @@ export function IslandBar() {
       state === UI.BAR_STATES_TRANSCRIBING && !bar.transcriptionProvisional && spokenTurnRef.current;
     if (decodingSpokenTurn || state === UI.BAR_STATES_SUBMITTING) {
       spokenTurnRef.current = false;
+      // A spoken follow-up while Juno works is queued: the turn on screen is
+      // still the one running, so its answer stays.
+      if (decodingSpokenTurn && workingTurnRef.current) return;
       setAnswerOpen(false);
     }
   }, [bar.barState, bar.transcriptionProvisional, dictatingNow]);
@@ -392,7 +447,9 @@ export function IslandBar() {
   const componentShown = !!hero && steppedBack !== key && !turn.approval;
   const dictation = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   // A pasted picture is a draft: the box is not the small bar while one waits.
-  const composerEngaged = draft.trim() !== "" || composerFocused || pasted.images.length > 0;
+  // A queued message keeps the box up too: its card lives there.
+  const composerEngaged =
+    draft.trim() !== "" || composerFocused || pasted.images.length > 0 || queued.length > 0;
   const face: Face = faceFor({
     state: bar.barState,
     answerOpen: answerShowing,
@@ -415,7 +472,19 @@ export function IslandBar() {
     maxHeightPx: COMPOSER_MAX_TEXT_PX,
     minHeightPx: COMPOSER_LINE_PX,
   });
-  const composerH = composerHeightFor(composer.height, pasted.images.length);
+  const composerH = composerHeightFor(composer.height, pasted.images.length) + queuedHeight(queued.length);
+  // Returned text taller than the box opens at its end, where the caret is.
+  useLayoutEffect(() => {
+    const el = composer.ref.current;
+    if (!el || !showReturnedEndRef.current) return;
+    showReturnedEndRef.current = false;
+    el.scrollTop = el.scrollHeight;
+  }, [draft, composer.ref]);
+  // After the scroll above, so the fade reads where the box ended up.
+  const composerFade = useScrollFade(composer.ref, {
+    value: draft,
+    canScroll: composer.height >= COMPOSER_MAX_TEXT_PX,
+  });
   const skill = useSkillAutocomplete({
     value: draft,
     onAccept: setDraft,
@@ -424,6 +493,8 @@ export function IslandBar() {
   const focusComposer = useCallback(() => {
     composer.ref.current?.focus();
   }, [composer.ref]);
+  // Type to focus: a key with nothing editable focused starts the message.
+  useTypeToFocus({ focus: focusComposer, recording: recording || dictatingNow });
   // Rust entering its input state is the composer opened on purpose (a
   // click, the type control, the Dock): bring a put-away draft back and put
   // the caret in it. Rust still in its input state just after the box was
@@ -447,12 +518,13 @@ export function IslandBar() {
     const images = imagesRef.current;
     // A turn is already on its way; Enter pressed twice must not send twice.
     // A picture on its own is a message ("what is this?").
-    if (!canSend({ draft: value, images: images.length, working })) return;
+    // While Juno works, Rust queues this and sends it after.
+    if (!canSend({ draft: value, images: images.length })) return;
     if (images.length > 0) void dispatchWithImages(value, images, "Island");
     else void sendInteraction(UI.INTERACTION_TYPES_SUBMIT, { value });
     setDraft("");
     pasted.clear();
-  }, [working, pasted]);
+  }, [pasted]);
 
   /** Back to the capsule: the answer closes and the composer goes away. */
   const [hoverHeld, setHoverHeld] = useState(false);
@@ -486,8 +558,6 @@ export function IslandBar() {
         sendInteraction(UI.INTERACTION_TYPES_BLUR),
       );
   }, [settle, composer.ref]);
-  const putAwayRef = useRef(putAway);
-  putAwayRef.current = putAway;
   /** A component's X: step back to the composer, the draft and caret kept. */
   const stepBack = useCallback(() => {
     setSteppedBack(key);
@@ -552,20 +622,9 @@ export function IslandBar() {
   // Only losing focus is reported. A press on the capsule makes the window
   // key, and reporting that would turn every drag into "open the composer".
   //
-  // Going somewhere else (another app, the desktop, another Juno window) puts
-  // a composer nobody is using away: the island is the idle capsule again.
-  // Rust's press-outside event covers the case where no focus change reaches
-  // the page (the box was opened without the window ever becoming key). An
-  // answer, a component, the chat or anything Juno is doing stays: those are
-  // being shown, and the ring or Escape puts them away.
-  const leftForElsewhere = useCallback(() => {
-    if (faceRef.current !== "compose") return;
-    const state = barRef.current.barState;
-    if (!isInputState(state) && !isRestingState(state)) return;
-    // A draft is kept, out of sight, the same as Escape.
-    putAwayRef.current();
-  }, []);
-  useEventListener(EVENTS.SYSTEM_MOUSE_PRESSED_OUTSIDE, leftForElsewhere);
+  // A click somewhere else is the shared ladder's (`useEscapeToIdle`): the
+  // chat stays once while a draft is in the box, then the capsule, then
+  // hidden. Focus loss only folds a composer with nothing typed in it.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let mounted = true;
@@ -576,7 +635,6 @@ export function IslandBar() {
         // after a step back folds away.
         if (!draftRef.current.trim()) setComposerHeld(false);
         void sendInteraction(UI.INTERACTION_TYPES_BLUR);
-        leftForElsewhere();
       })
       .then((fn) => {
         if (mounted) unlisten = fn;
@@ -587,14 +645,6 @@ export function IslandBar() {
       mounted = false;
       unlisten?.();
     };
-  }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   // ── The way back to the last answer ──
@@ -619,17 +669,39 @@ export function IslandBar() {
     setChatOpen(true);
     setEngaged(false);
   }, []);
+  /**
+   * The full chat, asked for by name: Open chat before any turn, Show Chat,
+   * and every route that used to open the chat window. Before any turn it is
+   * the empty chat with its example prompts. Entirely the Island's own, so it
+   * opens even when Rust does not answer a click; the window is made key and
+   * the caret put in the box, ready to type.
+   */
+  const openFullChat = useCallback(() => {
+    // The Island decides this alone, so it says so in Juno's log.
+    console.info(`[Island] opening the full chat (${hasTurnRef.current ? "with" : "before"} a turn)`);
+    activateWindow();
+    openChat();
+    requestAnimationFrame(() => focusComposer());
+  }, [openChat, focusComposer]);
   // Show/Hide Chat (the bar's right-click menu): the chat face, or back to
-  // the capsule. Before any turn there is no chat to show, so it opens the
-  // composer, the same as the hover capsule's Open chat.
+  // the capsule.
   useEventListener(EVENTS.BAR_TOGGLE_PANE, () => {
-    if (faceRef.current === "chat") settle();
-    else if (hasTurnRef.current) openChat();
-    else {
-      activateWindow();
-      void sendInteraction(UI.INTERACTION_TYPES_CLICK);
-    }
+    if (faceRef.current === "chat") putAway();
+    else openFullChat();
   });
+
+  // A permission Juno needs is asked for on a card inside the conversation
+  // (`PermissionNotice`, in `ChatContainerV2`), which the Island mounts on the
+  // chat face and nowhere else. Off that face the ask had nowhere to render at
+  // all, and Rust's rate limit then sat on the capability for five minutes, so
+  // pressing the mic without Microphone granted did nothing visible and went
+  // on doing nothing (juno#946). Open the conversation, the way the Pill opens
+  // its pane. The card itself reads the ask from Rust on mount, so it does not
+  // matter that this face appears after the event.
+  //
+  // Not `openFullChat`: this is Juno asking, not something the person pressed,
+  // so the window is never activated and the caret stays where it is.
+  useEventListener(EVENTS.PERMISSIONS_NEEDED, () => openChat());
 
   // ── New chat: the tray, the right-click menu, Cmd+N, the + in a header ──
   //
@@ -683,6 +755,8 @@ export function IslandBar() {
     else putAway();
   }, [leaveChat, stepBack, putAway]);
 
+  useBarChatOpen(face === "chat");
+
   // Escape: one behaviour, shared by every appearance (src/lib/barEscape.ts).
   // A component steps back to the composer; anything else settles.
   useEscapeToIdle({
@@ -691,6 +765,8 @@ export function IslandBar() {
     overlayOpen: face === "answer" || face === "component" || face === "chat",
     composerOpen: face === "compose",
     popupOpen: skill.open,
+    draftPresent: draft.trim() !== "" || pasted.images.length > 0,
+    putAway,
     collapse: collapseOneRung,
     report: reportEscape,
     climb: (to: ClimbTarget) => {
@@ -701,8 +777,8 @@ export function IslandBar() {
       openComposerThroughRust(() => void sendInteraction(UI.INTERACTION_TYPES_CLICK));
     },
     // The Island's large chat is the big chat: every route that opened the
-    // chat window opens it, empty with its example prompts before any turn.
-    openFullChat: openChat,
+    // chat window opens it.
+    openFullChat,
   });
 
   // ── Controls ──
@@ -713,19 +789,22 @@ export function IslandBar() {
     );
   }, []);
   // The hover expand climbs one size: the small chat (the last answer), whose
-  // own expand opens the full chat. Before any turn there is no answer to
-  // show, so it opens the composer, where a chat starts.
+  // own expand opens the full chat. Either way the window is made key and the
+  // caret is in the box, with the last answer showing above it. Before any
+  // turn there is no answer to show, so it opens the full chat, empty, with
+  // its example prompts.
   const expandFromHover = useCallback(
     (e: ReactMouseEvent) => {
       e.stopPropagation();
       if (hasTurnRef.current) {
         openAnswer();
+        activateWindow();
+        focusComposer();
         return;
       }
-      activateWindow();
-      void sendInteraction(UI.INTERACTION_TYPES_CLICK);
+      openFullChat();
     },
-    [openAnswer],
+    [openAnswer, openFullChat, focusComposer],
   );
   const stopKind = stopControl({
     face,
@@ -767,6 +846,17 @@ export function IslandBar() {
     livePartials,
   });
 
+  // Listening or transcribing in the small bar: a capsule with a level
+  // indicator and no words. Its controls show on hover or keyboard focus.
+  const miniVoice = miniVoiceFor({
+    face,
+    compact,
+    state: bar.barState,
+    provisional: bar.transcriptionProvisional,
+  });
+  // The textarea outlives every face: it is only on screen outside the capsule.
+  useSendOnCommandEnter(submit, () => face !== "idle" && !miniVoice);
+
   // ── Size ──
   const [measureEl, setMeasureEl] = useState<HTMLDivElement | null>(null);
   const [bodyH, setBodyH] = useState(0);
@@ -798,11 +888,13 @@ export function IslandBar() {
   const shape = shapeFor(face, {
     hovered: hoverShown,
     hoverButtons,
-    chat: chatSizeInWindow(layout.size, roomForContent(layout)),
+    chat: chatSizeInWindow(frame.full.size, roomForContent(frame.full)),
     compact,
+    mini: miniVoice ? { revealed: hovered || focusWithin, buttons: (recording ? 1 : 0) + (stopKind ? 1 : 0) } : null,
     composerHeight: composerH,
     contentHeight: HEADER_H + bodyH + BODY_PAD_BOTTOM,
   });
+  const miniHidden = !!miniVoice && !(hovered || focusWithin);
 
   // ── Where it is drawn, and what takes the mouse ──
   const suggestionsH =
@@ -831,10 +923,26 @@ export function IslandBar() {
         height: ROSTER_HEIGHT,
       }
     : null;
+  // The window this moment needs, and no more (LAC-4832).
+  const windowFrame = islandFrameFor({
+    face,
+    shape,
+    small: compact || !!miniVoice,
+    agents: agentSessions.length,
+    suggestions: suggestionsH > 0,
+  });
+  const [settledAt, setSettledAt] = useState<Size | null>(null);
+  const settled = settledAt?.width === shape.width && settledAt?.height === shape.height;
   const { report } = frame;
   useLayoutEffect(() => {
-    report({ width: block.width, height: block.height }, rosterHit ? [hit, rosterHit] : [hit]);
-  }, [report, block.width, block.height, hit.x, hit.y, hit.width, hit.height, rosterHit?.x, rosterHit?.y, rosterHit?.width]); // eslint-disable-line react-hooks/exhaustive-deps
+    report({ width: block.width, height: block.height }, rosterHit ? [hit, rosterHit] : [hit], windowFrame, settled);
+  }, [report, block.width, block.height, hit.x, hit.y, hit.width, hit.height, rosterHit?.x, rosterHit?.y, rosterHit?.width, windowFrame.width, windowFrame.height, settled]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The window grows after this paint (`useIslandFrame`), so the render that
+  // first draws a bigger face still has the smaller window around it. Drawn
+  // nothing beats drawn clipped, and this clears itself the moment the frame
+  // has grown. Only growing can clip: the window shrinks after the shape has,
+  // and a drag window is the block.
+  const clipped = block.width > layout.size.width || block.height > layout.size.height;
   const place = contentPlacement(layout);
   // Tooltips open toward the side the island grows: the frame always has room there.
   const tooltipSide = growUp ? "top" : "bottom";
@@ -1044,7 +1152,11 @@ export function IslandBar() {
     );
   } else if (layerKey === "answer" || layerKey === "component") {
     const isComponent = layerKey === "component" && hero;
-    const caption = (isComponent ? hero.prose : "") || question;
+    // Two different things can caption a component, and only one of them is
+    // markdown: the answer's prose carries the model's marks, the question is
+    // the person's own words and is shown exactly as they typed them.
+    const captionProse = isComponent ? hero.prose : "";
+    const caption = captionProse || question;
     layer = (
       <div className="dark flex h-full w-full flex-col" data-testid={`island-${layerKey}`} data-surface="island">
         <header className="flex shrink-0 items-center gap-2.5 pl-2.5 pr-3" style={{ height: HEADER_H }}>
@@ -1060,7 +1172,7 @@ export function IslandBar() {
               className="min-w-0 flex-1 truncate text-left text-[13px] tracking-[-0.01em] text-white/55 hover:text-white/80"
               data-testid="island-caption"
             >
-              {caption}
+              {captionProse ? <InlineMarkdown text={captionProse} /> : caption}
             </button>
           ) : (
             <p className="min-w-0 flex-1 truncate text-[13px] tracking-[-0.01em] text-white/45" data-testid="island-question">
@@ -1136,7 +1248,7 @@ export function IslandBar() {
               <>
                 {captionOpen && hero.prose && (
                   <p className="mb-2 px-2 text-[12.5px] text-white/60" data-testid="island-caption-full">
-                    {hero.prose}
+                    <InlineMarkdown text={hero.prose} />
                   </p>
                 )}
                 <div data-testid="island-hero">
@@ -1172,13 +1284,10 @@ export function IslandBar() {
     );
   }
 
-  // The content sits between the docked edge and the composer.
+  // The composer is always the bottom row, whichever way the shape grows from
+  // its anchor: the content sits above it.
   const beside = layerKey === "answer" || layerKey === "component" || layerKey === "chat";
-  const layerStyle = beside
-    ? growUp
-      ? { top: composerH, bottom: 0 }
-      : { top: 0, bottom: composerH }
-    : { top: 0, bottom: 0 };
+  const layerStyle = beside ? { top: 0, bottom: composerH } : { top: 0, bottom: 0 };
 
   const idle = face === "idle";
   const onShapeClick = useCallback(() => {
@@ -1187,7 +1296,7 @@ export function IslandBar() {
     void sendInteraction(UI.INTERACTION_TYPES_CLICK);
   }, []);
 
-  const sendable = canSend({ draft, images: pasted.images.length, working });
+  const sendable = canSend({ draft, images: pasted.images.length });
   const textBlockH = composerHeightFor(composer.height);
   const composerNode = (
     <motion.div
@@ -1204,18 +1313,21 @@ export function IslandBar() {
             : { duration: 0.18, delay: 0.06, ease: "easeOut" }
       }
       className={cn(
-        "absolute inset-x-0 flex flex-col pl-4 pr-2.5",
+        "absolute inset-x-0 flex flex-col",
+        miniVoice ? "justify-center px-1.5" : "pl-4 pr-2.5",
         idle && "pointer-events-none",
-        beside && (growUp ? "border-b" : "border-t"),
+        beside && "border-t",
         "border-white/[0.08]",
       )}
       style={{
-        height: composerH,
-        paddingTop: pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
-        ...(growUp ? { top: 0 } : { bottom: 0 }),
+        height: miniVoice ? shape.height : composerH,
+        paddingTop:
+          miniVoice ? 0 : pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
+        bottom: 0,
       }}
       onClick={(e) => e.stopPropagation()}
     >
+      {!miniVoice && <QueuedMessages items={queued} className="dark shrink-0 pr-0.5" />}
       {pasted.images.length > 0 && (
         <div className="flex shrink-0 items-center gap-1.5" style={{ height: THUMB_PX, marginBottom: THUMB_GAP }} data-testid="island-thumbs">
           {pasted.images.map((src, i) => (
@@ -1242,13 +1354,21 @@ export function IslandBar() {
           ))}
         </div>
       )}
-      <div className="flex items-start gap-2">
-        <div className="relative min-w-0 flex-1">
+      {miniVoice && (
+        // The capsule shows no words; this is what a screen reader hears.
+        <span role="status" aria-live="polite" className="sr-only" data-testid="island-mini-status">
+          {MINI_LABELS[miniVoice]}
+        </span>
+      )}
+      <div className={cn("flex gap-2", miniVoice ? "h-full items-center justify-center" : "items-start")}>
+        <div className={cn("relative min-w-0 flex-1", miniVoice && "pointer-events-none absolute size-px flex-none overflow-hidden opacity-0")}>
           <textarea
             ref={composer.attach}
             rows={1}
             value={draft}
-            tabIndex={idle ? -1 : 0}
+            onScroll={composerFade.onScroll}
+            style={composerFade.style}
+            tabIndex={idle || miniVoice ? -1 : 0}
             onChange={(e) => {
               engage();
               changeDraft(e.target.value);
@@ -1268,7 +1388,8 @@ export function IslandBar() {
               setDismissed(false);
               void sendInteraction(UI.INTERACTION_TYPES_FOCUS, { isFocused: true });
               // A draft kept through a put-away: Rust's mirror was emptied
-              // then, so Cmd+Enter (which sends Rust's copy) needs it back.
+              // then, and it shrinks the island on blur if it thinks the box
+              // is empty, so it needs the text back.
               if (draftRef.current !== "") {
                 void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value: draftRef.current });
               }
@@ -1286,7 +1407,7 @@ export function IslandBar() {
               "text-[13px] leading-[18px] tracking-[-0.01em] text-white/90",
             )}
           />
-          {draft === "" && (
+          {draft === "" && !miniVoice && (
             <div className="pointer-events-none absolute inset-x-0 top-0 flex" aria-hidden="true" data-testid="island-placeholder">
               <IslandWords words={placeholder} className="h-[18px] leading-[18px]" />
             </div>
@@ -1298,10 +1419,16 @@ export function IslandBar() {
             ghostClassName="text-white/25"
           />
         </div>
-        <div className="flex h-[18px] shrink-0 items-center gap-1">
+        <div
+          className={cn("flex shrink-0 items-center gap-1", miniVoice ? "h-full" : "h-[18px]")}
+          data-testid={miniVoice ? "island-mini" : undefined}
+          data-mini={miniVoice ?? undefined}
+        >
           {recording ? (
             <LevelBars level={bar.audioLevel} />
-          ) : working ? null : (
+          ) : working ? (
+            miniVoice ? <QuietWork /> : null
+          ) : (
             tip(
               "compose-mic",
               "Talk to Juno",
@@ -1311,6 +1438,7 @@ export function IslandBar() {
               talkShortcut,
             )
           )}
+          <span className={cn("flex items-center gap-1", miniHidden && "pointer-events-none absolute right-1.5 opacity-0")}>
           {recording
             ? tip(
                 "send",
@@ -1361,6 +1489,7 @@ export function IslandBar() {
                 {stopKind === "stop" ? <Square className="size-2.5 fill-current" /> : <X className="size-3" />}
               </button>,
             )}
+          </span>
         </div>
       </div>
     </motion.div>
@@ -1424,8 +1553,10 @@ export function IslandBar() {
             transform: place.translateX ? "translateX(-50%)" : undefined,
             padding: SHADOW_PAD,
             gap: suggestionsH ? SUGGESTION_GAP : 0,
-            // A drop into a well that draws differently swaps behind this.
-            opacity: frame.hidden ? 0 : 1,
+            // A drop into a well that draws differently swaps behind this, and
+            // so does the one render between a face needing the full window
+            // and the window being it (LAC-4832).
+            opacity: frame.hidden || clipped ? 0 : 1,
           }}
         >
           {/* The shape and its roster bubble move as one: the bubble rides the
@@ -1438,6 +1569,7 @@ export function IslandBar() {
               layerStyle={layerStyle}
               reducedMotion={reducedMotion}
               flame={flame}
+              onSettled={setSettledAt}
               onClick={idle ? onShapeClick : undefined}
             >
               {composerNode}

@@ -225,6 +225,8 @@ fn record(app: &AppHandle, conversation_id: &str, text: &str) {
         tool_call_id: None,
         name: None,
         images: None,
+        success: None,
+        stopped: None,
     };
     let app = app.clone();
     let id = conversation_id.to_string();

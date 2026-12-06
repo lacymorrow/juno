@@ -538,6 +538,11 @@ unsafe impl Send for SendStream {}
 /// device is not running, macOS draws no orange indicator, and
 /// [`open_input_streams`] does not count it. When a recording ends its stream
 /// is stopped and waits again.
+///
+/// The one exception is a wake phrase. While always-listening holds the
+/// microphone open the indicator is lit anyway, so the waiting stream runs
+/// too, delivering nowhere, and a press only routes its audio: no device
+/// start at all (see [`WakeMicHeld`]).
 pub struct WarmInput {
     device: cpal::Device,
     /// The device's UID, which is what "is this the microphone wanted" is
@@ -555,9 +560,23 @@ pub struct WarmInput {
     /// rebuilt before the next press rather than during it. Without it a
     /// rate change would go unheard, so the press checks the rate itself.
     rate_watch: Option<watch::RateWatch>,
+    /// The chosen microphone this stream stands in for, when that one was not
+    /// plugged in and the system default was built instead. Without it the
+    /// press compared the stream against the chosen device, never matched,
+    /// and opened the default itself, listing every device on the way.
+    stands_in_for: Option<DeviceChoice>,
 }
 
 static WARM_INPUT: Mutex<Option<WarmInput>> = Mutex::new(None);
+
+/// A stream that goes away stops its device first: cpal's macOS stream keeps
+/// running when it is merely dropped, and a waiting stream may be running
+/// (see [`WakeMicHeld`]).
+impl Drop for WarmInput {
+    fn drop(&mut self) {
+        self.stream.0.halt();
+    }
+}
 
 impl WarmInput {
     pub fn name(&self) -> &str {
@@ -607,6 +626,23 @@ impl WarmInput {
                 );
                 build_warm(device, name, config, sample_format)?.lend(audio_data_tx)
             }
+        }
+    }
+
+    /// Put it in the state a waiting stream should be in: running while a
+    /// wake phrase holds the microphone open, stopped otherwise. Called with
+    /// [`WARM_INPUT`] held, so it cannot cross [`WakeMicHeld`] changing.
+    fn settle(&self) {
+        if wake_mic_held() {
+            if let Err(failure) = start(&self.stream.0, &self.name) {
+                tracing::warn!(
+                    "[VoiceDevices] Could not keep {} running: {}",
+                    self.name,
+                    failure.message()
+                );
+            }
+        } else {
+            self.stream.0.halt();
         }
     }
 
@@ -668,6 +704,7 @@ fn put_back(warm: WarmInput) {
     match WARM_INPUT.lock() {
         Ok(mut slot) => {
             if slot.is_none() {
+                warm.settle();
                 *slot = Some(warm);
             }
         }
@@ -710,7 +747,12 @@ pub fn claim_warm_input(preferred: Option<&DeviceChoice>) -> Option<WarmInput> {
     // now, compared by CoreAudio id: two microphones can share a name. A
     // fresh stream was built for that default after the last change to it.
     let wanted = match named(preferred) {
-        Some(wanted) => wanted.matches(&warm.device_ref()),
+        Some(wanted) => named_choice_is_served(
+            wanted,
+            &warm.device_ref(),
+            warm.stands_in_for.as_ref(),
+            fresh,
+        ),
         None if fresh => true,
         None => cpal::default_host()
             .default_input_device()
@@ -727,6 +769,21 @@ pub fn claim_warm_input(preferred: Option<&DeviceChoice>) -> Option<WarmInput> {
         return None;
     }
     Some(warm)
+}
+
+/// Is a waiting stream the one a press needs, when a microphone is chosen?
+///
+/// The chosen device itself, or, while nothing changed since the warmer built
+/// it, the default standing in for this same choice because the chosen one is
+/// unplugged. Plugging it back in is a change, so a stand-in is never taken
+/// over the real thing.
+fn named_choice_is_served(
+    wanted: &DeviceChoice,
+    warm: &DeviceRef,
+    stands_in_for: Option<&DeviceChoice>,
+    fresh: bool,
+) -> bool {
+    wanted.matches(warm) || (fresh && stands_in_for == Some(wanted))
 }
 
 /// Whether the stream waiting for the press was checked against the Mac's
@@ -828,6 +885,7 @@ fn build_warm(
 
     Ok(WarmInput {
         rate_watch: watch::RateWatch::new(&device),
+        stands_in_for: None,
         id: device_uid(&device),
         device,
         name: device_name,
@@ -849,6 +907,61 @@ pub fn start_warm_stream(
     audio_data_tx: Sender<Vec<f32>>,
 ) -> std::result::Result<LiveInput, CaptureStartFailure> {
     build_warm(device, device_name, config, sample_format)?.lend(audio_data_tx)
+}
+
+/// How many wake-phrase microphones are open. See [`WakeMicHeld`].
+static WAKE_MICS: AtomicUsize = AtomicUsize::new(0);
+
+fn wake_mic_held() -> bool {
+    WAKE_MICS.load(Ordering::SeqCst) > 0
+}
+
+/// Held by an open always-listening stream, for exactly as long as it is
+/// open: while one exists, the dictation stream waiting for the press keeps
+/// running (see [`WarmInput`]).
+///
+/// Resuming a stopped stream is a device start, 100 to 250 ms of CoreAudio
+/// on a press. Keeping it stopped is what keeps the orange indicator off
+/// between dictations, and a wake phrase has already lit it, so the start is
+/// paid for nothing. Tied to the wake stream's own lifetime rather than to a
+/// setting, so no path can leave the waiting stream running behind it.
+pub struct WakeMicHeld(());
+
+impl WakeMicHeld {
+    pub fn new() -> Self {
+        if WAKE_MICS.fetch_add(1, Ordering::SeqCst) == 0 {
+            settle_waiting();
+        }
+        Self(())
+    }
+}
+
+impl Default for WakeMicHeld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WakeMicHeld {
+    fn drop(&mut self) {
+        if WAKE_MICS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            settle_waiting();
+        }
+    }
+}
+
+/// The count changed after the waiting stream was settled: settle it again.
+/// The count moves before the lock is taken, and every settle reads it under
+/// the lock, so the last one to run always sees the newest count.
+fn settle_waiting() {
+    match WARM_INPUT.lock() {
+        Ok(slot) => {
+            if let Some(warm) = slot.as_ref() {
+                warm.settle();
+            }
+        }
+        Err(e) => tracing::error!("[VoiceDevices] Could not reach the waiting microphone: {e}"),
+    }
 }
 
 /// Ask for the dictation microphone to be made ready, off the caller's thread.
@@ -907,7 +1020,8 @@ fn ensure_warm() {
     // newer than what it records.
     let generation = FRESHNESS.generation();
     let began = std::time::Instant::now();
-    let resolved = match resolve_input_device(preferred_input_device().as_ref()) {
+    let preferred = preferred_input_device();
+    let resolved = match resolve_input_device(preferred.as_ref()) {
         Ok(resolved) => resolved,
         Err(failure) => {
             tracing::info!("[VoiceDevices] Nothing to get ready: {}", failure.message());
@@ -918,13 +1032,21 @@ fn ensure_warm() {
         }
     };
 
-    if let Ok(slot) = WARM_INPUT.lock() {
-        if let Some(waiting) = slot.as_ref() {
+    // Which choice the stream serves when it is a stand-in: the same device
+    // can stand in for a different choice after the person picks again.
+    let stands_in_for = resolved
+        .substituted_for
+        .as_ref()
+        .and(named(preferred.as_ref()).cloned());
+
+    if let Ok(mut slot) = WARM_INPUT.lock() {
+        if let Some(waiting) = slot.as_mut() {
             if waiting.id == resolved.id
                 && watch::same_device(&waiting.device, &resolved.device)
                 && !waiting.broken.load(Ordering::SeqCst)
                 && waiting.rate_is_current()
             {
+                waiting.stands_in_for = stands_in_for;
                 FRESHNESS.verified_at(generation);
                 return;
             }
@@ -935,7 +1057,8 @@ fn ensure_warm() {
         build_warm(resolved.device, resolved.name.clone(), config, format)
     });
     match built {
-        Ok(warm) => {
+        Ok(mut warm) => {
+            warm.stands_in_for = stands_in_for;
             tracing::info!(
                 "[VoiceDevices] {} is ready for the next press at {} Hz ({} ms)",
                 warm.name,
@@ -944,6 +1067,7 @@ fn ensure_warm() {
             );
             match WARM_INPUT.lock() {
                 Ok(mut slot) => {
+                    warm.settle();
                     *slot = Some(warm);
                     FRESHNESS.verified_at(generation);
                 }
@@ -1374,5 +1498,74 @@ mod freshness_tests {
         assert!(f.is_current());
         f.changed();
         assert!(!f.is_current());
+    }
+}
+
+#[cfg(test)]
+mod warm_claim_tests {
+    use super::named_choice_is_served;
+    use crate::device_identity::{DeviceChoice, DeviceRef};
+
+    fn shure() -> DeviceChoice {
+        DeviceChoice {
+            uid: Some("shure-uid".to_string()),
+            name: "Shure MV7".to_string(),
+        }
+    }
+
+    fn laptop() -> DeviceRef {
+        DeviceRef {
+            id: "builtin-uid".to_string(),
+            name: "MacBook Pro Microphone".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_chosen_microphone_is_served_by_its_own_stream() {
+        let device = DeviceRef {
+            id: "shure-uid".to_string(),
+            name: "Shure MV7".to_string(),
+        };
+        assert!(named_choice_is_served(&shure(), &device, None, false));
+    }
+
+    #[test]
+    fn a_stand_in_for_an_unplugged_choice_is_taken_while_fresh() {
+        // M1: the chosen mic is unplugged, the warmer built the laptop mic in
+        // its place, and every press used to throw that away and enumerate
+        // every device on the press path.
+        assert!(named_choice_is_served(
+            &shure(),
+            &laptop(),
+            Some(&shure()),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_stand_in_is_rechecked_after_any_change() {
+        // Plugging the chosen mic back in is a change: the press must not
+        // record on the stand-in.
+        assert!(!named_choice_is_served(
+            &shure(),
+            &laptop(),
+            Some(&shure()),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_stand_in_for_another_choice_is_not_taken() {
+        let other = DeviceChoice {
+            uid: Some("rode-uid".to_string()),
+            name: "RODE NT-USB".to_string(),
+        };
+        assert!(!named_choice_is_served(
+            &shure(),
+            &laptop(),
+            Some(&other),
+            true
+        ));
+        assert!(!named_choice_is_served(&shure(), &laptop(), None, true));
     }
 }

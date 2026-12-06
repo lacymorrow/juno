@@ -4,7 +4,9 @@ import {
   ConversationContent,
   ConversationEmptyState,
   ConversationScrollButton,
+  ConversationNewMarker,
   ConversationScrollOnSend,
+  ConversationScrollToNew,
 } from "@/components/ai-elements/conversation";
 import {
   ChatMessageComponent,
@@ -23,7 +25,9 @@ import { ExamplePrompts, type BackendStatus } from "@/components/ExamplePrompts"
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
 import { PermissionNotice } from "@/components/permissions/PermissionNotice";
 import { cn } from "@/lib/utils";
+import { useNewMessagesMarker } from "@/hooks/useNewMessagesMarker";
 import { ReplyChips } from "@/components/chat/ReplyChips";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
 // Helper function to determine if timestamp should be shown (similar to Slack/Apple Messages)
 function shouldShowTimestamp(
@@ -100,6 +104,11 @@ function hasHiddenWorkInFlight(
   return !!last && isToolRow(last) && !awaitsApproval(last);
 }
 
+/** The words of a message, for when its richer rendering fails. */
+function plainText(msg: ChatMessage): string {
+  return typeof msg.content === "string" ? msg.content : "";
+}
+
 interface ChatContainerProps {
   conversation: ChatMessage[];
   copiedMessageId: string | null;
@@ -116,7 +125,7 @@ interface ChatContainerProps {
   contentClassName?: string;
 }
 
-export const ChatContainerV2 = React.memo(function ChatContainerV2({
+const ChatPane = React.memo(function ChatPane({
   conversation,
   copiedMessageId,
   onCopyResponse,
@@ -146,6 +155,10 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
     [conversation],
   );
 
+  // Where the "New" line goes: the first message that arrived while the
+  // window was hidden or unfocused. Rust decides; this draws it.
+  const newMarker = useNewMessagesMarker(conversation, sentCount);
+
   // Empty means nobody has said anything yet. Status notes the app writes to
   // itself ("Connected…") do not count: they used to replace the example
   // prompts the moment the backend came up, so in the main window the buttons
@@ -168,6 +181,12 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
         .map((msg, index) => ({ msg, index }))
         .filter(({ msg }) => isVisible(msg, showToolDetails));
 
+      // The line sits above the first drawn message at or after the marker.
+      const markerPosition =
+        newMarker === null
+          ? -1
+          : visible.findIndex(({ index }) => index >= newMarker);
+
       return visible.map(({ msg, index }, position) => {
         const previousMsg = position > 0 ? visible[position - 1].msg : null;
         const showTimestamp = shouldShowTimestamp(msg, previousMsg);
@@ -185,6 +204,7 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
           // fallback changes on every render, which remounts the row mid-stream
           // and throws away its scroll height, selection and open tool cards.
           <div key={msg.messageId ?? `msg-${index}-${msg.timestamp ?? "no-ts"}`}>
+            {position === markerPosition && <ConversationNewMarker />}
             {/* Timestamp header - minimal text-only */}
             {showTimestamp && msg.timestamp && (
               <div className="flex justify-center my-3">
@@ -197,27 +217,35 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
               </div>
             )}
 
-            <ChatMessageComponent
-              msg={msg}
-              index={index}
-              question={question}
-              copiedMessageId={copiedMessageId}
-              onCopyResponse={onCopyResponse}
-              onShareResponse={onShareResponse}
-              onApprovalUpdate={onApprovalUpdate}
-              onContinuationUpdate={onContinuationUpdate}
-              showToolDetails={showToolDetails}
-              // The captures this turn made. Gathered here because only the
-              // container can see the turn: the images arrive on tool rows,
-              // which the transcript does not draw, and a reply that cannot
-              // reach them is why a screenshot was never visible outside
-              // development.
-              screenshots={
-                msg.role === "assistant"
-                  ? turnScreenshots(conversation, index)
-                  : undefined
-              }
-            />
+            {/* One reply that cannot be drawn shows its words; the rest of
+                the conversation is untouched. */}
+            <RecoverableBoundary
+              surface="chat message"
+              resetKeys={[msg]}
+              fallback={<p className="whitespace-pre-wrap text-sm">{plainText(msg)}</p>}
+            >
+              <ChatMessageComponent
+                msg={msg}
+                index={index}
+                question={question}
+                copiedMessageId={copiedMessageId}
+                onCopyResponse={onCopyResponse}
+                onShareResponse={onShareResponse}
+                onApprovalUpdate={onApprovalUpdate}
+                onContinuationUpdate={onContinuationUpdate}
+                showToolDetails={showToolDetails}
+                // The captures this turn made. Gathered here because only the
+                // container can see the turn: the images arrive on tool rows,
+                // which the transcript does not draw, and a reply that cannot
+                // reach them is why a screenshot was never visible outside
+                // development.
+                screenshots={
+                  msg.role === "assistant"
+                    ? turnScreenshots(conversation, index)
+                    : undefined
+                }
+              />
+            </RecoverableBoundary>
 
             {/* What the turn cost, for turns that spent anything. A reply that
                 used no tools returns null and renders nothing, so ordinary
@@ -243,6 +271,7 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
       onApprovalUpdate,
       onContinuationUpdate,
       showToolDetails,
+      newMarker,
     ]
   );
 
@@ -255,6 +284,7 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
             changes exactly once per send, while the array changes on every
             streamed token. */}
         <ConversationScrollOnSend signal={sentCount} />
+        <ConversationScrollToNew marker={newMarker} />
         {!hasExchange ? (
           // Scrolls, and centres with auto margins rather than flex centring:
           // flex centring clips both ends once the content is taller than the
@@ -296,3 +326,20 @@ export const ChatContainerV2 = React.memo(function ChatContainerV2({
     </div>
   );
 });
+
+/**
+ * The chat pane, contained: if it cannot be drawn, the window keeps its
+ * composer and chrome, and the next change to the conversation tries again.
+ */
+export function ChatContainerV2(props: ChatContainerProps) {
+  return (
+    <RecoverableBoundary
+      surface="chat pane"
+      resetKeys={[props.conversation]}
+      // The space the pane held, so the composer stays where it was.
+      fallback={<div className="min-h-0 flex-1" />}
+    >
+      <ChatPane {...props} />
+    </RecoverableBoundary>
+  );
+}

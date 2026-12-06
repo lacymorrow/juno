@@ -1,51 +1,18 @@
-//! Standard save and open panels, for whole files rather than one reply.
+//! Standard save and open panels, for whole files rather than one reply, and
+//! the alert that says when one of them did not work out.
 //!
 //! The share sheet already runs an `NSSavePanel` for a single response. Chat
-//! export and import need the same two panels for a whole conversation, and
-//! had neither: the menu items called `save_chat_export` and `load_chat_import`,
-//! commands that were never written, so Export Chat and Import Chat did
-//! nothing at all and said nothing about it.
+//! export and import need the same two panels for a whole conversation. The
+//! menu bar opens them, with or without a Juno window on screen.
 //!
-//! Everything AppKit runs on the main thread; the commands only dispatch.
-
-use serde::Serialize;
-
-/// What a panel run produced. The frontend already expects this shape.
-#[derive(Debug, Default, Serialize)]
-pub struct FileChoice {
-    pub success: bool,
-    /// Where it was written, on a save.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// What was read, on an open.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl FileChoice {
-    /// Someone pressed Cancel. Not an error, and nothing should be said about it.
-    fn cancelled() -> Self {
-        Self::default()
-    }
-
-    fn failed(error: impl Into<String>) -> Self {
-        Self {
-            success: false,
-            error: Some(error.into()),
-            ..Self::default()
-        }
-    }
-}
+//! Everything AppKit runs on the main thread; these functions only dispatch.
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::FileChoice;
     use cocoa::base::{id, nil, YES};
     use cocoa::foundation::NSString;
     use objc::{class, msg_send, sel, sel_impl};
-    use tracing::{error, info};
+    use tracing::info;
 
     const NS_MODAL_RESPONSE_OK: isize = 1;
 
@@ -66,67 +33,55 @@ mod imp {
             .into_owned()
     }
 
-    /// SAFETY: main thread only.
-    pub unsafe fn save(suggested_name: &str, contents: &str) -> FileChoice {
+    /// SAFETY: main thread only. Cancel is not an error.
+    pub unsafe fn save(suggested_name: &str, contents: &str) -> Result<(), String> {
         let panel: id = msg_send![class!(NSSavePanel), savePanel];
         let _: () = msg_send![panel, setNameFieldStringValue: ns_string(suggested_name)];
         let _: () = msg_send![panel, setCanCreateDirectories: YES];
         let response: isize = msg_send![panel, runModal];
         if response != NS_MODAL_RESPONSE_OK {
-            return FileChoice::cancelled();
+            return Ok(());
         }
         let url: id = msg_send![panel, URL];
         if url == nil {
-            return FileChoice::cancelled();
+            return Ok(());
         }
         let path = rust_string(msg_send![url, path]);
-        match std::fs::write(&path, contents) {
-            Ok(()) => {
-                info!("[FilePanels] Wrote {path}");
-                FileChoice {
-                    success: true,
-                    path: Some(path),
-                    ..FileChoice::default()
-                }
-            }
-            Err(e) => {
-                error!("[FilePanels] Couldn't write {path}: {e}");
-                FileChoice::failed(e.to_string())
-            }
-        }
+        std::fs::write(&path, contents).map_err(|e| format!("Couldn't write {path}: {e}"))?;
+        info!("[FilePanels] Wrote {path}");
+        Ok(())
     }
 
-    /// SAFETY: main thread only.
-    pub unsafe fn open() -> FileChoice {
+    /// SAFETY: main thread only. `None` means the person pressed Cancel.
+    pub unsafe fn open() -> Result<Option<String>, String> {
         let panel: id = msg_send![class!(NSOpenPanel), openPanel];
         let _: () = msg_send![panel, setCanChooseFiles: YES];
         let response: isize = msg_send![panel, runModal];
         if response != NS_MODAL_RESPONSE_OK {
-            return FileChoice::cancelled();
+            return Ok(None);
         }
         let url: id = msg_send![panel, URL];
         if url == nil {
-            return FileChoice::cancelled();
+            return Ok(None);
         }
         let path = rust_string(msg_send![url, path]);
-        match std::fs::read_to_string(&path) {
-            Ok(data) => FileChoice {
-                success: true,
-                data: Some(data),
-                path: Some(path),
-                ..FileChoice::default()
-            },
-            Err(e) => {
-                error!("[FilePanels] Couldn't read {path}: {e}");
-                FileChoice::failed(e.to_string())
-            }
-        }
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| format!("Couldn't read {path}: {e}"))
+    }
+
+    /// SAFETY: main thread only.
+    pub unsafe fn alert(title: &str, detail: &str) {
+        let alert: id = msg_send![class!(NSAlert), new];
+        let alert: id = msg_send![alert, autorelease];
+        let _: () = msg_send![alert, setMessageText: ns_string(title)];
+        let _: () = msg_send![alert, setInformativeText: ns_string(detail)];
+        let _: isize = msg_send![alert, runModal];
     }
 }
 
 /// Write `contents` wherever the person chooses.
-#[tauri::command]
-pub async fn save_chat_export(app: tauri::AppHandle, data: String) -> Result<FileChoice, String> {
+pub async fn save_chat_export(app: tauri::AppHandle, contents: String) -> Result<(), String> {
     run_on_main(app, move || {
         let name = format!(
             "Juno chat {}.json",
@@ -135,20 +90,20 @@ pub async fn save_chat_export(app: tauri::AppHandle, data: String) -> Result<Fil
         // SAFETY: dispatched to the main thread just above.
         #[cfg(target_os = "macos")]
         unsafe {
-            imp::save(&name, &data)
+            imp::save(&name, &contents)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (name, data);
-            FileChoice::failed("Saving a chat is only implemented on macOS")
+            let _ = (name, contents);
+            Err("Saving a chat is only implemented on macOS".to_string())
         }
     })
-    .await
+    .await?
 }
 
-/// Read back a file the person chooses.
-#[tauri::command]
-pub async fn load_chat_import(app: tauri::AppHandle) -> Result<FileChoice, String> {
+/// Read back a file the person chooses, or `None` if they pressed Cancel.
+/// `commands::conversations::import_chat` decides what it means.
+pub async fn choose_chat_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     run_on_main(app, || {
         // SAFETY: dispatched to the main thread just above.
         #[cfg(target_os = "macos")]
@@ -157,16 +112,37 @@ pub async fn load_chat_import(app: tauri::AppHandle) -> Result<FileChoice, Strin
         }
         #[cfg(not(target_os = "macos"))]
         {
-            FileChoice::failed("Opening a chat is only implemented on macOS")
+            Err("Opening a chat is only implemented on macOS".to_string())
+        }
+    })
+    .await?
+}
+
+/// Say something in a standard alert, for when no window is there to say it.
+pub async fn alert(
+    app: tauri::AppHandle,
+    title: &'static str,
+    detail: String,
+) -> Result<(), String> {
+    run_on_main(app, move || {
+        // SAFETY: dispatched to the main thread just above.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            imp::alert(title, &detail)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (title, detail);
         }
     })
     .await
 }
 
 /// Run a panel on the main thread and wait for what the person chose.
-async fn run_on_main<F>(app: tauri::AppHandle, work: F) -> Result<FileChoice, String>
+async fn run_on_main<T, F>(app: tauri::AppHandle, work: F) -> Result<T, String>
 where
-    F: FnOnce() -> FileChoice + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {

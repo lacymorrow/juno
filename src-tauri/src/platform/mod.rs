@@ -22,10 +22,14 @@ pub mod desktop_points;
 pub mod file_panels;
 /// Whether a connected keyboard has a globe (Fn) key, from IOKit HID.
 pub mod fn_key_detection;
+/// Whether the key that started a hold is still physically down.
+pub mod held_input;
 /// Input Monitoring (TCC ListenEvent) check + request over IOKit; stubs elsewhere.
 pub mod input_monitoring;
 pub mod modifier_key_monitor;
 pub mod mouse_button_monitor;
+/// A locked screen is not a missing permission: probe, decision, unlock watcher.
+pub mod session_lock;
 /// Native share sheet (NSSharingServicePicker) for agent responses; stub elsewhere.
 pub mod share_sheet;
 /// Passive stop-key (Escape) observer — macOS implementation plus stubs elsewhere.

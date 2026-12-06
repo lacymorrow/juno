@@ -8,18 +8,29 @@
 # browser, and `gh run download` does not quarantine what it saves.
 name: Build branch
 
-# Also on every push to main: that run saves the release build cache on main,
-# where every branch build can restore it (a cache saved on a branch is
-# visible only to that branch). It also leaves a downloadable app for each
-# main commit, which `juno-build main` reuses without building.
+# Also on every push to main that is a release commit (`release: vX`, pushed by
+# the release bot after each merge): that run saves the release build cache on
+# main, where every branch build can restore it (a cache saved on a branch is
+# visible only to that branch). It also leaves a downloadable app for that
+# release commit, which `juno-build main` reuses without building.
+#
+# Feature merges do NOT build here (LAC-8534). The release bot pushes its commit
+# 20 to 30 minutes later, inside the feature build's ~22 minute window, and the
+# concurrency group killed the feature run every time (23 of 27 measured), so
+# it never produced an artifact and held a macOS slot for nothing. A feature sha
+# built on demand with `juno-build` still works through workflow_dispatch.
 on:
   workflow_dispatch:
   push:
     branches: [main]
 
-# A second request for the same branch replaces the first.
+# A second request for the same branch replaces the first. A skipped feature
+# push gets a group of its own: otherwise its (skipped) run would still cancel a
+# release-commit build in flight.
 concurrency:
-  group: build-branch-${{ github.ref }}
+  group: >-
+    ${{ github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: v')
+    && format('build-branch-skip-{0}', github.sha) || format('build-branch-{0}', github.ref) }}
   cancel-in-progress: true
 
 permissions:
@@ -27,6 +38,7 @@ permissions:
 
 jobs:
   build:
+    if: "github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'release: v')"
     runs-on: macos-latest
 
     steps:
@@ -65,6 +77,19 @@ jobs:
 
       # Same throwaway-keychain import as demo-build.yml, minus the notary
       # profile.
+      #
+      # This job deliberately has NO `environment:` (LAC-7145). The notarization
+      # credentials belong to the `release` environment, which allows `main`
+      # only (they are still repo-scoped in practice until LAC-7194's migration
+      # happens, but this job must not depend on that); it is dispatched on
+      # feature branches by
+      # scripts/juno-build.sh, which is the documented way to run Juno from a
+      # branch, and a branch-restricted environment would refuse the job before
+      # its first step. So the three secrets below stay repo-scoped as the
+      # lesser risk: a Developer ID certificate with no notarization credential
+      # cannot produce a build that opens on someone else's Mac (Gatekeeper
+      # judges the notarized artifact), and a leaked certificate is revocable.
+      # Do not add notary secrets (APPLE_ID, APPLE_PASSWORD, APPLE_API_*) here.
       - name: Import the signing certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

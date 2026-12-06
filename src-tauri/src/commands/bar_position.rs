@@ -484,6 +484,93 @@ pub async fn ensure_snap_wells_overlays(app_handle: AppHandle) -> Result<usize, 
     Ok(displays.max(1))
 }
 
+/// Where a drop overlay's window is, in global desktop points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OverlayFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Put a drop overlay over its display, in one step, and say where it ended up.
+///
+/// The overlay used to size and place itself with Tauri's `setSize` and
+/// `setPosition`, sent together. Those are two commands on two worker threads
+/// and two separate AppKit calls, so nothing fixed their order. An overlay
+/// still at its declared 2560x1600 placeholder (the first drag on a display
+/// that has just been plugged in builds one) or at the size of the display it
+/// covered before could be positioned first and resized second. That is the
+/// best explanation found for what was reported after a display change: the
+/// wells part of a screen too low on the first drag (the top row mid-display,
+/// the middle row cut by the bottom edge, the bottom row off it) and correct
+/// on the second, when the window was already the right size. It was not
+/// reproduced on a desk, so the page also stops trusting where it asked the
+/// window to be.
+///
+/// One `setFrame:` on the main thread has no order to get wrong. The frame is
+/// read back afterwards, because AppKit may still move it (it keeps a floating
+/// window's top under the menu bar), and the page draws its wells against the
+/// frame the window really has. The page calls this again once the window is
+/// shown, which is when AppKit applies that constraint.
+///
+/// Only an overlay may ask, and only for itself. All in global points.
+#[command]
+pub async fn place_snap_wells_overlay(
+    app_handle: AppHandle,
+    window: tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<OverlayFrame, String> {
+    let label = window.label().to_string();
+    if !label.starts_with(crate::constants::ui::window_labels::SNAP_WELLS_OVERLAY) {
+        return Err(format!("'{label}' is not a drop overlay"));
+    }
+    if width.is_nan() || height.is_nan() || width <= 0.0 || height <= 0.0 {
+        return Err(format!("A {width}x{height} overlay covers nothing"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app_handle
+            .run_on_main_thread(move || {
+                let _ = tx.send(crate::platform::macos::set_window_frame_atomic(
+                    &window, x, y, width, height,
+                ));
+            })
+            .map_err(|e| e.to_string())?;
+        let (x, y, width, height) = rx
+            .await
+            .map_err(|e| format!("place_snap_wells_overlay main-thread call dropped: {e}"))??;
+        Ok(OverlayFrame {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::LogicalSize;
+        let _ = &app_handle;
+        // One after the other, so the order is fixed here too.
+        window
+            .set_size(LogicalSize::new(width, height))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_position(LogicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+        Ok(OverlayFrame {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
 /// The overlay window for display `index`: the declared label for the first,
 /// the label plus `-index` for the rest. The page reads its display back from it.
 pub fn overlay_label(index: usize) -> String {
@@ -533,6 +620,15 @@ pub async fn set_bar_hit_regions(
 #[command]
 pub async fn set_bar_over_menu_bar(app_handle: AppHandle, over: bool) -> Result<(), String> {
     crate::bar_stacking::note_over_menu_bar(&app_handle, over);
+    Ok(())
+}
+
+/// The bar is showing its own chat (the Pill's pane, the Island's chat face),
+/// or has put it away. `crate::bar_stacking` drops the bar to the normal level
+/// while it is, so screen-share pickers offer it like any chat window.
+#[command]
+pub async fn set_bar_chat_open(app_handle: AppHandle, open: bool) -> Result<(), String> {
+    crate::bar_stacking::note_bar_chat_open(&app_handle, open);
     Ok(())
 }
 

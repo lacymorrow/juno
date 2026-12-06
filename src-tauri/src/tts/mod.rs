@@ -1,8 +1,13 @@
+pub mod account_keys;
 pub mod elevenlabs;
 pub mod kokoro;
+mod kokoro_recovery;
+pub mod no_voice;
 pub mod pcm_player;
 pub mod prerender;
 pub mod rate;
+#[cfg(target_os = "macos")]
+mod rendered;
 pub mod replicate;
 pub mod speech_level;
 pub mod supertonic;
@@ -12,7 +17,7 @@ pub mod voices;
 use crate::state::AppState;
 use regex::Regex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
@@ -21,6 +26,50 @@ use tracing::{debug, error, info, warn};
 // Global flags for TTS coordination
 static TTS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TTS_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Unix millis when playback last stopped; 0 until Juno has spoken (LAC-9596).
+static TTS_LAST_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long after Juno stops speaking an overheard "send it" still counts as
+/// her own voice (room reverb, transcriber lag), not the person's.
+///
+/// Capture unmutes the instant playback ends, so tail audio is captured at
+/// about end+0.3s, but a pause-split fragment can be delivered 2.5s or more
+/// later (LAC-6492). The window is tested at delivery, so it has to outlast
+/// that lag.
+pub const POST_SPEECH_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(4000);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+        .as_millis() as u64
+}
+
+/// Pure rule behind [`heard_own_voice_recently`].
+fn within_echo_window(
+    playing: bool,
+    queued: bool,
+    last_end_ms: u64,
+    now_ms: u64,
+    window_ms: u64,
+) -> bool {
+    // `playing` drops between chunks while the next one renders, so a queued
+    // chunk counts as speaking too.
+    playing || queued || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < window_ms)
+}
+
+/// True while Juno speaks and for a short tail afterwards. An ambient
+/// transcript in this span may be her own read-aloud body, so it must never
+/// approve a send (LAC-9596).
+pub fn heard_own_voice_recently() -> bool {
+    within_echo_window(
+        is_tts_playing(),
+        with_queue(|queue| queue.is_busy()),
+        TTS_LAST_ENDED_MS.load(Ordering::SeqCst),
+        now_unix_ms(),
+        POST_SPEECH_ECHO_WINDOW.as_millis() as u64,
+    )
+}
 
 // Global mutex for preventing concurrent TTS operations
 static TTS_MUTEX: Mutex<()> = Mutex::const_new(());
@@ -132,6 +181,9 @@ impl SpeechQueue {
 
 static SPEECH_QUEUE: StdMutex<SpeechQueue> = StdMutex::new(SpeechQueue::new());
 
+/// Woken each time playback ends.
+static SPEECH_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Woken on every push, so the worker can start rendering the next chunk while
 /// the current one is still playing.
 static SPEECH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -146,6 +198,9 @@ fn with_queue<R>(f: impl FnOnce(&mut SpeechQueue) -> R) -> R {
 
 /// True when a status string came back instead of audio. Base64 has no
 /// underscore, so the `TTS_` prefix cannot be audio.
+///
+/// `renders_ahead` treats any `Ok` that is not a status as audio, so a new status
+/// string must start with `TTS_` and be added to `statuses_are_told_apart_from_audio`.
 fn is_status_result(result: &str) -> bool {
     result.starts_with("TTS_")
 }
@@ -479,10 +534,116 @@ pub fn filter_tts_content(text: &str) -> String {
     filtered_text
 }
 
-/// Play base64 audio with proper completion tracking and error handling
+/// Counts every stop. A clip still being decoded for the chosen speaker has
+/// no process to signal and no player session yet, so it compares this with
+/// what it read when it began.
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The speaker chosen in Settings. A failed read also gives `None`, the
+/// system output, so it is logged: otherwise it looks like nobody chose one.
+fn chosen_speaker(state: &AppState) -> Option<tauri_plugin_voice_transcription::DeviceChoice> {
+    state.get_output_device().unwrap_or_else(|e| {
+        warn!("[TTS] Could not read the chosen speaker: {e}; using the system output");
+        None
+    })
+}
+
+/// Start `afplay` on `path`, on the system output. The returned future waits
+/// for it to finish; the process is already registered, so a stop reaches it
+/// before the first poll.
+#[cfg(target_os = "macos")]
+fn start_afplay(
+    path: &std::path::Path,
+    level_source: speech_level::LevelSource,
+) -> Result<impl std::future::Future<Output = Result<(), String>>, String> {
+    let mut child = tokio::process::Command::new("afplay")
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn afplay: {}", e))?;
+    // The mouth follows these samples on afplay's clock, and stops
+    // when afplay exits or is killed.
+    let level_session = speech_level::begin(
+        level_source,
+        std::time::Duration::from_millis(speech_level::PLAYER_LEAD_MS),
+    );
+
+    // Capture PID before moving child into the future so we can kill it precisely
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        register_audio_pid(pid);
+    }
+
+    Ok(async move {
+        let result = child.wait().await;
+        drop(level_session);
+
+        // Unregister PID now that the process has exited
+        if let Some(pid) = child_pid {
+            unregister_audio_pid(pid);
+        }
+
+        match result {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "macOS afplay exited with non-zero status: {}",
+                status
+            )),
+            Err(e) => Err(format!("Failed to wait for macOS afplay process: {}", e)),
+        }
+    })
+}
+
+/// Play a clip on the speaker chosen in Settings. A clip that cannot get
+/// there is played on the system output instead: the wrong speaker is better
+/// than silence.
+#[cfg(target_os = "macos")]
+async fn play_on_chosen_speaker(
+    path: std::path::PathBuf,
+    audio_bytes: Vec<u8>,
+    level_source: speech_level::LevelSource,
+    choice: tauri_plugin_voice_transcription::DeviceChoice,
+    epoch: u64,
+) -> Result<(), String> {
+    let stopped = || is_tts_stop_requested() || STOP_EPOCH.load(Ordering::SeqCst) != epoch;
+    let decoding = std::time::Instant::now();
+    let reason = match rendered::decode(&path, &audio_bytes).await {
+        Ok((samples, rate)) => {
+            info!(
+                "[TTS] Decoded audio for the chosen speaker in {}ms",
+                decoding.elapsed().as_millis()
+            );
+            match pcm_player::play_rendered_clip(
+                &samples,
+                f64::from(rate),
+                level_source.clone(),
+                &choice,
+                stopped,
+            )
+            .await
+            {
+                pcm_player::Spoken::Status(_) => return Ok(()),
+                pcm_player::Spoken::Unplayable(reason) => reason,
+            }
+        }
+        Err(reason) => reason,
+    };
+    if stopped() {
+        return Ok(());
+    }
+    warn!(
+        "[TTS] Could not play on {}: {}; using the system output",
+        choice.label(),
+        reason
+    );
+    start_afplay(&path, level_source)?.await
+}
+
+/// Play base64 audio with proper completion tracking and error handling, on
+/// the speaker chosen in Settings (`None` follows the system).
 /// Returns an AudioPlaybackHandle that can be awaited for completion
 async fn play_base64_audio_with_tracking(
     base64_audio: &str,
+    speaker: Option<tauri_plugin_voice_transcription::DeviceChoice>,
 ) -> Result<AudioPlaybackHandle, String> {
     use base64::prelude::*;
     use std::io::Write;
@@ -532,67 +693,28 @@ async fn play_base64_audio_with_tracking(
     let task_handle = {
         #[cfg(target_os = "macos")]
         {
-            let mut child = tokio::process::Command::new("afplay")
-                .arg(&temp_path)
-                .spawn()
-                .map_err(|e| format!("Failed to spawn afplay: {}", e))?;
-            // The mouth follows these samples on afplay's clock, and stops
-            // when afplay exits or is killed.
-            let level_session = speech_level::begin(
-                level_source,
-                std::time::Duration::from_millis(speech_level::PLAYER_LEAD_MS),
-            );
-
-            // Capture PID before moving child into the task so we can kill it precisely
-            let child_pid = child.id();
-            if let Some(pid) = child_pid {
-                register_audio_pid(pid);
-            }
+            let playback: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+            > = match rendered::route(speaker) {
+                rendered::Route::SystemOutput => Box::pin(start_afplay(&temp_path, level_source)?),
+                rendered::Route::Chosen(choice) => Box::pin(play_on_chosen_speaker(
+                    temp_path,
+                    audio_bytes,
+                    level_source,
+                    choice,
+                    STOP_EPOCH.load(Ordering::SeqCst),
+                )),
+            };
 
             let playback_started_clone = playback_started.clone();
 
             // FIXED: Move temp_file into the spawned task to ensure proper lifecycle management
             tauri::async_runtime::spawn(async move {
-                // Add a small delay to ensure afplay has time to start
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 playback_started_clone.store(true, Ordering::SeqCst);
 
-                let result = child.wait().await;
-                drop(level_session);
-
-                // Unregister PID now that the process has exited
-                if let Some(pid) = child_pid {
-                    unregister_audio_pid(pid);
-                }
-
-                match result {
-                    Ok(status) => {
-                        if status.success() {
-                            info!("macOS afplay completed successfully");
-                        } else {
-                            let error_msg =
-                                format!("macOS afplay exited with non-zero status: {}", status);
-                            error!("{}", error_msg);
-
-                            // Store error for propagation
-                            *playback_error_clone.lock().await = Some(error_msg);
-                            error_notify_clone.notify_one();
-
-                            // Check if it failed immediately (before actually playing audio)
-                            let pid_check =
-                                std::process::Command::new("pgrep").arg("afplay").output();
-
-                            if let Ok(output) = pid_check {
-                                if output.stdout.is_empty() {
-                                    warn!(
-                                        "afplay process not found - audio may have failed to start"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let error_msg = format!("Failed to wait for macOS afplay process: {}", e);
+                match playback.await {
+                    Ok(()) => info!("macOS TTS playback completed successfully"),
+                    Err(error_msg) => {
                         error!("{}", error_msg);
 
                         // Store error for propagation
@@ -603,7 +725,7 @@ async fn play_base64_audio_with_tracking(
 
                 // Notify completion regardless of success/failure
                 completion_notify_clone.notify_one();
-                debug!("macOS afplay task completed and notified");
+                debug!("macOS playback task completed and notified");
 
                 // FIXED: Keep temp file alive until task completes - prevents race condition
                 // temp_file is now owned by this task and will be dropped here
@@ -613,6 +735,8 @@ async fn play_base64_audio_with_tracking(
 
         #[cfg(target_os = "linux")]
         {
+            // aplay follows the system output; the speaker setting is macOS.
+            let _ = speaker;
             let mut child = tokio::process::Command::new("aplay")
                 .arg(&temp_path)
                 .spawn()
@@ -709,7 +833,7 @@ async fn play_base64_audio_with_tracking(
 /// Legacy wrapper for compatibility - now properly waits for completion with error propagation
 #[allow(dead_code)] // Direct audio playback function - kept for future use
 async fn play_base64_audio_directly(base64_audio: &str) -> Result<(), String> {
-    let handle = play_base64_audio_with_tracking(base64_audio).await?;
+    let handle = play_base64_audio_with_tracking(base64_audio, None).await?;
     handle.wait_for_completion().await?;
     info!("TTS audio playback completed");
     Ok(())
@@ -738,6 +862,9 @@ pub fn stop_speech() {
 /// (Escape, `stop_coordinator`, a new turn, an audition) comes through here.
 /// Does not touch the queue.
 fn kill_audio_processes() {
+    // Before the player is stopped: a clip either has a session `stop_all`
+    // finds, or adopts one afterwards and sees the new count.
+    STOP_EPOCH.fetch_add(1, Ordering::SeqCst);
     pcm_player::stop_all();
     let pids_to_kill: Vec<u32> = audio_processes().pids.clone();
 
@@ -791,10 +918,31 @@ pub fn is_tts_playing() -> bool {
 // Set TTS playing state
 fn set_tts_playing(playing: bool) {
     TTS_PLAYING.store(playing, Ordering::SeqCst);
+    if !playing {
+        TTS_LAST_ENDED_MS.store(now_unix_ms(), Ordering::SeqCst);
+    }
     // Echo guard: mute the always-listening mic while Juno speaks so she never
     // wakes on her own TTS, and unmute the instant playback ends. This is the
     // single choke point for both (start at play, stop when playback finishes).
     tauri_plugin_voice_transcription::set_capture_suppressed(playing);
+    if !playing {
+        SPEECH_ENDED.notify_waiters();
+    }
+}
+
+/// Resolves once nothing is being spoken and nothing is waiting to be. A
+/// queued message waits on this, so sending it never cuts the reply off.
+pub async fn wait_until_quiet() {
+    loop {
+        let ended = SPEECH_ENDED.notified();
+        tokio::pin!(ended);
+        // Registered before the check, so an end between the two still wakes.
+        ended.as_mut().enable();
+        if !is_tts_playing() && !with_queue(|queue| queue.is_busy()) {
+            return;
+        }
+        ended.await;
+    }
 }
 
 // Register escape key for TTS cancellation - CENTRALIZED
@@ -911,6 +1059,47 @@ pub async fn get_chatterbox_settings_command(
     }))
 }
 
+/// Save the account key a cloud voice engine speaks with, or clear it with an
+/// empty one. See `account_keys`.
+#[tauri::command]
+pub async fn set_tts_account_key_command(
+    engine: String,
+    key: String,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    let which = account_keys::KeyedEngine::from_id(&engine)
+        .ok_or_else(|| format!("{engine} does not take an account key"))?;
+    let saved = if key.trim().is_empty() {
+        crate::secrets::delete(which.secret()).await
+    } else {
+        crate::secrets::save(which.secret(), key).await
+    };
+    saved.map_err(|e| format!("Failed to save the key: {}", e))?;
+    info!("[TTS] Account key for {:?} saved", which);
+
+    let manager = crate::settings::manager::SettingsManager::new(app_handle.clone())
+        .map_err(|e| format!("Failed to create settings manager: {}", e))?;
+
+    // This key decides which engine gets prepared: without it the chosen
+    // cloud engine cannot speak, so Kokoro is what is kept warm and what the
+    // greeting is cached in (`effective_engine`, LAC-6340). Adding or
+    // clearing a key moves that answer, so it is resolved again here.
+    match manager.get_audio_settings().await {
+        Ok(audio) => voices::sync_engine_model(&app_handle, &audio.tts_provider),
+        Err(e) => warn!("[TTS] Could not re-check which engine speaks: {e}"),
+    }
+    Ok(())
+}
+
+/// Whether a cloud voice engine has a key to speak with. The key itself never
+/// goes back to the page.
+#[tauri::command]
+pub async fn has_tts_account_key_command(engine: String) -> Result<bool, String> {
+    let which = account_keys::KeyedEngine::from_id(&engine)
+        .ok_or_else(|| format!("{engine} does not take an account key"))?;
+    Ok(account_keys::key(which).is_ok())
+}
+
 // Command to update Chatterbox settings
 #[tauri::command]
 pub async fn set_chatterbox_settings_command(
@@ -1020,7 +1209,6 @@ pub async fn invoke_tts(
         .get_tts_provider()
         .map_err(|e| format!("Failed to get tts_provider for invoke_tts: {}", e))?;
     crate::turn_timing::mark(crate::turn_timing::Stage::FirstTtsText);
-    crate::turn_timing::note_tts_engine(&provider);
 
     if provider.is_empty() || provider.to_lowercase() == "off" {
         let short_text = text.chars().take(30).collect::<String>();
@@ -1084,14 +1272,13 @@ pub async fn speak_prerendered(
         return Ok("TTS_DISABLED_BY_SETTING".to_string());
     }
     crate::turn_timing::mark(crate::turn_timing::Stage::FirstTtsText);
-    crate::turn_timing::note_tts_engine(&provider);
 
     set_tts_playing(true);
     register_tts_escape_key(&app_handle).await;
 
     let result = match audio {
         prerender::Prerendered::Pcm { samples, rate } => {
-            let device = state.get_output_device().ok().flatten();
+            let device = chosen_speaker(&state);
             match pcm_player::play_pcm(&samples, rate, device.as_ref()).await {
                 pcm_player::Spoken::Status(status) => Ok(status.to_string()),
                 pcm_player::Spoken::Unplayable(reason) => Err(reason),
@@ -1160,9 +1347,6 @@ fn enqueue(text: String, app_handle: AppHandle, part_of_turn: bool) {
                 // First chunk of the turn reaching the queue; the tracker
                 // keeps only the first mark.
                 crate::turn_timing::mark(crate::turn_timing::Stage::FirstTtsText);
-                if let Ok(provider) = state.get_tts_provider() {
-                    crate::turn_timing::note_tts_engine(&provider);
-                }
                 spawn
             }
             None => {
@@ -1199,11 +1383,17 @@ pub fn begin_turn() {
     }
 }
 
-/// Take the next chunk for the worker. Taking a chunk clears the stop flag in
-/// the same lock `stop_speech` clears the queue under, so a stop that came
-/// before this chunk was queued cannot silence it, and a stop that comes after
-/// still reaches it.
-fn next_speech_chunk(finish_when_empty: bool) -> Option<String> {
+/// Take the next chunk for the worker, with the speech generation it was taken
+/// under. Taking a chunk clears the stop flag in the same lock `stop_speech`
+/// clears the queue under, so a stop that came before this chunk was queued
+/// cannot silence it, and a stop that comes after still reaches it.
+///
+/// The generation is what lets the worker tell, once the chunk has been
+/// rendered, that a stop or a new turn happened meanwhile. The stop flag cannot:
+/// the next chunk taken clears it, and an audition resets it, so a sentence
+/// that was rendering when Escape landed would otherwise be played over
+/// whatever came next.
+fn next_speech_chunk(finish_when_empty: bool) -> Option<(String, u64)> {
     with_queue(|queue| {
         let next = if finish_when_empty {
             queue.pop_or_finish()
@@ -1213,39 +1403,65 @@ fn next_speech_chunk(finish_when_empty: bool) -> Option<String> {
         if next.is_some() {
             TTS_STOP_REQUESTED.store(false, Ordering::SeqCst);
         }
-        next
+        next.map(|text| (text, queue.generation))
     })
+}
+
+/// True while `generation` is still the one speech is in: no stop and no new
+/// turn since the chunk was taken.
+fn speech_generation_is(generation: u64) -> bool {
+    with_queue(|queue| queue.generation == generation)
 }
 
 type PendingRender = (
     String,
+    u64,
     tauri::async_runtime::JoinHandle<Result<String, String>>,
 );
 
 /// Start rendering `text` in the background, for a chunk that plays next.
-fn spawn_prefetch(text: String, provider: &str, app_state: &AppState) -> PendingRender {
+fn spawn_prefetch(
+    text: String,
+    generation: u64,
+    provider: &str,
+    app_state: &AppState,
+) -> PendingRender {
     let provider = provider.to_string();
     let state = app_state.clone();
     let task_text = text.clone();
     let handle = tauri::async_runtime::spawn(async move {
         execute_tts_with_fallback(task_text, &provider, state, false).await
     });
-    (text, handle)
+    (text, generation, handle)
+}
+
+/// Whether the next chunk can be rendered while this one plays: yes when this
+/// one came back as audio. A status means there is nothing to play over the
+/// render (`say` has already spoken, or nothing could).
+///
+/// The configured engine says nothing about this. With the Mac's voice
+/// configured and the System Voice not a Siri voice, Kokoro is what speaks
+/// (see `fallback_chain`), and asking the setting left every sentence waiting
+/// for the one before it to finish playing (LAC-9077).
+fn renders_ahead(rendered: &Result<String, String>) -> bool {
+    matches!(rendered, Ok(result) if !is_status_result(result))
 }
 
 /// The one worker that speaks a turn's queued chunks, in order.
 ///
 /// Holds `TTS_MUTEX`, the playing flag (echo guard) and the Escape key for the
 /// whole run. While chunk N plays, chunk N+1 is already being rendered when
-/// the engine returns audio (Kokoro, Supertonic, ElevenLabs, Replicate), so
-/// the next sentence starts the moment the last one ends. The Mac's own voice
-/// speaks straight out of `say`, which starts in about a tenth of a second,
-/// so it has nothing to render ahead.
+/// the engine that spoke chunk N returns audio (Kokoro, Supertonic,
+/// ElevenLabs, Replicate), so the wait between sentences is only whatever
+/// rendering takes beyond playback. The Mac's own voice speaks straight out
+/// of `say`, which starts in about a tenth of a second, so it has nothing to
+/// render ahead.
 async fn drain_speech_queue(app_handle: AppHandle) {
     let _guard = TTS_MUTEX.lock().await;
 
     let Some(state) = app_handle.try_state::<AppState>() else {
         with_queue(|queue| queue.abandon());
+        SPEECH_ENDED.notify_waiters();
         return;
     };
     let app_state: AppState = (*state).clone();
@@ -1261,43 +1477,63 @@ async fn drain_speech_queue(app_handle: AppHandle) {
             break;
         }
 
-        let (text, rendered) = match prefetched.take() {
-            Some((text, handle)) => match handle.await {
-                Ok(Ok(audio)) => (text, Ok(audio)),
-                // A failed render-ahead gets the full chain, system voice included.
-                _ => {
-                    let rendered =
-                        execute_tts_with_fallback(text.clone(), &provider, app_state.clone(), true)
-                            .await;
-                    (text, rendered)
+        let (text, chunk_generation, rendered) = match prefetched.take() {
+            Some((text, generation, handle)) => {
+                // Rendered ahead for speech that has since been stopped or
+                // replaced: not worth waiting on, and never played.
+                if !speech_generation_is(generation) {
+                    handle.abort();
+                    continue;
                 }
-            },
+                match handle.await {
+                    Ok(Ok(audio)) => (text, generation, Ok(audio)),
+                    // A failed render-ahead gets the full chain, system voice included.
+                    _ => {
+                        let rendered = execute_tts_with_fallback(
+                            text.clone(),
+                            &provider,
+                            app_state.clone(),
+                            true,
+                        )
+                        .await;
+                        (text, generation, rendered)
+                    }
+                }
+            }
             None => {
-                let Some(text) = next_speech_chunk(true) else {
+                let Some((text, generation)) = next_speech_chunk(true) else {
                     break;
                 };
                 let rendered =
                     execute_tts_with_fallback(text.clone(), &provider, app_state.clone(), true)
                         .await;
-                (text, rendered)
+                (text, generation, rendered)
             }
         };
+        // A stop or a new turn landed while this sentence was rendering. The
+        // stop flag may already be clear again (the next chunk taken clears it,
+        // and an audition resets it), so ask the generation: that sentence
+        // belongs to speech the person has since ended.
+        if !speech_generation_is(chunk_generation) {
+            info!("[TTS] Dropping a sentence rendered for speech that was stopped");
+            if let Some((_, _, handle)) = prefetched.take() {
+                handle.abort();
+            }
+            continue;
+        }
         debug!(
             "[TTS] Queue: playing chunk of {} chars",
             text.chars().count()
         );
 
-        // Audio that came back (not a status) can be played while the next
-        // chunk is rendered. The system voice is never rendered ahead.
-        let can_render_ahead = !provider.eq_ignore_ascii_case("system")
-            && matches!(&rendered, Ok(result) if !is_status_result(result));
+        let can_render_ahead = renders_ahead(&rendered);
 
         let play = play_rendered(rendered, &app_state);
         tokio::pin!(play);
         let result = loop {
             if can_render_ahead && prefetched.is_none() {
-                if let Some(next) = next_speech_chunk(false) {
-                    prefetched = Some(spawn_prefetch(next, &provider, &app_state));
+                if let Some((next, generation)) = next_speech_chunk(false) {
+                    prefetched = Some(spawn_prefetch(next, generation, &provider, &app_state));
                 }
             }
             tokio::select! {
@@ -1310,7 +1546,7 @@ async fn drain_speech_queue(app_handle: AppHandle) {
             Ok("TTS_STOPPED_BY_USER") => {
                 // Escape already emptied the queue; what was rendered ahead
                 // belongs to the speech that was just stopped.
-                if let Some((_, handle)) = prefetched.take() {
+                if let Some((_, _, handle)) = prefetched.take() {
                     handle.abort();
                 }
             }
@@ -1321,7 +1557,7 @@ async fn drain_speech_queue(app_handle: AppHandle) {
                     "tts_off"
                 };
                 crate::turn_timing::finish(None, outcome);
-                if let Some((_, handle)) = prefetched.take() {
+                if let Some((_, _, handle)) = prefetched.take() {
                     handle.abort();
                 }
                 with_queue(|queue| queue.abandon());
@@ -1383,7 +1619,10 @@ async fn play_rendered(
                 info!("TTS content was filtered out");
                 Ok(result)
             } else if result == NO_VOICE {
-                // Nothing allowed to speak it; the text is on screen.
+                // Nothing allowed to speak it. The text is on screen, and the
+                // silence is said once per run rather than left to read as a
+                // broken app (LAC-8231).
+                no_voice::report_silence();
                 Ok(result)
             } else if result == "TTS_COMPLETED" {
                 // Already spoken. The system provider streams out of `say`
@@ -1409,7 +1648,8 @@ async fn play_rendered(
                             Ok("TTS_SOUND_DISABLED".to_string())
                         } else {
                             // CRITICAL FIX: Use completion tracking with enhanced error detection and proper error propagation
-                            match play_base64_audio_with_tracking(&result).await {
+                            let speaker = chosen_speaker(state);
+                            match play_base64_audio_with_tracking(&result, speaker).await {
                                 Ok(handle) => {
                                     info!("TTS audio playback started, waiting for completion...");
 
@@ -1496,7 +1736,10 @@ async fn play_rendered(
 
 /// The status for a sentence nothing was allowed to speak: the System Voice
 /// is not a Siri voice and no other engine could take it. The text is on
-/// screen; nothing is said about the silence (Juno fails silently).
+/// screen, and the silence itself is reported once per run by
+/// [`no_voice::report_silence`], which names the setting that causes it
+/// (LAC-8231). The status stays an `Ok`: one sentence that cannot be spoken
+/// is not an error, and the rest of the answer still has to get through.
 pub(crate) const NO_VOICE: &str = "TTS_NO_VOICE";
 
 /// The engines tried for one utterance, in order. Pure.
@@ -1507,6 +1750,40 @@ pub(crate) const NO_VOICE: &str = "TTS_NO_VOICE";
 /// is not, the Mac's voice is dropped from every chain, and a chain left empty
 /// (the Mac was the engine) falls to Kokoro when its model is on disk, or to
 /// nothing at all: silence beats a voice that is not Siri.
+///
+/// # The empty chain stays empty (LAC-8225)
+///
+/// LAC-7987 made the Mac's voice the default engine on macOS, which turned
+/// the empty chain from a path somebody chose into a default path: anyone
+/// whose Read and Speak voice is a non-Siri voice, with no Kokoro model on
+/// disk, now reaches it without having picked anything. That was decided on
+/// purpose rather than left as it fell, and the decision is to keep it.
+///
+/// The alternative was to resolve the default against the System Voice
+/// reading at first run so a fresh install always lands on an engine that
+/// can speak. It does not survive `voices::engine_needs`: **no engine but
+/// the Mac's is free.** Kokoro is an 82 MB download, Supertonic needs a
+/// server somebody starts, and every other engine needs an account key. So
+/// "prefer an engine that can speak" has only one candidate, and choosing it
+/// charges a fresh install exactly the download LAC-7987 removed, which
+/// [`AccountKeys::can_stand_in`] already refuses on purpose ("a minute of
+/// downloading is not a fallback"). It would also make the default depend on
+/// a runtime reading, which is the drift
+/// `state::the_default_voice_engine_needs_no_credentials` exists to catch,
+/// and the condition is not even permanent: picking a Siri voice in Read and
+/// Speak makes the Mac's voice work again, so a download started here can be
+/// wasted outright.
+///
+/// Two tests hold this. `the_default_path_without_siri_is_deliberate_silence`
+/// pins the outcome, and `no_engine_but_the_mac_is_free` pins the premise:
+/// if a credential-free, download-free engine is ever added, that test fails
+/// and this decision should be made again rather than inherited.
+///
+/// The silence being *unexplained* was the separate half, and that half was
+/// a defect rather than a judgement call. It is fixed: the first sentence
+/// nothing can speak posts one notification naming the Accessibility setting
+/// behind it and what to change (`no_voice`, LAC-8231). Keeping the chain
+/// rule here never depended on it, and still does not.
 pub(crate) fn fallback_chain(
     primary_provider: &str,
     mac_voice_allowed: bool,
@@ -1534,6 +1811,133 @@ pub(crate) fn fallback_chain(
         }
     }
     chain
+}
+
+/// Which account keys are present. Everything a cloud engine needs before it
+/// can speak at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AccountKeys {
+    pub elevenlabs: bool,
+    pub replicate: bool,
+}
+
+impl AccountKeys {
+    /// Whether `engine` has the account it speaks with, which local engines
+    /// do not need. Pure.
+    ///
+    /// A cloud engine with no key anywhere fails instantly, every time, with
+    /// no network call, which makes it the one thing about an engine that is
+    /// knowable before it is asked. A network that is down, a spent quota or
+    /// a revoked key are all either unknowable here or temporary, and count
+    /// as able to speak.
+    fn has_key_for(self, engine: &str) -> bool {
+        match account_keys::KeyedEngine::from_id(engine) {
+            Some(account_keys::KeyedEngine::ElevenLabs) => self.elevenlabs,
+            Some(account_keys::KeyedEngine::Replicate) => self.replicate,
+            None => true,
+        }
+    }
+
+    /// Whether `engine` can speak *now*, for an engine nobody chose. Pure.
+    ///
+    /// Kokoro with no model on disk is an 82 MB download: a minute of
+    /// waiting, which is the engine's own business when somebody picked it
+    /// and not something to start behind a fallback. See
+    /// [`effective_engine`], which exempts the chosen engine from this.
+    fn can_stand_in(self, engine: &str, kokoro_on_disk: bool) -> bool {
+        if engine.eq_ignore_ascii_case("kokoro") && !kokoro_on_disk {
+            return false;
+        }
+        self.has_key_for(engine)
+    }
+
+    /// The keys that matter to `configured`, read from Settings.
+    ///
+    /// One key at most, and none when the choice is local: the only keyed
+    /// engine in any chain is the primary itself, because every chain falls
+    /// through to Kokoro and the Mac's voice, which need no account. A test
+    /// holds that invariant (`no_chain_falls_through_to_a_second_keyed_engine`),
+    /// since a chain that gained a second cloud engine would have its key
+    /// read as absent here.
+    async fn present_for(configured: &str) -> Self {
+        let mut keys = Self::default();
+        if let Some(keyed) = account_keys::KeyedEngine::from_id(configured.trim()) {
+            let present = account_keys::key(keyed).is_ok();
+            match keyed {
+                account_keys::KeyedEngine::ElevenLabs => keys.elevenlabs = present,
+                account_keys::KeyedEngine::Replicate => keys.replicate = present,
+            }
+        }
+        keys
+    }
+}
+
+/// The engine that will actually speak, which is not always the configured
+/// one. Pure.
+///
+/// This is the engine to *prepare*. Everything that gets audio ready before
+/// it is wanted has to ask this rather than read the setting: the Kokoro
+/// model is kept warm for this engine (`kokoro::sync_with_engine`) and the
+/// launch line is rendered ahead in it (`prerender`).
+///
+/// Preparing the configured engine instead is LAC-6340. With a key-less
+/// ElevenLabs selected, Juno released the Kokoro model *and* cached nothing,
+/// then paid a 2.0 s model load and a 2.2 s synthesis on the launch
+/// greeting: 4.3 s from the line being ready to the first word, every
+/// launch, on the first thing anybody hears.
+///
+/// The chosen engine is judged only on whether it has its account, never on
+/// what it will cost to get ready. Choosing an engine is a statement that
+/// its cost is acceptable, which is why selecting Kokoro on a new Mac starts
+/// the download at launch rather than on the first sentence. An engine
+/// standing in for it has to be ready now ([`AccountKeys::can_stand_in`]):
+/// a minute of downloading is not a fallback.
+///
+/// `None` when nothing can speak at all: speech is off, or the chain is
+/// empty (a System Voice that is not Siri, with no Kokoro on disk).
+pub(crate) fn effective_engine(
+    configured: &str,
+    mac_voice_allowed: bool,
+    kokoro_on_disk: bool,
+    keys: AccountKeys,
+) -> Option<&'static str> {
+    let configured = configured.trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let chain = fallback_chain(configured, mac_voice_allowed, kokoro_on_disk);
+    let primary = chain.first().copied()?;
+    if keys.has_key_for(primary) {
+        return Some(primary);
+    }
+    chain
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|engine| keys.can_stand_in(engine, kokoro_on_disk))
+        // Nothing can stand in. The chosen engine stands as it did before
+        // any of this: it will fail, but a silent `None` here would mean
+        // nothing was prepared at all.
+        .or(Some(primary))
+}
+
+/// [`effective_engine`] for the engine configured now, reading the System
+/// Voice, the Kokoro model and the account keys.
+pub(crate) async fn effective_engine_now(configured: &str) -> Option<String> {
+    let keys = AccountKeys::present_for(configured).await;
+    let effective = effective_engine(
+        configured,
+        mac_voice_allowed_logged().await,
+        voices::kokoro_model_on_disk(),
+        keys,
+    )?;
+    if !effective.eq_ignore_ascii_case(configured.trim()) {
+        info!(
+            "[TTS] {} cannot speak (no account key); {effective} is what gets ready instead",
+            configured.trim()
+        );
+    }
+    Some(effective.to_string())
 }
 
 /// The local engine that speaks when the chosen one cannot (offline, or a
@@ -1579,11 +1983,36 @@ async fn mac_voice_allowed_logged() -> bool {
     allowed
 }
 
+/// Whether what an engine returned means it actually said the words: audio
+/// to play, or `TTS_COMPLETED`, which is the Mac's voice having already
+/// spoken it straight out of `say`. Every other `TTS_*` status (filtered,
+/// disabled, already playing, no voice) means nothing was said. Pure.
+fn rendered_was_spoken(rendered: &str) -> bool {
+    !rendered.starts_with("TTS_") || rendered == "TTS_COMPLETED"
+}
+
+/// Record which engine actually said it, for the TurnTiming line.
+///
+/// The configured engine is a guess, and it used to be what the line
+/// reported: a turn where ElevenLabs failed and Kokoro spoke read
+/// `tts=elevenlabs`, so a slow row was blamed on an engine that never ran
+/// (LAC-6340). Only the chain knows which engine produced the audio, so only
+/// the chain says.
+fn note_engine_that_spoke(engine: &str, rendered: &str) {
+    if rendered_was_spoken(rendered) {
+        crate::turn_timing::note_tts_engine(engine);
+    }
+}
+
 /// Speak with the local floor (see [`local_floor`]), or stay silent.
 async fn speak_with_local_floor(text: String, app_state: AppState) -> Result<String, String> {
     let mac_allowed = mac_voice_allowed_logged().await;
     match local_floor(mac_allowed, voices::kokoro_model_on_disk()) {
-        Some(engine) => invoke_tts_for_provider(text, Some(app_state), engine).await,
+        Some(engine) => {
+            let rendered = invoke_tts_for_provider(text, Some(app_state), engine).await?;
+            note_engine_that_spoke(engine, &rendered);
+            Ok(rendered)
+        }
         None => Ok(NO_VOICE.to_string()),
     }
 }
@@ -1611,9 +2040,10 @@ async fn execute_tts_with_fallback(
     if is_cloud_provider {
         info!("Cloud TTS provider detected, checking network connectivity...");
         // The network monitor already knows when there is no route, and
-        // answers at once; the slower probe only runs when it thinks there is.
-        let is_online =
-            crate::connectivity::network_up() && crate::utils::network::is_online().await;
+        // answers at once. The probe that used to follow it cost 0.25 to 1 s
+        // before every sentence; a route that is up but cannot reach the
+        // engine fails its request, and the fallback chain speaks instead.
+        let is_online = crate::connectivity::network_up();
         if !is_online {
             if !allow_direct {
                 return Err("offline; system voice cannot be rendered ahead".to_string());
@@ -1642,7 +2072,9 @@ async fn execute_tts_with_fallback(
         }
         info!("[Kokoro] Still downloading; the Mac's voice stands in");
         let line = kokoro::stand_in(&text);
-        return invoke_tts_for_provider(line, Some(app_state), "system").await;
+        let rendered = invoke_tts_for_provider(line, Some(app_state), "system").await?;
+        note_engine_that_spoke("system", &rendered);
+        return Ok(rendered);
     }
 
     let mac_allowed = mac_voice_allowed_logged().await;
@@ -1686,6 +2118,7 @@ async fn execute_tts_with_fallback(
                 if result == "TTS_STOPPED_BY_USER" {
                     return Ok(result);
                 }
+                note_engine_that_spoke(fallback_provider, &result);
                 if !is_primary {
                     warn!(
                         "Primary TTS provider '{}' failed, but fallback '{}' succeeded",
@@ -1755,9 +2188,10 @@ pub async fn render_sample(
     Ok(if already_done { None } else { Some(rendered) })
 }
 
-/// Play a rendered sample and wait for it to finish.
-pub async fn play_sample(base64_audio: &str) -> Result<(), String> {
-    let handle = play_base64_audio_with_tracking(base64_audio).await?;
+/// Play a rendered sample on the chosen speaker and wait for it to finish.
+pub async fn play_sample(base64_audio: &str, state: &AppState) -> Result<(), String> {
+    let speaker = chosen_speaker(state);
+    let handle = play_base64_audio_with_tracking(base64_audio, speaker).await?;
     handle.wait_for_completion().await
 }
 
@@ -1849,10 +2283,7 @@ pub async fn invoke_tts_for_provider(
             if !mac_voice_allowed_logged().await {
                 return Err("the System Voice is not a Siri voice".to_string());
             }
-            let chosen = _state
-                .as_ref()
-                .and_then(|s| s.get_output_device().ok())
-                .flatten();
+            let chosen = _state.as_ref().and_then(chosen_speaker);
             let device = crate::commands::audio_devices::say_device_argument(chosen.as_ref());
             let words_per_minute = rate::effective("system", stored_rate(_state.as_ref()))
                 .and_then(rate::say_words_per_minute);
@@ -1950,18 +2381,37 @@ pub async fn set_supertonic_settings_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn echo_window_covers_playback_and_a_short_tail_only() {
+        assert!(within_echo_window(true, false, 0, 10_000, 4_000));
+        assert!(within_echo_window(false, false, 8_000, 10_000, 4_000));
+        // A fragment delivered just outside the window is not echo.
+        assert!(!within_echo_window(false, false, 5_999, 10_000, 4_000));
+        // Between chunks: not playing, tail long expired, queue still busy.
+        assert!(within_echo_window(false, true, 1_000, 10_000, 4_000));
+        // Never spoke: not in the window.
+        assert!(!within_echo_window(false, false, 0, 10, 4_000));
+    }
+
     use super::*;
 
-    /// Kokoro is the default, and when it cannot speak the Mac does, while
-    /// the Mac's voice is Siri.
+    /// LAC-7987. On a Mac the default engine *is* the Mac's own voice, so the
+    /// default chain is the Mac alone and nothing has to be downloaded or
+    /// fetched before Juno speaks. Off macOS there is no `say`, so the default
+    /// is Kokoro and the Mac still ends its chain.
     #[test]
-    fn the_default_engine_falls_back_to_the_mac() {
+    fn the_default_engine_speaks_with_nothing_downloaded() {
         let default = crate::constants::settings::defaults::TTS_PROVIDER;
-        assert_eq!(default, "kokoro");
-        assert_eq!(
-            fallback_chain(default, true, false),
-            vec!["kokoro", "system"]
-        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(default, "system");
+            assert_eq!(fallback_chain(default, true, false), vec!["system"]);
+        } else {
+            assert_eq!(default, "kokoro");
+            assert_eq!(
+                fallback_chain(default, true, false),
+                vec!["kokoro", "system"]
+            );
+        }
     }
 
     /// While the Mac's voice is Siri (or unread), every chain ends in it.
@@ -2012,6 +2462,206 @@ mod tests {
             vec!["elevenlabs", "kokoro"]
         );
         assert_eq!(fallback_chain("system", true, true), vec!["system"]);
+    }
+
+    /// LAC-8225. The shipped default, a System Voice that is positively not
+    /// Siri, and no Kokoro model: nothing speaks, and that is the decision
+    /// rather than an oversight. See `fallback_chain`'s own docs for why the
+    /// alternative was rejected. This pins the *default* path specifically,
+    /// which is what LAC-7987 changed: before it, reaching an empty chain
+    /// took somebody choosing the Mac's voice themselves.
+    #[test]
+    fn the_default_path_without_siri_is_deliberate_silence() {
+        let default = crate::constants::settings::defaults::TTS_PROVIDER;
+        let chain = fallback_chain(default, false, false);
+        if cfg!(target_os = "macos") {
+            assert!(
+                chain.is_empty(),
+                "the default chain should be empty, got {chain:?}"
+            );
+            assert_eq!(
+                effective_engine(default, false, false, AccountKeys::default()),
+                None,
+                "an empty chain prepares nothing, and the utterance is NO_VOICE"
+            );
+            // The model landing on disk is the whole difference.
+            assert_eq!(fallback_chain(default, false, true), vec!["kokoro"]);
+        } else {
+            // No `say` off macOS, so the default is Kokoro and speaks here.
+            assert_eq!(chain, vec!["kokoro"], "{default}");
+        }
+        // Picking a Siri voice in Read and Speak clears it, on every platform:
+        // the condition is a setting, not a property of the install.
+        assert!(!fallback_chain(default, true, false).is_empty());
+    }
+
+    /// LAC-8225's premise, as a tripwire. The decision to let the chain stay
+    /// empty rests on there being no engine that can speak for free: Kokoro
+    /// is a download, Supertonic needs a server, the rest need an account
+    /// key. If a credential-free, download-free engine is ever added, this
+    /// fails, and "prefer an engine that can actually speak" becomes possible
+    /// at no cost to a fresh install. Make the decision again then.
+    #[test]
+    fn no_engine_but_the_mac_is_free() {
+        for engine in crate::tts::voices::ENGINES.iter().copied() {
+            let free = crate::tts::voices::engine_needs(engine).nothing();
+            assert_eq!(
+                free,
+                engine == "system",
+                "{engine} is free={free}; LAC-8225 assumed only the Mac's voice is"
+            );
+        }
+    }
+
+    /// LAC-6340. ElevenLabs with no key cannot speak, so the engine that
+    /// actually speaks the next line is Kokoro, and Kokoro is what has to be
+    /// warm and cached. Juno used to prepare the configured engine and
+    /// release Kokoro, which cost a 2.0 s model load on the launch greeting
+    /// every launch.
+    #[test]
+    fn a_keyless_cloud_engine_prepares_the_engine_that_speaks() {
+        for engine in ["elevenlabs", "replicate", "chatterbox"] {
+            assert_eq!(
+                effective_engine(engine, true, true, AccountKeys::default()),
+                Some("kokoro"),
+                "{engine}"
+            );
+        }
+    }
+
+    /// A key present means the cloud engine is what gets ready, so the
+    /// memory the release was built to free stays free. Whether the call
+    /// then succeeds is not knowable here, and a network failure still costs
+    /// one load; a missing key is the case that costs it on every launch.
+    #[test]
+    fn a_cloud_engine_with_its_key_is_what_gets_ready() {
+        let keys = AccountKeys {
+            elevenlabs: true,
+            replicate: false,
+        };
+        assert_eq!(
+            effective_engine("elevenlabs", true, true, keys),
+            Some("elevenlabs")
+        );
+        assert_eq!(
+            effective_engine("chatterbox", true, true, keys),
+            Some("kokoro"),
+            "Chatterbox speaks with the Replicate key, which is not set here"
+        );
+    }
+
+    /// Kokoro with nothing on disk is still prepared when it is the engine
+    /// somebody chose: preparing it is what starts the download, which is
+    /// the point of warming at launch.
+    #[test]
+    fn the_chosen_engine_is_prepared_whatever_it_costs() {
+        for on_disk in [true, false] {
+            assert_eq!(
+                effective_engine("kokoro", true, on_disk, AccountKeys::default()),
+                Some("kokoro")
+            );
+        }
+    }
+
+    /// But Kokoro with nothing on disk never stands in for somebody else's
+    /// engine: that is an 82 MB download started behind a fallback, and the
+    /// greeting would wait on it before speaking. The Mac's voice is ready
+    /// now, so it is what gets prepared.
+    #[test]
+    fn a_download_is_not_a_fallback() {
+        assert_eq!(
+            effective_engine("elevenlabs", true, false, AccountKeys::default()),
+            Some("system")
+        );
+        assert_eq!(
+            effective_engine("elevenlabs", true, true, AccountKeys::default()),
+            Some("kokoro"),
+            "on disk, Kokoro stands in and the Mac's voice is not needed"
+        );
+    }
+
+    /// Nothing can stand in and the chosen engine cannot speak: it is still
+    /// what gets prepared, exactly as before this existed. It will fail, and
+    /// preparing nothing at all would be worse.
+    #[test]
+    fn the_chosen_engine_stands_when_nothing_can_replace_it() {
+        assert_eq!(
+            effective_engine("elevenlabs", false, false, AccountKeys::default()),
+            Some("elevenlabs"),
+            "no Siri voice, no Kokoro on disk: the chain has no stand-in"
+        );
+    }
+
+    /// Nothing to prepare: speech off, no engine at all, or a chain that is
+    /// empty because the System Voice is not Siri and Kokoro is not on disk.
+    #[test]
+    fn nothing_is_prepared_when_nothing_can_speak() {
+        let keys = AccountKeys {
+            elevenlabs: true,
+            replicate: true,
+        };
+        assert_eq!(effective_engine("off", true, true, keys), None);
+        assert_eq!(effective_engine("", true, true, keys), None);
+        assert_eq!(effective_engine("  ", true, true, keys), None);
+        assert_eq!(effective_engine("system", false, false, keys), None);
+    }
+
+    /// The Mac's voice and Kokoro need no account, so a missing key is never
+    /// the reason a chain moves past them.
+    #[test]
+    fn the_local_engines_need_no_account() {
+        let no_keys = AccountKeys::default();
+        assert!(no_keys.has_key_for("system"));
+        assert!(no_keys.has_key_for("kokoro"));
+        assert!(no_keys.has_key_for("supertonic"));
+        assert!(!no_keys.has_key_for("elevenlabs"));
+        assert!(!no_keys.has_key_for("chatterbox"));
+    }
+
+    /// `AccountKeys::present_for` reads the primary's key and no other, on
+    /// the grounds that nothing a chain falls through to needs an account.
+    /// A chain that gained a second cloud engine would have that engine's
+    /// key read as absent, and would be prepared as if it could never speak.
+    #[test]
+    fn no_chain_falls_through_to_a_second_keyed_engine() {
+        for engine in crate::tts::voices::ENGINES
+            .iter()
+            .copied()
+            .chain(["KOKORO", "unknown"])
+        {
+            for mac_allowed in [true, false] {
+                for kokoro_on_disk in [true, false] {
+                    let chain = fallback_chain(engine, mac_allowed, kokoro_on_disk);
+                    for later in chain.iter().skip(1) {
+                        assert!(
+                            account_keys::KeyedEngine::from_id(later).is_none(),
+                            "{engine} falls through to {later}, which needs an account key"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// LAC-6340. The TurnTiming line has to name the engine that produced
+    /// the audio, and the Mac's voice produces a status rather than audio
+    /// because `say` speaks it directly. Reading that as "nothing spoke"
+    /// would leave `tts=-` on every turn the Mac's voice took, which is the
+    /// commonest fallback there is.
+    #[test]
+    fn the_macs_voice_counts_as_having_spoken() {
+        assert!(rendered_was_spoken("TTS_COMPLETED"));
+        assert!(rendered_was_spoken("UklGRiQAAABXQVZF"));
+        for status in [
+            "TTS_DISABLED_BY_SETTING",
+            "TTS_CONTENT_FILTERED",
+            "TTS_ALREADY_PLAYING",
+            "TTS_SOUND_DISABLED",
+            "TTS_STOPPED_BY_USER",
+            NO_VOICE,
+        ] {
+            assert!(!rendered_was_spoken(status), "{status}");
+        }
     }
 
     /// Offline or on a network error: the Mac's voice when it is Siri, then
@@ -2301,6 +2951,18 @@ mod tests {
         assert_eq!(queue.try_pop().as_deref(), Some("b"));
         assert_eq!(queue.try_pop(), None);
         assert!(queue.is_busy(), "only pop_or_finish ends the run");
+    }
+
+    /// Kokoro standing in for a Mac voice that is not Siri hands back audio
+    /// while the setting still says "system", so only the result can decide.
+    #[test]
+    fn only_audio_is_rendered_ahead_of() {
+        assert!(renders_ahead(&Ok(
+            "UklGRiQAAABXQVZFZm10IBAAAAABAAEA+/8=".to_string()
+        )));
+        assert!(!renders_ahead(&Ok("TTS_COMPLETED".to_string())));
+        assert!(!renders_ahead(&Ok(NO_VOICE.to_string())));
+        assert!(!renders_ahead(&Err("engine failed".to_string())));
     }
 
     #[test]

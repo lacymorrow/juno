@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EVENTS, UI } from "@/lib/constants.generated";
+import { COMMANDS, EVENTS, UI } from "@/lib/constants.generated";
 import type { ChatMessage } from "@/types/chat";
 import { LINGER_MS } from "../islandModel";
 import { LEAVE_VERIFY_MS } from "../useIslandHover";
@@ -8,7 +8,9 @@ import { PILL_TOOLTIP_DELAY_MS } from "../../PillTooltip";
 
 // ── Tauri and hook stand-ins ────────────────────────────────────────
 
-const { invoke, emit, listenHandlers, eventHandlers, chat, focusHandlers, setFocus, frameReport, agents, backend } = vi.hoisted(() => ({
+const { invoke, emit, listenHandlers, eventHandlers, chat, focusHandlers, setFocus, frameReport, frameSize, agents, backend, anchor } = vi.hoisted(() => ({
+  /** Which edge the stand-in frame is docked to: the top grows down, the bottom grows up. */
+  anchor: { edge: "top" as "top" | "bottom" },
   agents: { sessions: [] as Array<Record<string, unknown>>, focusSession: vi.fn() },
   /** What the stand-in backend answers, per command. Unlisted commands answer true. */
   backend: { answers: {} as Record<string, unknown> },
@@ -19,6 +21,9 @@ const { invoke, emit, listenHandlers, eventHandlers, chat, focusHandlers, setFoc
   listenHandlers: new Map<string, (event: { payload: unknown }) => void>(),
   eventHandlers: new Map<string, (payload: unknown) => void>(),
   frameReport: vi.fn(),
+  // Which window the island is in. "rest" is the capsule-sized one it waits
+  // in between turns (LAC-4832); the grow lands a render later than the face.
+  frameSize: { rest: false },
   chat: {
     messages: [] as ChatMessage[],
     isProcessing: false,
@@ -127,26 +132,28 @@ vi.mock("@/components/chat/ChatContainerV2", () => ({
 vi.mock("@/components/input-control/InputControlNotices", () => ({
   InputControlNotices: () => null,
 }));
-vi.mock("@/components/ui/mixed-content-renderer", () => ({
+// The drawing is stubbed to its source; the splitter that picks the face is real.
+vi.mock("@/components/ui/mixed-content-renderer", async (importActual) => ({
+  ...(await importActual<typeof import("@/components/ui/mixed-content-renderer")>()),
   MixedContentRenderer: ({ content }: { content: string }) => <div data-testid="answer">{content}</div>,
-  // The real splitter is tested with the renderer; a component here is one self-closing tag.
-  splitHeroContent: (content: string) => {
-    const m = content.match(/<([A-Z]\w*)[^>]*\/>/);
-    if (!m) return null;
-    return { components: m[0], prose: content.replace(m[0], " ").replace(/\s+/g, " ").trim() };
-  },
 }));
 // The steady frame, already placed in a top-centre well: the island grows down.
 vi.mock("../useIslandFrame", async () => {
-  const { steadyLayout } = await import("@/lib/steadyFrame");
-  const { ISLAND_STEADY_SPEC } = await import("../islandModel");
-  const layout = steadyLayout(
-    { x: 650, y: 30, width: 140, height: 76, fx: 0.5, fy: 0, monitorIndex: 0 },
-    { position: { x: 0, y: 0 }, size: { width: 1440, height: 900 }, scaleFactor: 1 },
-    ISLAND_STEADY_SPEC,
-  );
+  const { dragLayout, steadyLayout } = await import("@/lib/steadyFrame");
+  const { ISLAND_STEADY_SPEC, islandRestFrame } = await import("../islandModel");
+  const monitor = { position: { x: 0, y: 0 }, size: { width: 1440, height: 900 }, scaleFactor: 1 };
+  const top = steadyLayout({ x: 650, y: 30, width: 140, height: 76, fx: 0.5, fy: 0, monitorIndex: 0 }, monitor, ISLAND_STEADY_SPEC);
+  const bottom = steadyLayout({ x: 650, y: 790, width: 140, height: 76, fx: 0.5, fy: 1, monitorIndex: 0 }, monitor, ISLAND_STEADY_SPEC);
+  const restingTop = dragLayout(top, islandRestFrame(0));
+  const restingBottom = dragLayout(bottom, islandRestFrame(0));
   return {
-    useIslandFrame: () => ({ layout, hidden: false, region: { current: null }, report: frameReport }),
+    useIslandFrame: () => ({
+      layout: anchor.edge === "top" ? (frameSize.rest ? restingTop : top) : frameSize.rest ? restingBottom : bottom,
+      hidden: false,
+      region: { current: null },
+      report: frameReport,
+      full: anchor.edge === "top" ? top : bottom,
+    }),
   };
 });
 vi.mock("motion/react", async () => {
@@ -171,6 +178,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { IslandBar } from "../IslandBar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -220,11 +228,22 @@ const ANSWER: ChatMessage[] = [
   { role: "assistant", content: "Sunny, 72.", messageId: "m1", timestamp: 2 },
 ];
 
+/** The answer from juno#858: a name in bold above the buttons that act on it. */
+const MARKDOWN_CAPTION_ANSWER: ChatMessage[] = [
+  { role: "user", content: "What is Jenny's number?", timestamp: 1 },
+  {
+    role: "assistant",
+    content: '**Jenny Song**, mobile: 867-5309 <TaskSummaryCard title="Jenny" />',
+    messageId: "c2",
+    timestamp: 2,
+  },
+];
+
 const COMPONENT_ANSWER: ChatMessage[] = [
   { role: "user", content: "Send the draft to Maya", timestamp: 1 },
   {
     role: "assistant",
-    content: 'Done. The draft is with Maya. <TaskSummaryCard title="Sent" /> I will let you know.',
+    content: 'Done. The draft is with Maya.\n\n<TaskSummaryCard title="Sent" />',
     messageId: "c1",
     timestamp: 2,
   },
@@ -248,6 +267,7 @@ beforeEach(() => {
   agents.sessions = [];
   emit.mockClear();
   frameReport.mockClear();
+  frameSize.rest = false;
   chat.messages = [];
   chat.isProcessing = false;
   chat.stop.mockClear();
@@ -281,6 +301,58 @@ describe("IslandBar: one surface", () => {
     expect(placeholder()).toHaveTextContent("Connection unavailable");
     await send(UI.BAR_STATES_DEFAULT);
     expect(face()).toBe("idle");
+  });
+
+  describe("the mini voice capsule: listening and transcribing say nothing", () => {
+    beforeEach(() => {
+      backend.answers.get_live_partial_transcription = false;
+    });
+
+    it("listening is a level indicator with no words, no buttons at rest, and a screen reader label", async () => {
+      render(<IslandBar />);
+      await send(UI.BAR_STATES_LISTENING, { audioLevel: 0.5 });
+      expect(face()).toBe("compose");
+      expect(screen.getByTestId("island-mini")).toHaveAttribute("data-mini", "listening");
+      expect(screen.getByTestId("island-level")).toBeInTheDocument();
+      expect(screen.queryByTestId("island-placeholder")).toBeNull();
+      expect(screen.queryByText("Listening…")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("Listening");
+      // The controls are there for the keyboard but not drawn.
+      expect(screen.getByRole("button", { name: "Send" }).parentElement?.className).toContain("opacity-0");
+      // The capsule is the size of its mark.
+      expect((frameReport.mock.calls[frameReport.mock.calls.length - 1][0] as { width: number }).width).toBeLessThan(200);
+    });
+
+    it("hover and keyboard focus reveal the controls", async () => {
+      render(<IslandBar />);
+      await send(UI.BAR_STATES_LISTENING, { audioLevel: 0.5 });
+      const send_ = () => screen.getByRole("button", { name: "Send" }).parentElement as HTMLElement;
+      expect(send_().className).toContain("opacity-0");
+      fireEvent.pointerEnter(stage());
+      expect(send_().className).not.toContain("opacity-0");
+      fireEvent.pointerLeave(stage());
+      await act(async () => {
+        vi.advanceTimersByTime(LEAVE_VERIFY_MS + 50);
+      });
+      act(() => screen.getByRole("button", { name: "Send" }).focus());
+      expect(send_().className).not.toContain("opacity-0");
+    });
+
+    it("transcribing is a quiet working mark, labelled for a screen reader", async () => {
+      render(<IslandBar />);
+      await send(UI.BAR_STATES_TRANSCRIBING, { transcriptionProvisional: false });
+      expect(screen.getByTestId("island-mini")).toHaveAttribute("data-mini", "transcribing");
+      expect(screen.getByTestId("island-quiet-work")).toBeInTheDocument();
+      expect(screen.queryByTestId("island-placeholder")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("Transcribing");
+    });
+
+    it("Working still says so: only voice states are mini", async () => {
+      render(<IslandBar />);
+      await send(UI.BAR_STATES_LOADING);
+      expect(screen.queryByTestId("island-mini")).toBeNull();
+      expect(placeholder()).toHaveTextContent("Working…");
+    });
   });
 
   it("keeps one composer element through every state", async () => {
@@ -374,10 +446,31 @@ describe("IslandBar: one surface", () => {
     expect(face()).toBe("compose");
   });
 
+  it("draws nothing rather than a face clipped by the resting window", async () => {
+    // LAC-4832: between turns the window is the capsule (`islandRestFrame`),
+    // and it grows a render after the face that needs it. A 360-wide composer
+    // drawn inside a 166-wide window is a visible flash of wrong geometry, so
+    // that render draws nothing instead.
+    frameSize.rest = true;
+    const view = render(<IslandBar />);
+    const block = () => screen.getByTestId("island-stage");
+    // Resting, in the window sized for resting: drawn.
+    expect(block().style.opacity).toBe("1");
+
+    // The composer needs the full window, which has not arrived yet.
+    await send(UI.BAR_STATES_INPUT);
+    expect(block().style.opacity).toBe("0");
+
+    // The frame grew: drawn again, and nothing was ever drawn clipped.
+    frameSize.rest = false;
+    view.rerender(<IslandBar />);
+    expect(block().style.opacity).toBe("1");
+  });
+
   it("reports the drawn shape as the only part that takes the mouse", async () => {
     render(<IslandBar />);
     const last = () => frameReport.mock.calls[frameReport.mock.calls.length - 1];
-    expect(last()[1][0]).toMatchObject({ width: 92, height: 28 });
+    expect(last()[1][0]).toMatchObject({ width: 56, height: 16 });
     await send(UI.BAR_STATES_INPUT);
     expect(last()[1][0]).toMatchObject({ width: 360, height: 36 });
     // The docked top edge never moves: idle and compose start on the same line.
@@ -406,6 +499,51 @@ describe("IslandBar: answer", () => {
       vi.advanceTimersByTime(LINGER_MS + 100);
     });
     expect(face()).toBe("idle");
+  });
+
+  it.each(["top", "bottom"] as const)("the composer is the bottom row whichever edge the island is docked to (%s)", async (edge) => {
+    anchor.edge = edge;
+    try {
+      renderWithAnswer();
+      expect(face()).toBe("answer");
+      const row = screen.getByTestId("island-composer");
+      expect(row.style.bottom).toBe("0px");
+      expect(row.style.top).toBe("");
+      expect(row.className).toContain("border-t");
+    } finally {
+      anchor.edge = "top";
+    }
+  });
+
+  it("type to focus: a printable key with nothing focused puts the caret in the composer", () => {
+    render(<IslandBar />);
+    expect(face()).toBe("idle");
+    expect(fireEvent.keyDown(document.body, { key: "h" })).toBe(true);
+    expect(document.activeElement).toBe(composer());
+    expect(face()).toBe("compose");
+  });
+
+  it("type to focus: Cmd+V focuses too, and a chord, Escape or an open menu does not", () => {
+    render(<IslandBar />);
+    fireEvent.keyDown(document.body, { key: "c", metaKey: true });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(document.activeElement).not.toBe(composer());
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    document.body.appendChild(menu);
+    fireEvent.keyDown(document.body, { key: "h" });
+    expect(document.activeElement).not.toBe(composer());
+    menu.remove();
+    fireEvent.keyDown(document.body, { key: "v", metaKey: true });
+    expect(document.activeElement).toBe(composer());
+  });
+
+  it("type to focus: not while a dictation is recording", async () => {
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_DICTATING);
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(document.body, { key: "h" });
+    expect(document.activeElement).not.toBe(composer());
   });
 
   it("the composer is the same element in compose and answer: a follow-up never changes fields", async () => {
@@ -560,10 +698,86 @@ describe("IslandBar: component", () => {
     renderWithAnswer(COMPONENT_ANSWER);
     expect(face()).toBe("component");
     expect(screen.getByTestId("island-hero")).toHaveTextContent('<TaskSummaryCard title="Sent" />');
-    expect(screen.getByTestId("island-caption")).toHaveTextContent("Done. The draft is with Maya. I will let you know.");
+    expect(screen.getByTestId("island-caption")).toHaveTextContent("Done. The draft is with Maya.");
     expect(screen.queryByTestId("island-caption-full")).toBeNull();
     fireEvent.click(screen.getByTestId("island-caption"));
     expect(screen.getByTestId("island-caption-full")).toBeInTheDocument();
+  });
+
+  const BUTTONS =
+    '<div className="flex gap-2">\n<QueryButton query="Day 1 directions">Day 1 directions</QueryButton>\n' +
+    '<QueryButton query="Remind me to book">Remind me to book</QueryButton>\n</div>';
+  const TABLE = "| Day | Route |\n|---|---|\n| 1 | Highway 1 |";
+  const planned = (content: string, isStreaming = false): ChatMessage[] => [
+    { role: "user", content: "Plan a road trip", timestamp: 1 },
+    { role: "assistant", content, messageId: "p1", timestamp: 2, isStreaming },
+  ];
+
+  it.each([
+    ["a table", TABLE],
+    ["a list", "- Passport\n- Phone mount"],
+    ["two paragraphs", "Here is the plan.\n\nBook early."],
+  ])("shows %s with buttons as the whole answer, in order, under the question", (_, prose) => {
+    const content = `${prose}\n\n${BUTTONS}`;
+    renderWithAnswer(planned(content));
+    expect(face()).toBe("answer");
+    expect(screen.getByTestId("answer").textContent).toBe(content);
+    expect(screen.getByTestId("island-question")).toHaveTextContent("Plan a road trip");
+    expect(screen.queryByTestId("island-caption")).toBeNull();
+  });
+
+  it("stays on the answer when the buttons arrive after a table", () => {
+    const view = renderWithAnswer(planned(TABLE, true));
+    expect(face()).toBe("answer");
+    for (const tail of ['\n\n<div className="flex gap-2">\n<QueryBut', `\n\n${BUTTONS}`]) {
+      chat.messages = planned(TABLE + tail, true);
+      view.rerender(<IslandBar />);
+      expect(face()).toBe("answer");
+      expect(screen.queryByTestId("island-caption")).toBeNull();
+    }
+  });
+
+  it("keeps a one-line caption above its component", () => {
+    renderWithAnswer(planned(`Here are your next steps.\n\n${BUTTONS}`));
+    expect(face()).toBe("component");
+    expect(screen.getByTestId("island-caption").textContent).toBe("Here are your next steps.");
+    expect(screen.getByTestId("island-hero").textContent).toBe(BUTTONS);
+  });
+
+  it("closes a whole answer with its X", () => {
+    renderWithAnswer(planned(`${TABLE}\n\n${BUTTONS}`));
+    fireEvent.click(screen.getByTestId("island-linger"));
+    expect(face()).toBe("idle");
+  });
+
+  it("closes a whole answer with Escape", () => {
+    renderWithAnswer(planned(`${TABLE}\n\n${BUTTONS}`));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(face()).toBe("idle");
+  });
+
+  it("reads the caption's marks instead of printing them (juno#858)", async () => {
+    renderWithAnswer(MARKDOWN_CAPTION_ANSWER);
+    expect(face()).toBe("component");
+    const caption = screen.getByTestId("island-caption");
+    expect(caption.textContent).toBe("Jenny Song, mobile: 867-5309");
+    expect(caption.querySelector("strong")).toHaveTextContent("Jenny Song");
+  });
+
+  it("keeps the caption one line: a mark is inline, never a block", async () => {
+    // The row is `truncate`, so a paragraph or a list item in it would grow
+    // the island. The preview renderer has no block node to emit at all.
+    renderWithAnswer(MARKDOWN_CAPTION_ANSWER);
+    const caption = screen.getByTestId("island-caption");
+    expect(caption.querySelector("p, div, ul, ol, li, h1, h2, h3, pre, br")).toBeNull();
+  });
+
+  it("shows the same marks when the caption is opened in full", async () => {
+    renderWithAnswer(MARKDOWN_CAPTION_ANSWER);
+    fireEvent.click(screen.getByTestId("island-caption"));
+    const full = screen.getByTestId("island-caption-full");
+    expect(full.textContent).toBe("Jenny Song, mobile: 867-5309");
+    expect(full.querySelector("strong")).toHaveTextContent("Jenny Song");
   });
 
   it("X steps back to the composer, with the caret in it", async () => {
@@ -1012,6 +1226,43 @@ async function escape(route: "dom" | "monitor" = "dom", { stops = false } = {}) 
   await rustAnswers();
 }
 
+describe("IslandBar: a permission Juno needs", () => {
+  // The card that asks (`PermissionNotice`) lives inside the conversation,
+  // which the Island mounts on its chat face and nowhere else. Off that face
+  // the `permission-needed` event had no listener at all, so nothing appeared
+  // and `may_ask` sat on the capability for five minutes (juno#946).
+
+  it("opens the conversation from the capsule, where the card can render", async () => {
+    render(<IslandBar />);
+    expect(face()).toBe("idle");
+    await act(async () => {
+      eventHandlers.get(EVENTS.PERMISSIONS_NEEDED)?.({ permission: "microphone" });
+    });
+    expect(face()).toBe("chat");
+  });
+
+  it("opens it from the composer too, mid-draft, without losing the draft", async () => {
+    render(<IslandBar />);
+    fireEvent.change(composer(), { target: { value: "half a thought" } });
+    expect(face()).toBe("compose");
+    await act(async () => {
+      eventHandlers.get(EVENTS.PERMISSIONS_NEEDED)?.({ permission: "accessibility" });
+    });
+    expect(face()).toBe("chat");
+    expect(composer().value).toBe("half a thought");
+  });
+
+  it("does not take the caret: Juno asked, the person did not press anything", async () => {
+    render(<IslandBar />);
+    setFocus.mockClear();
+    await act(async () => {
+      eventHandlers.get(EVENTS.PERMISSIONS_NEEDED)?.({ permission: "screen_recording" });
+    });
+    expect(face()).toBe("chat");
+    expect(setFocus).not.toHaveBeenCalled();
+  });
+});
+
 describe("IslandBar: Escape walks all the way down to the capsule", () => {
   it.each(["dom", "monitor"] as const)(
     "chat, then the answer, then the capsule, one rung a press (%s)",
@@ -1200,6 +1451,10 @@ describe("IslandBar: Open chat from the hover capsule", () => {
     expect(face()).toBe("answer");
     // Not also a click on the capsule, which would open the composer.
     expect(sentInteraction(UI.INTERACTION_TYPES_CLICK)).toBe(false);
+    // The caret is in the box under the answer, and the window is key.
+    expect(document.activeElement).toBe(composer());
+    expect(setFocus).toHaveBeenCalled();
+    expect(screen.getByTestId("answer")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("island-expand"));
     expect(face()).toBe("chat");
     await escape();
@@ -1215,15 +1470,13 @@ describe("IslandBar: Open chat from the hover capsule", () => {
     expect(screen.getByRole("button", { name: "Open chat" })).toBeInTheDocument();
     const shapeHit = (frameReport.mock.calls[frameReport.mock.calls.length - 1][1] as Array<{ width: number }>)[0];
     // Talk and Open chat.
-    expect(shapeHit.width).toBe(104);
-    // No answer yet: the small surface is the composer, where a chat starts.
+    expect(shapeHit.width).toBe(92);
+    // No answer yet: the full chat, empty, without waiting on Rust to answer
+    // a click (when it did not, the button did nothing at all).
     fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
-    expect(sentInteraction(UI.INTERACTION_TYPES_CLICK)).toBe(true);
-    await rustAnswers();
-    expect(face()).toBe("compose");
+    expect(sentInteraction(UI.INTERACTION_TYPES_CLICK)).toBe(false);
+    expect(face()).toBe("chat");
     expect(placeholder()).toHaveTextContent("Ask Juno");
-    await escape();
-    expect(face()).toBe("idle");
   });
 
   it("opens its tooltip from the native forwarded hover", async () => {
@@ -1426,49 +1679,121 @@ describe("IslandBar: new chat", () => {
 });
 
 describe("IslandBar: out of the way when the person goes elsewhere", () => {
+  // Each press is a separate click, well apart: a press just after the bar
+  // closed is the same click (see useEscapeToIdle).
+  let offset = 0;
+  const realNow = Date.now.bind(Date);
+  beforeEach(() => {
+    offset = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+  });
+  afterEach(() => vi.mocked(Date.now).mockRestore());
   const pressOutside = () =>
     act(async () => {
+      offset += 1000;
       eventHandlers.get(EVENTS.SYSTEM_MOUSE_PRESSED_OUTSIDE)?.(null);
     });
+  const hid = () => invoke.mock.calls.some(([cmd]) => cmd === "hide_floating_bar");
 
-  it("an empty composer goes back to the idle capsule on a press elsewhere", async () => {
+  it("an empty composer goes to the idle capsule, and a click outside never hides the bar", async () => {
     render(<IslandBar />);
     act(() => composer().focus());
     await send(UI.BAR_STATES_INPUT);
     expect(face()).toBe("compose");
     await pressOutside();
     expect(face()).toBe("idle");
-    expect(sentInteraction(UI.INTERACTION_TYPES_BLUR)).toBe(true);
+    // The composer's input state is Rust's: the click reported it, Rust settles.
+    expect(sentInteraction(UI.INTERACTION_TYPES_ESCAPE)).toBe(true);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(hid()).toBe(false);
+    await pressOutside();
+    expect(hid()).toBe(false);
   });
 
-  it("and on the window losing focus", async () => {
-    render(<IslandBar />);
-    act(() => composer().focus());
-    await send(UI.BAR_STATES_INPUT);
-    await act(async () => {
-      focusHandlers.forEach((h) => h({ payload: false }));
-    });
-    expect(face()).toBe("idle");
-  });
-
-  it("a draft goes away with it and is kept for next time", async () => {
+  it("a draft keeps the box open for one click, then idles, kept throughout, and the bar stays", async () => {
     render(<IslandBar />);
     act(() => composer().focus());
     await send(UI.BAR_STATES_INPUT);
     fireEvent.change(composer(), { target: { value: "half a thought" } });
     await pressOutside();
+    expect(face()).toBe("compose");
+    await pressOutside();
     expect(face()).toBe("idle");
+    // The composer's input state is Rust's: the click reported it, Rust settles.
+    expect(sentInteraction(UI.INTERACTION_TYPES_ESCAPE)).toBe(true);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(hid()).toBe(false);
+    await pressOutside();
+    expect(hid()).toBe(false);
     expect(composer().value).toBe("half a thought");
   });
 
-  it("an answer, or Juno at work, stays where it is", async () => {
+  it("losing focus alone leaves a draft where it is", async () => {
+    render(<IslandBar />);
+    act(() => composer().focus());
+    await send(UI.BAR_STATES_INPUT);
+    fireEvent.change(composer(), { target: { value: "half a thought" } });
+    await act(async () => {
+      focusHandlers.forEach((h) => h({ payload: false }));
+    });
+    expect(face()).toBe("compose");
+  });
+
+  it("the chat goes straight to the capsule, not one rung down", async () => {
     renderWithAnswer();
+    await act(async () => {
+      vi.advanceTimersByTime(LINGER_MS + 100);
+    });
+    await act(async () => {
+      eventHandlers.get(EVENTS.BAR_TOGGLE_PANE)?.(null);
+    });
+    expect(face()).toBe("chat");
     await pressOutside();
-    expect(face()).toBe("answer");
-    cleanup();
+    expect(face()).toBe("idle");
+  });
+
+  it("Juno at work is never stopped or hidden by a click", async () => {
     render(<IslandBar />);
     await send(UI.BAR_STATES_LOADING);
     await pressOutside();
-    expect(face()).toBe("compose");
+    await pressOutside();
+    expect(sentInteraction(UI.INTERACTION_TYPES_ESCAPE)).toBe(false);
+    expect(hid()).toBe(false);
+  });
+});
+
+describeCommandEnter({
+  mount: () => render(<IslandBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
+});
+
+describe("IslandBar: queued text handed back", () => {
+  it("opens text taller than the box at its end, faded where more is above", async () => {
+    const returned = ["Alpha: name a color.", "Bravo: name a fruit.", "Charlie: name a river.", "Delta: name a tree.", "Echo: name a city.", "Foxtrot: name a bird."].join("\n");
+    // jsdom lays nothing out: six lines of text in a four line box.
+    const tall = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(108);
+    const box = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(72);
+    backend.answers[COMMANDS.MESSAGE_QUEUE_GET] = { revision: 1, items: [], returnedTo: "bar" };
+    backend.answers[COMMANDS.MESSAGE_QUEUE_TAKE_RETURNED] = { text: returned, images: [] };
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(composer().value).toBe(returned);
+    expect(composer().scrollTop).toBe(108);
+    expect(composer().style.maskImage).toContain("transparent, black 14px");
+    tall.mockRestore();
+    box.mockRestore();
+  });
+
+  it("never fades a box that is still growing with its text", async () => {
+    // A box read before layout can claim to overflow.
+    const tall = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(36);
+    const box = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(18);
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_DEFAULT);
+    expect(composer().style.maskImage || "").toBe("");
+    tall.mockRestore();
+    box.mockRestore();
   });
 });

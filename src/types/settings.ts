@@ -10,26 +10,27 @@ export interface ProviderInfo {
     name: string;
     supports_computer_use: boolean;
     is_recommended: boolean;
-    /** The provider lists this model as legacy. Hidden unless advanced
-     * settings are on, or it is the model currently in use. */
+    /** The provider lists this model as legacy. The chat input's model picker
+     * hides it unless it is the selected model; the Settings picker lists it
+     * (LAC-9116). */
     is_legacy: boolean;
-	/** Model drives the computer only through computer_toolset_20260801 (advanced). */
-	requires_computer_toolset?: boolean;
-    /** Drives the computer, but only through a tool version Juno does not
-     * send yet. Not a chat-only model — say so accurately. */
   }[];
   is_available: boolean;
+  /** Why signing in or adding a key would not help. Shown verbatim. */
+  unavailable_reason?: string | null;
   is_default: boolean;
   computer_use_supported: boolean;
-  /** Installed, but signed out. Only the Claude CLI can be in this state, and
-   * it is the one unavailability fixed in a terminal rather than by pasting a
+  /** Installed, but signed out: a CLI (Claude, Codex) or GitHub Copilot with
+   * no usable GitHub sign-in. Fixed by signing in rather than by pasting a
    * key, so it gets its own words. */
   needs_sign_in: boolean;
+  /** A key of this provider's own is saved in the credential store. The key
+   * itself never reaches the page. */
+  has_saved_key: boolean;
 }
 
 export interface ProviderSettings {
   id: string;
-  api_key?: string;
   model?: string;
   max_tokens?: number;
   temperature?: number;
@@ -77,13 +78,23 @@ export interface MCPServerConfig {
   max_retries: number;
 }
 
-export interface MCPServerStatus {
-  Disconnected?: null;
-  Connecting?: null;
-  Connected?: null;
-  Error?: string;
-  Timeout?: null;
-}
+/**
+ * What the backend's `MCPServerStatus` enum looks like on the wire.
+ *
+ * It is externally tagged (serde's default), so a unit variant arrives as a
+ * bare string and only `Error(String)` arrives as an object. This used to be
+ * declared as one object with five optional keys, which made
+ * `status.Connected` read `undefined` for every connected server and drew a
+ * "Disconnected" badge over a server that was up (LAC-8221). The Rust test
+ * `status_wire_shape_is_externally_tagged` pins the shape; keep the two in
+ * step.
+ */
+export type MCPServerStatus =
+  | "Disconnected"
+  | "Connecting"
+  | "Connected"
+  | "Timeout"
+  | { Error: string };
 
 export interface MCPToolInfo {
   server_id: string;

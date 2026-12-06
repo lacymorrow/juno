@@ -5,6 +5,7 @@ import type { ChatMessage } from "@/types/chat";
 import { EVENTS, COMMANDS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { hasMixedContent } from "@/lib/mixedContent";
+import { shapeOf } from "@/lib/logShape";
 
 /** Index of the last element matching `predicate`, or -1. */
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
@@ -151,13 +152,19 @@ export function useBackendEvents({
 	const hasCheckedServer = useRef(false);
 	// Single-slot buffer: ax-grounding-audit fires before tool_call_result, so we
 	// store the latest unattached audit here and consume it when the result arrives.
+	//
+	// The two are joined by nothing but their order, so an audit left here when a
+	// run ends would be attached to a later, unrelated action and label it with
+	// the wrong element. Every path that ends a run therefore discards it —
+	// agent-stopping, agent-error, agent-stop-all — synchronously, ahead of any
+	// await in those handlers.
 	const lastAxAudit = useRef<AxGroundingAuditEvent | null>(null);
 
 	// Handle backend responses via event listener.
 	// Use refs to keep the debounced function stable while always calling latest handler.
 	const backendResponseHandlerRef = useRef<(payload: BackendResponsePayload) => void>(() => {});
 	backendResponseHandlerRef.current = (payload: BackendResponsePayload) => {
-		console.log("Debounced handler executing for:", payload.query);
+		console.log(`Debounced handler executing for a ${payload.query.length}-char query`);
 		const { response } = payload;
 
 		setConversationWithPruning((prevConversation) => {
@@ -236,7 +243,9 @@ export function useBackendEvents({
 	useEventListener<BackendResponsePayload>(
 		EVENTS.SYSTEM_BACKEND_RESPONSE,
 		(payload) => {
-			console.log("Received backend-response event (raw):", payload);
+			console.log(
+				`Received backend-response event: ${payload.query.length}-char query, response ${shapeOf(payload.response)}`,
+			);
 			handleBackendResponse(payload);
 		}
 	);
@@ -245,7 +254,7 @@ export function useBackendEvents({
 	useEventListener(
 		EVENTS.SYSTEM_STATUS_UPDATE,
 		(payload) => {
-			console.log("System status update:", payload);
+			console.log("System status update:", shapeOf(payload));
 		}
 	);
 
@@ -254,6 +263,7 @@ export function useBackendEvents({
 		EVENTS.AGENT_STOPPING,
 		async () => {
 			console.log("Agent stopping event received - stopping TTS");
+			lastAxAudit.current = null; // see lastAxAudit
 			try {
 				await stopTTS((msg, level) =>
 					console.log(`[TTS-${level || "info"}] ${msg}`)
@@ -388,7 +398,12 @@ export function useBackendEvents({
 	}>(
 		EVENTS.TOOLS_APPROVAL_REQUEST,
 		(payload) => {
-			console.log("Tool approval request received (inline):", payload);
+			// Names the ask, never `tool_input`: tool input is file content, a shell
+			// command, or the MCP environment being set, and this line goes to disk
+			// (LAC-9338).
+			console.log(
+				`Tool approval request received (inline): ${payload.tool_name} ${payload.tool_id} risk=${payload.risk_level}`,
+			);
 			setConversationWithPruning((prev) => insertBeforeOpenAssistant(prev, {
 					role: "tool_call_request",
 					content: payload.description,
@@ -444,7 +459,7 @@ export function useBackendEvents({
 	useEventListener<StreamStartEvent>(
 		EVENTS.STREAMING_STREAM_START,
 		(payload) => {
-			console.log("Stream started:", payload);
+			console.log(`Stream started: ${payload.message_id}, notice=${payload.notice ?? false}`);
 			const { message_id, notice } = payload;
 
 			const streamingMessage: ChatMessage = {
@@ -498,7 +513,9 @@ export function useBackendEvents({
 	useEventListener<StreamEndEvent>(
 		EVENTS.STREAMING_STREAM_END,
 		(payload) => {
-			console.log("Stream ended:", payload);
+			console.log(
+				`Stream ended: ${payload.message_id}, ${payload.complete_text.length} chars, agent_state=${payload.agent_state ?? "none"}, is_jsx=${payload.is_jsx ?? false}`,
+			);
 			const { message_id, complete_text, agent_state, is_jsx, notice } = payload;
 
 			setConversationWithPruning((prev) =>
@@ -520,7 +537,14 @@ export function useBackendEvents({
 				})
 			);
 
-			setIsProcessing(false);
+			// A stream end closes one message, not the run. A tool-using turn
+			// ends a stream before every tool call, and settling here showed the
+			// chat idle (input open, no stop button) while the tools ran. Only a
+			// reply that carries its final state also ends the run; every run
+			// end is announced on `agent-active` below.
+			if (agent_state) {
+				setIsProcessing(false);
+			}
 		}
 	);
 
@@ -528,7 +552,7 @@ export function useBackendEvents({
 	useEventListener<{ message_id: string }>(
 		EVENTS.STREAMING_THINKING_START,
 		(payload) => {
-			console.log("Thinking stream started:", payload);
+			console.log(`Thinking stream started: ${payload.message_id}`);
 			const { message_id } = payload;
 
 			const thinkingMessage: ChatMessage = {
@@ -567,7 +591,9 @@ export function useBackendEvents({
 	useEventListener<{ message_id: string; complete_text: string }>(
 		EVENTS.STREAMING_THINKING_END,
 		(payload) => {
-			console.log("Thinking stream ended:", payload);
+			console.log(
+				`Thinking stream ended: ${payload.message_id}, ${payload.complete_text.length} chars`,
+			);
 			const { message_id, complete_text } = payload;
 
 			setConversationWithPruning((prev) => {
@@ -605,9 +631,14 @@ export function useBackendEvents({
 	}>(
 		EVENTS.AGENT_ERROR,
 		(payload) => {
-			console.log("Agent error event received:", payload);
+			// The error message is the diagnostic and is kept; `original_query` is
+			// what the user said and is not (LAC-9338).
+			console.log(
+				`Agent error event received: ${payload.agent_state}: ${payload.error_message}`,
+			);
 			const { agent_state, error_message } = payload;
 
+			lastAxAudit.current = null; // see lastAxAudit
 			setIsProcessing(false);
 			addSystemMessage(`Agent ${agent_state.toLowerCase()}: ${error_message}`);
 		}
@@ -623,7 +654,9 @@ export function useBackendEvents({
 	}>(
 		EVENTS.CONTINUATION_AGENT_REQUEST,
 		(payload) => {
-			console.log("Agent continuation request received:", payload);
+			console.log(
+				`Agent continuation request received: ${payload.request_id}, step ${payload.current_step}/${payload.max_steps}`,
+			);
 			const { request_id, current_step, max_steps } = payload;
 
 			setConversationWithPruning((prev) => [
@@ -647,7 +680,9 @@ export function useBackendEvents({
 	}>(
 		EVENTS.CONTINUATION_AGENT_RESPONSE,
 		(payload) => {
-			console.log("Agent continuation response received:", payload);
+			console.log(
+				`Agent continuation response received: ${payload.request_id}, approved=${payload.approved}, additional_steps=${payload.additional_steps ?? "default"}`,
+			);
 			const { approved, additional_steps } = payload;
 
 			if (approved) {
@@ -666,6 +701,7 @@ export function useBackendEvents({
 		EVENTS.AGENT_STOP_ALL,
 		async () => {
 			console.log("Agent stop all event received - performing comprehensive UI cleanup");
+			lastAxAudit.current = null; // see lastAxAudit
 			try {
 				await stopTTS((msg, level) =>
 					console.log(`[Agent Stop All TTS-${level || "info"}] ${msg}`)
@@ -682,7 +718,9 @@ export function useBackendEvents({
 	useEventListener<DictationStateChangeEvent>(
 		EVENTS.DICTATION_STATE_CHANGED,
 		(payload) => {
-			console.log("Dictation state changed:", payload);
+			console.log(
+				`Dictation state changed: ${payload.previous_state} -> ${payload.new_state} (${payload.reason}, ${payload.component})`,
+			);
 		}
 	);
 
@@ -693,7 +731,11 @@ export function useBackendEvents({
 	useEventListener<{ content: string; timestamp: number; images?: string[] | null }>(
 		EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED,
 		(payload) => {
-			console.log("User message submitted event received:", payload);
+			// A length, not the message: this is what the user said, and images
+			// arrive base64-encoded (LAC-9338).
+			console.log(
+				`User message submitted event received: ${payload.content.length} chars, ${payload.images?.length ?? 0} images`,
+			);
 			const { content, timestamp, images } = payload;
 
 			setConversationWithPruning((prev) => [
@@ -718,10 +760,12 @@ export function useBackendEvents({
 	// arriving mid-run switched the chat surface out of "working" while the
 	// agent kept going. The microphone now announces itself on
 	// `agent-capture-active`, which this hook deliberately does not listen to.
+	//
+	// The start counts too. A query sent while a run is going ends that run,
+	// and its `false` lands after the new query switched processing on; the
+	// new run's `true` is what puts the chat back to working.
 	useEventListener<boolean>(EVENTS.AGENT_ACTIVE, (active) => {
-		if (!active) {
-			setIsProcessing(false);
-		}
+		setIsProcessing(active);
 	});
 }
 

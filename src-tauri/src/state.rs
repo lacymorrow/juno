@@ -18,8 +18,9 @@ pub mod voice_session;
 use crate::commands::shell::ShellSessions;
 pub use desktop_wrapper::DesktopWrapper;
 pub use voice_session::{
-    dictation_tap_means_stop, ClaimRejection, SessionClaim, StartRefused, VoicePhase, VoiceSession,
-    VoiceSessionId, VoiceSessionRegistry, VoiceStartMethod, VoiceTarget,
+    dictation_tap_means_stop, start_landing, ClaimRejection, SessionClaim, StartLanding,
+    StartRefused, VoicePhase, VoiceSession, VoiceSessionId, VoiceSessionRegistry, VoiceStartMethod,
+    VoiceTarget,
 };
 
 // Import the BrowserController for persistent storage
@@ -309,7 +310,7 @@ impl Default for AudioSettings {
             // needs credentials is not a default. The constant is shared with
             // the persisted default so the in-memory and on-disk notions of
             // "no choice yet" cannot drift apart.
-            tts_provider: crate::constants::settings::defaults::TTS_PROVIDER.to_string(),
+            tts_provider: crate::demo::default_tts_engine().to_string(),
             output_device: None,
             system_voice: None,
             // af_bella's embedding is never downloaded, so it was an error on
@@ -343,6 +344,10 @@ impl Default for AudioSettings {
 pub struct AgentExecutionState {
     pub execution_active: bool,
     pub execution_id: Option<String>,
+    /// The conversation that owns the running turn, read when the turn
+    /// started. Opening a different conversation mid-run must not treat
+    /// that run's open steps as its own (LAC-9658).
+    pub conversation_id: Option<String>,
     pub current_step: Option<u32>,
     pub max_steps: Option<u32>,
 }
@@ -468,6 +473,9 @@ pub struct AppState {
     // continue to run in parallel.
     agent_sessions: Arc<AgentSessionRegistry>,
 
+    /// Messages the person sent while Juno was working.
+    pub message_queue: Arc<crate::message_queue::MessageQueue>,
+
     // Per-agent cursor positions for multi-agent overlay (Phase 4)
     pub agent_cursors: Arc<StdMutex<HashMap<String, AgentCursorState>>>,
     // Dynamic storage for other state components
@@ -566,6 +574,8 @@ impl AppState {
                     crate::agent::input_arbiter::DEFAULT_COOLDOWN,
                 )),
             )),
+
+            message_queue: Arc::default(),
 
             // Initialize per-agent cursor tracking
             agent_cursors: Arc::new(StdMutex::new(HashMap::new())),
@@ -1204,6 +1214,7 @@ impl AppState {
             })?;
             let execution_id = execution_state.execution_id.take();
             execution_state.execution_active = false;
+            execution_state.conversation_id = None;
             execution_state.current_step = None;
             execution_state.max_steps = None;
             info!(
@@ -1227,6 +1238,22 @@ impl AppState {
                 error!("Failed to check agent execution status: {}", e);
                 false // Safe fallback
             })
+    }
+
+    /// Record which conversation owns the running turn.
+    pub fn set_executing_conversation_id(&self, conversation_id: String) {
+        match self.agent_execution.lock() {
+            Ok(mut guard) => guard.conversation_id = Some(conversation_id),
+            Err(e) => error!("Failed to record executing conversation: {}", e),
+        }
+    }
+
+    /// The conversation that owns the running turn, if one is running.
+    pub fn executing_conversation_id(&self) -> Option<String> {
+        self.agent_execution
+            .lock()
+            .ok()
+            .and_then(|guard| guard.conversation_id.clone())
     }
 
     // Method to get the current agent execution ID
@@ -1352,14 +1379,32 @@ impl AppState {
     // prevent deadlock from nested async lock acquisition (check-init-recheck).
     pub async fn get_or_init_browser_controller(&self) -> Result<BrowserController, String> {
         // First, check if controller already exists (short lock)
+        let mut stale = None;
         {
-            let controller_guard = self.browser_controller.lock().await;
-            if let Some(controller) = controller_guard.as_ref() {
-                debug!("Reusing existing browser controller from AppState.");
-                return Ok(controller.clone());
+            let mut controller_guard = self.browser_controller.lock().await;
+            match controller_guard.as_ref() {
+                Some(controller) if controller.is_connected() => {
+                    debug!("Reusing existing browser controller from AppState.");
+                    return Ok(controller.clone());
+                }
+                // Its browser quit or crashed. Nothing about that controller
+                // can recover, so it is replaced rather than reused forever.
+                Some(_) => stale = controller_guard.take(),
+                None => {}
             }
         }
         // Lock released here
+
+        if let Some(stale) = stale {
+            info!("Browser connection closed; replacing the browser controller");
+            // Frees what it still owns (a temp profile directory, the pump
+            // task). Bounded: the browser is already gone, so this is quick
+            // unless an interrupted tool call still holds the page.
+            let cleanup = tokio::time::timeout(Duration::from_secs(5), stale.cleanup()).await;
+            if !matches!(cleanup, Ok(Ok(()))) {
+                warn!("Cleanup of the closed browser controller did not finish cleanly");
+            }
+        }
 
         info!("Initializing persistent browser controller (was None in AppState)");
 
@@ -1734,6 +1779,8 @@ impl AppState {
             }
         }
 
+        // Launch: every enabled server starts (auto_start is not consulted); the
+        // spawn gate still refuses any that is not approved.
         // Now get enabled server configurations (filter enabled ones manually)
         let all_server_configs = manager_guard.get_server_configs().await;
         let enabled_servers: Vec<_> = all_server_configs
@@ -1842,6 +1889,25 @@ impl AppState {
             match result {
                 Ok(Ok(_)) => successful_count += 1,
                 Ok(Err((name, id, _err))) => {
+                    // A command the person never approved was never spawned,
+                    // so its failure says nothing about whether it works.
+                    // Purging it would delete their configuration before they
+                    // have had the chance to approve it. (HTTP servers skip
+                    // the approval gate, so they are judged like any other.)
+                    let never_spawned = |c: &crate::agent::tools::MCPServerConfig| {
+                        !c.approved
+                            && !matches!(c.command.to_lowercase().as_str(), "http" | "https")
+                    };
+                    if all_mcp_configs
+                        .iter()
+                        .any(|c| c.id == id && never_spawned(c))
+                    {
+                        debug!(
+                            "Keeping unapproved MCP server '{}' in the configuration",
+                            name
+                        );
+                        continue;
+                    }
                     failed_names.push(name);
                     failed_server_ids.push(id);
                 }
@@ -2017,9 +2083,20 @@ impl AppState {
 
         let servers = manager_guard.get_server_configs().await;
         let statuses = manager_guard.get_server_statuses().await;
-        let tools = manager_guard.get_all_tools().await;
+        let mut tools = manager_guard.get_all_tools().await;
 
         drop(manager_guard);
+
+        // The manager does not know which tools the person switched off; the
+        // tool configuration does. Locks are taken one after the other.
+        {
+            let config_guard = self.tool_config_manager.lock().await;
+            for tool in &mut tools {
+                if let Some(saved) = config_guard.get_tool_config(&tool.tool_definition.name) {
+                    tool.enabled = saved.enabled;
+                }
+            }
+        }
 
         let payload = serde_json::json!({
             "servers": servers,
