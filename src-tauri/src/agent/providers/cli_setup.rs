@@ -637,6 +637,10 @@ mod tests {
     #[test]
     fn the_claude_install_fails_when_the_download_fails() {
         assert!(CLAUDE_INSTALL_SCRIPT.starts_with("set -o pipefail;"));
+        // Absolute paths: a bare `curl` or `bash` resolves through PATH, which
+        // a GUI-launched app does not control.
+        assert!(CLAUDE_INSTALL_SCRIPT.contains("/usr/bin/curl"));
+        assert!(CLAUDE_INSTALL_SCRIPT.contains("| /bin/bash"));
     }
 
     #[tokio::test]

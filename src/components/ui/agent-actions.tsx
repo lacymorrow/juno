@@ -248,6 +248,10 @@ export function CliSetupButton({ tool, problem, retry, primary, className }: Cli
   const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
   const [hint, setHint] = useState("");
   const missing = problem === "missing";
+  // Only the two known problems get a verb. Anything else (absent, junk, or
+  // model-authored) says "Set up", because Rust decides whether it installs or
+  // signs in and the label must not promise one it may not do.
+  const known = missing || problem === "signed_out";
 
   const handleClick = useCallback(async () => {
     setStatus("working");
@@ -301,7 +305,7 @@ export function CliSetupButton({ tool, problem, retry, primary, className }: Cli
         disabled={status === "working"}
         className={className}
       >
-        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (missing ? "Install" : "Sign in")}
+        {status === "working" ? (missing ? "Installing…" : known ? "Waiting for sign in…" : "Setting up…") : (missing ? "Install" : known ? "Sign in" : "Set up")}
       </Button>
       {status === "retry" && (
         <span className="text-[11px] text-muted-foreground">{hint}</span>

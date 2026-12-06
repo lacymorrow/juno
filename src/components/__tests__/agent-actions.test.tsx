@@ -108,6 +108,14 @@ describe("CliSetupButton", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 
+  it("says neutral \"Set up\" for an absent or unrecognized problem (LAC-9969)", () => {
+    const { unmount } = render(<CliSetupButton tool="claude" />);
+    expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
+    unmount();
+    render(<CliSetupButton tool="claude" problem="whatever" />);
+    expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
+  });
+
   it("runs the setup in Rust and sends the refused message again", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen", conversation: "conv-a" } } : undefined,
