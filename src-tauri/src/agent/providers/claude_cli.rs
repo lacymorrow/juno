@@ -3760,6 +3760,42 @@ mod tests {
         );
     }
 
+    /// `stop_all` releases claims **without** the turn being dropped, which is
+    /// the live production path: `clear_pending_tools` winds a turn down
+    /// through `&mut`, so `Drop` has not run when it returns. Separate from the
+    /// drop test below because that one cannot tell the two releases apart —
+    /// the gate on this PR found the `stop_all` clear had no test at all and
+    /// read as redundant with `Drop`. `pending_tools` is deliberately used
+    /// after the assert, so it is provably still alive and `Drop` cannot be
+    /// what released the claim.
+    #[tokio::test]
+    async fn winding_a_turn_down_releases_its_claims_without_dropping_it() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-stopall",
+                "mcp__juno__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-stopall").is_some());
+
+        clear_pending_tools(&None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-stopall").is_none(),
+            "stop_all must release claims; Drop has not run yet"
+        );
+        // Still alive, so the release above was not a drop.
+        assert!(
+            pending_tools.is_empty(),
+            "winding down also empties the in-flight map"
+        );
+    }
+
     /// A turn that ends without the result arriving — Escape, a dead process,
     /// a dropped future — still releases what it claimed. A claim that
     /// outlived its turn would pin a finished session and hand its id to
