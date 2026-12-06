@@ -192,6 +192,13 @@ pub fn routes_permission_prompts(ask_first: bool, send_gate_enabled: bool) -> bo
 ///
 /// Pure for the same reason as [`routes_permission_prompts`]: written inline
 /// at the spawn, the `None` arm is wiring no test can reach (LAC-8384).
+///
+/// Launch order: `unaskable_spawn_refusal` can only see `None` here when the
+/// settings store itself fails to open, never at startup. `SettingsManager` is
+/// managed in `lib.rs` setup before the async `initialize_application_state`
+/// (which primes the warm spare) is spawned, and no turn runs before that. The
+/// headless and test paths have no `AppHandle`, so `ask_first` is `false`
+/// there before this is called (pinned by `settings_manager_is_managed_before_the_first_turn_can_start`).
 pub fn asks_before_every_change(mode: Option<PermissionMode>) -> bool {
     match mode {
         Some(mode) => mode == PermissionMode::AskFirst,
@@ -386,6 +393,11 @@ const PERMISSION_PIN: &str = concat!(
     r#"{"permissions":{"defaultMode":"default","#,
     r#""ask":["Write","Edit","NotebookEdit","Bash"]}}"#
 );
+
+/// The `claude` version [`PERMISSION_PIN`] and the `ask` list were measured on.
+/// Logged when an asking spawn is built, so a regression after a CLI upgrade is
+/// traceable to a version gap; the tripwire that catches it is LAC-8393.
+pub const PIN_MEASURED_ON_CLAUDE: &str = "2.1.325";
 
 /// Why this spawn must not happen, when the person chose "Ask me first" and
 /// nothing would be able to ask them (LAC-8384, review item 5).
@@ -654,6 +666,9 @@ fn denial_key(tool_name: &str, input: &Value) -> String {
         // old behaviour back for one pair of targets, which is a trade worth
         // making at that probability (LAC-8384 review item 1).
         Some(target) => {
+            // In-process only. `DefaultHasher` is not stable across Rust
+            // versions or processes, so this key must never be persisted or
+            // shared across processes.
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             target.hash(&mut hasher);
@@ -662,6 +677,15 @@ fn denial_key(tool_name: &str, input: &Value) -> String {
         }
         None => tool_name.to_string(),
     }
+}
+
+/// The mode for one per-call gate. `None` (store unreadable) is treated as
+/// "Ask me first", the same fail-closed choice as the spawn-time read, so the
+/// two reads cannot disagree toward the quieter mode. `juno_mcp::permission_mode`
+/// keeps its `AskWhenRisky` default for the Mac-tool gate, which is not a
+/// promise about every change.
+fn per_call_mode(known: Option<PermissionMode>) -> PermissionMode {
+    known.unwrap_or(PermissionMode::AskFirst)
 }
 
 /// Ask the person about one CLI built-in under "Ask me first".
@@ -865,6 +889,7 @@ fn names_a_gated_act(tool: &str) -> bool {
 /// reads it as a send. That is not an oversight to be patched with another
 /// list. It is the reason the direction of travel is to gate by consequence
 /// where the parameters are known, which is `docs/plans/permissions-by-consequence.md`.
+/// Tracked as LAC-8390.
 pub fn verdict_for(tool_name: &str) -> Verdict {
     // Juno's own server: the computer tool is in `--allowedTools`, but a
     // call that lands here anyway is Juno driving its own desktop. The Mac app
@@ -1170,7 +1195,11 @@ pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value 
     // it is the stronger one: the person chose to be asked before anything
     // changes the Mac. It is read fresh per call, so a change in Settings
     // applies to the conversation already running (LAC-8366).
-    let mode = super::juno_mcp::permission_mode(app).await;
+    //
+    // Unreadable fails closed here too, matching the spawn-time read in
+    // `claude_cli::turn_environment`: a store that stops opening mid-turn must
+    // not hand a person on "Ask me first" the lighter mode for this call.
+    let mode = per_call_mode(super::juno_mcp::permission_mode_known(app).await);
     if mode == PermissionMode::AskFirst {
         if let Some(answer) = ask_first_answer(app, tool_name, &input, &approved).await {
             return answer;
@@ -2148,6 +2177,25 @@ mod tests {
     /// asked at all, reached by a settings file the store cannot open, and
     /// invisible to the person. Flipping the `None` arm reddens this and
     /// nothing else.
+    #[test]
+    fn a_per_call_unreadable_mode_asks_first() {
+        use PermissionMode::{AskFirst, AskWhenRisky, DontAsk};
+        assert_eq!(per_call_mode(None), AskFirst);
+        assert_eq!(per_call_mode(Some(AskWhenRisky)), AskWhenRisky);
+        assert_eq!(per_call_mode(Some(DontAsk)), DontAsk);
+    }
+
+    /// The fail-closed `None` arm must not be reachable at launch: the manager
+    /// is managed in setup before the state initialiser that primes the spare.
+    #[test]
+    fn settings_manager_is_managed_before_the_first_turn_can_start() {
+        let lib = include_str!("../../lib.rs");
+        let managed = lib.find("app.manage(settings_manager)");
+        let init = lib.find("initialize_application_state(&state_app_handle)");
+        assert!(managed.is_some() && init.is_some());
+        assert!(managed < init);
+    }
+
     #[test]
     fn an_unreadable_permission_mode_asks_before_every_change() {
         use PermissionMode::{AskFirst, AskWhenRisky, DontAsk};

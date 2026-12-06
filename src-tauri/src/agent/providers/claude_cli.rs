@@ -659,6 +659,14 @@ async fn turn_environment(
     // person who went and turned asking on. Checked first of the two, because
     // it is about what changes their Mac rather than what takes the front,
     // and because background mode being off does not excuse it.
+    if ask_first {
+        // Which claude the --settings pin was measured on, so a silent
+        // regression after a CLI upgrade is traceable (LAC-8393).
+        info!(
+            "[CliApproval] Ask me first: permission pin measured on claude {}",
+            cli_approval::PIN_MEASURED_ON_CLAUDE
+        );
+    }
     if let Some(why) = cli_approval::unaskable_spawn_refusal(ask_first, mcp_config.is_some()) {
         warn!("{why}");
         return Err(AgentError::ConfigurationError(why));
