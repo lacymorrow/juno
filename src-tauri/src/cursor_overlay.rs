@@ -133,10 +133,17 @@ static OVERLAY_FRAME: Mutex<Option<DisplayRect>> = Mutex::new(None);
 static TRANSIENT_CURSORS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
 /// The id prefix every Claude CLI connection's cursor carries
-/// (`claude-cli`, `claude-cli:<connection>`). Those cursors belong to a CLI
-/// process that outlives any one query, so a query ending is not proof theirs
-/// is done.
-const CLI_CURSOR_PREFIX: &str = "claude-cli";
+/// (`claude-cli`, `claude-cli:<connection>`), shared with the MCP server that
+/// mints them so the two cannot drift. Those cursors belong to a CLI process
+/// that outlives any one query, so a query ending is not proof theirs is done.
+const CLI_CURSOR_PREFIX: &str = crate::agent::providers::juno_mcp::CLI_CURSOR_ID;
+
+/// How often the deferred sweep looks again at a spared CLI cursor.
+const TRANSIENT_SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// True while a deferred sweep task is running (at most one).
+static TRANSIENT_SWEEP_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A CLI cursor that has been still this long is released when any query ends.
 /// Longer than the pause between two actions of a live session (the model
@@ -375,22 +382,76 @@ pub fn release(app: &AppHandle, agent_id: &str) {
 
 /// Release the cursors no session owns that this query ending can speak for.
 /// Called when a query ends; see [`releasable_at_query_end`] for which.
+///
+/// A CLI cursor that is spared because it is still fresh is not forgotten: a
+/// sweep re-checks it until it goes idle, and its `release` is what runs the
+/// teardown (held button, bar stacking, overlay hide) once nobody is left.
 pub fn release_transient(app: &AppHandle) {
-    let ids: Vec<String> = match TRANSIENT_CURSORS.lock() {
-        Ok(guard) => guard
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(id, at)| releasable_at_query_end(id, at.elapsed()))
+    if release_where(app, releasable_at_query_end) {
+        arm_transient_sweep(app);
+    }
+}
+
+/// Release every transient cursor `releasable` accepts (given its id and how
+/// long it has been idle). Returns whether any cursor was left standing.
+fn release_where(app: &AppHandle, releasable: fn(&str, Duration) -> bool) -> bool {
+    let (ids, spared) = match TRANSIENT_CURSORS.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(m) => {
+                let ids: Vec<String> = m
+                    .iter()
+                    .filter(|(id, at)| releasable(id, at.elapsed()))
                     .map(|(id, _)| id.clone())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+                    .collect();
+                let spared = m.len() > ids.len();
+                (ids, spared)
+            }
+            None => (Vec::new(), false),
+        },
+        Err(_) => (Vec::new(), false),
     };
     for id in ids {
         release(app, &id);
     }
+    spared
+}
+
+/// What the sweep may release: only a CLI cursor gone idle. A sessionless API
+/// run's cursor belongs to its query, which is still running or already ended.
+fn releasable_by_sweep(agent_id: &str, idle: Duration) -> bool {
+    agent_id.starts_with(CLI_CURSOR_PREFIX) && idle >= CLI_CURSOR_IDLE_RELEASE
+}
+
+/// Keep looking at the spared cursors until none is left. One task at a time.
+fn arm_transient_sweep(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    if TRANSIENT_SWEEP_ARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(TRANSIENT_SWEEP_EVERY).await;
+            release_where(&app, releasable_by_sweep);
+            let any_left = TRANSIENT_CURSORS
+                .lock()
+                .map(|g| g.as_ref().is_some_and(|m| !m.is_empty()))
+                .unwrap_or(false);
+            if !any_left {
+                TRANSIENT_SWEEP_ARMED.store(false, Ordering::Release);
+                // A cursor noted between the check and the store would have
+                // found the flag still set; look once more.
+                let raced = TRANSIENT_CURSORS
+                    .lock()
+                    .map(|g| g.as_ref().is_some_and(|m| !m.is_empty()))
+                    .unwrap_or(false);
+                if raced && !TRANSIENT_SWEEP_ARMED.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            }
+        }
+    });
 }
 
 fn nobody_driving(app: &AppHandle) -> bool {
@@ -571,6 +632,10 @@ mod tests {
         assert!(!releasable_at_query_end("claude-cli", fresh));
         // Once idle, it is let go.
         assert!(releasable_at_query_end("claude-cli:aaaaaaaa", stale));
+        // The sweep never touches a sessionless API cursor, even a stale one.
+        assert!(!releasable_by_sweep("agent-1", stale));
+        assert!(!releasable_by_sweep("claude-cli", fresh));
+        assert!(releasable_by_sweep("claude-cli", stale));
     }
 
     /// Root cause of the never-seen ring: a window no capability names cannot

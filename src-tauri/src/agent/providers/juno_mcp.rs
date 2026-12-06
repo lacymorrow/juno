@@ -64,7 +64,7 @@ const HOOK_ROUTE: &str = "/hook/pretooluse";
 /// The overlay cursor identity for work the Claude CLI drives.
 ///
 /// One identity, because the CLI is one agent however many turns it takes.
-const CLI_CURSOR_ID: &str = "claude-cli";
+pub(crate) const CLI_CURSOR_ID: &str = "claude-cli";
 
 /// The header MCP's streamable HTTP transport uses to name one client
 /// connection. The server mints it on `initialize`; the client echoes it on
@@ -1063,11 +1063,14 @@ mod tests {
         assert_eq!(cursor_id_for(&with(&"a".repeat(64))), "claude-cli:aaaaaaaa");
         // Non-ASCII: `to_str` refuses it outright, so build the header from bytes.
         let mut non_ascii = HeaderMap::new();
-        non_ascii.insert(
-            MCP_SESSION_HEADER,
-            axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
-                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("")),
-        );
+        let bytes = axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
+            .expect("header values accept obs-text bytes");
+        non_ascii.insert(MCP_SESSION_HEADER, bytes);
+        // Guard the premise: the header is present and non-empty, so it is the
+        // ASCII filter, not a missing header, that sends this to the default.
+        assert!(non_ascii
+            .get(MCP_SESSION_HEADER)
+            .is_some_and(|v| !v.is_empty()));
         assert_eq!(cursor_id_for(&non_ascii), CLI_CURSOR_ID);
     }
 
