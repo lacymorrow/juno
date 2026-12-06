@@ -1552,7 +1552,10 @@ impl ClaudeCliBrain {
             // The turn is not raced against a clock here. `process_stream`
             // owns the deadline, because only it can see each line arrive and
             // so tell a working turn from a wedged one (LAC-4612).
-            let stream_future = async { self.process_stream(stdout, &app_handle, &msg_id).await };
+            let stream_future = async {
+                self.process_stream(stdout, &app_handle, &msg_id, ask_first)
+                    .await
+            };
 
             let (accumulated_text, final_result) = if let Some(mut rx) = cancel_rx.clone() {
                 tokio::select! {
@@ -1733,6 +1736,7 @@ impl ClaudeCliBrain {
         stdout: tokio::process::ChildStdout,
         app_handle: &Option<tauri::AppHandle>,
         msg_id: &str,
+        ask_first: bool,
     ) -> Result<(String, Option<String>), AgentError> {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
