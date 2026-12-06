@@ -11,6 +11,7 @@ use tauri::{
 };
 
 pub mod always_listening;
+pub mod caption_boilerplate;
 pub mod capture_failure;
 pub mod capture_timing;
 pub mod clip_source;
