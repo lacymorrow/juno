@@ -1,4 +1,5 @@
 import { UI } from "@/lib/constants.generated";
+import { turnActivityFields } from "@/lib/stepActivity";
 import type { ChatMessage } from "@/types/chat";
 
 /**
@@ -266,7 +267,7 @@ export function captionFor(input: CaptionInput): Caption | null {
     case UI.BAR_STATES_AGENT_RESPONDING:
       if (input.runningTool) return { text: input.runningTool, tone: "plain" };
       if (input.answerShowing || input.approvalPending) return null;
-      return { text: input.question || "Working", tone: "dim" };
+      return { text: input.question || "Thinking…", tone: "dim" };
     case UI.BAR_STATES_SPEAKING:
       if (input.answerShowing) return null;
       return input.spokenText ? { text: input.spokenText, tone: "dim" } : { text: "Speaking", tone: "dim" };
@@ -395,6 +396,13 @@ export interface Turn {
   approval: ChatMessage | null;
   /** A tool running right now, described for the caption. */
   runningTool: string | null;
+  /** When the running step's request arrived, for its clock. */
+  startedAt: number | null;
+  /** "Thought for Ns", between the thinking and the first step. */
+  lastThought: string | null;
+  /** A step that failed with nothing started after it. */
+  failedTool: string | null;
+  failedAt: number | null;
   /** Tool calls that finished in this turn: one tick each. */
   completedTools: number;
 }
@@ -414,7 +422,6 @@ export function latestTurn(messages: ChatMessage[]): Turn {
   const question = start >= 0 ? messages[start].content : "";
   let answer: ChatMessage | null = null;
   let approval: ChatMessage | null = null;
-  let runningTool: string | null = null;
   let completedTools = 0;
   for (let i = start + 1; i < messages.length; i += 1) {
     const m = messages[i];
@@ -424,19 +431,14 @@ export function latestTurn(messages: ChatMessage[]): Turn {
     } else if (m.role === "tool_call_request") {
       if (m.approval_state === "pending") {
         approval = m;
-      } else if (m.approval_state === "denied") {
-        runningTool = null;
-      } else if (m.success === undefined) {
-        runningTool = m.content || m.tool_name || null;
-      } else {
-        runningTool = null;
+      } else if (m.approval_state !== "denied" && m.success !== undefined) {
         completedTools += 1;
       }
     } else if (m.role === "tool_call_result") {
       completedTools += 1;
     }
   }
-  return { question, answer, approval, runningTool, completedTools };
+  return { question, answer, approval, ...turnActivityFields(messages, start), completedTools };
 }
 
 /** A stable identity for an answer, so a new one can be told from growth of the old. */

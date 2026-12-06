@@ -8,18 +8,13 @@ import {
   ConversationScrollOnSend,
   ConversationScrollToNew,
 } from "@/components/ai-elements/conversation";
-import {
-  ChatMessageComponent,
-  awaitsApproval,
-  isToolRow,
-} from "@/components/ChatMessageV2";
-import { isDevelopment } from "@/lib";
+import { ChatMessageComponent } from "@/components/ChatMessageV2";
+import { ActivityBlock } from "@/components/chat/ActivityBlock";
+import { isBlockRow } from "@/lib/stepActivity";
+import { useEventListener } from "@/hooks/useEventListener";
+import { EVENTS } from "@/lib/constants.generated";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
-import {
-  formatTurnSummary,
-  summarizeTurn,
-  turnScreenshots,
-} from "@/lib/turn-summary";
+import { turnScreenshots } from "@/lib/turn-summary";
 import type { ShareAnchor } from "@/hooks/useConversation";
 import { ExamplePrompts, type BackendStatus } from "@/components/ExamplePrompts";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
@@ -74,34 +69,58 @@ function formatFullTimestamp(timestamp: number): string {
   }).format(new Date(timestamp));
 }
 
-/**
- * Whether a message is drawn at all.
- *
- * Tool calls are development furniture: the transcript a person reads is their
- * question, what Juno said back, and anything Juno had to ask permission for.
- * The one tool row that survives production is an approval, because hiding it
- * would leave the agent waiting on an answer the person was never asked for.
- */
-function isVisible(msg: ChatMessage, showToolDetails: boolean): boolean {
-  if (showToolDetails) return true;
-  return !isToolRow(msg) || awaitsApproval(msg);
+interface Run {
+  /** Index of the first row; the block is drawn where it stood. */
+  anchor: number;
+  rows: ChatMessage[];
+  answered: boolean;
 }
 
 /**
- * True when the last thing that happened is work the transcript does not show.
- *
- * A turn that is nothing but tool calls would otherwise be an empty pane: the
- * assistant bubble, and the shimmer that comes with it, only opens on the
- * first chunk of text, and a model that goes straight to tools emits none. One
- * plain line stands in until the reply lands.
+ * The steps between each question and its reply, one run per question.
+ * Approvals are not steps and stay where they are. A run of thoughts with no
+ * tool call is not a run: the thinking row stands alone, as it always has.
  */
-function hasHiddenWorkInFlight(
-  conversation: ChatMessage[],
-  showToolDetails: boolean
-): boolean {
-  if (showToolDetails) return false;
-  const last = conversation[conversation.length - 1];
-  return !!last && isToolRow(last) && !awaitsApproval(last);
+function groupRuns(conversation: ChatMessage[]): {
+  runs: Map<number, Run>;
+  folded: Set<number>;
+} {
+  const runs = new Map<number, Run>();
+  const folded = new Set<number>();
+  let current: { indices: number[]; answered: boolean } | null = null;
+
+  const close = () => {
+    if (!current) return;
+    const rows = current.indices.map((i) => conversation[i]);
+    if (rows.some((m) => m.role !== "thinking")) {
+      runs.set(current.indices[0], {
+        anchor: current.indices[0],
+        rows,
+        answered: current.answered,
+      });
+      current.indices.slice(1).forEach((i) => folded.add(i));
+    }
+    current = null;
+  };
+
+  conversation.forEach((m, i) => {
+    if (m.role === "user") {
+      close();
+      current = { indices: [], answered: false };
+    } else if (isBlockRow(m)) {
+      if (!current) current = { indices: [], answered: false };
+      current.indices.push(i);
+    } else if (
+      m.role === "assistant" &&
+      !m.notice &&
+      current &&
+      m.content.trim().length > 0
+    ) {
+      current.answered = true;
+    }
+  });
+  close();
+  return { runs, folded };
 }
 
 /** The words of a message, for when its richer rendering fails. */
@@ -137,16 +156,11 @@ const ChatPane = React.memo(function ChatPane({
   className,
   contentClassName,
 }: ChatContainerProps) {
-  // Tool cards are a development view. The backend owns the answer; this is one
-  // read at mount, long before any tool call can arrive, and the default until
-  // it resolves is the production one.
-  const [showToolDetails, setShowToolDetails] = React.useState(false);
-
-  React.useEffect(() => {
-    isDevelopment()
-      .then(setShowToolDetails)
-      .catch(() => setShowToolDetails(false));
-  }, []);
+  // What `agent-active` last said. Null until it says anything, so a window
+  // opened mid-turn believes the running rows it finds. A stop ends the clocks.
+  const [agentActive, setAgentActive] = React.useState<boolean | null>(null);
+  useEventListener<boolean>(EVENTS.AGENT_ACTIVE, (active) => setAgentActive(!!active));
+  useEventListener(EVENTS.AGENT_STOP_ALL, () => setAgentActive(false));
 
   // How many messages the person has sent. Sending is the one moment the
   // conversation should jump to the bottom whatever the reader was doing.
@@ -177,9 +191,10 @@ const ChatPane = React.memo(function ChatPane({
       // hole from a hole. Original indices ride along, because the copy and
       // share handlers and the turn summary are both indexed into the whole
       // conversation, not into what is on screen.
+      const { runs, folded } = groupRuns(conversation);
       const visible = conversation
         .map((msg, index) => ({ msg, index }))
-        .filter(({ msg }) => isVisible(msg, showToolDetails));
+        .filter(({ index }) => !folded.has(index));
 
       // The line sits above the first drawn message at or after the marker.
       const markerPosition =
@@ -219,6 +234,19 @@ const ChatPane = React.memo(function ChatPane({
 
             {/* One reply that cannot be drawn shows its words; the rest of
                 the conversation is untouched. */}
+            {runs.has(index) ? (
+              <RecoverableBoundary
+                surface="activity block"
+                resetKeys={[runs.get(index)?.rows]}
+                fallback={null}
+              >
+                <ActivityBlock
+                  rows={runs.get(index)?.rows ?? []}
+                  answered={runs.get(index)?.answered ?? false}
+                  agentActive={agentActive}
+                />
+              </RecoverableBoundary>
+            ) : (
             <RecoverableBoundary
               surface="chat message"
               resetKeys={[msg]}
@@ -233,12 +261,8 @@ const ChatPane = React.memo(function ChatPane({
                 onShareResponse={onShareResponse}
                 onApprovalUpdate={onApprovalUpdate}
                 onContinuationUpdate={onContinuationUpdate}
-                showToolDetails={showToolDetails}
                 // The captures this turn made. Gathered here because only the
-                // container can see the turn: the images arrive on tool rows,
-                // which the transcript does not draw, and a reply that cannot
-                // reach them is why a screenshot was never visible outside
-                // development.
+                // container can see the turn: the images arrive on tool rows.
                 screenshots={
                   msg.role === "assistant"
                     ? turnScreenshots(conversation, index)
@@ -246,19 +270,8 @@ const ChatPane = React.memo(function ChatPane({
                 }
               />
             </RecoverableBoundary>
+            )}
 
-            {/* What the turn cost, for turns that spent anything. A reply that
-                used no tools returns null and renders nothing, so ordinary
-                chat stays clean and only real work reports itself. */}
-            {(() => {
-              const summary = summarizeTurn(conversation, index);
-              if (!summary) return null;
-              return (
-                <div className="mt-1 text-[11px] text-muted-foreground/60 cursor-default tabular-nums">
-                  {formatTurnSummary(summary)}
-                </div>
-              );
-            })()}
           </div>
         );
       });
@@ -270,7 +283,7 @@ const ChatPane = React.memo(function ChatPane({
       onShareResponse,
       onApprovalUpdate,
       onContinuationUpdate,
-      showToolDetails,
+      agentActive,
       newMarker,
     ]
   );
@@ -311,11 +324,6 @@ const ChatPane = React.memo(function ChatPane({
         ) : (
           <ConversationContent className={cn("gap-6 px-6 py-4", contentClassName)}>
             {messageList}
-            {hasHiddenWorkInFlight(conversation, showToolDetails) && (
-              <div className="text-[11px] text-muted-foreground/60 cursor-default">
-                Working...
-              </div>
-            )}
           </ConversationContent>
         )}
         <ConversationScrollButton />

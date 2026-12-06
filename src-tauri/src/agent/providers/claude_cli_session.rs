@@ -1397,6 +1397,25 @@ impl TurnRenderer {
         }
     }
 
+    /// The turn is being interrupted (Escape, Stop, or a turn that went
+    /// silent). Mutes the renderer and tells the pending steps, so the
+    /// `tool_result` the CLI sends back for the step it abandoned is recorded
+    /// as stopped rather than failed (LAC-9720 defect 1).
+    fn mute_for_interrupt(&mut self) {
+        self.muted = true;
+        self.pending_tools.mark_interrupted();
+    }
+
+    /// A turn Claude started on its own while an interrupt is already in
+    /// flight belongs to that interrupt: mute it the same way, so the step it
+    /// abandons is stopped, not failed. Never set `muted` directly; it would
+    /// leave the pending steps thinking the turn is live.
+    fn follow_interrupt(&mut self, interrupting: bool) {
+        if interrupting {
+            self.mute_for_interrupt();
+        }
+    }
+
     /// Name the model this turn runs on, so its `result` frame can be priced.
     fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
@@ -1745,7 +1764,7 @@ async fn run_own_turn(
                 } => {
                     info!("[CliSession] Cancelled Claude's own turn; interrupting it");
                     send_interrupt(session);
-                    turn.renderer.muted = true;
+                    turn.renderer.mute_for_interrupt();
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
                 }
@@ -1774,7 +1793,7 @@ async fn run_own_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                turn.renderer.muted = true;
+                turn.renderer.mute_for_interrupt();
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
             }
         }
@@ -1917,9 +1936,9 @@ async fn stream_turn(
                 _ = until_set(&mut cancel_rx) => {
                     info!("[CliSession] Cancelled; interrupting the turn (process stays alive)");
                     send_interrupt(session);
-                    renderer.muted = true;
+                    renderer.mute_for_interrupt();
                     if let Some(turn) = own.as_mut() {
-                        turn.renderer.muted = true;
+                        turn.renderer.mute_for_interrupt();
                     }
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
@@ -1986,7 +2005,7 @@ async fn stream_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                renderer.muted = true;
+                renderer.mute_for_interrupt();
                 timed_out = true;
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                 continue;
@@ -2035,7 +2054,7 @@ async fn stream_turn(
                         &req.launch.model,
                     )
                     .await;
-                    turn.renderer.muted = cancel_deadline.is_some();
+                    turn.renderer.follow_interrupt(cancel_deadline.is_some());
                     own = Some(turn);
                 }
                 let ended = own.as_mut().and_then(|turn| turn.renderer.feed(&frame));
@@ -2794,6 +2813,48 @@ mod tests {
         turn.feed(&json!({ "type": "user", "message": { "content": [
             { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
         assert_eq!(turn.pending_tools.terminals.len(), 2);
+    }
+
+    /// Claude starts a turn of its own while Juno's interrupt is still in
+    /// flight. That turn belongs to the interrupt: it is muted and marked
+    /// interrupted, and the step it abandons is never recorded as failed. Setting `muted` alone left `interrupted` false and
+    /// recorded the step as a failure (PR #1190 review, item 1).
+    #[test]
+    fn an_own_turn_begun_during_an_interrupt_stops_its_step() {
+        let mut idle = TurnRenderer::new(None, "own".to_string());
+        idle.follow_interrupt(false);
+        assert!(!idle.muted && !idle.pending_tools.is_interrupted());
+
+        let mut turn = TurnRenderer::new(None, "own".to_string());
+        turn.follow_interrupt(true);
+        assert!(turn.muted);
+        assert!(turn.pending_tools.is_interrupted());
+
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "o1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "o-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "o-live", "is_error": true,
+              "content": "Interrupted by user" }] } }));
+        // A turn muted from its first frame never shows the step, so the
+        // abandoned result has nothing to settle. What matters is that it is
+        // never recorded as a failure.
+        assert!(
+            turn.pending_tools
+                .terminals
+                .iter()
+                .all(|(_, stopped)| *stopped),
+            "the abandoned step is never recorded as failed: {:?}",
+            turn.pending_tools.terminals
+        );
     }
 
     #[test]
