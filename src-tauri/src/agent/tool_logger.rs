@@ -54,7 +54,7 @@ fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
 
 /// An event with its owning session beside it, serialized in one pass (a
 /// result can carry a multi-megabyte screenshot, so no intermediate tree).
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct TaggedEvent<'a> {
     #[serde(flatten)]
     event: &'a AgentEvent,
