@@ -21,7 +21,17 @@
 //!    invented for eight seconds of room noise is stamped across all eight
 //!    seconds; "thank you" actually spoken takes about a second.
 //!
-//! All three must hold, so a quiet speaker saying "Thank you." keeps it
+//! A fourth check keeps a real phrase that follows a pause. whisper.cpp starts
+//! its first segment at zero, so "hold 3 s of quiet, then say Thank you." is
+//! one 0..3.5 s segment: two words over 3.5 s, 0.57 w/s, which rule 3 alone
+//! would drop. The `no_speech_prob` that would answer this directly is not
+//! exposed by whisper-rs 0.11 (whisper.cpp 1.5), so the final pass looks at the
+//! audio instead: [`span_has_voiced_burst`]. A segment whose span contains a
+//! burst well above its own median level and above a speech-level floor is
+//! kept. Steady room noise, a fan or a breath has no such burst, and is still
+//! dropped.
+//!
+//! All of rules 1 to 3 must hold, and the span must have no voiced burst, so a quiet speaker saying "Thank you." keeps it
 //! (their segment is short) and so does someone reading a list of thanks
 //! (their text is longer than the phrase). Anything this module cannot judge
 //! — no timestamps, a zero-length span — falls under the floor and is kept.
@@ -53,8 +63,31 @@ pub const MIN_DROP_SECONDS: f32 = 2.0;
 
 /// The captioned-video sign-offs Whisper reaches for when there is no speech.
 ///
-/// Attested on the English models, in [`normalized`] form so the comparison is
-/// one string equality (a test enforces that). Kept deliberately short: every
+/// English only: these are the sign-offs of English-captioned video, so a
+/// speaker of another language is never touched by this list (their
+/// hallucinations, if any, pass through unchanged). Entries are in
+/// [`normalized`] form so the comparison is one string equality (a test
+/// enforces that).
+///
+/// Sources, by group. These come from the widely reported silence
+/// hallucinations of OpenAI's Whisper (openai/whisper discussion #928 and
+/// #1455, and whisper.cpp issue #1724 collect them), not from a vendor
+/// document, so none is guaranteed to appear on every model:
+/// - `you`, `thank you`, `thank you very much`: the commonest on every English
+///   model, `tiny.en` through `large-v3`, and the multilingual models run in
+///   English.
+/// - the `thanks for watching` / `thank you for watching` / `thanks for
+///   listening` family, `please subscribe`, `like and subscribe`,
+///   `dont forget to subscribe`: reported on `base`, `small`, `medium` and
+///   `large-v2`/`v3`, the YouTube-trained long tail.
+/// - `subscribe to my channel`, `please subscribe to my channel`: rarer
+///   variants of the same, reported on the smaller models (`tiny`, `base`).
+/// - `subtitles by the amaraorg community`: Amara.org volunteer captions, seen
+///   on `medium` and `large-v2`.
+/// - `transcription by eso`, `translation by eso`: an ESO subtitling credit,
+///   seen mostly on `large-v2`/`v3`. The least attested entries; kept because
+///   a person dictating exactly that, alone, over 2 s of slow audio is
+///   implausible. Kept deliberately short: every
 /// entry is a real thing someone could say, so each one is a small risk paid
 /// for by the two rules above, and a long list is a long list of risks.
 ///
@@ -92,6 +125,9 @@ pub struct TimedSegment {
     pub text: String,
     pub start_ms: i64,
     pub end_ms: i64,
+    /// The audio under this segment holds a burst of speech-level sound, so
+    /// whatever the text says, someone spoke. Defaults to false.
+    pub voiced: bool,
 }
 
 impl TimedSegment {
@@ -101,12 +137,64 @@ impl TimedSegment {
             text: text.into(),
             start_ms: t0 * 10,
             end_ms: t1 * 10,
+            voiced: false,
         }
     }
 
+    /// Builds a segment from whisper's raw answers, which can each fail.
+    ///
+    /// A missing start reads as 0 and a missing end as the start, a
+    /// zero-length span that [`is_invented`] keeps. `audio` is the 16 kHz mono
+    /// buffer that was decoded, used to tell a voiced span from room noise.
+    pub fn from_whisper(
+        text: impl Into<String>,
+        t0: Option<i64>,
+        t1: Option<i64>,
+        audio: &[f32],
+    ) -> Self {
+        let t0 = t0.unwrap_or(0);
+        let t1 = t1.unwrap_or(t0);
+        let mut segment = Self::from_centiseconds(text, t0, t1);
+        segment.voiced = span_has_voiced_burst(audio, segment.start_ms, segment.end_ms);
+        segment
+    }
+
+    /// An `i64` millisecond difference cast to `f32` is exact at these sizes.
+    /// The 1.0 w/s boundary test (200 vs 201 cs) depends on that exactness.
     fn duration_secs(&self) -> f32 {
         (self.end_ms - self.start_ms).max(0) as f32 / 1000.0
     }
+}
+
+/// Sample rate of the buffer whisper decodes.
+const SAMPLE_RATE: i64 = 16_000;
+/// Analysis window for the burst check: 100 ms.
+const WINDOW: usize = 1_600;
+/// A window's RMS must reach this to count as speech at all.
+const VOICED_MIN_RMS: f32 = 0.01;
+/// And be at least this many times the span's median window RMS.
+const VOICED_OVER_MEDIAN: f32 = 4.0;
+
+/// Does the audio in `start_ms..end_ms` contain a burst of speech?
+///
+/// True when some 100 ms window is both loud in absolute terms and several
+/// times the span's median window level. Speech after a pause has that shape
+/// (quiet, then loud); a steady fan, hum or breath does not. A span too short
+/// for three windows, or outside the buffer, is not judged voiced.
+pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool {
+    let lo = (start_ms.max(0) * SAMPLE_RATE / 1000) as usize;
+    let hi = ((end_ms.max(0) * SAMPLE_RATE / 1000) as usize).min(audio.len());
+    if hi <= lo || hi - lo < WINDOW * 3 {
+        return false;
+    }
+    let mut levels: Vec<f32> = audio[lo..hi]
+        .chunks_exact(WINDOW)
+        .map(|w| (w.iter().map(|x| x * x).sum::<f32>() / WINDOW as f32).sqrt())
+        .collect();
+    let peak = levels.iter().copied().fold(0.0_f32, f32::max);
+    levels.sort_by(|a, b| a.total_cmp(b));
+    let median = levels[levels.len() / 2];
+    peak >= VOICED_MIN_RMS && peak >= VOICED_OVER_MEDIAN * median
 }
 
 /// Lowercased, with everything that is not a letter, a digit or a space
@@ -150,6 +238,9 @@ pub fn is_invented(segment: &TimedSegment) -> bool {
     let Some(phrase) = stock_phrase(&segment.text) else {
         return false;
     };
+    if segment.voiced {
+        return false;
+    }
     let seconds = segment.duration_secs();
     if seconds < MIN_DROP_SECONDS {
         return false;
@@ -287,6 +378,61 @@ mod tests {
             assert!(!is_stock_phrase(word), "{word:?} is back on the list");
             assert!(!is_invented(&seg(word, 0, 900)), "{word:?} was dropped");
         }
+    }
+
+    /// 16 kHz audio: `quiet_s` seconds of constant noise at `noise`, then
+    /// `loud_s` seconds at `loud`.
+    fn audio(quiet_s: f32, noise: f32, loud_s: f32, loud: f32) -> Vec<f32> {
+        let mut a = vec![noise; (quiet_s * 16_000.0) as usize];
+        a.extend(vec![loud; (loud_s * 16_000.0) as usize]);
+        a
+    }
+
+    #[test]
+    fn thank_you_after_three_seconds_of_quiet_is_kept() {
+        // The review's case: whisper.cpp stamps the segment 0..3.5s, two words,
+        // 0.57 w/s, which the rate alone drops.
+        let clip = audio(3.0, 0.001, 0.5, 0.1);
+        let s = TimedSegment::from_whisper(" Thank you.", Some(0), Some(350), &clip);
+        assert!(s.voiced);
+        assert!(!is_invented(&s));
+        assert_eq!(keep_spoken(&[s]), " Thank you.");
+    }
+
+    #[test]
+    fn thank_you_stamped_across_steady_noise_is_still_dropped() {
+        let clip = audio(3.5, 0.03, 0.0, 0.0);
+        let s = TimedSegment::from_whisper(" Thank you.", Some(0), Some(350), &clip);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
+    }
+
+    #[test]
+    fn the_burst_check_ignores_short_or_out_of_range_spans() {
+        let clip = audio(0.2, 0.001, 0.2, 0.2);
+        assert!(!span_has_voiced_burst(&clip, 0, 400));
+        assert!(!span_has_voiced_burst(&clip, 5_000, 9_000));
+        assert!(!span_has_voiced_burst(&[], 0, 3_000));
+    }
+
+    #[test]
+    fn whisper_wiring_converts_centiseconds_and_falls_back() {
+        // engine_whisper.rs cannot be unit tested without a loaded model
+        // (WhisperState has no constructor outside a real ggml file), so its
+        // only logic lives here and the engine just calls `from_whisper`.
+        let s = TimedSegment::from_whisper("x", Some(12), Some(345), &[]);
+        assert_eq!((s.start_ms, s.end_ms), (120, 3_450));
+        // t0 unreadable: starts at 0.
+        let s = TimedSegment::from_whisper("x", None, Some(50), &[]);
+        assert_eq!((s.start_ms, s.end_ms), (0, 500));
+        // t1 unreadable: zero-length at t0, which is kept.
+        let s = TimedSegment::from_whisper(" Thank you.", Some(40), None, &[]);
+        assert_eq!((s.start_ms, s.end_ms), (400, 400));
+        assert!(!is_invented(&s));
+        // Neither readable.
+        let s = TimedSegment::from_whisper(" Thank you.", None, None, &[]);
+        assert_eq!((s.start_ms, s.end_ms), (0, 0));
+        assert!(!is_invented(&s));
     }
 
     #[test]

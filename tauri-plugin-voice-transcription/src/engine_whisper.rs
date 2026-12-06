@@ -128,10 +128,15 @@ impl WhisperSession {
         for i in 0..n {
             if let Ok(seg) = state.full_get_segment_text(i) {
                 // A segment with no readable span gets a zero-length one,
-                // which `caption_boilerplate` keeps rather than judges.
-                let t0 = state.full_get_segment_t0(i).unwrap_or(0);
-                let t1 = state.full_get_segment_t1(i).unwrap_or(t0);
-                segments.push(TimedSegment::from_centiseconds(seg, t0, t1));
+                // which `caption_boilerplate` keeps rather than judges. The
+                // conversion and fallbacks live in `from_whisper`, where they
+                // are unit tested: this file needs a loaded model to run.
+                segments.push(TimedSegment::from_whisper(
+                    seg,
+                    state.full_get_segment_t0(i).ok(),
+                    state.full_get_segment_t1(i).ok(),
+                    audio,
+                ));
             }
         }
         Ok(caption_boilerplate::keep_spoken(&segments))
