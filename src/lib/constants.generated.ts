@@ -774,6 +774,7 @@ export const COMMANDS = {
   BAR_UI_HANDLE_INTERACTION: 'ui_handle_interaction',
   BAR_SHOW_CONTEXT_MENU: 'show_bar_context_menu',
   CONVERSATIONS_LIST_CONVERSATIONS: 'list_conversations',
+  CONVERSATIONS_SEARCH_CONVERSATIONS: 'search_conversations',
   CONVERSATIONS_LOAD_CONVERSATION: 'load_conversation',
   CONVERSATIONS_NEW_CONVERSATION: 'new_conversation',
   CONVERSATIONS_DELETE_CONVERSATION: 'delete_conversation',

@@ -7,6 +7,7 @@ import {
   ConversationNewMarker,
   ConversationScrollOnSend,
   ConversationScrollToNew,
+  ConversationScrollToMessage,
 } from "@/components/ai-elements/conversation";
 import { ChatMessageComponent } from "@/components/ChatMessageV2";
 import { ActivityBlock } from "@/components/chat/ActivityBlock";
@@ -142,6 +143,10 @@ interface ChatContainerProps {
   className?: string;
   /** Extra classes for the message list; the bar uses this for denser padding. */
   contentClassName?: string;
+  /** Open on this row of `conversation` (a search hit) instead of the newest. */
+  focusRequest?: { index: number; nonce: number } | null;
+  /** Called once the focus request has been scrolled to, so a remount does not repeat it. */
+  onFocusConsumed?: () => void;
 }
 
 const ChatPane = React.memo(function ChatPane({
@@ -155,6 +160,8 @@ const ChatPane = React.memo(function ChatPane({
   onContinuationUpdate,
   className,
   contentClassName,
+  focusRequest = null,
+  onFocusConsumed,
 }: ChatContainerProps) {
   // What `agent-active` last said. Null until it says anything, so a window
   // opened mid-turn believes the running rows it finds. A stop ends the clocks.
@@ -218,7 +225,10 @@ const ChatPane = React.memo(function ChatPane({
           // The key has to hold still across a streaming update. A `Date.now()`
           // fallback changes on every render, which remounts the row mid-stream
           // and throws away its scroll height, selection and open tool cards.
-          <div key={msg.messageId ?? `msg-${index}-${msg.timestamp ?? "no-ts"}`}>
+          <div
+            key={msg.messageId ?? `msg-${index}-${msg.timestamp ?? "no-ts"}`}
+            data-message-index={index}
+          >
             {position === markerPosition && <ConversationNewMarker />}
             {/* Timestamp header - minimal text-only */}
             {showTimestamp && msg.timestamp && (
@@ -298,6 +308,7 @@ const ChatPane = React.memo(function ChatPane({
             streamed token. */}
         <ConversationScrollOnSend signal={sentCount} />
         <ConversationScrollToNew marker={newMarker} />
+        <ConversationScrollToMessage target={focusRequest} onConsumed={onFocusConsumed} />
         {!hasExchange ? (
           // Scrolls, and centres with auto margins rather than flex centring:
           // flex centring clips both ends once the content is taller than the

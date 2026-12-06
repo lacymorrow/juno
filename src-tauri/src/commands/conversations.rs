@@ -8,6 +8,7 @@ use tauri::{AppHandle, State};
 
 use crate::agent::providers::claude_cli_own_turn;
 use crate::conversation_history::{self, ConversationMeta};
+use crate::conversation_search;
 use crate::conversation_seen::{self, Seen};
 use crate::platform::file_panels;
 use crate::state::AppState;
@@ -15,7 +16,22 @@ use crate::state::AppState;
 /// Every saved conversation, newest first (metadata only, no message bodies).
 #[tauri::command]
 pub async fn list_conversations(app_handle: AppHandle) -> Result<Vec<ConversationMeta>, String> {
+    // Fill the search cache while the person looks at the list.
+    conversation_search::warm(&app_handle);
     Ok(conversation_history::list(&app_handle))
+}
+
+/// Conversations whose title or message text contains `query`, newest first,
+/// each with the matching line. An empty query returns nothing: the caller
+/// shows the normal list. Reads a cache keyed by `updated_at`, not 500 files.
+#[tauri::command]
+pub async fn search_conversations(
+    app_handle: AppHandle,
+    query: String,
+) -> Result<Vec<conversation_search::SearchHit>, String> {
+    tokio::task::spawn_blocking(move || conversation_search::search(&app_handle, &query))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The active conversation's id, so the history list can highlight it.
@@ -60,8 +76,9 @@ pub async fn load_conversation(
     app_handle: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    message_index: Option<usize>,
 ) -> Result<(), String> {
-    load_into_live(&app_handle, &state, id).await
+    load_into_live(&app_handle, &state, id, message_index).await
 }
 
 /// Make `id` the conversation on screen, unless it already is. For a message
@@ -74,7 +91,7 @@ pub(crate) async fn ensure_live(
 ) -> Result<(), String> {
     let current = state.current_conversation_id.lock().await.clone();
     ensure_live_with(&current, &id, || {
-        load_into_live(app_handle, state, id.clone())
+        load_into_live(app_handle, state, id.clone(), None)
     })
     .await
 }
@@ -102,6 +119,7 @@ async fn load_into_live(
     app_handle: &AppHandle,
     state: &AppState,
     id: String,
+    focus_index: Option<usize>,
 ) -> Result<(), String> {
     let messages = conversation_history::load_messages(app_handle, &id)?;
     // Queued messages belong to the conversation being left.
@@ -123,7 +141,7 @@ async fn load_into_live(
     );
     *state.current_conversation_id.lock().await = id.clone();
     crate::drafts::show(app_handle, &id);
-    conversation_history::emit_loaded(app_handle, &messages, running_here)
+    conversation_history::emit_loaded_at(app_handle, &messages, running_here, focus_index)
 }
 
 /// Ask for a chat export file and make it the live conversation, under a new
@@ -140,7 +158,7 @@ pub(crate) async fn import_chat(app_handle: &AppHandle, state: &AppState) -> Res
         return Err("Stop the current reply, then import again".to_string());
     }
     let id = conversation_history::create(app_handle, &messages)?;
-    load_into_live(app_handle, state, id).await?;
+    load_into_live(app_handle, state, id, None).await?;
     Ok(true)
 }
 
@@ -166,7 +184,7 @@ pub async fn open_claude_turn_conversation_for(
     if *state.current_conversation_id.lock().await == id {
         return Ok(false);
     }
-    load_into_live(app_handle, state, id).await?;
+    load_into_live(app_handle, state, id, None).await?;
     Ok(true)
 }
 

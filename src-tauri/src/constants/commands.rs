@@ -418,6 +418,7 @@ pub mod bar {
 /// Conversation history, import and export
 pub mod conversations {
     pub const LIST_CONVERSATIONS: &str = "list_conversations";
+    pub const SEARCH_CONVERSATIONS: &str = "search_conversations";
     pub const LOAD_CONVERSATION: &str = "load_conversation";
     pub const NEW_CONVERSATION: &str = "new_conversation";
     pub const DELETE_CONVERSATION: &str = "delete_conversation";
