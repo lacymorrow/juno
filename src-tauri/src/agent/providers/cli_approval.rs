@@ -345,13 +345,11 @@ const SETTINGS_FLAG: &str = "--settings";
 ///   review item 4). That read does not fail on macOS in practice, so this
 ///   closes a precondition rather than a live hole, but the cwd itself is now
 ///   a guarantee: `current_dir` is set unconditionally, to an absolute path,
-///   on the one constructor. What is still convention rather than a test is
-///   the "one constructor" half — today the only non-test
-///   `tokio::process::Command::new` on this provider's paths is the one
-///   inside `claude_command`, and nothing fails if a second appears. A
-///   source scan for that belongs with the pin tripwire, LAC-8393, not here;
-///   it has to exclude `#[cfg(test)]` modules, and a scan that silently stops
-///   covering code is worse than none. So both
+///   on the one constructor. The "one constructor" half is a test too
+///   now: `claude_command_is_the_only_spawn_site` in `cli_gate_watch`
+///   fails if a second `Command::new` appears outside test code (LAC-8393).
+///   And the pin itself has a runtime tripwire there: a gated tool that runs
+///   with no `approve` call behind it is logged and said in the chat. So both
 ///   halves of the bypass are the person's own `~/.claude` config rather than
 ///   third-party content, and at cwd `$HOME` the project path and the user
 ///   path are the same file. Juno reading an untrusted repo cannot plant a
@@ -394,9 +392,16 @@ const PERMISSION_PIN: &str = concat!(
     r#""ask":["Write","Edit","NotebookEdit","Bash"]}}"#
 );
 
+/// The pin's JSON, for the tripwire's test that its tool list matches.
+#[cfg(test)]
+pub(super) fn pin_json() -> &'static str {
+    PERMISSION_PIN
+}
+
 /// The `claude` version [`PERMISSION_PIN`] and the `ask` list were measured on.
 /// Logged when an asking spawn is built, so a regression after a CLI upgrade is
-/// traceable to a version gap; the tripwire that catches it is LAC-8393.
+/// traceable to a version gap; the tripwire that catches it is
+/// [`super::cli_gate_watch`] (LAC-8393).
 pub const PIN_MEASURED_ON_CLAUDE: &str = "2.1.325";
 
 /// Why this spawn must not happen, when the person chose "Ask me first" and
@@ -1149,6 +1154,10 @@ pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value 
     if tool_name.is_empty() {
         return deny_result("Malformed permission request: no tool_name.");
     }
+
+    // The gate was consulted, whatever it answers below. The pin tripwire
+    // reads this to tell a held gate from one nobody asked (LAC-8393).
+    super::cli_gate_watch::note_asked(tool_name);
 
     // Background mode reads the shell call first, and independent of the send
     // gate (LAC-5007): "Ask before Juno sends" is about what leaves the
