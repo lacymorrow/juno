@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.339] - 2026-12-06
+
+### Added
+
+- **history:** search past conversations (LAC-9322) (#1129) (ec73f8a6)
+
+### Fixed
+
+- **chat:** show what Juno is doing, and stop calling a stopped step failed (LAC-9841) (#1190) (1fba56de)
+- **dictation:** never type Whisper's caption boilerplate for a silent hold (LAC-3738) (#873) (03578094)
+- **audio:** the device list follows the hardware, live (LAC-5068) (#869) (d30d4478)
+- **cli:** honour Ask me first on the Claude CLI provider (LAC-8366) (#1019) (75d3a0dc)
+
 ## [0.8.338] - 2026-12-05
 
 ### Added
@@ -2192,7 +2205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.338...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.339...HEAD
+[0.8.339]: https://github.com/lacymorrow/juno/compare/cua-v0.8.338...v0.8.339
 [0.8.338]: https://github.com/lacymorrow/juno/compare/cua-v0.8.337...v0.8.338
 [0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
 [0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
