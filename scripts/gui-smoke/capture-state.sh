@@ -28,13 +28,18 @@ mkdir -p "$H/.local/bin" "$D"
 # Copilot is validated over the network, so it stays absent in every state.
 if [ "$STATE" != notinstalled ]; then
   LOGGED_IN=false; [ "$STATE" = signedin ] && LOGGED_IN=true
+  # Every call is appended to $H/claude-calls.log so the script can prove the app
+  # asked (LAC-9889). Anything but --version or auth status is also printed to
+  # stderr, which lands in run-STATE.log, instead of exiting 0 unseen.
   cat > "$H/.local/bin/claude" <<STUB
 #!/bin/sh
+echo "\$*" >> "$H/claude-calls.log"
 if [ "\$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi
 if [ "\$1 \$2" = "auth status" ]; then
   echo '{"loggedIn":$LOGGED_IN,"authMethod":"claude.ai","email":"smoke@example.com"}'
   exit 0
 fi
+echo "claude stub: unexpected call: \$*" >&2
 exit 0
 STUB
   chmod +x "$H/.local/bin/claude"
@@ -89,3 +94,15 @@ for try in $(seq 1 15); do
   echo "try $try: not painted yet"
 done
 [ "$ok" = 1 ] || { echo "FAIL: $STATE never produced a painted window"; exit 1; }
+# Sign-in detection must have run, or signedin proves nothing: it lands on Welcome
+# either way, so a broken `claude auth status` parse would still paint (LAC-9889).
+# The calls file is the stub's own record of what the app asked.
+if [ "$STATE" != notinstalled ]; then
+  if ! grep -qx 'auth status.*' "$H/claude-calls.log" 2>/dev/null; then
+    echo "FAIL: $STATE never ran 'claude auth status' (calls: $(tr '\n' ';' < "$H/claude-calls.log" 2>/dev/null || echo none))"; exit 1
+  fi
+fi
+if [ -f "$H/claude-calls.log" ]; then
+  cp "$H/claude-calls.log" "$OUT/claude-calls-$STATE.log"
+  grep -vxE -e '--version.*' -e 'auth status.*' "$H/claude-calls.log" | sed 's/^/WARN: unexpected claude call: /' || true
+fi
