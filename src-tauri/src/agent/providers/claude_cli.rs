@@ -216,9 +216,12 @@ pub fn detect_claude_cli() -> Result<PathBuf, AgentError> {
         }
     }
 
-    Err(AgentError::ConfigurationError(
-        "Claude CLI (claude) not found. Install it from https://claude.ai/code".to_string(),
-    ))
+    Err(AgentError::CliSetup {
+        tool: "claude".to_string(),
+        problem: "missing".to_string(),
+        message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+            .to_string(),
+    })
 }
 
 /// Quick check: is the Claude CLI binary available? (No auth check — just existence.)
@@ -742,6 +745,13 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
     check_auth_status(&binary_path).await
 }
 
+/// Ask the CLI afresh whether it is signed in, ignoring the session cache.
+/// Used after the sign-in button has run (LAC-9324).
+pub(crate) async fn refresh_sign_in() -> bool {
+    AUTH_VERIFIED.store(false, Ordering::Relaxed);
+    check_cli_auth_status().await.is_ok()
+}
+
 /// Check Claude CLI authentication status by running `claude auth status`.
 /// Caches the result for the session — only runs the subprocess once.
 /// Returns Ok(()) if authenticated, or an error with details.
@@ -761,35 +771,62 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
             AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AgentError::ConfigurationError(format!(
-            "Claude CLI auth check failed: {}",
-            stderr.chars().take(200).collect::<String>()
-        )));
+    read_auth_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// Turn what `claude auth status --json` printed into an answer.
+///
+/// Signed out, the CLI exits 1 and still prints `{"loggedIn":false}` on stdout
+/// with nothing on stderr (claude 2.1.337). So a non-zero exit is only a failed
+/// check when stdout has no answer in it; otherwise the answer is read like any
+/// other (LAC-9860).
+fn read_auth_output(exited_ok: bool, stdout: &str, stderr: &str) -> Result<(), AgentError> {
+    if !exited_ok {
+        // Only a definite `loggedIn: false` is the signed-out answer. A non-zero
+        // exit that claims `loggedIn: true` contradicts itself, so it stays a
+        // failed check.
+        let signed_out = serde_json::from_str::<Value>(stdout)
+            .ok()
+            .and_then(|json| json.get("loggedIn").and_then(Value::as_bool))
+            == Some(false);
+        if !signed_out {
+            let tail: String = stderr.trim().chars().take(200).collect();
+            let tail = if tail.is_empty() {
+                "the command exited with an error and printed nothing".to_string()
+            } else {
+                tail
+            };
+            return Err(AgentError::ConfigurationError(format!(
+                "Claude CLI auth check failed: {}",
+                tail
+            )));
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match serde_json::from_str::<Value>(&stdout) {
+    match serde_json::from_str::<Value>(stdout) {
         Ok(json) => {
             let logged_in = json
                 .get("loggedIn")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if logged_in {
-                let email = json
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                info!("Claude CLI authenticated as: {}", email);
+                // Never log the account email: this log is pasted into public issues.
+                info!("Claude CLI sign-in found");
                 AUTH_VERIFIED.store(true, Ordering::Relaxed);
                 remember_sign_in(SignIn::SignedIn);
                 Ok(())
             } else {
                 remember_sign_in(SignIn::SignedOut);
-                Err(AgentError::ConfigurationError(
-                    "Claude CLI is not logged in. Run `claude login` to authenticate.".to_string(),
-                ))
+                Err(AgentError::CliSetup {
+                    tool: "claude".to_string(),
+                    problem: "signed_out".to_string(),
+                    message: "Claude CLI is not logged in. Run `claude login` to authenticate."
+                        .to_string(),
+                })
             }
         }
         Err(_) => {
@@ -4574,5 +4611,54 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         assert!(curr_char_count > prev_char_count);
         let delta: String = text2.chars().skip(prev_char_count).collect();
         assert_eq!(delta, " world!");
+    }
+
+    /// LAC-9860: signed out, claude 2.1.337 exits 1 and prints the answer on
+    /// stdout. That must reach the card, not the generic auth-check failure.
+    #[test]
+    fn signed_out_exit_one_with_json_is_a_setup_card() {
+        let err = read_auth_output(false, "{\"loggedIn\":false}\n", "")
+            .expect_err("signed out is an error");
+        assert!(
+            matches!(&err, AgentError::CliSetup { tool, problem, .. } if tool == "claude" && problem == "signed_out"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn non_zero_exit_without_an_answer_is_still_a_failed_check() {
+        let err = read_auth_output(false, "", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
+        let err = read_auth_output(false, "not json", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
+    }
+
+    /// A non-zero exit that says `loggedIn:true` contradicts itself: failed check.
+    #[test]
+    fn non_zero_exit_with_logged_in_true_is_a_failed_check() {
+        let err =
+            read_auth_output(false, "{\"loggedIn\":true}\n", "boom").expect_err("contradiction");
+        assert!(
+            matches!(&err, AgentError::ConfigurationError(m) if m.contains("boom")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn failed_check_with_empty_stderr_still_says_something() {
+        let err = read_auth_output(false, "", "  \n").expect_err("no answer");
+        match err {
+            AgentError::ConfigurationError(m) => {
+                assert!(!m.trim_end().ends_with(':'), "empty tail: {m:?}");
+                assert!(m.contains("printed nothing"), "{m:?}");
+            }
+            other => panic!("got {other:?}"),
+        }
     }
 }

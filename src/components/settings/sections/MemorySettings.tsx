@@ -32,6 +32,8 @@ export default function MemorySettings() {
   const [lines, setLines] = useState<RememberedLine[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [deleteFailed, setDeleteFailed] = useState(false);
+  // Rust decides whether this provider needs an extra line; this only draws it.
+  const [providerNote, setProviderNote] = useState<string | null>(null);
   // Only the newest read may land: an older one can still list a deleted line.
   const latestRead = useRef(0);
 
@@ -53,6 +55,9 @@ export default function MemorySettings() {
 
   useEffect(() => {
     void load();
+    invoke<string | null>(COMMANDS.PERSISTENT_MEMORY_GET_MEMORY_PANE_NOTE)
+      .then(setProviderNote)
+      .catch(() => setProviderNote(null));
   }, [load]);
 
   useEventListener(EVENTS.MEMORY_CHANGED, () => {
@@ -93,11 +98,13 @@ export default function MemorySettings() {
     >
       <SettingsGroup
         title="What Juno remembers"
-        footer={
-          hasLines
-            ? "A deleted line is left out of new conversations."
-            : undefined
-        }
+        footer={[
+          "Juno only adds to this list when you ask it to. These lines are sent to your AI model with your requests.",
+          hasLines ? "A deleted line is left out of new conversations." : null,
+          providerNote,
+        ]
+          .filter(Boolean)
+          .join(" ")}
       >
         {failed ? (
           <SettingsRow label="Juno couldn't read its memory.">
@@ -129,9 +136,7 @@ export default function MemorySettings() {
           <div className="space-y-1 px-4 py-6 text-center">
             <p className="text-[13px] font-medium">Nothing remembered yet</p>
             <p className="mx-auto max-w-[380px] text-[12px] leading-snug text-muted-foreground">
-              Anything Juno saves about you, such as how you like answers or
-              which tools you use, will be listed here so you can read it and
-              delete it.
+              Say &quot;Remember that I use bun, not npm&quot; and it shows up here.
             </p>
           </div>
         )}

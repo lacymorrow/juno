@@ -635,6 +635,43 @@ impl SettingsManager {
         Ok(saved)
     }
 
+    /// Change the provider settings in place. `change` returns whether it
+    /// changed anything; when it did not, nothing is written and `Ok(false)`
+    /// comes back. See [`Self::update_section`].
+    pub async fn update_provider_settings(
+        &self,
+        change: impl FnOnce(&mut ProviderSettings) -> bool,
+    ) -> Result<bool, String> {
+        const UNCHANGED: &str = "provider settings unchanged";
+        let result = self
+            .update_section(
+                store_keys::PROVIDERS,
+                "provider settings",
+                |s: &mut ProviderSettings| {
+                    if change(s) {
+                        Ok(())
+                    } else {
+                        Err(UNCHANGED.to_string())
+                    }
+                },
+            )
+            .await;
+        match result {
+            Ok(saved) => {
+                crate::agent::providers::config::invalidate_config_cache();
+                self.app_handle
+                    .emit(events::PROVIDER_SETTINGS_CHANGED, &saved)
+                    .map_err(|e| {
+                        format!("Failed to emit provider settings changed event: {}", e)
+                    })?;
+                self.emit_settings_changed().await;
+                Ok(true)
+            }
+            Err(e) if e == UNCHANGED => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Change the audio settings in place, with the same range check
     /// [`Self::set_audio_settings`] makes. See [`Self::update_section`].
     pub async fn update_audio_settings(

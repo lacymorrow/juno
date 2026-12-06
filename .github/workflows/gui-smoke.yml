@@ -4,6 +4,10 @@
 # silently degrade to an empty screenshot. Runs only on demand: dispatch it, or
 # add the `gui-smoke` label to a PR. It never builds, and never runs on every PR,
 # because macOS runners are the scarce queue that gates releases.
+#
+# EVIDENCE IS THE NEWEST RELEASE, NOT THE PR HEAD. The app launched is a published
+# tag (see "Release tag" in the run summary), so a PR label does not test that PR's
+# code. Use it to prove the smoke rig and the shipped build, not an unmerged change.
 name: GUI smoke
 on:
   workflow_dispatch:
@@ -16,8 +20,12 @@ on:
     types: [labeled]
 permissions:
   contents: read
+# The group is evaluated before the job-level `if`, so a run triggered by an
+# unrelated label (bug, qa...) would otherwise join the group, skip, and still
+# cancel an in-flight smoke. Keying on the label name gives each label its own
+# group; dispatch runs share the "dispatch" group.
 concurrency:
-  group: gui-smoke-${{ github.ref }}
+  group: gui-smoke-${{ github.ref }}-${{ github.event.label.name || 'dispatch' }}
   cancel-in-progress: true
 jobs:
   smoke:
@@ -33,7 +41,13 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/app"
           [ -n "$TAG" ] || TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 --json tagName --jq '[.[].tagName | select(test("^v[0-9]"))][0]')
+          [ -n "$TAG" ] || { echo "FAIL: no release tag found"; exit 1; }
           echo "Launching $TAG"
+          {
+            echo "### GUI smoke"
+            echo "Release tag: \`$TAG\`"
+            echo "Evidence is the newest published release (or the dispatched tag), not the PR head."
+          } >> "$GITHUB_STEP_SUMMARY"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'Juno_universal.app.tar.gz' --dir "$RUNNER_TEMP/app"
           tar -xzf "$RUNNER_TEMP/app/Juno_universal.app.tar.gz" -C "$RUNNER_TEMP/app"
           ls "$RUNNER_TEMP/app"
@@ -50,6 +64,9 @@ jobs:
             scripts/gui-smoke/capture-state.sh "$BIN" "$s" "$RUNNER_TEMP/shots" || rc=1
           done
           exit $rc
+      - name: Distinct states (two states with identical pixels fail)
+        run: |
+          scripts/gui-smoke/distinct-states.sh "$RUNNER_TEMP/shots" signedin signedout notinstalled
       - name: Negative control (each mutant must fail with its own message)
         if: always()
         run: |
@@ -68,6 +85,16 @@ jobs:
           out=$(swift $C/check-png.swift "$T/garbage.png" 2>&1) && { echo "garbage was ACCEPTED"; exit 1; }
           case "$out" in *"unreadable png"*) echo "garbage rejected";; *) echo "garbage failed for the wrong reason: $out"; exit 1;; esac
           swift $C/make-png.swift "$T/good.png" 800 600 30 0.5
+          # distinct-states.sh: all three identical must name all three; a missing image must fail.
+          D="$T/distinct"; mkdir -p "$D"; swift $C/make-png.swift "$D/other.png" 800 600 20 0.5
+          for n in a b c; do cp "$T/good.png" "$D/$n.png"; done
+          out=$($C/distinct-states.sh "$D" a b c 2>&1) && { echo "identical states were ACCEPTED"; exit 1; }
+          for n in a.png b.png c.png; do case "$out" in *"$n"*) ;; *) echo "duplicate message dropped $n: $out"; exit 1;; esac; done
+          out=$($C/distinct-states.sh "$D" a other missing 2>&1) && { echo "missing image was ACCEPTED"; exit 1; }
+          cp "$T/good.png" "$D/missing.png"; rm "$D/c.png"; cp "$D/other.png" "$D/c.png"
+          $C/distinct-states.sh "$D" a other c >/dev/null 2>&1 && { echo "other==c should fail"; exit 1; }
+          rm "$D/c.png"; swift $C/make-png.swift "$D/c.png" 800 600 25 0.5
+          $C/distinct-states.sh "$D" a other c || { echo "distinct images rejected"; exit 1; }
           swift $C/check-png.swift "$T/good.png" | tee /dev/stderr | grep -q '^OK$' || { echo "good image rejected"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()

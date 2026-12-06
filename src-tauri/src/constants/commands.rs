@@ -67,6 +67,7 @@ pub mod core {
 pub mod agent {
     pub const SUBMIT_QUERY: &str = "submit_query";
     pub const DISPATCH_QUERY: &str = "dispatch_query";
+    pub const CLI_SETUP_RUN: &str = "cli_setup_run";
     pub const GET_AGENT_MODE: &str = "get_agent_mode";
     pub const SET_AGENT_MODE: &str = "set_agent_mode";
     pub const GET_AGENT_TRIGGER_MODE: &str = "get_agent_trigger_mode";
@@ -517,6 +518,7 @@ pub mod intro {
 /// What Juno remembers about the person
 pub mod persistent_memory {
     pub const GET_PERSISTENT_MEMORY: &str = "get_persistent_memory";
+    pub const GET_MEMORY_PANE_NOTE: &str = "get_memory_pane_note";
     pub const DELETE_PERSISTENT_MEMORY: &str = "delete_persistent_memory";
     pub const CLEAR_PERSISTENT_MEMORY: &str = "clear_persistent_memory";
 }
@@ -535,6 +537,11 @@ pub mod scheduler {
 pub mod shortcuts {
     pub const GET_KEYBOARD_SHORTCUTS: &str = "get_keyboard_shortcuts";
     pub const VALIDATE_KEYBOARD_SHORTCUT: &str = "validate_keyboard_shortcut";
+}
+
+/// Launch greeting
+pub mod greeting {
+    pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
 }
 
 /// Sound effects

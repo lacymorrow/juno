@@ -1,7 +1,7 @@
 {
   "name": "Juno",
   "private": true,
-  "version": "0.8.334",
+  "version": "0.8.338",
   "type": "module",
   "description": "AI that controls your Mac. Describe a task. Watch it happen.",
   "author": "Lacy Morrow <lacy@lacymorrow.com> (https://lacymorrow.com)",
@@ -80,14 +80,14 @@
     "@streamdown/math": "^1.0.2",
     "@streamdown/mermaid": "^1.0.2",
     "@tailwindcss/vite": "^4.1.3",
-    "@tauri-apps/api": "^2.11.0",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.5.1",
     "@tauri-apps/plugin-global-shortcut": "^2.3.1",
     "@tauri-apps/plugin-notification": "^2.4.0",
     "@tauri-apps/plugin-opener": "^2.5.4",
     "@tauri-apps/plugin-process": "^2.3.1",
     "@tauri-apps/plugin-store": "^2.4.3",
-    "@tauri-apps/plugin-updater": "^2.11.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "@xyflow/react": "^12.10.0",
     "ai": "^6.0.86",
     "ansi-to-react": "^6.2.6",
@@ -126,7 +126,7 @@
     "tw-animate-css": "^1.2.5",
     "use-stick-to-bottom": "^1.1.3",
     "vaul": "^1.1.2",
-    "zod": "^3.25.57"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@babel/core": "^8.0.7",

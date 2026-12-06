@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.338] - 2026-12-05
+
+### Added
+
+- **providers:** Sign in / Install button when the AI tool is signed out or missing (LAC-9324) (#1130) (fc3243e0)
+- **settings:** offer a settings change from a link, applied only on one press (LAC-9740) (#1166) (188e0b3b)
+- **models:** port a saved retired model to the latest of its line (LAC-6399) (#1155) (567ea8a2)
+- **settings:** Juno can turn off the launch greeting (#1183) (ee3c11ed)
+- **logs:** log each sound cue decision, played or skipped (LAC-9894) (#1199) (52fd1417)
+- **memory:** "Remember that ..." saves a line to Memory (LAC-9410) (#1164) (bbca2c69)
+
+### Fixed
+
+- **security:** ambient mic cannot approve a send inside Juno's own speech window (LAC-9596) (#1136) (2e65bfc9)
+- **dictation:** the start sound waits for the microphone to be on (LAC-5281) (#1135) (8bee37d7)
+- **deps:** backend-server picomatch 2.3.2 (LAC-9910) (#1202) (f49ff219)
+- **dictation:** the heal offers the download instead of starting it (LAC-9296) (#1154) (c136177b)
+- **automations:** pin the skipped: prefix, drop the dead branch, label the reason line (LAC-9431) (#1172) (c3114dc8)
+- **settings:** make the Run skipped badge separate from its card (LAC-9780) (#1174) (eca48307)
+- **settings:** offer the settings tool to API-key providers (LAC-9893) (#1198) (48cebcf4)
+- **codex:** offer the settings tool to Codex CLI (LAC-9891) (#1197) (03d5a434)
+
+## [0.8.337] - 2026-12-05
+
+### Fixed
+
+- **deps:** clear the critical zip advisory from the lock (LAC-9858) (#1189) (05fe5735)
+
+## [0.8.336] - 2026-12-05
+
+### Fixed
+
+- **logs:** stop logging the signed-in account email on CLI sign-in (LAC-9865) (#1193) (cccc77e6)
+- **single-instance:** chmod failure keeps the lock, 0700 at create, pin socket limit (LAC-9828) (#1195) (8bf0f8ff)
+
+## [0.8.335] - 2026-12-05
+
+### Fixed
+
+- **windows:** a juno:// argument starts the app instead of failing to parse (LAC-9370) (#1102) (b928333f)
+- **ci:** gui-smoke review follow-ups from #995 (LAC-9851) (#1187) (a6c23b19)
+
 ## [0.8.334] - 2026-12-05
 
 ### Fixed
@@ -2150,7 +2192,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.334...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.338...HEAD
+[0.8.338]: https://github.com/lacymorrow/juno/compare/cua-v0.8.337...v0.8.338
+[0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
+[0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
+[0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
 [0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
 [0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
 [0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331

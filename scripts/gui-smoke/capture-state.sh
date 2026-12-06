@@ -18,11 +18,27 @@ if [ -n "$(app_pids)" ]; then
 fi
 H=$(mktemp -d "${TMPDIR:-/tmp}/juno-smoke-home.XXXXXX")
 D="$H/Library/Application Support/com.juno.desktop"
-mkdir -p "$H/.local/bin" "$H/.codex" "$D"
+mkdir -p "$H/.local/bin" "$D"
+# Onboarding's "Connect Your AI" step reads the Claude CLI (binary on PATH, then
+# `claude auth status --json`) and Copilot (a GitHub token). It no longer reads a
+# Codex sign-in, which is why the old fixture left two states identical (LAC-9826).
+# signedin  : claude present, loggedIn true  (Juno picks it, shows step 1 Welcome)
+# signedout : claude present, loggedIn false (row asks to sign in)
+# notinstalled: no claude at all             (row offers to install)
+# Copilot is validated over the network, so it stays absent in every state.
 if [ "$STATE" != notinstalled ]; then
-  printf '#!/bin/sh\nexit 0\n' > "$H/.local/bin/codex"; chmod +x "$H/.local/bin/codex"
+  LOGGED_IN=false; [ "$STATE" = signedin ] && LOGGED_IN=true
+  cat > "$H/.local/bin/claude" <<STUB
+#!/bin/sh
+if [ "\$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi
+if [ "\$1 \$2" = "auth status" ]; then
+  echo '{"loggedIn":$LOGGED_IN,"authMethod":"claude.ai","email":"smoke@example.com"}'
+  exit 0
 fi
-[ "$STATE" = signedin ] && echo '{"auth_mode":"chatgpt"}' > "$H/.codex/auth.json"
+exit 0
+STUB
+  chmod +x "$H/.local/bin/claude"
+fi
 echo '{"last_phase":"api-key"}' > "$D/onboarding_analytics.json"
 
 (cd "$H" && HOME="$H" PATH=/usr/bin:/bin nohup "$BIN" >"$OUT/run-$STATE.log" 2>&1 & echo $! > "$H/pid")
@@ -46,9 +62,14 @@ trap cleanup EXIT
 # Poll for the window instead of sleeping a fixed time.
 WIN=""
 for _ in $(seq 1 40); do
-  kill -0 "$PID" 2>/dev/null || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
-  # The app re-execs itself; the window belongs to whichever process holds the binary.
-  PIDS="$PID $(app_pids | tr '\n' ' ')"
+  # The launched pid can exit after the re-exec while the app lives on under a new
+  # one, so alive = $PID still exists OR any process matches the binary. $PID alone
+  # covers the instant between fork and exec, before pgrep can match. A dead $PID is
+  # never passed on: its number could be recycled.
+  LIVE=$(app_pids | tr '\n' ' ')
+  PIDS="$LIVE"
+  if kill -0 "$PID" 2>/dev/null; then PIDS="$PID $LIVE"; fi
+  [ -n "${PIDS// /}" ] || { echo "FAIL: app exited early (see run-$STATE.log)"; exit 1; }
   # shellcheck disable=SC2086
   WIN=$(swift "$HERE/find-window.swift" $PIDS 2>/dev/null || true)
   [ -n "$WIN" ] && break
