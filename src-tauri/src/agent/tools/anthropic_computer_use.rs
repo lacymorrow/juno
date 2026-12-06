@@ -334,6 +334,21 @@ fn extract_screenshot_base64(output: &Value) -> Option<String> {
     output.as_str().map(|s| s.to_string())
 }
 
+/// The MIME type of a base64 screenshot, from the one byte that distinguishes them.
+///
+/// `screenshot` encodes JPEG; the `zoom` crop re-encodes as PNG, and a PNG's
+/// base64 always begins `iVBOR` (the `\x89PNG` magic). Both providers have to
+/// label the image for the wire — Anthropic in `source.media_type`, OpenAI in
+/// the `data:` URL — so the rule lives here, next to the code that produces
+/// the bytes, rather than being written out twice and drifting apart.
+pub fn screenshot_media_type(encoded: &str) -> &'static str {
+    if encoded.starts_with("iVBOR") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
 /// Route a tool call that arrived with a `toolset_name` to Juno's computer tool.
 ///
 /// **Dispatch is on the pair (`name`, `toolset_name`), never on `name` alone.**

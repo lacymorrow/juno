@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { X } from "lucide-react";
-import { toast } from "sonner";
+import { AlertCircle, X } from "lucide-react";
 import {
   PromptInputHeader,
   usePromptInputAttachments,
@@ -68,27 +67,23 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
     [add, clear],
   );
 
-  useDraft(query, onQueryChange, { images, replace }, undefined, (count) => {
-    // One id, so a second oversize picture replaces the notice, not stacks it.
-    toast.warning(
-      count === 1
-        ? "That picture is too big to keep as a draft."
-        : `${count} pictures are too big to keep as drafts.`,
-      {
-        id: "draft-picture-too-big",
-        description: "It stays in the box now. Send it before you close the chat, or it will be gone.",
-      },
-    );
-  });
+  const tooBig = useDraft(query, onQueryChange, { images, replace });
 
   const shown = files.filter((file) => file.mediaType?.startsWith("image/"));
   if (shown.length === 0) return null;
+  const notice =
+    tooBig.length === 1
+      ? "One picture was too big to keep with your draft"
+      : `${tooBig.length} pictures were too big to keep with your draft`;
   return (
-    <PromptInputHeader className="gap-2">
+    <PromptInputHeader className="flex-wrap gap-2">
       {shown.map((file, index) => (
         <div
           key={file.id}
-          className="relative size-14 overflow-hidden rounded-md border border-border"
+          data-too-big={tooBig.includes(index) || undefined}
+          className={`relative size-14 overflow-hidden rounded-md border ${
+            tooBig.includes(index) ? "border-destructive" : "border-border"
+          }`}
         >
           <img
             src={file.url}
@@ -106,6 +101,15 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
           </button>
         </div>
       ))}
+      {tooBig.length > 0 && (
+        <p
+          role="status"
+          className="flex basis-full items-center gap-1 text-xs text-destructive"
+        >
+          <AlertCircle className="size-3" aria-hidden />
+          {notice}
+        </p>
+      )}
     </PromptInputHeader>
   );
 }

@@ -97,46 +97,6 @@ describe("useDraft", () => {
     ]);
   });
 
-  it("says so when Rust left a picture out for being too big", async () => {
-    const onSkipped = vi.fn();
-    invoke.mockImplementation((command: string) =>
-      command === COMMANDS.DRAFTS_GET_DRAFT
-        ? new Promise((resolve) => {
-            answer = resolve;
-          })
-        : Promise.resolve({ skipped: 1 }),
-    );
-    const { result } = renderHook(() => {
-      const [text, setText] = useState("");
-      const [images, setImages] = useState<string[]>([]);
-      useDraft(text, setText, { images, replace: setImages }, undefined, onSkipped);
-      return { setImages };
-    });
-    await give(draft());
-    act(() => result.current.setImages(["data:image/png;base64,AA=="]));
-    await waitFor(() => expect(onSkipped).toHaveBeenCalledWith(1));
-  });
-
-  it("stays quiet when nothing was left out", async () => {
-    const onSkipped = vi.fn();
-    invoke.mockImplementation((command: string) =>
-      command === COMMANDS.DRAFTS_GET_DRAFT
-        ? new Promise((resolve) => {
-            answer = resolve;
-          })
-        : Promise.resolve({ skipped: 0 }),
-    );
-    const { result } = renderHook(() => {
-      const [text, setText] = useState("");
-      useDraft(text, setText, undefined, undefined, onSkipped);
-      return { setText };
-    });
-    await give(draft());
-    act(() => result.current.setText("hi"));
-    await waitFor(() => expect(saves()).toHaveLength(1));
-    expect(onSkipped).not.toHaveBeenCalled();
-  });
-
   // LAC-9457 item 4. The Pill used to copy a non-empty `barState.inputValue`
   // (Rust's mirror, last written by another look) into its box on mount. That
   // reads as typing before Rust has answered, so it beat the saved draft.

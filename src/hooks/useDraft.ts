@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
@@ -21,9 +21,13 @@ export interface DraftPictures {
 }
 
 const NO_PICTURES: string[] = [];
+const NO_POSITIONS: number[] = [];
 
 const samePictures = (a: string[], b: string[]) =>
   a.length === b.length && a.every((url, index) => url === b[index]);
+
+const samePositions = (a: number[], b: number[]) =>
+  a.length === b.length && a.every((n, index) => n === b[index]);
 
 /** Anything else is no answer at all: the box is left as it is. */
 function isDraft(value: unknown): value is Draft {
@@ -48,24 +52,24 @@ function windowLabel(): string | null {
  * and the box works as it did without them.
  *
  * `onRestore` runs when saved text or pictures are put into the box, as
- * opposed to typed or pasted. `onSkipped` runs when Rust left pictures out
- * because they were too big to keep, so the box can say so.
+ * opposed to typed or pasted.
  */
 export function useDraft(
   text: string,
   setText: (text: string) => void,
   pictures?: DraftPictures,
   onRestore?: () => void,
-  onSkipped?: (count: number) => void,
-): void {
+): number[] {
   const images = pictures?.images ?? NO_PICTURES;
+  /** Positions of pictures the last save could not keep (`save_draft`). */
+  const [leftOut, setLeftOut] = useState<number[]>(NO_POSITIONS);
 
   // The box as last rendered, and what to call, read by callbacks.
   const box = useRef({ text, images });
-  const handlers = useRef({ setText, replace: pictures?.replace, onRestore, onSkipped });
+  const handlers = useRef({ setText, replace: pictures?.replace, onRestore });
   useLayoutEffect(() => {
     box.current = { text, images };
-    handlers.current = { setText, replace: pictures?.replace, onRestore, onSkipped };
+    handlers.current = { setText, replace: pictures?.replace, onRestore };
   });
 
   /** The conversation the box belongs to; `null` until Rust has said. */
@@ -80,17 +84,21 @@ export function useDraft(
   const save = useCallback((changed: { text?: string; images?: string[] }) => {
     stored.current = { ...stored.current, ...changed };
     void Promise.resolve(
-      invoke(COMMANDS.DRAFTS_SAVE_DRAFT, {
+      invoke<unknown>(COMMANDS.DRAFTS_SAVE_DRAFT, {
         conversationId: conversation.current,
         text: changed.text ?? box.current.text,
         images: changed.images ?? null,
       }),
     )
-      .then((saved) => {
-        const skipped = (saved as { skipped?: unknown } | null | undefined)?.skipped;
-        if (typeof skipped === "number" && skipped > 0) {
-          handlers.current.onSkipped?.(skipped);
-        }
+      .then((answer) => {
+        // Only a save that carried pictures can say anything about them.
+        if (!changed.images) return;
+        const positions = Array.isArray(answer)
+          ? answer.filter((n): n is number => Number.isInteger(n))
+          : NO_POSITIONS;
+        setLeftOut((previous) =>
+          samePositions(previous, positions) ? previous : positions,
+        );
       })
       .catch(() => {});
   }, []);
@@ -162,4 +170,6 @@ export function useDraft(
     if (conversation.current === null) touched.current.images = true;
     else if (!samePictures(images, stored.current.images)) save({ images });
   }, [images, save]);
+
+  return leftOut;
 }

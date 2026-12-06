@@ -72,14 +72,6 @@ pub struct Draft {
     source: Option<String>,
 }
 
-/// What `save_draft` answers, so the page can say what was not kept.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Saved {
-    /// Pictures left out because they would pass [`MAX_IMAGE_BYTES`].
-    skipped: usize,
-}
-
 fn slot_for(id: &str, saved: bool) -> String {
     if saved {
         id.to_string()
@@ -146,15 +138,29 @@ fn put(
 
 /// The pictures that fit under the cap, in order.
 fn fitting(images: &[String]) -> Vec<String> {
+    kept_indexes(images)
+        .into_iter()
+        .map(|index| images[index].clone())
+        .collect()
+}
+
+/// Positions of the pictures that fit under the cap.
+fn kept_indexes(images: &[String]) -> Vec<usize> {
     let mut bytes = 0;
     let mut kept = Vec::new();
-    for url in images {
+    for (index, url) in images.iter().enumerate() {
         if bytes + url.len() <= MAX_IMAGE_BYTES {
             bytes += url.len();
-            kept.push(url.clone());
+            kept.push(index);
         }
     }
     kept
+}
+
+/// Positions of the pictures [`fitting`] leaves out.
+fn left_out_indexes(images: &[String]) -> Vec<usize> {
+    let kept = kept_indexes(images);
+    (0..images.len()).filter(|i| !kept.contains(i)).collect()
 }
 
 /// The new chat's draft was typed in this conversation.
@@ -287,13 +293,13 @@ fn load(app: &AppHandle, id: &str) -> Draft {
     load_from(&Disk(app), id)
 }
 
-/// Saves one box. Returns how many pictures were left out for being too large.
+/// Saves one box. Returns the positions of pictures left out for being too large.
 fn store_in(
     back: &dyn Backing,
     id: &str,
     text: &str,
     images: Option<&[String]>,
-) -> Result<usize, String> {
+) -> Result<Vec<usize>, String> {
     let saved = back.is_saved(id);
     let slot = slot_for(id, saved);
     let mut entries = back.entries();
@@ -301,12 +307,12 @@ fn store_in(
         move_new_draft(back, &mut entries, id)?;
     }
     let fitted = images.map(fitting);
-    // `fitting` only filters, so this cannot go below zero.
-    let skipped = images
-        .map_or(0, <[String]>::len)
-        .saturating_sub(fitted.as_ref().map_or(0, Vec::len));
-    if skipped > 0 {
-        log::warn!("[Drafts] {skipped} picture(s) too large to keep; the rest is saved");
+    let left_out = images.map(left_out_indexes).unwrap_or_default();
+    if !left_out.is_empty() {
+        log::warn!(
+            "[Drafts] {} picture(s) too large to keep; the rest is saved",
+            left_out.len()
+        );
     }
     let kept = fitted.as_ref().map(|list| !list.is_empty());
     let had_images: Vec<String> = entries
@@ -329,7 +335,7 @@ fn store_in(
         back.save_images(&pictures)?;
     }
     back.save_entries(&entries)?;
-    Ok(skipped)
+    Ok(left_out)
 }
 
 fn store_draft(
@@ -337,7 +343,7 @@ fn store_draft(
     id: &str,
     text: &str,
     images: Option<&[String]>,
-) -> Result<usize, String> {
+) -> Result<Vec<usize>, String> {
     let _guard = lock();
     store_in(&Disk(app), id, text, images)
 }
@@ -388,6 +394,7 @@ pub async fn get_draft(app: AppHandle, state: State<'_, AppState>) -> Result<Dra
 }
 
 /// A message box changed. Empty text and no pictures removes the draft.
+/// Answers the positions of pictures too big to keep, so the box can say so.
 ///
 /// Synchronous on purpose: these run one at a time on the main thread in the
 /// order they were sent, so an older keystroke can never overwrite a newer one
@@ -399,8 +406,8 @@ pub fn save_draft(
     conversation_id: String,
     text: String,
     images: Option<Vec<String>>,
-) -> Result<Saved, String> {
-    let skipped = store_draft(&app, &conversation_id, &text, images.as_deref())?;
+) -> Result<Vec<usize>, String> {
+    let left_out = store_draft(&app, &conversation_id, &text, images.as_deref())?;
     // Other windows may be showing the same conversation's box.
     app.emit(
         events::messages::DRAFT_CHANGED,
@@ -412,7 +419,7 @@ pub fn save_draft(
         },
     )
     .map_err(|e| e.to_string())?;
-    Ok(Saved { skipped })
+    Ok(left_out)
 }
 
 #[cfg(test)]
@@ -569,7 +576,7 @@ mod tests {
             history: vec!["a".into()],
             ..Mem::default()
         };
-        assert_eq!(store_in(&mem, "a", "hello", Some(&[pic(1)])), Ok(0));
+        assert_eq!(store_in(&mem, "a", "hello", Some(&[pic(1)])), Ok(vec![]));
         let draft = load_from(&mem, "a");
         assert_eq!(draft.text, "hello");
         assert_eq!(draft.images, Some(vec![pic(1)]));
@@ -631,6 +638,17 @@ mod tests {
     }
 
     #[test]
+    fn the_pictures_left_out_are_named_by_position() {
+        let small = "a".to_string();
+        let huge = "b".repeat(MAX_IMAGE_BYTES);
+        assert_eq!(
+            left_out_indexes(&[small.clone(), huge.clone(), small.clone(), huge]),
+            vec![1, 3]
+        );
+        assert!(left_out_indexes(&[small]).is_empty());
+    }
+
+    #[test]
     fn a_lone_oversize_picture_is_counted_so_the_page_can_say_so() {
         let mem = Mem {
             history: vec!["a".into()],
@@ -642,7 +660,7 @@ mod tests {
             Ok(1)
         );
         assert!(mem.entries().is_empty());
-        assert_eq!(store_in(&mem, "a", "t", Some(&[pic(1), huge])), Ok(1));
+        assert_eq!(store_in(&mem, "a", "t", Some(&[pic(1), huge])), Ok(vec![1]));
         assert_eq!(mem.images()["a"], vec![pic(1)]);
     }
 }

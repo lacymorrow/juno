@@ -210,6 +210,8 @@ pub(crate) fn reply_message(text: &str, interrupted: bool) -> Option<Message> {
         tool_call_id: None,
         name: None,
         images: None,
+        success: None,
+        stopped: None,
     })
 }
 
@@ -587,15 +589,25 @@ pub fn to_ui_messages_for(messages: &[Message], close_open_steps: bool) -> Vec<s
                     }
                 }
             }
-            Role::Tool => out.push(serde_json::json!({
-                "role": "tool_call_result",
-                "content": m.content,
-                "tool_name": m.name,
-                "tool_output": m.content,
-                "tool_id": m.tool_call_id,
-                "tool_use_id": m.tool_call_id,
-                "success": true,
-            })),
+            Role::Tool => {
+                let mut row = serde_json::json!({
+                    "role": "tool_call_result",
+                    "content": m.content,
+                    "tool_name": m.name,
+                    "tool_output": m.content,
+                    "tool_id": m.tool_call_id,
+                    "tool_use_id": m.tool_call_id,
+                });
+                // Carried only when stored. A legacy row has neither field and
+                // loads without them, so the page draws it neutral (LAC-9645).
+                if let Some(success) = m.success {
+                    row["success"] = serde_json::json!(success);
+                }
+                if let Some(stopped) = m.stopped {
+                    row["stopped"] = serde_json::json!(stopped);
+                }
+                out.push(row);
+            }
         }
     }
     out
@@ -702,6 +714,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 
@@ -1068,5 +1082,67 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The store's own write and read path (`save_conversation` /
+    /// `load_messages`), minus the Tauri store handle.
+    fn through_the_store(messages: &[Message]) -> Vec<Message> {
+        let file = build_file("c", messages, 1, 2);
+        let value = serde_json::to_value(&file).expect("serialize");
+        let back: ConversationFile = serde_json::from_value(value).expect("deserialize");
+        back.messages
+    }
+
+    fn tool_row(id: &str, success: Option<bool>, stopped: Option<bool>) -> Message {
+        let mut m = msg(Role::Tool, "out");
+        m.tool_call_id = Some(id.to_string());
+        m.name = Some("bash".to_string());
+        m.success = success;
+        m.stopped = stopped;
+        m
+    }
+
+    #[test]
+    fn a_failed_and_a_stopped_step_keep_their_outcome_across_a_reload() {
+        let loaded = through_the_store(&[
+            tool_row("ok", Some(true), Some(false)),
+            tool_row("bad", Some(false), Some(false)),
+            tool_row("esc", Some(false), Some(true)),
+        ]);
+        let ui = to_ui_messages(&loaded);
+        let by = |id: &str| {
+            ui.iter()
+                .find(|r| r["tool_use_id"] == id)
+                .cloned()
+                .expect("row")
+        };
+        assert_eq!(by("ok")["success"], true);
+        assert_eq!(by("bad")["success"], false);
+        assert_eq!(by("bad")["stopped"], false);
+        assert_eq!(by("esc")["success"], false);
+        assert_eq!(by("esc")["stopped"], true);
+    }
+
+    #[test]
+    fn a_row_stored_before_the_fields_existed_loads_without_them() {
+        // Exactly what an older build wrote: no `success`, no `stopped`.
+        let legacy = serde_json::json!({
+            "version": 1, "id": "c", "title": "t", "created_at": 1, "updated_at": 2,
+            "messages": [{
+                "role": "Tool", "content": "out",
+                "tool_call_id": "old", "name": "bash"
+            }]
+        });
+        let file: ConversationFile = serde_json::from_value(legacy).expect("legacy row loads");
+        assert_eq!(file.messages[0].success, None);
+        assert_eq!(file.messages[0].stopped, None);
+        let ui = to_ui_messages(&file.messages);
+        let row = ui[0].as_object().expect("object");
+        assert!(!row.contains_key("success"), "absent, not backfilled true");
+        assert!(!row.contains_key("stopped"));
+        // And a rewrite does not invent them either.
+        let rewritten = through_the_store(&file.messages);
+        assert_eq!(rewritten[0].success, None);
+        assert_eq!(rewritten[0].stopped, None);
     }
 }
