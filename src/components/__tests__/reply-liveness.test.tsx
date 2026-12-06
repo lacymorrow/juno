@@ -37,8 +37,8 @@ const reply = (content: string, timestamp: number, extra: Partial<ChatMessage> =
 const COLOURS = `Pick a colour.
 
 <Actions>
-  <QueryButton query="Repaint the walls in Clay #C9A47E" label="Clay" primary />
-  <QueryButton query="Repaint the walls in Slate #4A5D6C" label="Slate" />
+  <QueryButton query="Clay" primary />
+  <QueryButton query="Slate" />
 </Actions>`;
 
 const REMINDER = `<Form title="New reminder" submit="Create reminder">
@@ -63,7 +63,7 @@ describe("a reply's follow-up buttons", () => {
     expect(clay).not.toBeDisabled();
     fireEvent.click(clay);
     expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
-      query: "Repaint the walls in Clay #C9A47E",
+      query: "Clay",
     });
   });
 
@@ -120,10 +120,10 @@ describe("controls that do not depend on the conversation", () => {
   it("stay live in a superseded reply", () => {
     renderChat([
       user("Where did it go?", 1),
-      reply('<Actions><OpenButton path="~/Downloads" label="Open Downloads" /><CopyButton text="ls" label="Copy command" /></Actions>', 2),
+      reply('<Actions><OpenButton path="~/Downloads" /><CopyButton text="ls" label="Copy command" /></Actions>', 2),
       user("Thanks", 3),
     ]);
-    expect(screen.getByRole("button", { name: "Open Downloads" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Downloads" })).not.toBeDisabled();
     expect(screen.getByRole("button", { name: "Copy command" })).not.toBeDisabled();
   });
 });
@@ -139,14 +139,14 @@ describe("a bare <Button> the model wrote", () => {
 
 describe("outside the transcript", () => {
   it("a QueryButton with no reply around it is live", () => {
-    render(<MixedContentRenderer content={'<Actions><QueryButton query="Hi" label="Say hi" /></Actions>'} />);
+    render(<MixedContentRenderer content={'<Actions><QueryButton query="Say hi" /></Actions>'} />);
     expect(screen.getByRole("button", { name: "Say hi" })).not.toBeDisabled();
   });
 
   it("the context alone is enough to make it inert", () => {
     render(
       <ReplyContext.Provider value={{ current: false }}>
-        <MixedContentRenderer content={'<Actions><QueryButton query="Hi" label="Say hi" /></Actions>'} />
+        <MixedContentRenderer content={'<Actions><QueryButton query="Say hi" /></Actions>'} />
       </ReplyContext.Provider>,
     );
     expect(screen.getByRole("button", { name: "Say hi" })).toBeDisabled();
