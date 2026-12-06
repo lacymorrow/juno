@@ -848,6 +848,57 @@ fn microphones_changed() {
     request_warm();
 }
 
+/// What to do when the Mac's audio hardware changes, so a window showing the
+/// device list can be sent the list as it is now.
+///
+/// A callback rather than an `AppHandle`: this crate is generic over the Tauri
+/// runtime and has no window of its own, and the notification arrives on a
+/// CoreAudio thread. The host app installs what to do and keeps its own
+/// handle.
+static HARDWARE_CHANGED: HardwareListener = OnceLock::new();
+
+type HardwareListener = OnceLock<Box<dyn Fn() + Send + Sync>>;
+
+/// Put `report` in `slot` unless something is already there. A second
+/// listener is refused rather than stacked or swapped: two on one change
+/// would send the list twice, and replacing the first would silently drop
+/// whoever was already drawing it. Takes the slot so tests can use their own.
+fn install_listener(slot: &HardwareListener, report: impl Fn() + Send + Sync + 'static) -> bool {
+    slot.set(Box::new(report)).is_ok()
+}
+
+fn notify_listener(slot: &HardwareListener) {
+    if let Some(report) = slot.get() {
+        report();
+    }
+}
+
+/// Have `report` called whenever a device is plugged in or unplugged, or
+/// macOS picks a different default. Call once, during setup.
+pub fn on_hardware_change(report: impl Fn() + Send + Sync + 'static) {
+    if !install_listener(&HARDWARE_CHANGED, report) {
+        tracing::warn!("[VoiceDevices] Something is already listening for hardware changes");
+    }
+}
+
+/// Tell the host the hardware changed.
+///
+/// Separate from the microphone's own freshness on purpose: what a settings
+/// window is told does not depend on the warm stream, and a change that only
+/// the speaker list cares about reports without asking for a microphone to be
+/// rebuilt.
+fn report_hardware_change() {
+    notify_listener(&HARDWARE_CHANGED);
+}
+
+/// A microphone came or went, or macOS picked a different input. Two things
+/// are out of date: the microphone waiting for the next press, and any list of
+/// devices on screen.
+fn hardware_changed() {
+    microphones_changed();
+    report_hardware_change();
+}
+
 /// Build a stopped stream on `device`, ready to be lent to a recording.
 fn build_warm(
     device: cpal::Device,
@@ -993,14 +1044,49 @@ pub fn request_warm() {
     }
 }
 
+/// Hear the Mac's audio hardware changing: a device plugged in or unplugged,
+/// and a new system default. Safe to call more than once.
+///
+/// Deliberately **not** gated on microphone permission, unlike
+/// [`keep_microphone_warm`]. Asking CoreAudio to report a change opens no
+/// device, so it needs no permission and makes no sound, and a settings window
+/// listing devices has to stay right on a Mac where dictation cannot run yet.
+///
+/// A watch CoreAudio refused is asked for again on the next call (each
+/// listener is added once and only once; see `watch::system_changes`), so a
+/// refusal at launch is not permanent. Once everything is heard, a call is one
+/// atomic load.
+pub fn watch_audio_hardware() {
+    static ASKING: Mutex<()> = Mutex::new(());
+    if SYSTEM_WATCHED.load(Ordering::SeqCst) {
+        return;
+    }
+    // One caller at a time, so two cannot both add the same listener.
+    let _asking = ASKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if SYSTEM_WATCHED.load(Ordering::SeqCst) {
+        return;
+    }
+    let watched = watch::system_changes();
+    SYSTEM_WATCHED.store(watched, Ordering::SeqCst);
+    if !watched && cfg!(target_os = "macos") {
+        tracing::warn!(
+            "[VoiceDevices] Not every audio hardware change is being heard; \
+             the device list may go stale and every press checks the microphone. \
+             Will ask CoreAudio again next time."
+        );
+    }
+}
+
 /// From now on, keep the dictation microphone built and waiting: now, and
 /// again whenever the Mac's microphones change. Safe to call more than once.
 /// Only call it once microphone access is granted; building the device is
-/// what would ask for it.
+/// what would ask for it. The watch itself does not wait on permission.
 pub fn keep_microphone_warm() {
     static WATCHING: OnceLock<()> = OnceLock::new();
     WATCHING.get_or_init(|| {
-        SYSTEM_WATCHED.store(watch::system_changes(), Ordering::SeqCst);
+        watch_audio_hardware();
         request_warm();
     });
 }
@@ -1090,21 +1176,57 @@ fn ensure_warm() {
 mod watch {
     use coreaudio::sys::{
         kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultInputDevice,
-        kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMaster,
-        kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, AudioObjectAddPropertyListener,
-        AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertySelector,
-        AudioObjectRemovePropertyListener, OSStatus,
+        kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyElementMaster, kAudioObjectPropertyScopeGlobal,
+        kAudioObjectSystemObject, AudioObjectAddPropertyListener, AudioObjectID,
+        AudioObjectPropertyAddress, AudioObjectPropertySelector, AudioObjectRemovePropertyListener,
+        OSStatus,
     };
     use std::ffi::c_void;
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    unsafe extern "C" fn changed(
+    /// The signature CoreAudio calls back on. Named so each property can be
+    /// watched with the callback that matches what changing it means.
+    type Listener = unsafe extern "C" fn(
+        AudioObjectID,
+        u32,
+        *const AudioObjectPropertyAddress,
+        *mut c_void,
+    ) -> OSStatus;
+
+    /// A rate change on the one device the warm stream is holding. Nothing
+    /// outside the microphone is affected, so nothing outside it is told.
+    unsafe extern "C" fn rate_changed(
         _object: AudioObjectID,
         _count: u32,
         _addresses: *const AudioObjectPropertyAddress,
         _data: *mut c_void,
     ) -> OSStatus {
         super::microphones_changed();
+        0
+    }
+
+    /// A device plugged in or unplugged, or a new default input.
+    unsafe extern "C" fn hardware_changed(
+        _object: AudioObjectID,
+        _count: u32,
+        _addresses: *const AudioObjectPropertyAddress,
+        _data: *mut c_void,
+    ) -> OSStatus {
+        super::hardware_changed();
+        0
+    }
+
+    /// A new default speaker. The list on screen is out of date; the
+    /// microphone waiting for the next press is not, so it is left alone.
+    unsafe extern "C" fn output_changed(
+        _object: AudioObjectID,
+        _count: u32,
+        _addresses: *const AudioObjectPropertyAddress,
+        _data: *mut c_void,
+    ) -> OSStatus {
+        super::report_hardware_change();
         0
     }
 
@@ -1116,27 +1238,62 @@ mod watch {
         }
     }
 
-    fn listen(object: AudioObjectID, selector: AudioObjectPropertySelector) -> bool {
+    fn listen(
+        object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        on_change: Listener,
+    ) -> bool {
         let address = address(selector);
-        // SAFETY: `changed` is a plain function with the listener signature,
+        // SAFETY: `on_change` is a plain function with the listener signature,
         // and the address outlives the call (CoreAudio copies it).
-        let status =
-            unsafe { AudioObjectAddPropertyListener(object, &address, Some(changed), null_mut()) };
+        let status = unsafe {
+            AudioObjectAddPropertyListener(object, &address, Some(on_change), null_mut())
+        };
         if status != 0 {
-            tracing::warn!("[VoiceDevices] Could not watch for microphone changes ({status})");
+            tracing::warn!("[VoiceDevices] Could not watch for a device change ({status})");
         }
         status == 0
     }
 
-    /// A microphone plugged in or out, or a new default. True when both
-    /// are being heard.
+    /// Add a system listener unless `added` says it is already in place, so
+    /// asking again after a refusal retries only what was refused and never
+    /// stacks a second copy of one that worked.
+    fn listen_once(
+        added: &AtomicBool,
+        selector: AudioObjectPropertySelector,
+        on_change: Listener,
+    ) -> bool {
+        if added.load(Ordering::SeqCst) {
+            return true;
+        }
+        let ok = listen(kAudioObjectSystemObject, selector, on_change);
+        added.store(ok, Ordering::SeqCst);
+        ok
+    }
+
+    /// A device plugged in or out, and a new default either way. The returned
+    /// bool answers only the microphone's question: are both the changes that
+    /// could stale the warm stream being heard. Safe to call again after a
+    /// refusal; the caller serializes calls.
     pub fn system_changes() -> bool {
-        let default = listen(
-            kAudioObjectSystemObject,
+        static DEFAULT_INPUT: AtomicBool = AtomicBool::new(false);
+        static DEVICES: AtomicBool = AtomicBool::new(false);
+        static DEFAULT_OUTPUT: AtomicBool = AtomicBool::new(false);
+        let default_input = listen_once(
+            &DEFAULT_INPUT,
             kAudioHardwarePropertyDefaultInputDevice,
+            hardware_changed,
         );
-        let devices = listen(kAudioObjectSystemObject, kAudioHardwarePropertyDevices);
-        default && devices
+        let devices = listen_once(&DEVICES, kAudioHardwarePropertyDevices, hardware_changed);
+        // The speaker half of the settings list moves with the default output,
+        // which the microphone does not care about. Kept out of the answer so
+        // a failure to watch it cannot make the warm stream distrust itself.
+        listen_once(
+            &DEFAULT_OUTPUT,
+            kAudioHardwarePropertyDefaultOutputDevice,
+            output_changed,
+        );
+        default_input && devices
     }
 
     fn device_id(device: &cpal::Device) -> AudioObjectID {
@@ -1155,7 +1312,7 @@ mod watch {
     impl RateWatch {
         pub fn new(device: &cpal::Device) -> Option<Self> {
             let id = device_id(device);
-            listen(id, kAudioDevicePropertyNominalSampleRate).then_some(Self(id))
+            listen(id, kAudioDevicePropertyNominalSampleRate, rate_changed).then_some(Self(id))
         }
     }
 
@@ -1164,7 +1321,7 @@ mod watch {
             let address = address(kAudioDevicePropertyNominalSampleRate);
             // SAFETY: the same object, address and function that were added.
             unsafe {
-                AudioObjectRemovePropertyListener(self.0, &address, Some(changed), null_mut());
+                AudioObjectRemovePropertyListener(self.0, &address, Some(rate_changed), null_mut());
             }
         }
     }
@@ -1207,6 +1364,60 @@ pub fn effective_input_device_name() -> Option<String> {
         InputChoice::Substituted { used, .. } => Some(used.name),
         InputChoice::SystemDefault(device) => Some(device.name),
         InputChoice::Nothing { .. } => None,
+    }
+}
+
+/// What the host app is told when the Mac's audio hardware changes.
+///
+/// Each test uses its own slot rather than the process-wide one, so the tests
+/// do not depend on running order or on what else installed a listener.
+#[cfg(test)]
+mod hardware_change_tests {
+    use super::{install_listener, notify_listener, HardwareListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// The defect this is here for: CoreAudio was already telling Juno that a
+    /// device had come or gone, and the news reached the warm microphone and
+    /// stopped there. Nothing reached a window, so a mic plugged in with
+    /// Settings open was absent from the list until the window was reopened.
+    #[test]
+    fn a_hardware_change_reaches_the_host() {
+        let slot = HardwareListener::new();
+        let heard = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        assert!(install_listener(&slot, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        notify_listener(&slot);
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
+    }
+
+    /// A second install is refused rather than stacked or swapped.
+    #[test]
+    fn a_second_listener_is_refused() {
+        let slot = HardwareListener::new();
+        let heard = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        assert!(install_listener(&slot, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let ignored = Arc::new(AtomicUsize::new(0));
+        let other = Arc::clone(&ignored);
+        assert!(!install_listener(&slot, move || {
+            other.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        notify_listener(&slot);
+        assert_eq!(heard.load(Ordering::SeqCst), 1);
+        assert_eq!(ignored.load(Ordering::SeqCst), 0);
+    }
+
+    /// Nothing installed: a change is simply not reported, without a panic.
+    #[test]
+    fn no_listener_is_fine() {
+        notify_listener(&HardwareListener::new());
     }
 }
 
