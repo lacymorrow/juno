@@ -175,6 +175,7 @@ cargo-clippy = []
 
 [dev-dependencies]
 tokio-test = "0.4"
+tokio = { version = "1", features = ["test-util"] }
 
 [[test]]
 name = "headless_runtime"
