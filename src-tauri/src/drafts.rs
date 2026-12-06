@@ -657,7 +657,7 @@ mod tests {
         let huge = "b".repeat(MAX_IMAGE_BYTES + 1);
         assert_eq!(
             store_in(&mem, "a", "", Some(std::slice::from_ref(&huge))),
-            Ok(1)
+            Ok(vec![0])
         );
         assert!(mem.entries().is_empty());
         assert_eq!(store_in(&mem, "a", "t", Some(&[pic(1), huge])), Ok(vec![1]));
