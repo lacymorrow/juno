@@ -66,6 +66,26 @@ const HOOK_ROUTE: &str = "/hook/pretooluse";
 /// One identity, because the CLI is one agent however many turns it takes.
 const CLI_CURSOR_ID: &str = "claude-cli";
 
+/// The header MCP's streamable HTTP transport uses to name one client
+/// connection. The server mints it on `initialize`; the client echoes it on
+/// every later request. Each Claude CLI process opens its own connection, so
+/// this is what tells two CLI sessions apart (LAC-9898).
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+
+/// The cursor identity for the CLI connection that sent `headers`: one id per
+/// connection, `claude-cli` when the client sent none (or a malformed one).
+fn cursor_id_for(headers: &HeaderMap) -> String {
+    let presented = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 64)
+        .filter(|v| v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    match presented {
+        Some(id) => format!("{CLI_CURSOR_ID}:{}", id.chars().take(8).collect::<String>()),
+        None => CLI_CURSOR_ID.to_string(),
+    }
+}
+
 /// The primary cursor slot: the CLI is one agent, so its cursor wears the
 /// color chosen in Settings, Appearance, like any single run (see
 /// `cursor_overlay::cursor_color`). This used to be a fixed systemPink; pink
@@ -284,7 +304,7 @@ async fn handle_rpc(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
-        "tools/call" => call_tool(&state.app, &request).await,
+        "tools/call" => call_tool(&state.app, &request, &cursor_id_for(&headers)).await,
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -292,7 +312,17 @@ async fn handle_rpc(
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
     };
-    (StatusCode::OK, Json(body)).into_response()
+    // `initialize` opens a connection: hand it an id the client will echo back.
+    let mut extra = HeaderMap::new();
+    if method == "initialize" {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
+            extra.insert(
+                axum::http::HeaderName::from_static(MCP_SESSION_HEADER),
+                value,
+            );
+        }
+    }
+    (StatusCode::OK, extra, Json(body)).into_response()
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
@@ -370,7 +400,11 @@ fn tool_list() -> Vec<Value> {
     tools
 }
 
-async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, RpcError> {
+async fn call_tool(
+    app: &tauri::AppHandle,
+    request: &Value,
+    cursor_id: &str,
+) -> Result<Value, RpcError> {
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
 
@@ -420,7 +454,7 @@ async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, Rpc
         return Err(RpcError::method_not_found(name));
     }
 
-    match run_computer_action(app, arguments, None, CLI_CURSOR_ID, CLI_CURSOR_COLOR).await {
+    match run_computer_action(app, arguments, None, cursor_id, CLI_CURSOR_COLOR).await {
         Ok(value) => Ok(to_mcp_content(value)),
         // A tool that failed is reported through `isError`, not as a protocol
         // error: the model is supposed to read it and try something else, and a
@@ -977,6 +1011,34 @@ mod tests {
     }
 
     use std::path::PathBuf;
+
+    #[test]
+    fn two_cli_connections_get_two_cursor_ids() {
+        let mut a = HeaderMap::new();
+        a.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("aaaaaaaa-1111"),
+        );
+        let mut b = HeaderMap::new();
+        b.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("bbbbbbbb-2222"),
+        );
+        assert_eq!(cursor_id_for(&a), "claude-cli:aaaaaaaa");
+        assert_eq!(cursor_id_for(&b), "claude-cli:bbbbbbbb");
+        assert_ne!(cursor_id_for(&a), cursor_id_for(&b));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_session_header_keeps_the_shared_cursor() {
+        assert_eq!(cursor_id_for(&HeaderMap::new()), CLI_CURSOR_ID);
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("has space"),
+        );
+        assert_eq!(cursor_id_for(&bad), CLI_CURSOR_ID);
+    }
 
     fn test_endpoint() -> Endpoint {
         Endpoint {

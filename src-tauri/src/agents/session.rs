@@ -154,12 +154,16 @@ pub struct AgentSession {
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     started_at_ms: u64,
+    /// What this session is doing right now. A std mutex, never held across an
+    /// await, so the synchronous event emitter can set and clear it (LAC-9898).
+    action: std::sync::Mutex<Option<String>>,
+    /// When `action` last changed, so a step event still counts as activity.
+    action_touched_ms: std::sync::atomic::AtomicU64,
     inner: TokioMutex<AgentSessionInner>,
 }
 
 struct AgentSessionInner {
     status: AgentSessionStatus,
-    current_action: Option<String>,
     last_activity_ms: u64,
 }
 
@@ -174,9 +178,10 @@ impl AgentSession {
             cancel_tx,
             cancel_rx,
             started_at_ms,
+            action: std::sync::Mutex::new(None),
+            action_touched_ms: std::sync::atomic::AtomicU64::new(0),
             inner: TokioMutex::new(AgentSessionInner {
                 status: AgentSessionStatus::Starting,
-                current_action: None,
                 last_activity_ms: started_at_ms,
             }),
         })
@@ -243,9 +248,25 @@ impl AgentSession {
     }
 
     pub async fn set_current_action(&self, action: Option<String>) {
+        self.set_current_action_sync(action);
         let mut guard = self.inner.lock().await;
-        guard.current_action = action;
         guard.last_activity_ms = now_ms();
+    }
+
+    /// Same write without awaiting, for the synchronous event emitter. A
+    /// poisoned lock is recovered: the value is a display string.
+    pub fn set_current_action_sync(&self, action: Option<String>) {
+        let mut guard = self.action.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = action;
+        self.action_touched_ms
+            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn current_action(&self) -> Option<String> {
+        self.action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub async fn snapshot(&self, focused: bool) -> AgentSessionInfo {
@@ -256,9 +277,12 @@ impl AgentSession {
             color_slot: self.color_slot,
             display_color: self.display_color().to_string(),
             status: guard.status,
-            current_action: guard.current_action.clone(),
+            current_action: self.current_action(),
             started_at_ms: self.started_at_ms,
-            last_activity_ms: guard.last_activity_ms,
+            last_activity_ms: guard.last_activity_ms.max(
+                self.action_touched_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
             focused,
         }
     }
@@ -626,6 +650,18 @@ mod tests {
 
     fn arbiter() -> Arc<InputArbiter> {
         Arc::new(InputArbiter::new(Duration::from_millis(0)))
+    }
+
+    #[tokio::test]
+    async fn a_sync_action_write_counts_as_activity_and_clears() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        s.set_current_action_sync(Some("Reading a.rs".to_string()));
+        let snap = s.snapshot(false).await;
+        assert_eq!(snap.current_action.as_deref(), Some("Reading a.rs"));
+        assert!(snap.last_activity_ms >= snap.started_at_ms);
+        s.set_current_action_sync(None);
+        assert_eq!(s.snapshot(false).await.current_action, None);
     }
 
     #[tokio::test]
