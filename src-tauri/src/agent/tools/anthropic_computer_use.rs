@@ -1561,6 +1561,7 @@ async fn run_element_action(
         }
     };
 
+    let mut scrolled_into_view = false;
     let mut response = match accessibility {
         Ok(method) => {
             computer_use_ai_sdk::background::remember_target_window(pin.pid, Some(pin.window_id));
@@ -1571,9 +1572,47 @@ async fn run_element_action(
             // The listing's position is only as fresh as the listing. Click
             // where the control is now; one that has gone is not clicked at
             // all, or the click lands on whatever took its place.
-            match resolved.live_center() {
-                Some((x, y)) => (center_x, center_y) = (x, y),
-                None => {
+            // Scrolled into view once if it was off-screen, and never aimed
+            // at a point a sheet, popover or modal window sits on.
+            let reach = resolved.clone_element();
+            let reach_pid = pin.pid;
+            let reached = match tokio::task::spawn_blocking(move || {
+                computer_use_ai_sdk::ax_reach::pointer_target(&reach, reach_pid)
+            })
+            .await
+            {
+                Ok(reached) => reached,
+                // Not `Gone`: the element may well still be there. Saying it
+                // has gone sends the model off to list the elements again for
+                // a change that never happened.
+                Err(e) => {
+                    warn!("[AX] pointer_target task failed: {e}");
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} could not be checked for where it is and what is on top \
+                         of it, so nothing was clicked. Try again"
+                    )));
+                }
+            };
+            use computer_use_ai_sdk::ax_reach::PointerTarget;
+            match reached {
+                PointerTarget::Point { x, y, scrolled } => {
+                    (center_x, center_y) = (x, y);
+                    scrolled_into_view = scrolled;
+                }
+                PointerTarget::Covered(cover) => {
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} is covered by {}. Nothing was clicked. Dismiss it first, \
+                         then list the elements again",
+                        cover.describe()
+                    )))
+                }
+                PointerTarget::OffScreen => {
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} is off-screen and the app would not scroll it into view. \
+                         Nothing was clicked. Scroll to it yourself, then list the elements again"
+                    )))
+                }
+                PointerTarget::Gone => {
                     return Ok(create_anthropic_error_response(format!(
                         "{element_id} is no longer on screen ({reason}). List the elements again"
                     )))
@@ -1632,6 +1671,9 @@ async fn run_element_action(
         }
     };
     response["pressed"] = resolved.describe();
+    if scrolled_into_view {
+        response["note"] = json!("It was off-screen, so it was scrolled into view first.");
+    }
     // Where the control is, so Juno's pointer can be drawn on it.
     response["screen_point"] = json!([center_x.round(), center_y.round()]);
     Ok(response)
