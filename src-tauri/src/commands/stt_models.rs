@@ -1371,6 +1371,13 @@ async fn download_from_any_host(
         return outcome;
     }
     info!("[SttModels] Downloading {} from Juno's own copy", def.id);
+    // Start clean: whatever the Hugging Face attempt left half-finished came
+    // from a different host, and its saved validators mean nothing to this
+    // one. Resuming across hosts is not worth being right about.
+    if let Ok(models_dir) = models_dir(app) {
+        let staging = models_dir.join(PARTIAL_DIR).join(def.id);
+        remove_staging(&staging, &validator_dir(&models_dir, def)).await;
+    }
     let files = mirror_plan(files);
     run_download(app, def, state, cancel, activate_when_done, files).await
 }
