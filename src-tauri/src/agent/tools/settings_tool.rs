@@ -68,7 +68,10 @@ pub fn take_pending_navigation() -> Option<Navigation> {
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: tool_names::SETTINGS.to_string(),
-        description: "Juno's own settings. Use it when the person asks to change, find or \
+        description: "Juno's own settings. A request to change how Juno behaves (the launch \
+            greeting, voice, sounds, notifications, shortcuts) is a settings change: call `set` \
+            first and only then say it is done. Never claim a change you did not make with \
+            this tool. Use it when the person asks to change, find or \
             explain one of Juno's settings: \"change my voice\", \"make the shortcut Fn+Space\", \
             \"show me where the model setting is\". Actions: `list` (every setting, its key, \
             pane and allowed values), `get` (current value and choices for one key), `set` \
@@ -996,6 +999,7 @@ mod tests {
             );
         }
         assert!(def.description.contains("protected"));
+        assert!(def.description.contains("launch greeting"));
     }
 
     #[test]
