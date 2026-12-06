@@ -21,6 +21,16 @@
 //! conversation arming, or approving, can therefore only raise the bar a gated
 //! tool is held to: a missed alarm at worst, and never a false one. The armed
 //! flag lives in the turn too, so a sibling cannot disarm or arm it.
+//!
+//! **Limits.** Every one of these is a missed alarm, never a false one:
+//! - An `is_error` result is read as "the tool did not run", so a Bash
+//!   command that ran and failed (non-zero exit) is silent: it looks the same
+//!   as a refusal.
+//! - An `approve` call counts toward `asked` whether the person approved or
+//!   denied it, so a denied approve can cover a later write that was never
+//!   asked about.
+//! - A poisoned `ASKED` mutex means the count is unknown, so the turn stays
+//!   silent rather than guess.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -84,13 +94,29 @@ impl GateWatch {
     /// A `tool_result` arrived. `Some(name)` means that gated tool ran with
     /// no approve call behind it, once per turn.
     pub fn tool_finished(&mut self, tool_use_id: &str, is_error: bool) -> Option<String> {
+        self.tool_finished_from(&ASKED, tool_use_id, is_error)
+    }
+
+    /// [`Self::tool_finished`] reading the count from `asked`. A poisoned lock
+    /// means the count is unknown, and unknown stays silent: reading it as 0
+    /// would call every gated tool unasked, a false alarm.
+    fn tool_finished_from(
+        &mut self,
+        asked_counts: &Mutex<HashMap<String, u32>>,
+        tool_use_id: &str,
+        is_error: bool,
+    ) -> Option<String> {
         // Only a gated call we announced needs the count, so the common
         // result (a read, a search) takes no lock and clones nothing.
         let name = self.announced.get(tool_use_id)?.clone();
-        let now = ASKED
+        let Some(now) = asked_counts
             .lock()
+            .ok()
             .map(|a| a.get(&name).copied().unwrap_or(0))
-            .unwrap_or(0);
+        else {
+            self.announced.remove(tool_use_id);
+            return None;
+        };
         let since = now.saturating_sub(self.baseline.get(&name).copied().unwrap_or(0));
         let asked = HashMap::from([(name, since)]);
         self.finish_against(tool_use_id, is_error, &asked)
@@ -131,6 +157,25 @@ pub fn notice() -> &'static str {
      went through without a question. Updating Claude Code may fix it. If it \
      keeps happening, restart Juno, or turn on a different provider in \
      Settings until it is sorted out."
+}
+
+/// Tell the person, as a message of its own and not as words in the model's
+/// reply (LAC-9951). Riding the turn's own message id put the notice into
+/// the saved history as something the model said; a separate id keeps it a
+/// notice. No spoken content, so nobody is read it aloud. Same shape as
+/// `retired_model::announce`: a complete stream cycle with no `agent_state`,
+/// which the chat treats as closing one message and not the run.
+pub fn announce(app_handle: &tauri::AppHandle) {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let text = notice().to_string();
+    crate::agent::tool_logger::emit_stream_start(app_handle, message_id.clone());
+    crate::agent::tool_logger::emit_streaming_text_chunk(
+        app_handle,
+        text.clone(),
+        Some(message_id.clone()),
+        None,
+    );
+    crate::agent::tool_logger::emit_stream_end(app_handle, message_id, text);
 }
 
 /// The loud log line, naming the cause.
@@ -256,6 +301,30 @@ mod tests {
         assert_eq!(b.tool_finished("b1", false), Some("Write".to_string()));
     }
 
+    /// A poisoned count is unknown, not zero: zero would trip on every gated
+    /// tool. Uses a local mutex so the process-global one stays healthy for
+    /// the other tests.
+    #[test]
+    fn a_poisoned_count_is_silent_not_a_false_alarm() {
+        let poisoned = Mutex::new(HashMap::<String, u32>::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock();
+            panic!("poison it");
+        }));
+        assert!(poisoned.is_poisoned());
+        let mut watch = armed_watch();
+        watch.tool_started("a", "Write");
+        assert_eq!(watch.tool_finished_from(&poisoned, "a", false), None);
+        assert!(!watch.reported, "an unknown count must not spend the alarm");
+        // Control: the same call against a healthy empty count does trip.
+        let healthy = Mutex::new(HashMap::<String, u32>::new());
+        watch.tool_started("b", "Write");
+        assert_eq!(
+            watch.tool_finished_from(&healthy, "b", false),
+            Some("Write".to_string())
+        );
+    }
+
     /// Last turn's approvals cannot cover this turn's write.
     #[test]
     fn a_new_turn_is_not_covered_by_an_older_turns_approvals() {
@@ -364,13 +433,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_command_is_the_only_spawn_site() {
+    fn claude_command_is_the_only_spawn_site_in_claude_cli_claude_cli_session_and_cli_approval() {
         let sites = spawn_sites(&provider_files());
         assert_eq!(
             sites,
             ["claude_cli.rs"],
-            "a second spawn site skips claude_command and loses the cwd and \
-             PATH it sets, silently: route it through claude_command"
+            "a second spawn site in claude_cli.rs, claude_cli_session.rs or \
+             cli_approval.rs (the only three files this scan reads) skips \
+             claude_command and loses the cwd and PATH it sets, silently: \
+             route it through claude_command"
         );
 
         // Positive control: the one site is inside `claude_command`, and the
