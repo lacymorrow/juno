@@ -21,6 +21,7 @@ use crate::state::AppState;
 use cpal::traits::HostTrait;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_voice_transcription::{
     device_audio_id, device_ref, device_uid, find_device, uid_for_legacy_name, DeviceChoice,
@@ -227,47 +228,128 @@ pub async fn convert_legacy_device_names_at_startup(app: &AppHandle, audio: &mut
     }
 }
 
+/// How long a burst of CoreAudio notifications is left to settle before the
+/// list is read. One plug fires several properties (the device list, then the
+/// default input, often the default output), and a device just plugged in can
+/// answer without its name or UID for a moment. Reading once, after the burst,
+/// gives one emit carrying the finished state.
+const HARDWARE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Turns a burst of hardware notifications into one read on one worker, and
+/// says when a read is already out of date.
+///
+/// Every notification bumps `generation`. Only one worker runs at a time
+/// (`running`); it notes the generation before reading and emits only if no
+/// change landed during the read, so an older read can never replace a newer
+/// one on screen. A change that slips in as the worker stops is picked up by
+/// that worker or by the next one, never by neither.
+pub(crate) struct ChangeCoalescer {
+    generation: AtomicU64,
+    running: AtomicBool,
+}
+
+impl ChangeCoalescer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    /// Record a change. True when no worker is running and the caller must
+    /// start one; false when the running worker will see this change.
+    pub(crate) fn note_change(&self) -> bool {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        !self.running.swap(true, Ordering::SeqCst)
+    }
+
+    /// The generation a read is about to reflect.
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether a read taken at `seen` is still the newest state.
+    pub(crate) fn is_current(&self, seen: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == seen
+    }
+
+    /// The worker has emitted the read taken at `seen` and wants to stop.
+    /// True when a change landed meanwhile and this worker must go round
+    /// again (it has reclaimed `running`); false when it may stop.
+    pub(crate) fn finish(&self, seen: u64) -> bool {
+        self.running.store(false, Ordering::SeqCst);
+        !self.is_current(seen) && !self.running.swap(true, Ordering::SeqCst)
+    }
+}
+
+impl Default for ChangeCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static HARDWARE_CHANGES: ChangeCoalescer = ChangeCoalescer::new();
+
+/// The single worker: wait for the burst to settle, read, emit only if the
+/// read is still the newest, and go round again while changes keep coming.
+async fn report_hardware_changes(app: AppHandle) {
+    loop {
+        tokio::time::sleep(HARDWARE_SETTLE).await;
+        let seen = HARDWARE_CHANGES.snapshot();
+        let result = list_audio_devices(app.clone()).await;
+        if !HARDWARE_CHANGES.is_current(seen) {
+            // Something changed during the read: this answer may already be
+            // old. Settle and read again rather than show it.
+            continue;
+        }
+        match result {
+            Ok(choices) => {
+                info!(
+                    "[AudioDevices] The Mac's audio devices changed: {} in, {} out",
+                    choices.inputs.len(),
+                    choices.outputs.len()
+                );
+                if let Err(e) = app.emit(events::audio_devices::CHANGED, choices) {
+                    warn!("[AudioDevices] Could not report the new device list: {e}");
+                }
+            }
+            Err(e) => warn!("[AudioDevices] Could not re-read the device list: {e}"),
+        }
+        if !HARDWARE_CHANGES.finish(seen) {
+            break;
+        }
+    }
+}
+
 /// Send every window the device lists again whenever the Mac's audio hardware
 /// changes, so a settings window open across a plug or an unplug shows what is
 /// there now instead of what was there when it opened.
 ///
 /// Pushed rather than polled, and the whole answer rather than a nudge: the
-/// pane renders what Rust emits, so there is no second round trip and no
-/// moment where two reads can land out of order.
+/// pane renders what Rust emits, so there is no second round trip. Changes are
+/// coalesced through [`ChangeCoalescer`], so one plug is one read and one emit,
+/// and a stale read is dropped rather than shown.
 ///
 /// Not gated on microphone permission. Watching for a change opens no device,
 /// and the list is right to show on a Mac that has never granted access.
 ///
 /// Safe to call more than once: the audio settings are loaded again after a
-/// reset, and that must not stack a second listener on the same change.
+/// reset, and that must not stack a second listener on the same change. Each
+/// call does ask CoreAudio again if an earlier watch was refused.
 pub fn watch_audio_hardware(app: &AppHandle) {
-    static WATCHING: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if WATCHING.set(()).is_err() {
-        return;
-    }
-    let app = app.clone();
-    // Installed before the watch that drives it: a change landing between the
-    // two would otherwise find nobody listening.
-    tauri_plugin_voice_transcription::on_hardware_change(move || {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if INSTALLED.set(()).is_ok() {
         let app = app.clone();
-        // The notification arrives on a CoreAudio thread, where listing
-        // devices and reading the settings store do not belong.
-        tauri::async_runtime::spawn(async move {
-            match list_audio_devices(app.clone()).await {
-                Ok(choices) => {
-                    info!(
-                        "[AudioDevices] The Mac's audio devices changed: {} in, {} out",
-                        choices.inputs.len(),
-                        choices.outputs.len()
-                    );
-                    if let Err(e) = app.emit(events::audio_devices::CHANGED, choices) {
-                        warn!("[AudioDevices] Could not report the new device list: {e}");
-                    }
-                }
-                Err(e) => warn!("[AudioDevices] Could not re-read the device list: {e}"),
+        // Installed before the watch that drives it: a change landing between
+        // the two would otherwise find nobody listening.
+        tauri_plugin_voice_transcription::on_hardware_change(move || {
+            if HARDWARE_CHANGES.note_change() {
+                // The notification arrives on a CoreAudio thread, where
+                // listing devices and reading the settings store do not belong.
+                tauri::async_runtime::spawn(report_hardware_changes(app.clone()));
             }
         });
-    });
+    }
     tauri_plugin_voice_transcription::watch_audio_hardware();
 }
 
@@ -280,6 +362,10 @@ pub async fn list_audio_devices(app: AppHandle) -> Result<AudioDeviceChoices, St
         .get_audio_settings()
         .await
         .map_err(|e| format!("Failed to get audio settings: {e}"))?;
+
+    // Opening the pickers is a cheap moment to ask CoreAudio again if an
+    // earlier watch was refused; once it is in place this is one atomic load.
+    tauri_plugin_voice_transcription::watch_audio_hardware();
 
     let inputs = input_entries();
     let outputs = list_output_devices();
@@ -596,5 +682,64 @@ mod tests {
         let loaded: AudioSettings = serde_json::from_value(stored).expect("loads");
         assert_eq!(loaded.input_device.as_deref(), Some("Pilot Microphone"));
         assert_eq!(loaded.input_device_uid, None);
+    }
+}
+
+/// The coalescing that keeps one plug to one read and one emit, and keeps an
+/// older read off the screen. Pure state, no CoreAudio and no runtime: each
+/// test drives the steps the worker takes in the order a race would.
+#[cfg(test)]
+mod coalescer_tests {
+    use super::ChangeCoalescer;
+
+    /// One plug fires the device list and the default input. Only the first
+    /// notification starts a worker; the second is the running worker's job.
+    #[test]
+    fn a_burst_starts_one_worker() {
+        let c = ChangeCoalescer::new();
+        assert!(c.note_change());
+        assert!(!c.note_change());
+        assert!(!c.note_change());
+
+        let seen = c.snapshot();
+        assert!(c.is_current(seen));
+        assert!(!c.finish(seen), "nothing new: the worker stops");
+
+        // The next plug, after the worker stopped, starts a new one.
+        assert!(c.note_change());
+    }
+
+    /// The race from the review: a change lands while the list is being read.
+    /// That read may carry the older state, so it is not current and the
+    /// worker reads again instead of emitting it.
+    #[test]
+    fn a_read_overtaken_by_a_change_is_dropped() {
+        let c = ChangeCoalescer::new();
+        assert!(c.note_change());
+        let seen = c.snapshot();
+        // ...reading...
+        assert!(!c.note_change(), "the running worker owns this change");
+        assert!(!c.is_current(seen));
+
+        let again = c.snapshot();
+        assert!(c.is_current(again));
+        assert!(!c.finish(again));
+    }
+
+    /// A change slipping in between the emit and the stop is not lost: the
+    /// stopping worker goes round again, and no second worker is started.
+    #[test]
+    fn a_change_during_the_stop_keeps_the_worker_going() {
+        let c = ChangeCoalescer::new();
+        assert!(c.note_change());
+        let seen = c.snapshot();
+        assert!(c.is_current(seen));
+        // Emitted; a change lands before finish.
+        assert!(!c.note_change());
+        assert!(c.finish(seen), "the worker must read once more");
+        // It still holds the slot, so a further change starts nobody new.
+        assert!(!c.note_change());
+        let last = c.snapshot();
+        assert!(!c.finish(last));
     }
 }
