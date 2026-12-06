@@ -245,6 +245,9 @@ pub struct TurnRequest<'a> {
     pub app_handle: &'a tauri::AppHandle,
     pub message_id: Option<String>,
     pub cancel_rx: Option<crate::state::CancelReceiver>,
+    /// The person chose "Ask me first": the turn runs under the pin tripwire
+    /// (LAC-8393).
+    pub ask_first: bool,
 }
 
 /// What [`run_turn`] did, and in which CLI session.
@@ -1897,6 +1900,7 @@ async fn stream_turn(
     let mut surface = TurnSurface::new(req.app_handle, msg_id.clone(), true);
     let mut renderer =
         TurnRenderer::new(Some(req.app_handle.clone()), msg_id).with_model(&req.launch.model);
+    renderer.pending_tools.gate = super::cli_gate_watch::GateWatch::for_turn(req.ask_first);
     let mut correlator = Correlator::new(command_uuid);
     // A turn Claude started on its own, in progress ahead of ours.
     let mut own: Option<OwnTurn> = None;

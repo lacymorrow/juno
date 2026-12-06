@@ -107,7 +107,7 @@ pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -
 }
 
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
-use crate::agent::providers::{claude_cli_session, cli_approval, juno_mcp};
+use crate::agent::providers::{claude_cli_session, cli_approval, cli_gate_watch, juno_mcp};
 use crate::agent::tool_title::{describe_tool_call, friendly_tool_name, step_title};
 use crate::agent::traits::AgentBrain;
 use crate::conversation_history;
@@ -1314,6 +1314,16 @@ impl ClaudeCliBrain {
 
         let (mcp_config, shell_screen, ask_before_send) =
             turn_environment(app_handle.as_ref()).await?;
+        // Whether this turn is under the pin tripwire (LAC-8393). The watch is
+        // built per turn from this, never from shared state, so another
+        // conversation starting a turn cannot change it. `turn_environment`
+        // also serves the warm spare, which is no turn.
+        let ask_first = match app_handle.as_ref() {
+            Some(handle) => cli_approval::asks_before_every_change(
+                juno_mcp::permission_mode_known(handle).await,
+            ),
+            None => false,
+        };
 
         // A spoken turn runs at a lower effort than a typed one, unless the
         // person chose a level. Logged on the [TurnTiming] line for A/B.
@@ -1358,6 +1368,7 @@ impl ClaudeCliBrain {
                     app_handle: handle,
                     message_id: message_id.clone(),
                     cancel_rx: cancel_rx.clone(),
+                    ask_first,
                 };
 
                 // The session the turn actually ran in, which is not `session_id`
@@ -1541,7 +1552,10 @@ impl ClaudeCliBrain {
             // The turn is not raced against a clock here. `process_stream`
             // owns the deadline, because only it can see each line arrive and
             // so tell a working turn from a wedged one (LAC-4612).
-            let stream_future = async { self.process_stream(stdout, &app_handle, &msg_id).await };
+            let stream_future = async {
+                self.process_stream(stdout, &app_handle, &msg_id, ask_first)
+                    .await
+            };
 
             let (accumulated_text, final_result) = if let Some(mut rx) = cancel_rx.clone() {
                 tokio::select! {
@@ -1722,6 +1736,7 @@ impl ClaudeCliBrain {
         stdout: tokio::process::ChildStdout,
         app_handle: &Option<tauri::AppHandle>,
         msg_id: &str,
+        ask_first: bool,
     ) -> Result<(String, Option<String>), AgentError> {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
@@ -1753,6 +1768,7 @@ impl ClaudeCliBrain {
         let mut saw_text_delta = false;
         // Announced tools with no result yet: tool_use_id -> display label.
         let mut pending_tools: PendingTools = PendingTools::new(app_handle.clone());
+        pending_tools.gate = cli_gate_watch::GateWatch::for_turn(ask_first);
         // Which assistant message `previous_char_count` is counting. A run of
         // tool calls produces several, each starting from zero.
         let mut fallback_message_id: Option<String> = None;
@@ -2075,6 +2091,7 @@ impl ClaudeCliBrain {
                                 &announced,
                             );
                         }
+                        pending_tools.gate.tool_started(&tool_use_id, &name);
                         pending_tools.announce(
                             tool_use_id.clone(),
                             PendingTool {
@@ -2538,6 +2555,9 @@ pub(super) struct PendingTools {
     /// `is_error`, and a red "Tool Bash failed." row with a failure count is
     /// not what happened. Rust decides this; the frontend never derives it.
     interrupted: bool,
+    /// Which gated tools ran this turn, for the permission-pin tripwire
+    /// (LAC-8393). Rides here because both readers already carry this type.
+    pub(super) gate: cli_gate_watch::GateWatch,
     /// Every terminal result this turn sent, in order, as (id, stopped). Lets a
     /// test with no `AppHandle` see what would have gone out.
     #[cfg(test)]
@@ -2551,6 +2571,7 @@ impl PendingTools {
             app,
             resolved: std::collections::HashSet::new(),
             interrupted: false,
+            gate: cli_gate_watch::GateWatch::default(),
             #[cfg(test)]
             terminals: Vec::new(),
         }
@@ -2711,6 +2732,9 @@ pub(super) fn begin_tool_step(
     name: &str,
     input: Value,
 ) {
+    // The whole-message fallback is the first sight of its tool calls, so the
+    // tripwire learns them here too. Announcing twice is harmless: it is a map.
+    pending_tools.gate.tool_started(tool_use_id, name);
     let label = friendly_tool_name(name).to_string();
     let entry = pending_tools.announced_entry(tool_use_id, &label);
     if entry.durable || label == "computer" {
@@ -2827,6 +2851,19 @@ pub(super) fn clear_finished_tools(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let stopped = is_error && pending_tools.is_interrupted();
+        // A gated tool that ran with no approve call behind it: the permission
+        // pin did not hold (LAC-8393). Loud in the log, plain in the chat.
+        if let Some(tool) = pending_tools.gate.tool_finished(tool_use_id, is_error) {
+            cli_gate_watch::log_tripped(&tool);
+            if let Some(handle) = app_handle {
+                crate::agent::tool_logger::emit_streaming_text_chunk(
+                    handle,
+                    format!("\n\n{}\n\n", cli_gate_watch::notice()),
+                    Some(msg_id.to_string()),
+                    None,
+                );
+            }
+        }
         if let Some(PendingTool {
             started: Some(started),
             durable: true,
