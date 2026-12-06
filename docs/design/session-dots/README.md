@@ -7,12 +7,26 @@ Approved by Lacy on 2026-12-05. Tickets: LAC-9896 (epic), LAC-9902 (cursor), LAC
 `states.html` is the same board as a plain page. Open it in any browser to inspect exact values.
 The island is drawn at 3x there. Sizes below are real (1x) unless marked.
 
-**Where this README and the board disagree, this README wins.** The board is a picture. Only the
-island rows are drawn at 3x (its 48 px pill is the real 16 px `IDLE_SHAPE` height, an 18 px dot is
-the real 6 px); the cursor section is 1x. Known disagreements as of `96fcc7ba`: the board draws the
-cursor name tag 28 px tall at radius 14 against the 26 and 13 below, and draws the opened island
-400 wide against 360. Build the numbers below. Verified in code today: `ISLAND_WIDTH` is 360 and
-`IDLE_SHAPE` is 56 x 16 radius 8, both exactly as quoted here.
+**Where this README and the board disagree, the number that matches a constant already in the
+code wins.** The board is a picture and this README is prose; neither is automatically right, but
+the island code is. Only the island rows are drawn at 3x (its 48 px pill is the real 16 px
+`IDLE_SHAPE` height, an 18 px dot is the real 6 px); the cursor section is 1x. Both known
+disagreements resolve against a constant in `src/components/bar/island/islandModel.ts`, verified on
+`origin/main` today, and they resolve in opposite directions:
+
+- **Opened island: 360 (`ISLAND_WIDTH`). Do not measure anything off the board's opened-island
+  frame; it is a schematic, not to scale.** The island rows are exactly 3x (the board's 168 x 48
+  radius 24 pill is `IDLE_SHAPE` 56 x 16 radius 8, and its 18 px dot is the real 6 px), so a true
+  3x opened island would be 1080 px wide. The board draws it 400 px, which is exactly the width of
+  its own 400 px layout column, so that frame carries no design intent at any scale. Take its
+  content and order from the board, and every pixel from this README.
+- **Cursor name tag: 28 px tall at radius 14, not the 26 and 13 this README used to say.**
+  `HOVER_SHAPE` is `{ width: 92, height: 28, radius: 14 }`, so the board's numbers are the island's
+  existing hover-pill height and radius, and they are also what Lacy approved. Building 26 and 13
+  would add a second, near-identical pill height for no reason. Corrected below.
+
+`IDLE_SHAPE` is `{ width: 56, height: 16, radius: 8 }`, exactly as quoted here. Everywhere else,
+build the numbers below.
 
 ## The rule
 
@@ -88,7 +102,12 @@ Keeps today's `IDLE_SHAPE` (56 x 16, radius 8).
 - Up to 3 dots at launch. Past 5, the island grows wider. Dots never shrink below 6 px.
 - Each dot is a real button with a label that includes the state, such as
   "Figma export: Clicking Export, working", and a hit area larger than the dot.
-- Reduced motion: no pulse; working is shown by a static ring.
+- The pulsing ring grows from the dot's edge to 4 px beyond it and fades out, finishing by 70% of
+  the 1.6 s cycle (measured from `states.html`, which draws 12 px of spread at 3x).
+- The hollow dot's 1 px ring is **inset**: drawn inside the 6 px box, not outside it, so a filled
+  dot and a hollow dot occupy the identical 6 px footprint and the row never shifts when a cursor
+  docks or leaves. (`states.html` uses `box-sizing: border-box` with a 3 px border at 3x.)
+- Reduced motion: no pulse; working is shown by a static ring, about 2 px (the board draws 5 px at 3x).
 
 ## Hover or keyboard focus on a dot
 
@@ -110,7 +129,7 @@ Build the step list on the activity block from PR #1190, keyed by session.
 ## Cursor on screen
 
 - Arrow in the session color with a white 1 px outline.
-- Name tag to the lower right: black pill, 26 px tall, radius 13. Inside: 8 px dot in the session color, session name semibold, current step in `#C7C7CC`. Example: "Figma export  Clicking Export".
+- Name tag to the lower right: black pill, 28 px tall, radius 14 (the island's `HOVER_SHAPE` height and radius). Inside: 8 px dot in the session color, session name semibold, current step in `#C7C7CC`. Example: "Figma export  Clicking Export".
 - The session name comes from the task, never from the color.
 - Needs you: the tag turns solid in the session color, with a black round badge
   carrying the "!" in the session color, and black text, for example "Stripe needs you: sign in". The cursor parks where the person has to act.
