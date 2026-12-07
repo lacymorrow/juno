@@ -1,6 +1,7 @@
 use crate::caption_boilerplate::{self, TimedSegment};
 use crate::engine::{TranscriptionEngine, TranscriptionSession};
 use crate::utils::filter_transcription_text;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 use whisper_rs::{FullParams, WhisperContext};
@@ -58,6 +59,32 @@ fn decode_threads() -> i32 {
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(2, 8) as i32
+}
+
+/// Shortest buffer a final decode is given: 1.05 s at 16 kHz.
+///
+/// whisper.cpp decodes nothing unless the audio is more than 100 mel frames
+/// long, whatever the model: `whisper_full_with_state` returns early under
+/// 100, and its loop stops with "only 1 second left" at exactly 100. It
+/// counts `1 + (samples + 200 - 400) / 160` frames, so it needs 16,200
+/// samples; 1.0 s of audio is 99 frames. A short word said after a pause cut,
+/// or a sub-second hold, came back empty (LAC-10093). 16,800 is 104 frames.
+const MIN_FINAL_SAMPLES: usize = 16_800;
+
+/// `audio`, with trailing digital silence added up to [`MIN_FINAL_SAMPLES`].
+///
+/// whisper.cpp already pads every window with zeros out to 30 s, so a few
+/// hundred more milliseconds of them change nothing it decodes; they only get
+/// the buffer past the length check. Padding goes after the speech so
+/// segment times still count from the start of what was recorded.
+fn padded_to_decoder_floor(audio: &[f32]) -> Cow<'_, [f32]> {
+    if audio.len() >= MIN_FINAL_SAMPLES {
+        return Cow::Borrowed(audio);
+    }
+    let mut padded = Vec::with_capacity(MIN_FINAL_SAMPLES);
+    padded.extend_from_slice(audio);
+    padded.resize(MIN_FINAL_SAMPLES, 0.0);
+    Cow::Owned(padded)
 }
 
 /// Settings shared by partial and final decodes.
@@ -132,7 +159,8 @@ impl WhisperSession {
                 // conversion and fallbacks live in `from_whisper`, where they
                 // are unit tested: this file needs a loaded model to run.
                 // `audio` is the exact buffer `.full(params, audio)` decoded above
-                // (same binding), so t0/t1 index it with no offset or padding.
+                // (same binding, padding included), so t0/t1 index it with no
+                // offset.
                 segments.push(TimedSegment::from_whisper(
                     seg,
                     state.full_get_segment_t0(i).ok(),
@@ -190,7 +218,43 @@ impl TranscriptionSession for WhisperSession {
             params.set_initial_prompt(context.trim());
         }
 
-        let text = Self::run_params(&self.ctx, params, audio, true)?;
+        let audio = padded_to_decoder_floor(audio);
+        let text = Self::run_params(&self.ctx, params, &audio, true)?;
         Ok(filter_transcription_text(&text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame count whisper.cpp's `log_mel_spectrogram` gives `n_len_org`.
+    fn whisper_frames(samples: usize) -> usize {
+        1 + (samples + 200 - 400) / 160
+    }
+
+    #[test]
+    fn the_floor_clears_whisper_cpp_length_checks() {
+        // Exactly one second is under it: the bug.
+        assert_eq!(whisper_frames(16_000), 99);
+        // Both checks need more than 100 frames.
+        assert!(whisper_frames(MIN_FINAL_SAMPLES) > 100);
+    }
+
+    #[test]
+    fn short_audio_is_padded_after_the_speech_with_digital_silence() {
+        let audio = vec![0.25_f32; 9_000];
+        let padded = padded_to_decoder_floor(&audio);
+        assert_eq!(padded.len(), MIN_FINAL_SAMPLES);
+        assert_eq!(&padded[..9_000], &audio[..]);
+        assert!(padded[9_000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn audio_at_or_over_the_floor_is_passed_through_untouched() {
+        for len in [MIN_FINAL_SAMPLES, MIN_FINAL_SAMPLES + 1, 160_000] {
+            let audio = vec![0.1_f32; len];
+            assert!(matches!(padded_to_decoder_floor(&audio), Cow::Borrowed(_)));
+        }
     }
 }
