@@ -33,11 +33,17 @@ fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
 /// The id of the session this task is running for, if any.
 ///
 /// Private on purpose (LAC-10043). The scoped session names who a step is
-/// *for*; it never says what a step may *do*. Keeping this module-private
-/// leaves [`step_owner`] as the one exported route to it, so a gate
-/// (`risk_classifier`, `permission_policy`, `cli_approval`, `path_gate`)
-/// that reached for the scoped session would be an E0603 rather than a
-/// review comment that may or may not get written.
+/// *for*; it never says what a step may *do*.
+///
+/// This was the *ambient* route to it: no argument, so any call site anywhere
+/// down an await chain could ask "whose step is this?" with nothing in a
+/// signature to show it had. Module-private makes that one an E0603.
+///
+/// It does not make the question unaskable, and the narrower claim is the
+/// honest one. [`step_owner`] stays exported because `juno_mcp` needs it, but
+/// it takes the untrusted `tool_use_id` as an explicit parameter, so a gate
+/// reaching for an owner has to name it and can be grepped for.
+/// `gates_do_not_read_the_scoped_session` is that grep.
 fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())
 }
@@ -2152,5 +2158,81 @@ mod tests {
         let (text, tags) = parse_point_tags("[POINT:1,2:a][POINT:3,4:b]");
         assert_eq!(text, "");
         assert_eq!(tags.len(), 2);
+    }
+
+    /// No gate reads the scoped session (LAC-10043).
+    ///
+    /// `current_session_id` is module-private, so the ambient route to the
+    /// owning session is a compile error. [`step_owner`] cannot be: the Claude
+    /// CLI's `computer` steps run on an axum task inside no scope, so
+    /// `juno_mcp::owning_session` has to resolve the owner by `tool_use_id`.
+    /// That route is closed here instead of by the compiler.
+    ///
+    /// Why it is worth a test rather than a comment: `owning_session` reads the
+    /// id out of `params._meta["claudecode/toolUseId"]`, a vendor field Juno
+    /// does not control. Today the owner reaches only the `session_id` on log
+    /// rows and the `current_action` on the roster, both cosmetic. A gate that
+    /// read it would make a guessed, replayed or stale id into a capability,
+    /// and the one before this was an ESLint rule that found a whole
+    /// `getUserMedia` pipeline the written rule had not stopped (LAC-3998).
+    ///
+    /// Adding a gate means adding its file to `GATES`. If a gate genuinely
+    /// needs the owning session, that is a design change, not a list change.
+    #[test]
+    fn gates_do_not_read_the_scoped_session() {
+        // Paths relative to the crate root, which is where the gates live.
+        const GATES: [&str; 4] = [
+            "src/agent/tools/risk_classifier.rs",
+            "src/agent/tools/permission_policy.rs",
+            "src/agent/providers/cli_approval.rs",
+            "src/path_gate.rs",
+        ];
+
+        // Every spelling that reaches a scoped session. The private two are
+        // listed so that re-exporting one does not quietly reopen the route.
+        const MARKERS: [&str; 3] = ["step_owner", "current_session_id", "event_session"];
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut unreadable = Vec::new();
+        let mut reads = Vec::new();
+
+        for rel in GATES {
+            // A renamed or deleted gate has to fail loudly. Skipping it would
+            // let this test pass while policing nothing.
+            let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+                unreadable.push(rel);
+                continue;
+            };
+            for (i, line) in text.lines().enumerate() {
+                let code = line.trim_start();
+                // The markers are named in this test and in the module header,
+                // so every comment form is skipped: //, /// and //!.
+                if code.starts_with("//") {
+                    continue;
+                }
+                for marker in MARKERS {
+                    let Some(at) = code.find(marker) else {
+                        continue;
+                    };
+                    // The marker spelled inside a string, like the list above.
+                    // `find` returns a char boundary, so this slice is safe.
+                    if code[..at].ends_with('"') {
+                        continue;
+                    }
+                    reads.push(format!("{rel}:{}: {marker}", i + 1));
+                }
+            }
+        }
+
+        assert!(
+            unreadable.is_empty(),
+            "gate source unreadable, so this test proved nothing about it: {unreadable:?}. \
+             A renamed or moved gate needs its new path in GATES."
+        );
+        assert!(
+            reads.is_empty(),
+            "a gate reads the scoped session, which turns a vendor `_meta` field Juno does \
+             not control into a capability (LAC-10043): {reads:?}"
+        );
     }
 }
