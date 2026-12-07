@@ -34,6 +34,11 @@ const MICROPHONE_RATE: u32 = 48_000;
 /// Quiet before and after the speech, as around a real key press.
 const LEAD_MS: u32 = 200;
 const TAIL_MS: u32 = 300;
+/// The rate the LibriSpeech recordings are in.
+const CLIP_RATE: u32 = 16_000;
+/// Peak of the uniform noise in a `tap_ms` part: about 0.03 RMS, ten times
+/// the near-silence gate, so it reaches the decoder.
+const TAP_NOISE_LEVEL: f32 = 0.05;
 /// The personal dictionary a new install starts with.
 const DICTIONARY: &[&str] = &["Juno"];
 const DEFAULT_MARGINS: Margins = Margins {
@@ -102,7 +107,27 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
-/// Put one clip together from its recorded pieces and its pauses.
+/// Something that is not speech but is loud enough to be decoded: a brush of
+/// the microphone, a breath, a desk knock. Broadband noise at about -30 dBFS
+/// RMS with 10 ms fades, the same every time. Whisper's habit of writing
+/// "Thank you." for audio like this is what the `noise-tap` clip measures.
+fn tap_noise(ms: u32, sample_rate: u32) -> Vec<f32> {
+    let n = (u64::from(ms) * u64::from(sample_rate) / 1000) as usize;
+    let fade = (sample_rate / 100) as usize;
+    let mut state = 0x9e37_79b9_u32;
+    (0..n)
+        .map(|i| {
+            // xorshift32, as `room_noise` uses, from another seed.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let edge = i.min(n - 1 - i).min(fade) as f32 / fade.max(1) as f32;
+            (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * TAP_NOISE_LEVEL * edge
+        })
+        .collect()
+}
+
+/// Put one clip together from its recorded pieces, its pauses and its taps.
 fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
     let id = entry["id"].as_str().ok_or("a clip has no id")?.to_string();
     let reference = entry["text"]
@@ -114,11 +139,18 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
         .ok_or_else(|| format!("{id} has no parts"))?;
     let ms = |part: &Value, key: &str| part[key].as_u64().map(|v| v as u32);
 
+    enum Part {
+        Speech(Vec<f32>),
+        Silence(u32),
+        Tap(u32),
+    }
     let mut rate = None;
-    let mut speech: Vec<(Vec<f32>, Option<u32>)> = Vec::new();
+    let mut pieces = Vec::new();
     for part in parts {
         if let Some(silence) = ms(part, "silence_ms") {
-            speech.push((Vec::new(), Some(silence)));
+            pieces.push(Part::Silence(silence));
+        } else if let Some(tap) = ms(part, "tap_ms") {
+            pieces.push(Part::Tap(tap));
         } else if let Some(file) = part["file"].as_str() {
             let source = Clip::read_wav(&audio_dir.join(file).with_extension("wav"))?;
             if *rate.get_or_insert(source.sample_rate) != source.sample_rate {
@@ -131,32 +163,38 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
                 Some(dbfs) => at_peak_dbfs(slice, source.sample_rate, dbfs as f32),
                 None => slice.to_vec(),
             };
-            speech.push((audio, None));
+            pieces.push(Part::Speech(audio));
         } else {
-            return Err(format!("{id} has a part with no file and no silence"));
+            return Err(format!("{id} has a part with no file, silence or tap"));
         }
     }
-    let rate = rate.ok_or_else(|| format!("{id} has no audio"))?;
+    // A clip with no recording in it (a tap alone) is built at the
+    // recordings' own rate.
+    let rate = rate.unwrap_or(CLIP_RATE);
 
     // Only a pause between two spoken parts is somewhere a cut can land. Quiet
-    // before the first word (a quiet-speaker clip's lead-in) is not.
+    // before the first word (a quiet-speaker clip's lead-in) is not. A tap is
+    // sound the clip scores, so it counts as spoken here.
     let spoken = || {
-        speech
+        pieces
             .iter()
             .enumerate()
-            .filter(|(_, (_, silence))| silence.is_none())
+            .filter(|(_, piece)| !matches!(piece, Part::Silence(_)))
             .map(|(at, _)| at)
     };
     let has_pause = match (spoken().next(), spoken().last()) {
-        (Some(first), Some(last)) => speech[first..last].iter().any(|(_, s)| s.is_some()),
+        (Some(first), Some(last)) => pieces[first..last]
+            .iter()
+            .any(|piece| matches!(piece, Part::Silence(_))),
         _ => false,
     };
 
     let mut samples = room_noise(LEAD_MS, rate);
-    for (audio, silence) in speech {
-        match silence {
-            Some(length) => samples.extend(room_noise(length, rate)),
-            None => samples.extend(audio),
+    for piece in pieces {
+        match piece {
+            Part::Speech(audio) => samples.extend(audio),
+            Part::Silence(length) => samples.extend(room_noise(length, rate)),
+            Part::Tap(length) => samples.extend(tap_noise(length, rate)),
         }
     }
     samples.extend(room_noise(TAIL_MS, rate));
