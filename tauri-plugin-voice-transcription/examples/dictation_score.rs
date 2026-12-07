@@ -168,6 +168,14 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
             return Err(format!("{id} has a part with no file, silence or tap"));
         }
     }
+    // A clip of pauses alone measures nothing: nothing in it is speech or
+    // could be mistaken for it.
+    if !pieces
+        .iter()
+        .any(|piece| matches!(piece, Part::Speech(_) | Part::Tap(_)))
+    {
+        return Err(format!("{id} has no audio"));
+    }
     // A clip with no recording in it (a tap alone) is built at the
     // recordings' own rate.
     let rate = rate.unwrap_or(CLIP_RATE);
