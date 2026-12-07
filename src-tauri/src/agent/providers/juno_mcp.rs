@@ -30,6 +30,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use axum::{
@@ -493,16 +494,60 @@ async fn call_tool(
 /// on the one-shot path and on `--input-format stream-json`.
 const CLAUDE_TOOL_USE_ID_META: &str = "claudecode/toolUseId";
 
+/// Set once [`warn_missing_tool_use_id_once`] has had its say.
+static MISSING_TOOL_USE_ID_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// The session that owns this call, named by the id the turn claimed.
 ///
 /// `None` when the client sent no id Juno recognises, when the turn is one the
 /// CLI started for itself, or when the step's claim has already been released.
 fn owning_session(params: &Value) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
+    owning_session_noting(params, &MISSING_TOOL_USE_ID_SEEN)
+}
+
+/// [`owning_session`], with the no-id latch handed in.
+///
+/// The real latch is process-wide and other tests here call `owning_session`
+/// with no-id params, so a test that read the real one would race them.
+fn owning_session_noting(
+    params: &Value,
+    missing_id_seen: &AtomicBool,
+) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
     let tool_use_id = params
-        .get("_meta")?
-        .get(CLAUDE_TOOL_USE_ID_META)?
-        .as_str()?;
-    crate::agent::tool_logger::step_owner(tool_use_id)
+        .get("_meta")
+        .and_then(|meta| meta.get(CLAUDE_TOOL_USE_ID_META))
+        .and_then(Value::as_str);
+    let Some(tool_use_id) = tool_use_id else {
+        warn_missing_tool_use_id_once(missing_id_seen);
+        return None;
+    };
+    let owner = crate::agent::tool_logger::step_owner(tool_use_id);
+    if owner.is_none() {
+        // Expected, so no louder than `debug`: the claim is made when the
+        // reader task sees the streamed `tool_use`, so under load a call can
+        // beat its own claim, and a turn the CLI started for itself is never
+        // claimed at all. Either way the step runs, untagged.
+        debug!("[JunoMCP] computer call {tool_use_id} is claimed by no session; the step runs untagged");
+    }
+    owner
+}
+
+/// Log, once per latch, that a `computer` call carried no usable
+/// [`CLAUDE_TOOL_USE_ID_META`]. True when this call was the first.
+///
+/// The key is undocumented, so this is the tripwire for a `claude` upgrade
+/// that drops it: without the id every CLI `computer` step quietly goes back
+/// to the `session=-` rows LAC-9971 removed, and nothing else would say so.
+/// Once, because the alternative is a line per mouse move.
+fn warn_missing_tool_use_id_once(missing_id_seen: &AtomicBool) -> bool {
+    let first = !missing_id_seen.swap(true, Ordering::SeqCst);
+    if first {
+        warn!(
+            "[JunoMCP] A computer call arrived with no usable `{}` in `_meta`, so its step runs untagged. Either the client is not Claude Code, or this `claude` no longer sends the key (LAC-9971). Logged once per run.",
+            CLAUDE_TOOL_USE_ID_META
+        );
+    }
+    first
 }
 
 /// The permission preflight for one Mac app tool (`mac_apps::preflight`).
@@ -1132,6 +1177,57 @@ mod tests {
                 "unexpected owner for {params}"
             );
         }
+    }
+
+    /// The tripwire for the undocumented `_meta` key going away, and the
+    /// reason it is latched: one line per run, not one per mouse move.
+    #[test]
+    fn the_missing_tool_use_id_warning_fires_once_not_per_call() {
+        let seen = AtomicBool::new(false);
+        assert!(
+            warn_missing_tool_use_id_once(&seen),
+            "the first call is the one that logs"
+        );
+        for _ in 0..3 {
+            assert!(
+                !warn_missing_tool_use_id_once(&seen),
+                "only the first call logs"
+            );
+        }
+    }
+
+    /// Which of the two no-owner cases gets which line. Every shape carrying
+    /// no usable id is the key having gone missing, so it trips the
+    /// once-per-run warning; a well-formed id Juno holds no claim for is
+    /// expected (the reader task can lag the call, and a turn the CLI started
+    /// for itself is never claimed) and gets the per-call `debug` instead, so
+    /// it must not spend the warning.
+    #[test]
+    fn only_a_call_with_no_usable_tool_use_id_trips_the_warning() {
+        for params in [
+            json!({ "name": "computer", "arguments": {} }),
+            json!({ "name": "computer", "_meta": { "progressToken": 2 } }),
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": 7 } }),
+            json!({ "name": "computer", "_meta": "claudecode/toolUseId" }),
+        ] {
+            let seen = AtomicBool::new(false);
+            assert!(owning_session_noting(&params, &seen).is_none());
+            assert!(
+                seen.load(Ordering::SeqCst),
+                "{params} carries no usable id, so it should have tripped the warning"
+            );
+        }
+
+        let unclaimed = json!({
+            "name": "computer",
+            "_meta": { "claudecode/toolUseId": "toolu_never_claimed" }
+        });
+        let seen = AtomicBool::new(false);
+        assert!(owning_session_noting(&unclaimed, &seen).is_none());
+        assert!(
+            !seen.load(Ordering::SeqCst),
+            "an id Juno holds no claim for is not the key having gone missing"
+        );
     }
 
     fn test_endpoint() -> Endpoint {
