@@ -929,6 +929,9 @@ async fn execute_agent_internal(
 ) -> Result<QueryOutcome, String> {
     // Generate a unique execution ID for this agent run
     let execution_id = uuid::Uuid::new_v4().to_string();
+    // Read before the run so its end can tell whether any `settings` call
+    // backed a reply that claims a change (LAC-10138).
+    let settings_calls_before = crate::agent::tools::settings_claim::calls();
     // Whether "Send again" can resend the whole request, should a lost
     // connection end the turn: only the words can be sent again.
     let had_images = images.as_ref().is_some_and(|v| !v.is_empty());
@@ -1866,6 +1869,11 @@ async fn execute_agent_internal(
     let final_response = match &agent_result {
         Ok(message) => {
             crate::connectivity::record_provider_answer();
+            crate::agent::tools::settings_claim::warn_if_unbacked(
+                &execution_id,
+                message,
+                settings_calls_before,
+            );
             // Note: Success sound will be played after TTS completes (or immediately if TTS is disabled)
 
             // TODO: TARS Integration disabled - event system not yet implemented
