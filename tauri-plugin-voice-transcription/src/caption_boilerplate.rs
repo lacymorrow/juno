@@ -213,7 +213,11 @@ impl TimedSegment {
         let t0 = t0.unwrap_or(0);
         let t1 = t1.unwrap_or(t0);
         let mut segment = Self::from_centiseconds(text, t0, t1);
-        segment.voiced = span_has_voiced_burst(audio, segment.start_ms, segment.end_ms);
+        segment.voiced = span_has_voiced_burst(
+            audio,
+            segment.start_ms,
+            segment.end_ms.saturating_add(VOICED_END_SLACK_MS),
+        );
         segment
     }
 
@@ -224,6 +228,20 @@ impl TimedSegment {
     }
 }
 
+/// How far past the end whisper.cpp gives a segment the burst check listens.
+///
+/// whisper.cpp's end time is not where the speech ends. It moves by 20 ms or
+/// more when the buffer changes by a few samples, and it can land inside the
+/// last word. A short quiet "thank you" fills only three 100 ms windows, all
+/// of which rule 4 needs, so an end 20 ms early decided whether a real word
+/// was typed or dropped: quiet-2 on tiny-en was stamped 0..3.48 s on one
+/// buffer and 0..3.50 s on a near-identical one, with the words at 3.2..3.5 s,
+/// and only the second was kept (LAC-10128). Only the end gets slack. The
+/// boilerplate whisper invents after real speech starts where that speech
+/// stops, so slack at the start would let the speech protect it; slack at the
+/// end of the last segment runs off the buffer and changes nothing. Only the
+/// burst check sees it: the span the rate is judged on is whisper's own.
+const VOICED_END_SLACK_MS: i64 = 500;
 /// Sample rate of the buffer whisper decodes.
 const SAMPLE_RATE: i64 = 16_000;
 /// Analysis window for the burst check: 100 ms.
@@ -466,6 +484,40 @@ mod tests {
         let mut a = vec![noise; (quiet_s * 16_000.0) as usize];
         a.extend(vec![loud; (loud_s * 16_000.0) as usize]);
         a
+    }
+
+    /// 16 kHz audio from (milliseconds, level) runs, in whole samples so no
+    /// run lands a sample off a window edge.
+    fn runs(parts: &[(usize, f32)]) -> Vec<f32> {
+        parts
+            .iter()
+            .flat_map(|&(ms, level)| vec![level; ms * 16])
+            .collect()
+    }
+
+    #[test]
+    fn a_word_whisper_ends_the_segment_inside_is_still_heard() {
+        // quiet-2's shape (LAC-10128): a 300 ms word at 3.2..3.5 s fills three
+        // windows, and tiny-en ended the segment at 3.48 s on one buffer.
+        let clip = runs(&[(3_200, 0.001), (300, 0.1), (500, 0.001)]);
+        // Without the slack the span holds two of the word's three windows.
+        assert!(!span_has_voiced_burst(&clip, 0, 3_480));
+        let s = TimedSegment::from_whisper(" Thank you.", Some(0), Some(348), &clip);
+        assert!(s.voiced);
+        assert!(!is_invented(&s));
+        // The rate is still judged on whisper's own span.
+        assert_eq!(s.end_ms, 3_480);
+    }
+
+    #[test]
+    fn speech_before_a_trailing_stock_phrase_does_not_protect_it() {
+        // Whisper's usual invention: real words, then "Thank you." stamped
+        // over the quiet after them from where they stop. The slack is at the
+        // end only, so the words before cannot vouch for it.
+        let clip = runs(&[(1_000, 0.1), (3_000, 0.001)]);
+        let s = TimedSegment::from_whisper(" Thank you.", Some(100), Some(400), &clip);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
     }
 
     #[test]
