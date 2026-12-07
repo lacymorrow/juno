@@ -979,9 +979,13 @@ async fn execute_agent_internal(
     // If the parallel cap is hit we log and continue — the queue guarantees
     // at most one run at a time today, so the cap should never actually bite
     // until LAC-1432 lifts the queue serialization.
-    let session_handle =
-        crate::agents::begin_session_run(&state.agent_sessions(), "orchestrator", &app_handle)
-            .await;
+    let session_handle = crate::agents::begin_session_run(
+        &state.agent_sessions(),
+        "orchestrator",
+        crate::agents::task_title(&query),
+        &app_handle,
+    )
+    .await;
 
     // Identity context handed to the computer-use tool registration so the
     // overlay cursor is keyed by session id and drawn in the session color.

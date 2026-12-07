@@ -142,6 +142,24 @@ pub struct AgentCursorState {
     pub origin_x: f64,
     #[serde(default)]
     pub origin_y: f64,
+    /// The name tag beside the cursor (LAC-9902): which session this is and
+    /// what it is doing. `None` for a cursor no session owns.
+    #[serde(default)]
+    pub label: Option<CursorLabel>,
+}
+
+/// What a cursor's name tag says. Composed here, in Rust, from the owning
+/// session; the overlay page only draws it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CursorLabel {
+    /// The session's name, from its task ("Figma export").
+    pub name: String,
+    /// The current step, as the step list words it ("Clicking Export").
+    #[serde(default)]
+    pub step: Option<String>,
+    /// The session is waiting on the person: the tag turns solid.
+    #[serde(default)]
+    pub needs_you: bool,
 }
 
 /// Risk level for tool approval requests
@@ -564,10 +582,10 @@ impl AppState {
             // matches the existing UI-action cooldown used by
             // anthropic_computer_use.rs; the parallel cap of 12 mirrors the
             // orchestrator's max_parallel_tasks so we don't outrun the
-            // higher-level scheduler. Note the cap exceeds the 8-slot
-            // SESSION_COLOR_SLOTS identity palette — sessions 9-12 reuse
-            // colors of sessions 1-4, an accepted visual collision per the
-            // LAC-2830 spec (ColorAllocator wraps mod palette size).
+            // higher-level scheduler. Note the cap exceeds the
+            // five-color SESSION_COLOR_SLOTS palette — sessions 6-12 reuse
+            // colors of sessions 1-7 (ColorAllocator wraps mod palette size).
+            // Which colors a sixth session should get is open on LAC-9903.
             agent_sessions: Arc::new(AgentSessionRegistry::new(
                 12,
                 Arc::new(InputArbiter::new(

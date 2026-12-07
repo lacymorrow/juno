@@ -30,6 +30,11 @@ fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
     EVENT_SESSION.try_with(Arc::clone).ok()
 }
 
+/// The session this task is running for, if any.
+pub fn current_session() -> Option<Arc<crate::agents::AgentSession>> {
+    event_session()
+}
+
 /// The id of the session this task is running for, if any.
 pub fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())

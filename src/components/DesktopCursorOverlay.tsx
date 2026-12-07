@@ -3,6 +3,7 @@ import { useEventListener } from "@/hooks/useEventListener";
 import { EVENTS } from "@/lib/constants.generated";
 import {
   ARROW_SHAPE,
+  arrowImage,
   FADE_IN_MS,
   FADE_OUT_MS,
   FOREGROUND_LINGER_MS,
@@ -17,6 +18,7 @@ import {
   type CursorShape,
   type DrawnCursor,
 } from "@/lib/agentCursor";
+import { CursorTag, TAG_OFFSET_X, TAG_OFFSET_Y } from "./CursorTag";
 import { PointFlight } from "./PointFlight";
 
 /**
@@ -29,7 +31,7 @@ import { PointFlight } from "./PointFlight";
 
 const EASE_OUT = "cubic-bezier(0.2, 0, 0, 1)";
 
-const CURSOR_CSS = `
+export const CURSOR_CSS = `
   .juno-agent-cursor {
     position: absolute;
     left: 0;
@@ -113,7 +115,7 @@ function GlowLayer({
   );
 }
 
-function AgentCursor({
+export function AgentCursor({
   cursor,
   originX,
   originY,
@@ -157,7 +159,7 @@ function AgentCursor({
       {cursor.look === "ghost" && (
         <img
           key={`ghost-${cursor.pulse}`}
-          src={ARROW_SHAPE.image}
+          src={arrowImage(cursor.color)}
           width={ARROW_SHAPE.width}
           height={ARROW_SHAPE.height}
           alt=""
@@ -166,6 +168,17 @@ function AgentCursor({
           className={pulsing ? "juno-ghost-arrow juno-ghost-arrow--pulse" : "juno-ghost-arrow"}
           style={{ transformOrigin: origin }}
         />
+      )}
+      {cursor.label && (
+        <div
+          style={{
+            position: "absolute",
+            left: box.hotspotX + TAG_OFFSET_X,
+            top: box.hotspotY + TAG_OFFSET_Y,
+          }}
+        >
+          <CursorTag label={cursor.label} color={cursor.color} />
+        </div>
       )}
     </div>
   );

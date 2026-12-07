@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,18 +13,53 @@ use crate::agent::input_arbiter::InputArbiter;
 use crate::constants::events;
 use crate::constants::ui::agent_session_colors;
 
-/// Fixed 8-slot identity palette for parallel agent sessions
-/// (LAC-2830 spec section 2). Index = color slot.
-pub const SESSION_COLOR_SLOTS: [&str; 8] = [
+/// The session identity palette in start order (LAC-9902). Index = color
+/// slot, before [`session_palette`] moves the Settings color to the front.
+pub const SESSION_COLOR_SLOTS: [&str; 5] = [
     agent_session_colors::SLOT_0,
     agent_session_colors::SLOT_1,
     agent_session_colors::SLOT_2,
     agent_session_colors::SLOT_3,
     agent_session_colors::SLOT_4,
-    agent_session_colors::SLOT_5,
-    agent_session_colors::SLOT_6,
-    agent_session_colors::SLOT_7,
 ];
+
+/// Which [`SESSION_COLOR_SLOTS`] entry the first session wears: the color
+/// chosen in Settings, Appearance. Kept here, not read from the store, so a
+/// session's color is a plain synchronous answer for the roster, the island
+/// and the cursor alike. Refreshed by every read and write of the floating bar
+/// settings (`SettingsManager`), so a change in Settings recolors live.
+static FIRST_SESSION_COLOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the color chosen in Settings (an `agent_cursor_colors` id).
+pub fn set_first_session_color(chosen_id: &str) {
+    FIRST_SESSION_COLOR.store(palette_index(chosen_id), Ordering::Relaxed);
+}
+
+/// Where a Settings color id sits in [`SESSION_COLOR_SLOTS`]. Unknown ids are
+/// blue, as everywhere else the setting is read.
+fn palette_index(chosen_id: &str) -> usize {
+    let hex = crate::constants::ui::agent_cursor_colors::hex(chosen_id);
+    SESSION_COLOR_SLOTS
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(hex))
+        .unwrap_or(0)
+}
+
+/// The palette in the order sessions take it: the chosen color first, then
+/// the rest in [`SESSION_COLOR_SLOTS`] order, skipping the chosen one, so no
+/// two of the first five sessions ever share a color.
+pub fn session_palette(first: usize) -> [&'static str; 5] {
+    let first = first % SESSION_COLOR_SLOTS.len();
+    let mut out = [SESSION_COLOR_SLOTS[first]; 5];
+    let mut i = 1;
+    for (index, color) in SESSION_COLOR_SLOTS.iter().enumerate() {
+        if index != first {
+            out[i] = *color;
+            i += 1;
+        }
+    }
+    out
+}
 
 /// Round-robin color slot allocator with slot reuse.
 ///
@@ -54,9 +90,44 @@ impl ColorAllocator {
     }
 }
 
-/// Hex color for a palette slot.
+/// Hex color for a palette slot. Slot 0 is the color chosen in Settings.
 pub fn color_for_slot(slot: u8) -> &'static str {
-    SESSION_COLOR_SLOTS[slot as usize % SESSION_COLOR_SLOTS.len()]
+    session_palette(FIRST_SESSION_COLOR.load(Ordering::Relaxed))
+        [slot as usize % SESSION_COLOR_SLOTS.len()]
+}
+
+/// The most words a session name keeps.
+const TITLE_MAX_WORDS: usize = 4;
+/// The most characters a session name keeps, so a tag stays a tag.
+const TITLE_MAX_CHARS: usize = 28;
+
+/// A short name for a session, from what the person asked: the first few words,
+/// first letter capitalised, no trailing punctuation. "export the figma frames
+/// to png please" is "Export the figma frames". `None` for an empty request.
+pub fn task_title(request: &str) -> Option<String> {
+    let mut words: Vec<&str> = request.split_whitespace().collect();
+    // "Hey Juno, can you please ..." names nothing; the task starts after it.
+    while let Some(first) = words.first() {
+        let bare = first
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        let filler = matches!(
+            bare.as_str(),
+            "hey" | "hi" | "ok" | "okay" | "juno" | "please" | "can" | "could" | "would" | "you"
+        );
+        if !filler || words.len() == 1 {
+            break;
+        }
+        words.remove(0);
+    }
+    words.truncate(TITLE_MAX_WORDS);
+    let joined = words.join(" ");
+    let mut title: String = joined.chars().take(TITLE_MAX_CHARS).collect();
+    let trimmed_len = title.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+    title.truncate(trimmed_len);
+    let mut chars = title.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
 }
 
 /// Unique identifier for a parallel agent session.
@@ -124,6 +195,9 @@ impl AgentSessionStatus {
 pub struct AgentSessionInfo {
     pub id: String,
     pub agent_name: String,
+    /// The session's name as people see it, taken from the task: "Export the
+    /// Figma frames" (LAC-9902). `None` until the run knows its task.
+    pub title: Option<String>,
     pub color_slot: u8,
     pub display_color: String,
     pub status: AgentSessionStatus,
@@ -159,6 +233,8 @@ pub struct AgentSession {
     action: std::sync::Mutex<Option<String>>,
     /// When `action` last changed, so a step event still counts as activity.
     action_touched_ms: std::sync::atomic::AtomicU64,
+    /// The name shown on this session's cursor tag and island dot (LAC-9902).
+    title: std::sync::Mutex<Option<String>>,
     inner: TokioMutex<AgentSessionInner>,
 }
 
@@ -180,6 +256,7 @@ impl AgentSession {
             started_at_ms,
             action: std::sync::Mutex::new(None),
             action_touched_ms: std::sync::atomic::AtomicU64::new(0),
+            title: std::sync::Mutex::new(None),
             inner: TokioMutex::new(AgentSessionInner {
                 status: AgentSessionStatus::Starting,
                 last_activity_ms: started_at_ms,
@@ -223,6 +300,10 @@ impl AgentSession {
         *self.cancel_rx.borrow()
     }
 
+    pub async fn status(&self) -> AgentSessionStatus {
+        self.inner.lock().await.status
+    }
+
     pub async fn set_status(&self, status: AgentSessionStatus) {
         let mut guard = self.inner.lock().await;
         guard.status = status;
@@ -262,6 +343,16 @@ impl AgentSession {
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Name the session after its task. A poisoned lock is recovered: the
+    /// value is a display string.
+    pub fn set_title(&self, title: Option<String>) {
+        *self.title.lock().unwrap_or_else(|e| e.into_inner()) = title;
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn current_action(&self) -> Option<String> {
         self.action
             .lock()
@@ -274,6 +365,7 @@ impl AgentSession {
         AgentSessionInfo {
             id: self.id.0.clone(),
             agent_name: self.agent_name.clone(),
+            title: self.title(),
             color_slot: self.color_slot,
             display_color: self.display_color().to_string(),
             status: guard.status,
@@ -515,10 +607,12 @@ pub async fn broadcast_sessions_updated(app: &AppHandle, registry: &Arc<AgentSes
 pub async fn begin_session_run(
     registry: &Arc<AgentSessionRegistry>,
     agent_name: &str,
+    title: Option<String>,
     app_handle: &AppHandle,
 ) -> Option<SessionHandle> {
     match registry.create(agent_name.to_string()).await {
         Ok(session) => {
+            session.set_title(title);
             session.set_status(AgentSessionStatus::Running).await;
             let handle = SessionHandle::new(registry.clone(), session, app_handle.clone());
             let focused = handle.is_focused();
@@ -647,6 +741,63 @@ impl Drop for SessionHandle {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // These pin the assignment rule through the pure functions only: the
+    // process-wide Settings color is never written from a test, so tests that
+    // read `display_color()` in parallel see the default (blue) throughout.
+
+    #[test]
+    fn the_first_session_wears_the_settings_color_and_the_rest_skip_it() {
+        use crate::constants::ui::agent_cursor_colors as chosen;
+        // Default: blue, orange, green, pink, purple.
+        assert_eq!(
+            session_palette(palette_index(chosen::BLUE)),
+            ["#0A84FF", "#FF9F0A", "#30D158", "#FF375F", "#BF5AF2"]
+        );
+        // Pink chosen: pink first, then the rest in order without pink.
+        assert_eq!(
+            session_palette(palette_index(chosen::PINK)),
+            ["#FF375F", "#0A84FF", "#FF9F0A", "#30D158", "#BF5AF2"]
+        );
+        // Every choice gives five distinct colors with the choice first.
+        for id in chosen::ALL {
+            let palette = session_palette(palette_index(id));
+            assert_eq!(palette[0], chosen::hex(id), "{id} is not first");
+            let distinct: std::collections::HashSet<_> = palette.iter().collect();
+            assert_eq!(distinct.len(), 5, "{id} repeats a color");
+        }
+        assert_eq!(palette_index("chartreuse"), 0, "unknown ids are blue");
+    }
+
+    #[test]
+    fn the_session_palette_is_the_settings_palette() {
+        // One color source: a session can only wear a color the Settings
+        // swatch row offers, so the cursor, tag and island dot always agree.
+        use crate::constants::ui::agent_cursor_colors as chosen;
+        let mut offered: Vec<&str> = chosen::ALL.iter().map(|id| chosen::hex(id)).collect();
+        let mut sessions = SESSION_COLOR_SLOTS.to_vec();
+        offered.sort_unstable();
+        sessions.sort_unstable();
+        assert_eq!(offered, sessions);
+    }
+
+    #[test]
+    fn a_session_is_named_after_its_task() {
+        assert_eq!(
+            task_title("export the figma frames to png please").as_deref(),
+            Some("Export the figma frames")
+        );
+        assert_eq!(
+            task_title("Hey Juno, can you sign in to Stripe?").as_deref(),
+            Some("Sign in to Stripe")
+        );
+        assert_eq!(task_title("Juno").as_deref(), Some("Juno"));
+        assert_eq!(task_title("   ").as_deref(), None);
+        assert_eq!(task_title("?!").as_deref(), None);
+        // Long words are cut on a character boundary, never a byte one.
+        let long = task_title("ééééééééééééééééééééééééééééééééééé").unwrap_or_default();
+        assert_eq!(long.chars().count(), 28);
+    }
 
     fn arbiter() -> Arc<InputArbiter> {
         Arc::new(InputArbiter::new(Duration::from_millis(0)))

@@ -95,11 +95,11 @@ fn cursor_id_for(headers: &HeaderMap) -> String {
     }
 }
 
-/// The primary cursor slot: the CLI is one agent, so its cursor wears the
-/// color chosen in Settings, Appearance, like any single run (see
-/// `cursor_overlay::cursor_color`). This used to be a fixed systemPink; pink
-/// is now one of the choices.
-const CLI_CURSOR_COLOR: &str = crate::constants::ui::agent_session_colors::SLOT_0;
+/// No color of its own: a CLI step runs inside its owning session's scope
+/// (LAC-9971), and `cursor_overlay::take` draws the cursor in that session's
+/// color with its name tag (LAC-9902). A step no session owns gets the first
+/// session's color, which is the one chosen in Settings, Appearance.
+const CLI_CURSOR_COLOR: &str = "";
 
 /// Where the server is listening, and the token that gets you in.
 #[derive(Clone, Debug)]
