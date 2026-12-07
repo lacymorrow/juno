@@ -1057,6 +1057,51 @@ mod tests {
         assert_eq!(label.step.as_deref(), Some("Clicking Export"));
     }
 
+    /// The glow fades 1.2 s after Juno's last move; a new step must not flash
+    /// it back at a stale point, but a needs-you flip must (LAC-9904).
+    #[tokio::test]
+    async fn a_glow_cursor_is_resent_only_for_needs_you() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+        use std::collections::HashMap;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        session
+            .set_current_action(Some("Clicking Export".into()))
+            .await;
+        let id = session.id().as_str().to_string();
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            id.clone(),
+            AgentCursorState {
+                agent_id: id.clone(),
+                x: 10.0,
+                y: 20.0,
+                state: "clicking".into(),
+                color: session.display_color().to_string(),
+                foreground: true,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                label: None,
+            },
+        );
+
+        // A new step updates the tag but sends nothing.
+        assert!(relabel(&mut cursors, &registry.list().await).is_empty());
+        session.set_current_action(Some("Typing".into())).await;
+        assert!(relabel(&mut cursors, &registry.list().await).is_empty());
+        let kept = cursors[&id].label.clone().expect("tag kept current");
+        assert_eq!(kept.step.as_deref(), Some("Typing"));
+
+        // Waiting on the person, and the end of that wait, are both sent.
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+        assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+        assert!(registry.end_needs_input(session.id()).await);
+        assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+    }
+
     /// A session that has not acted yet has no cursor, and a relabel must not
     /// conjure one.
     #[tokio::test]

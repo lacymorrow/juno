@@ -1,7 +1,7 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EVENTS } from "@/lib/constants.generated";
-import { FADE_OUT_MS, FOREGROUND_LINGER_MS } from "@/lib/agentCursor";
+import { FADE_OUT_MS, FOREGROUND_LINGER_MS, GHOST_IDLE_MS } from "@/lib/agentCursor";
 
 // Capture every handler the overlay registers, so a test can play the part of
 // the Rust backend and emit events at it.
@@ -125,6 +125,46 @@ describe("DesktopCursorOverlay", () => {
     expect(solid.dataset.needsYou).toBe("true");
     expect(solid.style.background).toBe("rgb(255, 159, 10)");
     expect(solid.textContent).toBe("!Stripeneeds you: sign in");
+  });
+
+  it("keeps a cursor that needs the person on screen however long they take (LAC-9904)", () => {
+    const { container } = render(<DesktopCursorOverlay />);
+    const waiting = (agent_id: string, foreground: boolean) =>
+      emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+        agent_id,
+        x: 500,
+        y: 300,
+        state: "idle",
+        color: "#FF9F0A",
+        foreground,
+        origin_x: 0,
+        origin_y: 0,
+        label: { name: "Stripe", step: "needs you: sign in", needs_you: true },
+      });
+    waiting("ghost", false);
+    waiting("glow", true);
+    act(() => {
+      vi.advanceTimersByTime(GHOST_IDLE_MS * 4);
+    });
+    expect(cursorEl(container, "ghost")!.style.opacity).not.toBe("0");
+    expect(cursorEl(container, "glow")!.style.opacity).not.toBe("0");
+
+    // The wait ends: the ordinary idle fade applies again.
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      agent_id: "ghost",
+      x: 500,
+      y: 300,
+      state: "idle",
+      color: "#FF9F0A",
+      foreground: false,
+      origin_x: 0,
+      origin_y: 0,
+      label: { name: "Stripe", step: "Signing in", needs_you: false },
+    });
+    act(() => {
+      vi.advanceTimersByTime(GHOST_IDLE_MS + 1);
+    });
+    expect(cursorEl(container, "ghost")!.style.opacity).toBe("0");
   });
 
   it("draws no tag for a cursor no session owns", () => {

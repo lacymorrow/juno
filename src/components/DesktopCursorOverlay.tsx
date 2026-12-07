@@ -215,6 +215,14 @@ export const DesktopCursorOverlay = () => {
     // moment they move it, so it lingers only briefly. The ghost stays until
     // Juno lets go; the long timeout only covers a release that never came.
     const id = update.agent_id;
+    // A cursor waiting on the person stays parked where they have to act,
+    // for as long as they take (LAC-9904). Its next update or release ends it.
+    if (update.label?.needs_you) {
+      const pending = timers.current.get(id);
+      if (pending) clearTimeout(pending);
+      timers.current.delete(id);
+      return;
+    }
     schedule(id, update.foreground ? FOREGROUND_LINGER_MS : GHOST_IDLE_MS, () =>
       dispatch({ type: "fade", id }),
     );

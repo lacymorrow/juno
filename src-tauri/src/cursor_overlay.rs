@@ -258,7 +258,15 @@ pub fn relabel(
         if cursor.label.as_ref() == Some(&label) {
             continue;
         }
+        // The glow rides the real cursor and fades 1.2 s after Juno's last
+        // move, so re-sending it for a new step would flash it back at a stale
+        // point. Only the needs-you flip is worth showing it again for.
+        let was_waiting = cursor.label.as_ref().is_some_and(|l| l.needs_you);
+        let resend = !cursor.foreground || label.needs_you || was_waiting;
         cursor.label = Some(label);
+        if !resend {
+            continue;
+        }
         // A new tag is not a new click: sending "clicking" again would pulse.
         cursor.state = "idle".to_string();
         changed.push(cursor.clone());
