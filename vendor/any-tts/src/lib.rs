@@ -57,6 +57,7 @@ pub mod models;
 pub mod tensor_utils;
 pub mod tokenizer;
 pub mod traits;
+pub mod zip_names;
 
 #[cfg(feature = "download")]
 pub mod download;

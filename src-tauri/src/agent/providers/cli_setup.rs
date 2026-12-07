@@ -29,8 +29,9 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The official installer for the Claude CLI: the script Anthropic publishes.
+/// Both interpreters are fixed macOS paths, so the person's PATH picks neither.
 const CLAUDE_INSTALL_SCRIPT: &str =
-    "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash";
+    "set -o pipefail; /usr/bin/curl -fsSL https://claude.ai/install.sh | /bin/bash";
 
 /// A refused message the button can send again, and the conversation it was
 /// refused in. The conversation travels with it because the card can be pressed

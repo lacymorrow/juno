@@ -70,6 +70,15 @@ pub(crate) const CLI_CURSOR_ID: &str = "claude-cli";
 /// connection. The server mints it on `initialize`; the client echoes it on
 /// every later request. Each Claude CLI process opens its own connection, so
 /// this is what tells two CLI sessions apart (LAC-9898).
+///
+/// It names a *connection*, which is one CLI process, and that is all it can
+/// name. It is deliberately **not** how a step finds its owning
+/// `AgentSession`: `initialize` happens once per process, before the warm
+/// spare belongs to any conversation, and a persistent process then serves
+/// many turns, each of which is its own session. A map from this header to a
+/// session would bind nothing for the spare and go stale on the second turn.
+/// [`CLAUDE_TOOL_USE_ID_META`] is per call, which is the granularity the
+/// question actually has.
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
 /// The cursor identity for the CLI connection that sent `headers`: one id per
@@ -464,7 +473,17 @@ async fn call_tool(
         return Err(RpcError::method_not_found(name));
     }
 
-    match run_computer_action(app, arguments, None, cursor_id, CLI_CURSOR_COLOR).await {
+    // This task is the whole reason the step needs an owner handed to it: it is
+    // an axum task serving a subprocess, so it inherits no session from the turn
+    // that asked for the work. Inside the scope the step's rows carry their
+    // `session_id` and the roster shows what the CLI is doing; outside it they
+    // carry none, which is what every CLI `computer` step did until LAC-9971.
+    let action = run_computer_action(app, arguments, None, cursor_id, CLI_CURSOR_COLOR);
+    let outcome = match owning_session(&params) {
+        Some(session) => crate::agent::tool_logger::scope_session(session, action).await,
+        None => action.await,
+    };
+    match outcome {
         Ok(value) => Ok(to_mcp_content(value)),
         // A tool that failed is reported through `isError`, not as a protocol
         // error: the model is supposed to read it and try something else, and a
@@ -474,6 +493,26 @@ async fn call_tool(
             "isError": true
         })),
     }
+}
+
+/// Where Claude Code puts its own `tool_use` id on a `tools/call`.
+///
+/// Vendor-specific and undocumented, so it is read defensively: a `claude`
+/// that stops sending it leaves the step untagged, exactly as it was before
+/// LAC-9971, rather than failing the call. Wire-verified present on 2.1.337,
+/// on the one-shot path and on `--input-format stream-json`.
+const CLAUDE_TOOL_USE_ID_META: &str = "claudecode/toolUseId";
+
+/// The session that owns this call, named by the id the turn claimed.
+///
+/// `None` when the client sent no id Juno recognises, when the turn is one the
+/// CLI started for itself, or when the step's claim has already been released.
+fn owning_session(params: &Value) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
+    let tool_use_id = params
+        .get("_meta")?
+        .get(CLAUDE_TOOL_USE_ID_META)?
+        .as_str()?;
+    crate::agent::tool_logger::step_owner(tool_use_id)
 }
 
 /// The permission preflight for one Mac app tool (`mac_apps::preflight`).
@@ -1105,6 +1144,61 @@ mod tests {
         assert_ne!(cursor_id_for(&first), CLI_CURSOR_ID);
         assert!(response_headers("tools/call").is_empty());
         assert!(response_headers("ping").is_empty());
+    }
+
+    /// The key is spelled out here rather than taken from the constant: it is
+    /// Claude Code's wire shape, measured on 2.1.337, and a change to the
+    /// constant is a change to what Juno reads off the wire.
+    #[tokio::test]
+    async fn a_call_is_owned_by_the_session_that_claimed_its_tool_use_id() {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            std::sync::Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        let session = match registry.create("t".to_string()).await {
+            Ok(session) => session,
+            Err(e) => panic!("could not create a test session: {e}"),
+        };
+        let want = session.id().to_string();
+        let _claim = crate::agent::tool_logger::scope_session(session, async {
+            crate::agent::tool_logger::claim_step("toolu_mcp_owned")
+        })
+        .await;
+
+        let params = json!({
+            "name": "computer",
+            "arguments": { "action": "screenshot" },
+            "_meta": { "claudecode/toolUseId": "toolu_mcp_owned", "progressToken": 2 }
+        });
+        assert_eq!(
+            owning_session(&params).map(|s| s.id().to_string()),
+            Some(want)
+        );
+    }
+
+    /// Every shape that names no session Juno is holding a step for. All of
+    /// them run the action untagged, which is what it did before LAC-9971 —
+    /// never a failed call.
+    #[test]
+    fn a_call_with_no_claimed_tool_use_id_has_no_owner() {
+        for params in [
+            // A client that sends no `_meta` at all: any MCP client but Claude Code.
+            json!({ "name": "computer", "arguments": {} }),
+            // `_meta`, but not this key.
+            json!({ "name": "computer", "_meta": { "progressToken": 2 } }),
+            // The key, with something that is not an id in it.
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": 7 } }),
+            json!({ "name": "computer", "_meta": "claudecode/toolUseId" }),
+            // A well-formed id that no turn claimed, or whose step is over.
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": "toolu_never_claimed" } }),
+        ] {
+            assert!(
+                owning_session(&params).is_none(),
+                "unexpected owner for {params}"
+            );
+        }
     }
 
     fn test_endpoint() -> Endpoint {

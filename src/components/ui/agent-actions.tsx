@@ -15,6 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { shapeOf } from "@/lib/logShape";
 import { COMMANDS } from "@/lib/constants.generated";
 import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
 
@@ -29,13 +30,13 @@ import { Children, cloneElement, isValidElement, useState, useCallback, useEffec
 export async function dispatchQuery(
   query: string,
   conversation?: string | null,
-  retry?: string | null,
+  retryId?: string | null,
 ): Promise<void> {
-  // `conversation` and `retry` are only sent when a card names them, so the plain call stays `{ query }`.
+  // `conversation` and `retryId` are only sent when a card names them, so the plain call stays `{ query }`.
   await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
     query,
     ...(conversation ? { conversation } : {}),
-    ...(retry ? { retry } : {}),
+    ...(retryId ? { retryId } : {}),
   });
 }
 
@@ -222,6 +223,7 @@ interface CliSetupButtonProps extends ButtonCommonProps {
   tool: string;
   /** What is wrong: "missing" or "signed_out" */
   problem?: string;
+  /** Accepted so model-authored JSX still parses, and ignored: the text comes from `problem`. */
   label?: string;
   /** Id of the refused message to send again. Without a known one nothing is sent. */
   retry?: string;
@@ -237,8 +239,12 @@ type CliSetupOutcome =
  * Display only: Rust installs the tool or runs its sign-in, waits for the
  * browser, reads the sign-in state from the tool, and hands back the message
  * to send again. This button just asks and sends it.
+ *
+ * The text is derived from `problem`, never from the `label` prop: a model-authored
+ * reply can render this component, and must not be able to call an install button
+ * "Continue" (LAC-9836).
  */
-export function CliSetupButton({ tool, problem, label, retry, primary, className }: CliSetupButtonProps) {
+export function CliSetupButton({ tool, problem, retry, primary, className }: CliSetupButtonProps) {
   const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
   const [hint, setHint] = useState("");
   const missing = problem === "missing";
@@ -255,9 +261,16 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
         if (outcome.ready.retry) {
           try {
             await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
-          } catch {
+          } catch (err) {
             // The backend kept the message; the same card can send it again.
-            setHint("Couldn't send your message. Try again.");
+            // Length only: the error text can quote the message.
+            console.warn("CliSetupButton: send failed", shapeOf(err));
+            // Matches `CONVERSATION_GONE` in conversations.rs.
+            setHint(
+              err === "conversation_gone"
+                ? "That conversation is gone."
+                : "Couldn't send your message. Try again.",
+            );
             setStatus("retry");
           }
         }
@@ -271,7 +284,8 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
             : "Not signed in yet. Try again.",
       );
       setStatus("retry");
-    } catch {
+    } catch (err) {
+      console.warn("CliSetupButton: setup failed", shapeOf(err));
       setHint("That didn't finish. Try again.");
       setStatus("retry");
     }
@@ -287,7 +301,7 @@ export function CliSetupButton({ tool, problem, label, retry, primary, className
         disabled={status === "working"}
         className={className}
       >
-        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (label ?? "Sign in")}
+        {status === "working" ? (missing ? "Installing…" : "Waiting for sign in…") : (missing ? "Install" : "Sign in")}
       </Button>
       {status === "retry" && (
         <span className="text-[11px] text-muted-foreground">{hint}</span>

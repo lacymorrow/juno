@@ -46,6 +46,73 @@ pub fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())
 }
 
+/// Which session owns a step that some other task is going to run (LAC-9971).
+///
+/// [`scope_session`] carries the owner down one task's await chain, which is
+/// enough for every step Juno runs itself. The Claude CLI's `computer` steps
+/// are not among them: the CLI is a subprocess, so it calls Juno's own MCP
+/// server over loopback and the action runs on an axum task that is inside no
+/// scope at all. Without an owner those steps emit no `session_id`, set no
+/// `current_action`, and the roster shows a session doing nothing while the
+/// pointer moves across the screen.
+///
+/// The key is the CLI's own `tool_use` id. Juno reads it out of the stream
+/// inside the turn's scope, and the CLI hands the same id back on the MCP call
+/// in `params._meta["claudecode/toolUseId"]` (wire-verified on `claude`
+/// 2.1.337, on both the one-shot and the `--input-format stream-json` paths).
+/// Keying on the call rather than on the connection is what makes this right
+/// for turn N of a persistent session and for an adopted warm spare: an
+/// `Mcp-Session-Id` is minted once per CLI *process*, so it cannot name the
+/// turn, and the one thing Juno could put in the `--mcp-config` to name a
+/// process is a per-launch id, which that file cannot carry — it is
+/// pid-scoped and shared, deliberately, so the warm spare's fingerprint
+/// matches the turn that adopts it.
+/// A `BTreeMap` because `BTreeMap::new` is a `const fn` and `HashMap::new` is
+/// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
+/// one entry per in-flight out-of-band step, which is the width of one tool
+/// batch.
+static STEP_OWNERS: std::sync::Mutex<
+    std::collections::BTreeMap<String, Arc<crate::agents::AgentSession>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// One session's claim on one out-of-band step, released when dropped.
+///
+/// A guard rather than a `release` call so a claim cannot outlive the turn
+/// that made it: the step's own bookkeeping holds it (see `PendingTools` on
+/// the Claude CLI path), and every path that ends a step drops it, a dropped
+/// future included. A leaked claim would pin a finished session in memory and
+/// hand its id to whatever reused the `tool_use` id next.
+pub struct StepOwner {
+    tool_use_id: String,
+}
+
+/// Claim `tool_use_id` for the session in scope.
+///
+/// `None`, claiming nothing, when no session is in scope: the headless and
+/// test paths, and a turn the CLI started on its own. Nothing is inserted in
+/// that case, so there is nothing to leak and nothing to release.
+pub fn claim_step(tool_use_id: &str) -> Option<StepOwner> {
+    let session = event_session()?;
+    let mut owners = STEP_OWNERS.lock().ok()?;
+    owners.insert(tool_use_id.to_string(), session);
+    Some(StepOwner {
+        tool_use_id: tool_use_id.to_string(),
+    })
+}
+
+/// The session that owns `tool_use_id`, while its claim is still held.
+pub fn step_owner(tool_use_id: &str) -> Option<Arc<crate::agents::AgentSession>> {
+    STEP_OWNERS.lock().ok()?.get(tool_use_id).cloned()
+}
+
+impl Drop for StepOwner {
+    fn drop(&mut self) {
+        if let Ok(mut owners) = STEP_OWNERS.lock() {
+            owners.remove(&self.tool_use_id);
+        }
+    }
+}
+
 /// What the roster shows while a step runs: the step's title, or its tool name
 /// when the title is empty. `None` when the step ends, however it ends.
 fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
@@ -1947,6 +2014,61 @@ mod tests {
         let seen = scope_session(session, async { current_session_id() }).await;
         assert_eq!(seen, Some(id));
         assert_eq!(current_session_id(), None);
+    }
+
+    /// A session to claim steps for. The ids are per-test strings because
+    /// `STEP_OWNERS` is one process-wide map and tests share a process.
+    async fn a_session() -> Arc<crate::agents::AgentSession> {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        match registry.create("t".to_string()).await {
+            Ok(session) => session,
+            Err(e) => panic!("could not create a test session: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_step_names_its_session_from_another_task() {
+        let session = a_session().await;
+        let id = session.id().to_string();
+        let guard = scope_session(session, async { claim_step("toolu_claimed") }).await;
+        assert!(
+            guard.is_some(),
+            "a session was in scope, so it should claim"
+        );
+        // The point of the map: read from a task that is in no scope at all,
+        // which is where the MCP server's axum task reads it.
+        let seen = tokio::spawn(async { step_owner("toolu_claimed") })
+            .await
+            .expect("the reader task should not panic");
+        assert_eq!(seen.map(|s| s.id().to_string()), Some(id));
+        assert_eq!(current_session_id(), None);
+    }
+
+    #[tokio::test]
+    async fn a_released_claim_names_nobody() {
+        let session = a_session().await;
+        {
+            let _guard = scope_session(session, async { claim_step("toolu_released") }).await;
+            assert!(step_owner("toolu_released").is_some());
+        }
+        assert!(
+            step_owner("toolu_released").is_none(),
+            "dropping the claim must take the session out of the map"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_claimed_outside_a_session_claims_nothing() {
+        assert!(claim_step("toolu_unscoped").is_none());
+        assert!(
+            step_owner("toolu_unscoped").is_none(),
+            "nothing should be inserted when no session is in scope"
+        );
     }
 
     #[test]

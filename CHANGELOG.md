@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.341] - 2026-12-06
+
+### Added
+
+- **agents:** every agent event carries its session (LAC-9898) (#1200) (98f23ba2)
+- **cli:** tripwire for a permission pin that stops holding (LAC-8393) (#1208) (fb6126ce)
+
+### Fixed
+
+- **providers:** CLI setup card follow-ups from the #1186 review (LAC-9854) (#1188) (d5971061)
+- **cli-approval:** Critical floor asks in every permission mode (LAC-8390) (#1210) (cff6bc99)
+
 ## [0.8.339] - 2026-12-06
 
 ### Added
@@ -2205,7 +2217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.339...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.341...HEAD
+[0.8.341]: https://github.com/lacymorrow/juno/compare/cua-v0.8.340...v0.8.341
 [0.8.339]: https://github.com/lacymorrow/juno/compare/cua-v0.8.338...v0.8.339
 [0.8.338]: https://github.com/lacymorrow/juno/compare/cua-v0.8.337...v0.8.338
 [0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
