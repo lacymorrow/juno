@@ -168,6 +168,7 @@ impl SettingsManager {
         // Every section goes to the store and to disk as one write, so no
         // other save can land between two of its sections.
         self.write_entries(Self::entries_of(settings)?).await?;
+        crate::agents::set_first_session_color(&settings.floating_bar.agent_cursor_color);
 
         // A whole-settings write changes every section, so it says so about
         // every section. See `emit_every_section_changed`.

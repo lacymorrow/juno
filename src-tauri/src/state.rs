@@ -583,8 +583,9 @@ impl AppState {
             // anthropic_computer_use.rs; the parallel cap of 12 mirrors the
             // orchestrator's max_parallel_tasks so we don't outrun the
             // higher-level scheduler. Note the cap exceeds the
-            // five-color SESSION_COLOR_SLOTS palette — sessions 6-12 reuse
-            // colors of sessions 1-7 (ColorAllocator wraps mod palette size).
+            // five-color SESSION_COLOR_SLOTS palette — sessions 6-10 reuse
+            // colors of sessions 1-5 and 11-12 those of 1-2 (ColorAllocator
+            // wraps mod palette size).
             // Which colors a sixth session should get is open on LAC-9903.
             agent_sessions: Arc::new(AgentSessionRegistry::new(
                 12,
