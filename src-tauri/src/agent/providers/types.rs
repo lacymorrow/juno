@@ -343,6 +343,12 @@ pub struct ModelDefinition {
     /// - `computer_20251124` only: Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 4.6
     /// - `computer_20250124` only: Haiku 4.5
     ///
+    /// **Those four groups are a dated snapshot, not a spec.** The live
+    /// Availability section is the authority; re-derive from it rather than
+    /// extending this list, which is only as good as its date. Reading a
+    /// dated claim in this file as a current rule is what produced both of
+    /// the defects LAC-10022 fixed.
+    ///
     /// This doc comment used to say "lists this model under `supportedModels`".
     /// Do not go back to that. `supportedModels` was a frontmatter block
     /// holding the page's *general* computer-use list, Haiku 4.5 and the then
