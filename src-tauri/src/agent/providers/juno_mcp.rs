@@ -175,6 +175,20 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
     Ok(ENDPOINT.get_or_init(|| endpoint).clone())
 }
 
+/// Juno's own `computer` tool as the Claude CLI names it.
+///
+/// The CLI prefixes an MCP tool with the server it came from, so Juno's tool
+/// arrives as `mcp__<server>__computer`, where `<server>` is the key
+/// [`mcp_config`] writes. A test below fails if the two drift apart.
+///
+/// This is the name to match on, never the friendly one: [`friendly_tool_name`]
+/// strips the prefix, and `computer` with the prefix off is a name anybody's
+/// MCP server may use. Account connectors load by default (LAC-4056), so one
+/// is reachable in an ordinary turn, and Juno does not run it (LAC-10031).
+///
+/// [`friendly_tool_name`]: crate::agent::tool_title::friendly_tool_name
+pub const CLI_COMPUTER_TOOL: &str = "mcp__juno__computer";
+
 /// The `--mcp-config` contents pointing the CLI at this server.
 pub fn mcp_config(endpoint: &Endpoint) -> Value {
     json!({
@@ -1293,6 +1307,25 @@ mod tests {
         assert_eq!(server["type"], "http");
         assert_eq!(server["url"], "http://127.0.0.1:51234/mcp");
         assert_eq!(server["headers"]["Authorization"], "Bearer secret");
+    }
+
+    /// `CLI_COMPUTER_TOOL` spells out a prefix this config decides. Renaming
+    /// the server key here would silently stop every match on that constant
+    /// from recognising Juno's own tool, which is the LAC-10031 bug again
+    /// with the blame moved one file over.
+    #[test]
+    fn the_cli_tool_name_follows_the_server_key_in_the_config() {
+        let config = mcp_config(&test_endpoint());
+        let servers = config["mcpServers"]
+            .as_object()
+            .expect("mcpServers is an object");
+        let keys: Vec<&String> = servers.keys().collect();
+        assert_eq!(keys.len(), 1, "one server, so one prefix: {keys:?}");
+        assert_eq!(
+            CLI_COMPUTER_TOOL,
+            format!("mcp__{}__computer", keys[0]).as_str(),
+            "rename the server and CLI_COMPUTER_TOOL has to move with it"
+        );
     }
 
     #[test]

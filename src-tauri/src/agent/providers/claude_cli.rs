@@ -108,7 +108,9 @@ pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -
 
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
 use crate::agent::providers::{claude_cli_session, cli_approval, cli_gate_watch, juno_mcp};
-use crate::agent::tool_title::{describe_tool_call, friendly_tool_name, step_title};
+use crate::agent::tool_title::{
+    describe_tool_call, friendly_tool_name, is_juno_computer_tool, step_title,
+};
 use crate::agent::traits::AgentBrain;
 use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
@@ -2756,9 +2758,10 @@ fn final_tool_input(partial_json: &str) -> Value {
 }
 
 /// Open the durable row for a tool call whose arguments are final, and start
-/// its clock. Skips `computer`: Juno's own MCP server writes that row itself
-/// with richer metadata (AX fields, screenshot). Calling it twice for one id
-/// is a no-op, so the whole-message fallback cannot double a streamed row.
+/// its clock. Skips Juno's own `computer` tool: Juno's MCP server writes that
+/// row itself with richer metadata (AX fields, screenshot). Calling it twice
+/// for one id is a no-op, so the whole-message fallback cannot double a
+/// streamed row.
 pub(super) fn begin_tool_step(
     app_handle: &Option<tauri::AppHandle>,
     pending_tools: &mut PendingTools,
@@ -2779,7 +2782,13 @@ pub(super) fn begin_tool_step(
     // It is also the only MCP tool that needs this: the Mac app, settings and
     // schedule tools emit no step events of their own, so the rows they get
     // are the renderer's, written inside the turn's scope and tagged already.
-    if label == "computer" {
+    //
+    // Matched on the name the CLI sent, not on `label`: with the prefix
+    // stripped, a `computer` tool from any other MCP server reads the same,
+    // and taking this branch for one would skip the durable row its server
+    // does not write and book its step to a session Juno never ran it in
+    // (LAC-10031).
+    if is_juno_computer_tool(name) {
         // Announced so its result can close it and take its indicator down.
         pending_tools.announced_entry(tool_use_id, &label);
         pending_tools.claim_out_of_band(tool_use_id);
@@ -3733,6 +3742,43 @@ mod tests {
         assert!(crate::agent::tool_logger::step_owner("owner-bash").is_none());
         let step = pending_tools.get("owner-bash").expect("announced");
         assert!(step.durable, "Bash still opens its durable row");
+    }
+
+    /// Somebody else's MCP server may expose a tool called `computer`, and the
+    /// CLI loads account connectors by default (LAC-4056), so one reaches an
+    /// ordinary turn. With the prefix stripped it is indistinguishable from
+    /// Juno's, which is why the match is on the whole name: Juno does not run
+    /// this tool, so no server writes its row and nothing may claim its step
+    /// (LAC-10031).
+    #[tokio::test]
+    async fn another_servers_computer_tool_gets_a_row_and_is_not_claimed() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-foreign",
+                "mcp__other__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-foreign").is_none(),
+            "Juno does not run this tool, so it owns no step"
+        );
+        let step = pending_tools
+            .get("owner-foreign")
+            .expect("announced like any other watched tool");
+        assert!(
+            step.durable,
+            "nobody else writes this row, so the renderer has to"
+        );
+        assert!(
+            step.started.is_some(),
+            "a durable row without a clock reports no elapsed time"
+        );
     }
 
     /// `begin_tool_step` is documented as a no-op the second time for one id,
