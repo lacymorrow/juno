@@ -346,7 +346,7 @@ const SETTINGS_FLAG: &str = "--settings";
 ///   closes a precondition rather than a live hole, but the cwd itself is now
 ///   a guarantee: `current_dir` is set unconditionally, to an absolute path,
 ///   on the one constructor. The "one constructor" half is a test too
-///   now: `claude_command_is_the_only_spawn_site_in_claude_cli_claude_cli_session_and_cli_approval` in `cli_gate_watch`
+///   now: `claude_command_is_the_only_spawn_site` in `cli_gate_watch`
 ///   fails if a second `Command::new` appears outside test code (LAC-8393).
 ///   And the pin itself has a runtime tripwire there: a gated tool that runs
 ///   with no `approve` call behind it is logged and said in the chat. So both

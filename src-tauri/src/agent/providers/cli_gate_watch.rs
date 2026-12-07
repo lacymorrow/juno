@@ -159,23 +159,53 @@ pub fn notice() -> &'static str {
      Settings until it is sorted out."
 }
 
-/// Tell the person, as a message of its own and not as words in the model's
-/// reply (LAC-9951). Riding the turn's own message id put the notice into
-/// the saved history as something the model said; a separate id keeps it a
-/// notice. No spoken content, so nobody is read it aloud. Same shape as
-/// `retired_model::announce`: a complete stream cycle with no `agent_state`,
+/// Tell the person, as a notice of its own and not as words in the model's
+/// reply (LAC-9951). It used to ride the turn's own message id through
+/// `emit_streaming_text_chunk`, which recorded it under that id and so saved
+/// it into history as something the model said. Now it is its own message,
+/// marked `notice` the way onboarding's messages are, so the chat renders it
+/// as app guidance and an export leaves it out of what was said. No spoken
+/// content, so nobody is read it aloud. No `agent_state` on the end event,
 /// which the chat treats as closing one message and not the run.
 pub fn announce(app_handle: &tauri::AppHandle) {
+    use tauri::Emitter;
     let message_id = uuid::Uuid::new_v4().to_string();
-    let text = notice().to_string();
-    crate::agent::tool_logger::emit_stream_start(app_handle, message_id.clone());
-    crate::agent::tool_logger::emit_streaming_text_chunk(
-        app_handle,
-        text.clone(),
-        Some(message_id.clone()),
-        None,
-    );
-    crate::agent::tool_logger::emit_stream_end(app_handle, message_id, text);
+    for (event, payload) in notice_events(&message_id) {
+        if let Err(e) = app_handle.emit(event, payload) {
+            tracing::warn!("[CliGateWatch] failed to emit {event}: {e}");
+        }
+    }
+}
+
+/// The three stream events [`announce`] sends, built apart so a test can
+/// read them with no `AppHandle`.
+fn notice_events(message_id: &str) -> [(&'static str, serde_json::Value); 3] {
+    use crate::constants::events::streaming;
+    let text = notice();
+    [
+        (
+            streaming::STREAM_START,
+            serde_json::json!({ "message_id": message_id, "notice": true }),
+        ),
+        (
+            streaming::TEXT_STREAM,
+            serde_json::json!({
+                "chunk": text,
+                "message_id": message_id,
+                "tts_content": null,
+                "metadata": { "has_spoken_content": false, "spoken_text": null }
+            }),
+        ),
+        (
+            streaming::STREAM_END,
+            serde_json::json!({
+                "message_id": message_id,
+                "complete_text": text,
+                "is_jsx": false,
+                "notice": true
+            }),
+        ),
+    ]
 }
 
 /// The loud log line, naming the cause.
@@ -325,6 +355,24 @@ mod tests {
         );
     }
 
+    /// The notice is a notice: flagged on start and end, never spoken, and
+    /// no `agent_state`, so it cannot end the run it interrupts.
+    #[test]
+    fn the_notice_is_flagged_unspoken_and_does_not_end_the_run() {
+        let events = notice_events("n1");
+        let (start, chunk, end) = (&events[0].1, &events[1].1, &events[2].1);
+        assert_eq!(start["notice"], true);
+        assert_eq!(end["notice"], true);
+        assert!(chunk["tts_content"].is_null());
+        assert_eq!(chunk["metadata"]["has_spoken_content"], false);
+        assert!(end.get("agent_state").is_none());
+        for (_, payload) in &events {
+            assert_eq!(payload["message_id"], "n1");
+        }
+        assert_eq!(chunk["chunk"], notice());
+        assert_eq!(end["complete_text"], notice());
+    }
+
     /// Last turn's approvals cannot cover this turn's write.
     #[test]
     fn a_new_turn_is_not_covered_by_an_older_turns_approvals() {
@@ -433,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_command_is_the_only_spawn_site_in_claude_cli_claude_cli_session_and_cli_approval() {
+    fn claude_command_is_the_only_spawn_site() {
         let sites = spawn_sites(&provider_files());
         assert_eq!(
             sites,
