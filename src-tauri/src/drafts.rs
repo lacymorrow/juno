@@ -322,6 +322,38 @@ pub(crate) fn show(app: &AppHandle, id: &str) {
     }
 }
 
+/// Queued text carried into a chat goes ahead of what its box already held, as
+/// the box itself joins text handed back to it (`joinDrafts`).
+fn join_carried(carried: &str, existing: &str) -> String {
+    match (carried.is_empty(), existing.is_empty()) {
+        (_, true) => carried.to_string(),
+        (true, false) => existing.to_string(),
+        (false, false) => format!("{carried}\n{existing}"),
+    }
+}
+
+/// [`show`], with the text taken off the queue when the person moved to this
+/// chat. Leaving a chat with messages still queued is moving on with them, so
+/// they become this chat's draft rather than the old one's (LAC-10151). A
+/// half-typed draft already saved stays with the chat it was typed in.
+pub(crate) fn show_carrying(
+    app: &AppHandle,
+    id: &str,
+    carried: Option<crate::message_queue::Draft>,
+) {
+    let carried = carried.filter(|d| !d.text.is_empty() || !d.images.is_empty());
+    if let Some(carried) = carried {
+        let current = load(app, id);
+        let text = join_carried(&carried.text, &current.text);
+        let mut images = carried.images;
+        images.extend(current.images.unwrap_or_default());
+        if let Err(e) = store_draft(app, id, &text, Some(images.as_slice())) {
+            log::warn!("[Drafts] could not carry queued messages into the chat: {e}");
+        }
+    }
+    show(app, id);
+}
+
 /// The draft for the conversation on screen.
 #[tauri::command]
 pub async fn get_draft(app: AppHandle, state: State<'_, AppState>) -> Result<Draft, String> {
@@ -362,6 +394,13 @@ mod tests {
 
     fn typed(entries: &mut Entries, slot: &str, owner: &str, text: &str) {
         put(entries, slot, owner, text, None);
+    }
+
+    #[test]
+    fn carried_queue_text_goes_ahead_of_the_chats_own_draft() {
+        assert_eq!(join_carried("Lima\nMike", ""), "Lima\nMike");
+        assert_eq!(join_carried("", "half typed"), "half typed");
+        assert_eq!(join_carried("Lima", "half typed"), "Lima\nhalf typed");
     }
 
     #[test]

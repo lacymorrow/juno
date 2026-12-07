@@ -1534,7 +1534,10 @@ describe("IslandBar: the full chat's New chat and Settings, as the Pill pane has
     expect(chat.stop).not.toHaveBeenCalled();
   });
 
-  it("New chat stops an answer still arriving first", async () => {
+  // Rust stops the answer inside `new_conversation`, after it takes the queue
+  // for the new chat's box. A stop from the page first would hand queued
+  // messages back to the old chat's box, which saves them there (LAC-10151).
+  it("New chat mid-answer leaves the stop to Rust, so queued messages reach the new chat", async () => {
     standInRust();
     const view = renderWithAnswer();
     await escape();
@@ -1545,10 +1548,13 @@ describe("IslandBar: the full chat's New chat and Settings, as the Pill pane has
     view.rerender(<IslandBar />);
     expect(face()).toBe("chat");
     chat.stop.mockClear();
+    invoke.mockClear();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "New chat" }));
     });
-    expect(chat.stop).toHaveBeenCalledTimes(1);
+    expect(chat.stop).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("stop_all_operations");
+    expect(invoke).toHaveBeenCalledWith("new_conversation");
   });
 
   it("Settings opens the Settings window", async () => {
@@ -1650,17 +1656,19 @@ describe("IslandBar: new chat", () => {
     expect(chat.startNewChat).not.toHaveBeenCalled();
   });
 
-  it("stops an answer still arriving before it starts again", async () => {
+  it("starts again mid-answer through Rust, which stops the answer", async () => {
     renderWithAnswer();
     await send(UI.BAR_STATES_AGENT_RESPONDING);
     await act(async () => {
       eventHandlers.get(EVENTS.BAR_TOGGLE_PANE)?.(null);
     });
     chat.stop.mockClear();
+    invoke.mockClear();
     await act(async () => {
       fireEvent.click(screen.getByTestId("island-new-chat"));
     });
-    expect(chat.stop).toHaveBeenCalled();
+    expect(chat.stop).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledWith("new_conversation");
   });
 
   it("the chat face has a + that keeps it the chat face", async () => {

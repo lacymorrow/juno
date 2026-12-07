@@ -707,12 +707,11 @@ export function IslandBar() {
 
   // ── New chat: the tray, the right-click menu, Cmd+N, the + in a header ──
   //
-  // The Pill's rule: stop an answer still arriving (rotating under a live
-  // stream left it landing in a conversation nobody could see), start a fresh
-  // conversation in Rust, clear the screen, and leave the caret in the box.
-  // The chat face stays the chat face, empty with its example prompts.
-  const workingRef = useRef(working);
-  workingRef.current = working;
+  // The Pill's rule: start a fresh conversation in Rust, clear the screen,
+  // and leave the caret in the box. Rust stops an answer still arriving and
+  // carries queued messages into the new chat's box (LAC-10151). Stopping
+  // here first would hand them back to the old chat's box, which saves them
+  // there. The chat face stays the chat face, empty with its example prompts.
   const mainWindowOpenRef = useRef(false);
   useEventListener(EVENTS.BAR_MAIN_WINDOW_OPENED, () => {
     mainWindowOpenRef.current = true;
@@ -722,7 +721,6 @@ export function IslandBar() {
   });
   const startNewChat = useCallback(() => {
     void (async () => {
-      if (workingRef.current) await chat.stop();
       await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION).catch(() => {});
       chat.startNewChat();
       setAnswerOpen(false);
@@ -734,7 +732,7 @@ export function IslandBar() {
       activateWindow();
       focusComposer();
     })();
-  }, [chat.stop, chat.startNewChat, focusComposer]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [chat.startNewChat, focusComposer]); // eslint-disable-line react-hooks/exhaustive-deps
   // While the full-size window is up it owns the conversation and answers
   // the menu itself.
   useEventListener(EVENTS.MENU_NEW_CHAT_REQUESTED, () => {
