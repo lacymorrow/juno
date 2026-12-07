@@ -269,6 +269,103 @@ fn load_parakeet(_dir: &Path) -> Result<Arc<dyn TranscriptionEngine>, String> {
     Err("Parakeet runs on Apple Silicon only".into())
 }
 
+/// LAC-10128 scratch diagnostic. Not for merge.
+fn diagnose(
+    harness: &Harness,
+    row: &str,
+    model: &Path,
+    engine: &Arc<dyn TranscriptionEngine>,
+    fixtures: &[Fixture],
+) {
+    let Ok(wanted) = std::env::var("JUNO_SCORE_DIAG") else {
+        return;
+    };
+    let wanted: Vec<&str> = wanted.split(',').collect();
+    for fixture in fixtures.iter().filter(|f| wanted.contains(&f.id.as_str())) {
+        let id = &fixture.id;
+        for i in 0..3 {
+            for cut in [true, false] {
+                let r = harness.dictate(engine, fixture, cut);
+                println!("DIAG {row} {id} try{i} cut={cut}: {r:?}");
+            }
+        }
+        let Ok(audio) = fixture.audio.resampled(16_000) else {
+            continue;
+        };
+        let a = audio.samples;
+        let win = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt();
+        let levels: Vec<f32> = a.chunks_exact(1600).map(win).collect();
+        println!(
+            "DIAG {row} {id} len {:.2}s 100ms levels: {:?}",
+            a.len() as f32 / 16_000.0,
+            levels
+                .iter()
+                .map(|l| (l * 10_000.0).round() / 10_000.0)
+                .collect::<Vec<_>>()
+        );
+        let first = levels.iter().position(|&l| l >= 0.003).unwrap_or(0);
+        let trim_from = first.saturating_sub(3) * 1600;
+        let trimmed = a[trim_from..].to_vec();
+        let peak = levels.iter().copied().fold(0.0_f32, f32::max).max(1e-9);
+        let louder = |s: &[f32]| s.iter().map(|x| x * (0.1 / peak)).collect::<Vec<f32>>();
+        let variants: Vec<(&str, Vec<f32>)> = vec![
+            ("full", a.clone()),
+            ("trim", trimmed.clone()),
+            ("gain-20", louder(&a)),
+            ("trim+gain-20", louder(&trimmed)),
+        ];
+        for (name, v) in &variants {
+            let out = engine
+                .create_session()
+                .and_then(|mut s| s.transcribe_final(v));
+            println!("DIAG {row} {id} direct {name}: {out:?}");
+        }
+        if model.is_file() {
+            let mut params = whisper_rs::WhisperContextParameters::default();
+            params.use_gpu(false);
+            let Some(p) = model.to_str() else { continue };
+            let Ok(ctx) = whisper_rs::WhisperContext::new_with_params(p, params) else {
+                continue;
+            };
+            for (name, v) in &variants {
+                let Ok(mut state) = ctx.create_state() else {
+                    continue;
+                };
+                let mut fp =
+                    whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::BeamSearch {
+                        beam_size: 2,
+                        patience: 1.0,
+                    });
+                fp.set_n_threads(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(2, 8) as i32,
+                );
+                fp.set_temperature(0.0);
+                fp.set_suppress_blank(true);
+                fp.set_print_progress(false);
+                fp.set_print_realtime(false);
+                fp.set_entropy_thold(2.8);
+                fp.set_logprob_thold(-1.25);
+                if state.full(fp, v).is_err() {
+                    continue;
+                }
+                let n = state.full_n_segments().unwrap_or(0);
+                for k in 0..n {
+                    let text = state.full_get_segment_text(k).unwrap_or_default();
+                    let t0 = state.full_get_segment_t0(k).unwrap_or(-1);
+                    let t1 = state.full_get_segment_t1(k).unwrap_or(-1);
+                    let voiced = tauri_plugin_voice_transcription::caption_boilerplate::span_has_voiced_burst(v, t0 * 10, t1 * 10);
+                    println!(
+                        "DIAG {row} {id} seg {name}#{k}: {text:?} {t0}..{t1} cs voiced={voiced}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn two_places(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -289,6 +386,7 @@ fn score_row(
     fixtures: &[Fixture],
 ) -> Result<Scored, String> {
     let engine = load_engine(model)?;
+    diagnose(harness, id, model, &engine, fixtures);
     let dictionary: Vec<String> = DICTIONARY.iter().map(|w| w.to_string()).collect();
     let mut cut_total = WordErrors::default();
     let mut whole_total = WordErrors::default();

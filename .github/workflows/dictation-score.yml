@@ -55,6 +55,7 @@ jobs:
         env:
           # Through the environment, never spliced into the script.
           ROWS: ${{ inputs.rows }}
+          JUNO_SCORE_DIAG: quiet-1,quiet-2
         run: |
           set -euo pipefail
           read -r -a rows <<< "${ROWS:-}"
