@@ -227,7 +227,7 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // General
   { sectionId: "general", rowId: "auto-launch", label: "Open at login", keywords: "startup login boot autostart launch" },
   { sectionId: "general", rowId: "launch-greeting", label: "Say hello at launch", keywords: "greeting hello welcome back startup launch voice quiet" },
-  { sectionId: "general", rowId: "launch-animation", label: "Launch animation", keywords: "launch animation intro smoke fade in startup reveal motion reduce" },
+  { sectionId: "general", rowId: "launch-animation", label: "Animate her arrival", keywords: "launch animation intro smoke fade in startup reveal motion reduce" },
   { sectionId: "general", rowId: "big-cursor-enabled", label: "Enable big cursor", keywords: "cursor pointer magnify enlarge big" },
   { sectionId: "general", rowId: "cursor-color", label: "Cursor color", keywords: "cursor color colour glow agent pointer accent blue pink green orange purple" },
   { sectionId: "general", rowId: "bar-appearance", label: "Bar appearance", keywords: "bar appearance look style pill island orb halo avatar persona floating preview" },

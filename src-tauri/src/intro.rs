@@ -24,7 +24,7 @@
 //!
 //! Two of those "cannot be arranged" answers are the person's rather than an
 //! accident, and [`reveal`] asks them first, before anything is built or
-//! moved: the "Launch animation" switch (`floating_bar.launch_animation`, on
+//! moved: the "Animate her arrival" switch (`floating_bar.launch_animation`, on
 //! by default) and macOS Reduce Motion, which skips the smoke whatever the
 //! switch says because it is the person asking every app for less movement.
 //! Either way the bar appears at once and the greeting still gets its beat, so
@@ -335,6 +335,12 @@ pub fn bar_has_appeared() -> bool {
 /// produce one reveal between them, and showing a visible bar stays the no-op
 /// it always was.
 pub fn show_bar_with_reveal(app: &AppHandle) {
+    start_reveal(app, Preferences::Honour);
+}
+
+/// The body of [`show_bar_with_reveal`], with who gets a say made explicit so
+/// the developer control can ask for the smoke outright.
+fn start_reveal(app: &AppHandle, preferences: Preferences) {
     let Some(bar) = app.get_webview_window(window_labels::FLOATING_BAR) else {
         return;
     };
@@ -346,8 +352,11 @@ pub fn show_bar_with_reveal(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(reason) = reveal(&app).await {
-            debug!("[Intro] No reveal ({}); showing the bar plainly", reason);
+        if let Err(reason) = reveal(&app, preferences).await {
+            // Why the smoke did not happen explains a difference the person
+            // can see, so it is not a `debug!` line they would have to go
+            // looking for. Once per reveal.
+            info!("[Intro] No reveal ({}); showing the bar plainly", reason);
             show_bar_plainly(&app);
             give_greeting_beat();
             // A reveal that gave up early may hold a window it never used
@@ -468,20 +477,55 @@ fn build_window(app: &AppHandle, rect: Rect) -> Result<tauri::WebviewWindow, Str
     Ok(window)
 }
 
+/// Whose answer decides whether there is smoke.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preferences {
+    /// Launch, and the startup routes that end in "show the bar": the "Launch
+    /// animation" switch and macOS Reduce Motion each get a say.
+    Honour,
+    /// A press of "Replay intro". The press is itself someone asking to watch
+    /// the sequence, so neither the switch nor Reduce Motion stands in its
+    /// way: Reduce Motion is about movement nobody asked for, and this was
+    /// asked for. Without this the developer control is a silent no-op for
+    /// anyone who has either of them set.
+    Override,
+}
+
+/// Why there is no smoke, when the reason is the person's rather than an
+/// accident. `None` means go ahead.
+///
+/// Reduce Motion wins over the switch, in that direction only: the system
+/// preference is the person asking every app for less movement, so it skips
+/// the smoke even with the switch on, and it can never force the smoke on.
+fn skip_reason(reduce_motion: bool, switch_on: bool) -> Option<&'static str> {
+    if reduce_motion {
+        Some("macOS Reduce Motion is on")
+    } else if !switch_on {
+        Some("the launch animation is off")
+    } else {
+        None
+    }
+}
+
 /// Is the launch reveal switched on? An unreadable store counts as on, the
 /// behaviour every install had before there was a switch.
 async fn launch_animation_on(app: &AppHandle) -> bool {
     match crate::settings::manager::SettingsManager::new(app.clone()) {
-        Ok(manager) => manager
-            .get_floating_bar_settings()
-            .await
-            .map(|bar| bar.launch_animation)
-            .unwrap_or(true),
-        Err(_) => true,
+        Ok(manager) => match manager.get_floating_bar_settings().await {
+            Ok(bar) => bar.launch_animation,
+            Err(e) => {
+                debug!("[Intro] Could not read the launch animation switch ({e}); taking it as on");
+                true
+            }
+        },
+        Err(e) => {
+            debug!("[Intro] No settings manager to read the launch animation switch ({e}); taking it as on");
+            true
+        }
     }
 }
 
-/// Save the "Launch animation" switch. Used by the Settings window and by the
+/// Save the "Animate her arrival" switch. Used by the Settings window and by the
 /// agent's `settings` tool.
 #[tauri::command]
 pub async fn set_launch_animation(app: AppHandle, enabled: bool) -> Result<(), String> {
@@ -502,20 +546,18 @@ pub async fn set_launch_animation(app: AppHandle, enabled: bool) -> Result<(), S
 /// [`intro_ready`], and that is the moment the window is shown and the clock
 /// starts, so the first frame drawn is the first frame seen. If the frontend
 /// never asks, the bar is shown at [`READY_WAIT`] and the window goes away.
-async fn reveal(app: &AppHandle) -> Result<(), String> {
-    // Both ways of saying "no smoke", before anything is built or moved. The
-    // caller's error path is what "no reveal" means: the bar is shown plainly
-    // and the greeting still gets its beat, so turning the animation off never
-    // costs the person the hello as well.
-    //
-    // Reduce Motion wins over the switch, in that direction only: the system
-    // preference is the person asking every app for less movement, so it skips
-    // the smoke even with the switch on. It cannot force the smoke on.
-    if crate::platform::reduce_motion::reduce_motion() {
-        return Err("macOS Reduce Motion is on".into());
-    }
-    if !launch_animation_on(app).await {
-        return Err("the launch animation is off".into());
+async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), String> {
+    // "No smoke", before anything is built or moved. The caller's error path
+    // is what "no reveal" means: the bar is shown plainly and the greeting
+    // still gets its beat, so turning the animation off never costs the
+    // person the hello as well.
+    if preferences == Preferences::Honour {
+        if let Some(reason) = skip_reason(
+            crate::platform::reduce_motion::reduce_motion(),
+            launch_animation_on(app).await,
+        ) {
+            return Err(reason.into());
+        }
     }
 
     let bar = app
@@ -666,12 +708,17 @@ fn take_plan() -> Result<Option<IntroPlan>, String> {
 
 /// Run the reveal again on the bar that is already on screen. A developer
 /// control: the only way to watch the sequence without relaunching.
+///
+/// It overrides both the switch and Reduce Motion ([`Preferences::Override`]),
+/// because pressing it is the ask. Honouring them here would make the one
+/// control whose whole purpose is to show the sequence do nothing at all, and
+/// do it silently.
 #[tauri::command]
 pub async fn replay_intro(app: AppHandle) -> Result<(), String> {
     if let Some(bar) = app.get_webview_window(window_labels::FLOATING_BAR) {
         bar.hide().map_err(|e| e.to_string())?;
     }
-    show_bar_with_reveal(&app);
+    start_reveal(&app, Preferences::Override);
     Ok(())
 }
 
@@ -837,15 +884,53 @@ mod tests {
     }
 
     /// The switch and `enable_animations` are separate fields: turning the
-    /// reveal off must not read as "no animations anywhere", which is what
-    /// reusing that older, inert field would have meant.
+    /// reveal off must leave that older, inert field alone, rather than
+    /// reading as "no animations anywhere", which is what reusing it would
+    /// have meant.
     #[test]
-    fn the_switch_is_not_the_older_enable_animations_field() {
+    fn turning_the_reveal_off_leaves_enable_animations_alone() {
         let off = crate::settings::FloatingBarSettings {
             launch_animation: false,
             ..crate::settings::FloatingBarSettings::default()
         };
-        assert!(!off.launch_animation);
         assert!(off.enable_animations);
+    }
+
+    #[test]
+    fn the_switch_on_and_no_reduce_motion_is_the_smoke() {
+        assert_eq!(skip_reason(false, true), None);
+    }
+
+    #[test]
+    fn the_switch_off_skips_the_smoke() {
+        assert_eq!(
+            skip_reason(false, false),
+            Some("the launch animation is off")
+        );
+    }
+
+    /// Reduce Motion is the person asking every app for less movement, so it
+    /// skips the smoke with the switch still on.
+    #[test]
+    fn reduce_motion_skips_the_smoke_with_the_switch_on() {
+        assert_eq!(skip_reason(true, true), Some("macOS Reduce Motion is on"));
+    }
+
+    /// And it wins in that direction only. The exact reason is the assertion:
+    /// reading the switch first would answer "the launch animation is off"
+    /// here, which is the same skip for the wrong stated cause, and the only
+    /// case where the two orders disagree.
+    #[test]
+    fn reduce_motion_wins_over_the_switch_and_never_forces_the_smoke_on() {
+        assert_eq!(skip_reason(true, false), Some("macOS Reduce Motion is on"));
+    }
+
+    /// The developer control asks for the smoke outright, so the two answers
+    /// that are the person's preference are not its answers.
+    #[test]
+    fn the_two_ways_of_saying_no_smoke_are_distinct_from_overriding_them() {
+        assert_ne!(Preferences::Honour, Preferences::Override);
+        assert!(skip_reason(true, false).is_some());
+        assert!(skip_reason(false, false).is_some());
     }
 }
