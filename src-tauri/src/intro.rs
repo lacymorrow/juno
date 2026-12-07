@@ -352,16 +352,20 @@ fn start_reveal(app: &AppHandle, preferences: Preferences) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(reason) = reveal(&app, preferences).await {
+        if let Err(no_reveal) = reveal(&app, preferences).await {
             // A skip the person chose explains a difference they can see, so
             // it is worth an `info!` they do not have to go looking for. The
             // other reasons are failures to arrange the reveal (no display,
             // no window) and were `debug!` before the switch existed; raising
             // those too would make every plain-show noisier for nothing.
-            if is_a_choice(&reason) {
-                info!("[Intro] No reveal ({}); showing the bar plainly", reason);
-            } else {
-                debug!("[Intro] No reveal ({}); showing the bar plainly", reason);
+            match &no_reveal {
+                NoReveal::Chosen(skip) => info!(
+                    "[Intro] No reveal ({}); showing the bar plainly",
+                    skip.explain()
+                ),
+                NoReveal::CouldNotArrange(reason) => {
+                    debug!("[Intro] No reveal ({}); showing the bar plainly", reason)
+                }
             }
             show_bar_plainly(&app);
             give_greeting_beat();
@@ -497,6 +501,58 @@ enum Preferences {
     Override,
 }
 
+/// A skip the person asked for, as a variant rather than a message.
+///
+/// Every variant is by construction the person's own standing preference, so
+/// [`NoReveal::Chosen`] can key the `info!` on the variant alone: a new one
+/// needs no classifier to recognise it and no test to police that classifier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Skip {
+    /// The person asked macOS for less movement.
+    ReduceMotion,
+    /// The person turned "Animate her arrival" off.
+    SwitchOff,
+}
+
+impl Skip {
+    /// The log's words for it. Display only: nothing branches on this.
+    fn explain(self) -> &'static str {
+        match self {
+            Self::ReduceMotion => "macOS Reduce Motion is on",
+            Self::SwitchOff => "the launch animation is off",
+        }
+    }
+}
+
+/// Why there was no reveal, in the two kinds the caller treats differently.
+///
+/// The two used to share one `String` and be told apart by comparing it
+/// against the reason constants. That is the string-based error detection
+/// `src-tauri/CLAUDE.md` rules out, and it put the log level one bare literal
+/// away from being wrong with nothing to catch it.
+enum NoReveal {
+    /// The person's standing preference. Worth an `info!`: it explains a
+    /// difference they can see.
+    Chosen(Skip),
+    /// The reveal could not be arranged (no display, no window, no bar). These
+    /// logged at `debug!` before the switch existed and stay there.
+    CouldNotArrange(String),
+}
+
+// Both conversions exist so every `?`, `ok_or` and `map_err` inside [`reveal`]
+// keeps working unchanged: those are all the cannot-arrange-it paths.
+impl From<String> for NoReveal {
+    fn from(reason: String) -> Self {
+        Self::CouldNotArrange(reason)
+    }
+}
+
+impl From<&str> for NoReveal {
+    fn from(reason: &str) -> Self {
+        Self::CouldNotArrange(reason.to_string())
+    }
+}
+
 /// Why there is no smoke, when the reason is the person's rather than an
 /// accident. `None` means go ahead.
 ///
@@ -507,33 +563,17 @@ enum Preferences {
 /// Reduce Motion wins over the switch, in that direction only: the system
 /// preference is the person asking every app for less movement, so it skips
 /// the smoke even with the switch on, and it can never force the smoke on.
-fn skip_reason(
-    preferences: Preferences,
-    reduce_motion: bool,
-    switch_on: bool,
-) -> Option<&'static str> {
+fn skip_reason(preferences: Preferences, reduce_motion: bool, switch_on: bool) -> Option<Skip> {
     if preferences == Preferences::Override {
         return None;
     }
     if reduce_motion {
-        Some(SKIP_REDUCE_MOTION)
+        Some(Skip::ReduceMotion)
     } else if !switch_on {
-        Some(SKIP_SWITCH_OFF)
+        Some(Skip::SwitchOff)
     } else {
         None
     }
-}
-
-/// The person asked macOS for less movement.
-const SKIP_REDUCE_MOTION: &str = "macOS Reduce Motion is on";
-/// The person turned "Animate her arrival" off.
-const SKIP_SWITCH_OFF: &str = "the launch animation is off";
-
-/// Did the person ask for this skip, or did the reveal simply fail to happen?
-/// Only the first is worth an `info!`: the rest are the pre-existing
-/// cannot-arrange-it paths, which logged at `debug!` before this switch.
-fn is_a_choice(reason: &str) -> bool {
-    reason == SKIP_REDUCE_MOTION || reason == SKIP_SWITCH_OFF
 }
 
 /// Is the launch reveal switched on? An unreadable store counts as on, the
@@ -575,7 +615,7 @@ pub async fn set_launch_animation(app: AppHandle, enabled: bool) -> Result<(), S
 /// [`intro_ready`], and that is the moment the window is shown and the clock
 /// starts, so the first frame drawn is the first frame seen. If the frontend
 /// never asks, the bar is shown at [`READY_WAIT`] and the window goes away.
-async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), String> {
+async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), NoReveal> {
     // "No smoke", before anything is built or moved. The caller's error path
     // is what "no reveal" means: the bar is shown plainly and the greeting
     // still gets its beat, so turning the animation off never costs the
@@ -583,12 +623,12 @@ async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), String>
     // Both reads happen on the override path too, which costs one store read
     // on a developer control and buys the whole decision being one pure,
     // tested function instead of a guard here that no test can reach.
-    if let Some(reason) = skip_reason(
+    if let Some(skip) = skip_reason(
         preferences,
         crate::platform::reduce_motion::reduce_motion(),
         launch_animation_on(app).await,
     ) {
-        return Err(reason.into());
+        return Err(NoReveal::Chosen(skip));
     }
 
     let bar = app
@@ -936,57 +976,29 @@ mod tests {
 
     #[test]
     fn the_switch_off_skips_the_smoke() {
-        assert_eq!(
-            skip_reason(Honour, false, false),
-            Some("the launch animation is off")
-        );
+        assert_eq!(skip_reason(Honour, false, false), Some(Skip::SwitchOff));
     }
 
     /// Reduce Motion is the person asking every app for less movement, so it
     /// skips the smoke with the switch still on.
     #[test]
     fn reduce_motion_skips_the_smoke_with_the_switch_on() {
-        assert_eq!(
-            skip_reason(Honour, true, true),
-            Some("macOS Reduce Motion is on")
-        );
+        assert_eq!(skip_reason(Honour, true, true), Some(Skip::ReduceMotion));
     }
 
-    /// And it wins in that direction only. The exact reason is the assertion:
-    /// reading the switch first would answer "the launch animation is off"
-    /// here, which is the same skip for the wrong stated cause, and the only
-    /// case where the two orders disagree.
+    /// And it wins in that direction only. The exact variant is the assertion:
+    /// reading the switch first would answer [`Skip::SwitchOff`] here, which is
+    /// the same skip for the wrong stated cause, and the only case where the
+    /// two orders disagree.
     #[test]
     fn reduce_motion_wins_over_the_switch_and_never_forces_the_smoke_on() {
-        assert_eq!(
-            skip_reason(Honour, true, false),
-            Some("macOS Reduce Motion is on")
-        );
+        assert_eq!(skip_reason(Honour, true, false), Some(Skip::ReduceMotion));
     }
 
     /// Replay asks for the smoke outright, so neither answer that is the
     /// person's standing preference is its answer. Every input that skips
     /// under `Honour` must go ahead under `Override`, or the one control
     /// whose purpose is to show the sequence shows nothing.
-    /// The log level is chosen from the reason string, so the classifier has
-    /// to recognise everything [`skip_reason`] can return. A new reason added
-    /// as a bare literal rather than a `SKIP_*` const would log at `debug!`
-    /// and go unexplained; this reddens instead.
-    #[test]
-    fn every_reason_the_decision_gives_is_a_choice_the_log_explains() {
-        for (reduce, switch_on) in [(true, true), (true, false), (false, false)] {
-            let reason = skip_reason(Honour, reduce, switch_on)
-                .expect("a skip is expected for this combination");
-            assert!(
-                is_a_choice(reason),
-                "{reason:?} is a preference skip but would log at debug!"
-            );
-        }
-        // A failure to arrange the reveal is not a choice, so it stays at
-        // `debug!` the way it did before the switch existed.
-        assert!(!is_a_choice("no display to put it on"));
-    }
-
     #[test]
     fn replay_overrides_reduce_motion_and_the_switch() {
         for (reduce, switch_on) in [(true, true), (true, false), (false, false), (false, true)] {
