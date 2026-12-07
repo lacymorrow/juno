@@ -76,6 +76,39 @@ pub fn is_near_silent(audio: &[f32], sample_rate: u32) -> bool {
         .all(|frame| rms(frame) < NEAR_SILENT_RMS)
 }
 
+/// Quiet kept on each side of the speech by [`trim_quiet_edges`].
+pub const EDGE_PAD_MS: u32 = 300;
+
+/// `audio` without the near-silence before its first sound and after its
+/// last, keeping [`EDGE_PAD_MS`] of it on each side.
+///
+/// For Parakeet. Its front end scales each mel band by that band's mean and
+/// spread over the **whole** input, so a long quiet lead-in sets the scale and
+/// a quiet word after it lands far outside what the model was trained on. The
+/// CTC model then writes blank on every frame: 3.2 s of room noise before a
+/// "thank you" at -40 dBFS came back empty, the same word after 0.2 s came
+/// back whole, and trimming the 3.2 s to any pad from 0.1 to 1 s brought it
+/// back at -40, -30 and -20 dBFS (LAC-10128). "Sound" is a [`FRAME_MS`] frame
+/// at [`NEAR_SILENT_RMS`] or over, the level [`decode_segment`] gates on, so
+/// nothing that gate would decode is cut away. Audio with no such frame is
+/// returned whole; the gate is what skips it.
+pub fn trim_quiet_edges(audio: &[f32], sample_rate: u32) -> &[f32] {
+    let frame = frame_len(sample_rate);
+    let mut loud = audio
+        .chunks(frame)
+        .enumerate()
+        .filter(|(_, f)| rms(f) >= NEAR_SILENT_RMS)
+        .map(|(i, _)| i);
+    let Some(first) = loud.next() else {
+        return audio;
+    };
+    let last = loud.last().unwrap_or(first);
+    let pad = (sample_rate as u64 * EDGE_PAD_MS as u64 / 1000) as usize;
+    let start = (first * frame).saturating_sub(pad);
+    let end = ((last + 1) * frame).saturating_add(pad).min(audio.len());
+    &audio[start..end]
+}
+
 /// Finds safe cut points in a growing recording.
 ///
 /// Fed the raw capture as it arrives (any chunk size, any rate). Keeps one
@@ -783,6 +816,36 @@ mod tests {
         let soft: Vec<f32> = speech(800, RATE).iter().map(|s| s * 0.3).collect();
         let audio = cat(&[speech(4_000, RATE), soft, speech(2_000, RATE)]);
         assert!(feed(&mut CommitPlanner::new(RATE), &audio, 160).is_empty());
+    }
+
+    #[test]
+    fn quiet_edges_are_trimmed_to_the_pad() {
+        // quiet-2's shape: a long quiet lead-in, a short word, a quiet tail.
+        let audio = cat(&[quiet(3_200, RATE), speech(500, RATE), quiet(1_000, RATE)]);
+        let ms = |ms: usize| ms * RATE as usize / 1000;
+        assert_eq!(
+            trim_quiet_edges(&audio, RATE),
+            &audio[ms(3_200 - 300)..ms(3_200 + 500 + 300)]
+        );
+        // At the microphone's rate too.
+        let rate = 48_000;
+        let audio = cat(&[quiet(3_000, rate), speech(500, rate)]);
+        assert_eq!(trim_quiet_edges(&audio, rate), &audio[2_700 * 48..]);
+    }
+
+    #[test]
+    fn edges_shorter_than_the_pad_and_pauses_inside_are_kept() {
+        let short = cat(&[quiet(200, RATE), speech(500, RATE), quiet(100, RATE)]);
+        assert_eq!(trim_quiet_edges(&short, RATE), &short[..]);
+        let paused = cat(&[speech(300, RATE), quiet(2_000, RATE), speech(300, RATE)]);
+        assert_eq!(trim_quiet_edges(&paused, RATE), &paused[..]);
+    }
+
+    #[test]
+    fn audio_with_nothing_to_hear_is_returned_whole() {
+        let silent = quiet(2_000, RATE);
+        assert_eq!(trim_quiet_edges(&silent, RATE), &silent[..]);
+        assert!(trim_quiet_edges(&[], RATE).is_empty());
     }
 
     #[test]
