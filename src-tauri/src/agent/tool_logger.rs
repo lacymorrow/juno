@@ -2133,6 +2133,84 @@ mod tests {
         );
     }
 
+    /// One session claiming the same id twice, which is the case `Arc::ptr_eq`
+    /// cannot see: both claims hold the one `Arc`, so ptr-equality calls the
+    /// displaced guard the owner and evicts the live claim. Only a per-claim
+    /// token separates them, which is why [`StepOwner`] carries a generation
+    /// and not the session pointer. Without this test the suite is green under
+    /// either implementation, so the reasoning in that doc comment would be an
+    /// unenforced claim (LAC-10026).
+    #[tokio::test]
+    async fn one_session_claiming_twice_releases_only_its_own_claim() {
+        let session = a_session().await;
+        let id = session.id().to_string();
+
+        let displaced = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_same_session")
+        })
+        .await;
+        let live = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_same_session")
+        })
+        .await;
+        assert_eq!(
+            step_owner("toolu_same_session").map(|s| s.id().to_string()),
+            Some(id.clone()),
+            "the session owns its own step"
+        );
+
+        drop(displaced);
+        assert_eq!(
+            step_owner("toolu_same_session").map(|s| s.id().to_string()),
+            Some(id),
+            "a displaced claim by the same session must not release the live one"
+        );
+
+        drop(live);
+        assert!(
+            step_owner("toolu_same_session").is_none(),
+            "the live claim still releases"
+        );
+    }
+
+    /// A displaced guard must also keep its hands off a *later* claim on the
+    /// same id, which is the realistic shape of this hazard: a `tool_use` id is
+    /// unique only as far as one CLI turn, so whatever reuses it next is most
+    /// likely the same session. Removing by key, or by session pointer, evicts
+    /// a claim made long after the guard stopped owning anything.
+    #[tokio::test]
+    async fn a_displaced_guard_does_not_evict_a_later_claim_on_the_same_id() {
+        let session = a_session().await;
+        let id = session.id().to_string();
+
+        let displaced = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        let live = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        drop(live);
+        assert!(
+            step_owner("toolu_reused_id").is_none(),
+            "the live claim released the step"
+        );
+
+        // The id comes round again while the first guard is still alive.
+        let reused = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        drop(displaced);
+        assert_eq!(
+            step_owner("toolu_reused_id").map(|s| s.id().to_string()),
+            Some(id),
+            "a guard that owns nothing must not evict the claim holding the id now"
+        );
+        drop(reused);
+    }
+
     #[tokio::test]
     async fn a_step_claimed_outside_a_session_claims_nothing() {
         assert!(claim_step("toolu_unscoped").is_none());
