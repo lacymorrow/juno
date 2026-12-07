@@ -67,7 +67,11 @@ pub fn reduce_motion() -> bool {
             return reduced;
         }
     }
-    matches!(CACHED.load(Ordering::Relaxed), REDUCED)
+    // `==`, not `matches!`: a bare path in a pattern is a constant comparison
+    // only while a constant of that name is in scope. Rename `REDUCED` and the
+    // pattern form becomes an irrefutable binding that matches everything, so
+    // this would answer "reduced" for everyone. `==` cannot do that.
+    CACHED.load(Ordering::Relaxed) == REDUCED
 }
 
 /// `NSWorkspace`'s accessibility display options, and the thread check that
