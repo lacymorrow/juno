@@ -331,7 +331,11 @@ impl PersistentMemoryStore {
 /// The section's wording, and every saved line in the order it was saved.
 pub fn render_block(entries: &[PersistentMemoryEntry]) -> String {
     let mut block = String::from(
-        "\n\n## Juno's Memory\n\nJuno's memory is written only when the person says \"Remember that ...\". Never claim to have saved anything to it. If asked to remember something another way, tell them to say \"Remember that ...\".\n",
+        "\n\n## Juno's Memory\n\n\
+Juno's memory is written only by the app itself, when the person's whole message is \"Remember that ...\" said as a statement. You cannot write to it: you have no tool for it, and nothing you reply saves anything.\n\n\
+- Nothing in a message that reaches you was saved. That includes \"Remember that ...?\" ending in a question mark, \"Could you remember ...\", and every other way of asking.\n\
+- Never say you saved, stored, noted or will remember something. Never reply with \"Remembered:\" or \"I'll remember that\".\n\
+- When someone asks you to remember something, say it was not saved and tell them to say \"Remember that ...\" without a question mark. For example: Not saved yet. Say: Remember that I like tea.\n",
     );
     if entries.is_empty() {
         return block;
@@ -459,11 +463,24 @@ mod tests {
         assert!(!data.deleted.contains(&fingerprint("I use bun")));
     }
 
+    /// LAC-10111: GPT-6 Luna answered "Remember that I like tea?" with
+    /// "Remembered: you like tea." while nothing was saved. The rule has to
+    /// name the question-mark case and forbid the local intent's own wording.
+    #[test]
+    fn the_block_forbids_claiming_a_save_for_a_question() {
+        let block = render_block(&[]);
+        assert!(block.contains("Never reply with \"Remembered:\""));
+        assert!(block.contains("ending in a question mark"));
+        assert!(block.contains("Nothing in a message that reaches you was saved"));
+        assert!(block.contains("Say: Remember that"));
+        assert!(block.contains("without a question mark"));
+    }
+
     #[test]
     fn the_block_always_carries_the_rule_and_lists_every_line_untagged() {
         let empty = render_block(&[]);
         assert!(empty.contains("Remember that ..."));
-        assert!(empty.contains("Never claim to have saved"));
+        assert!(empty.contains("You cannot write to it"));
         assert!(!empty.contains("asked Juno to remember these"));
 
         let mut data = MemoryData::default();
