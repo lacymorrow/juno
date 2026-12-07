@@ -71,8 +71,9 @@ pub fn definition() -> ToolDefinition {
         description: "Juno's own settings. Use it when the person asks to change, find or \
             explain how Juno behaves (the launch greeting, voice, sounds, notifications, \
             shortcuts). A change is a `set` call made first; only then say it is done, and \
-            never claim a change you did not make with this tool. Examples: \"change my voice\", \"make the shortcut Fn+Space\", \
-            \"show me where the model setting is\". Actions: `list` (every setting, its key, \
+            never claim a change you did not make with this tool. Examples: \"change my \
+            voice\", \"make the shortcut Fn+Space\", \"show me where the model setting is\". \
+            Actions: `list` (every setting, its key, \
             pane and allowed values), `get` (current value and choices for one key), `set` \
             (change it; applies live, exactly as if the person changed it), `open` (the \
             Settings window, optionally on a pane), `highlight` (open the window on one \

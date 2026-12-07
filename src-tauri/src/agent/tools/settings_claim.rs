@@ -71,9 +71,31 @@ const CLAIMS: &[&str] = &[
     "now turned on",
 ];
 
-/// The phrase in `reply` that claims a change, if any.
+/// Words that tie a claim to Juno itself. A claim counts only alongside one
+/// of these: "I've changed the config file" at the end of a coding run made
+/// no settings call either, and is not what this log is for.
+const ABOUT_JUNO: &[&str] = &[
+    "greet",
+    "hello",
+    "voice",
+    "sound",
+    "speak",
+    "talk",
+    "notification",
+    "shortcut",
+    "startup",
+    "start up",
+    "launch",
+    "juno",
+    "setting",
+];
+
+/// The phrase in `reply` that claims a change to Juno, if any.
 pub fn claimed_change(reply: &str) -> Option<&'static str> {
     let reply = reply.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'");
+    if !ABOUT_JUNO.iter().any(|word| reply.contains(word)) {
+        return None;
+    }
     CLAIMS.iter().copied().find(|claim| reply.contains(claim))
 }
 
@@ -126,6 +148,11 @@ mod tests {
             "Do you want me to make the voice slower, or pick a different one?",
             "The launch greeting is on. Want me to turn it off?",
             "I can't change that one, it's protected. It's in Settings, under Privacy.",
+            "I\u{2019}d need to know which voice you mean before I change it.",
+            // Coding and computer-use runs change things without a settings call.
+            "I've changed the config file and the tests pass.",
+            "I'll stop here; the build is green.",
+            "Wi-Fi is now off.",
         ] {
             assert_eq!(claimed_change(reply), None, "false claim: {reply}");
         }
@@ -135,7 +162,7 @@ mod tests {
     /// never a slice of the reply.
     #[test]
     fn the_logged_phrase_is_a_constant() {
-        let claim = claimed_change("OK, I've TURNED it off").unwrap_or_default();
+        let claim = claimed_change("OK, I've TURNED the greeting off").unwrap_or_default();
         assert!(CLAIMS.contains(&claim));
     }
 
