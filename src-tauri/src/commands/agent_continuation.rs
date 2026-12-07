@@ -191,10 +191,19 @@ impl ContinuationManager {
             responses.insert(request_id.clone(), response.clone());
         }
 
-        // Notify waiting agent
-        let delivered = {
+        // Take the waiting side out under the lock, then release it before
+        // anything else: `cleanup_request` locks `continuation_notifiers`
+        // too, and a tokio mutex is not reentrant. Holding it across that
+        // call deadlocked every answer to a question that had already ended,
+        // so the Tauri command never returned and the row never settled.
+        let waiting = {
             let mut notifiers = self.continuation_notifiers.lock().await;
-            if let Some(tx) = notifiers.remove(&request_id) {
+            notifiers.remove(&request_id)
+        };
+
+        // Notify waiting agent
+        let delivered = match waiting {
+            Some(tx) => {
                 if tx.send(Some(response.clone())).is_err() {
                     warn!("Failed to send continuation response: receiver dropped (agent may have timed out)");
                     // Not an error: expected when the agent timed out. Clean
@@ -204,7 +213,8 @@ impl ContinuationManager {
                 } else {
                     true
                 }
-            } else {
+            }
+            None => {
                 warn!(
                     "No waiting agent found for continuation request: {} (may have timed out)",
                     request_id
@@ -464,13 +474,21 @@ mod tests {
     /// An answer to a question nobody is waiting on must say so. It used to
     /// return Ok and announce an approval, so a stale Continue read as
     /// "Continued" with no run behind it.
+    ///
+    /// Bounded, because the first version of this path did not return at all:
+    /// `respond_to_continuation` held the notifiers lock while
+    /// `cleanup_request` took it again, and the test sat for 86 minutes until
+    /// CI killed the job. A regression here must fail, not hang.
     #[tokio::test]
     async fn an_answer_to_an_ended_question_is_not_delivered() {
         let manager = ContinuationManager::new();
-        let delivered = manager
-            .respond_to_continuation("gone".to_string(), true, Some(20))
-            .await
-            .expect("responding never errors");
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.respond_to_continuation("gone".to_string(), true, Some(20)),
+        )
+        .await
+        .expect("an answer to an ended question returns instead of deadlocking")
+        .expect("responding never errors");
         assert!(!delivered);
     }
 
