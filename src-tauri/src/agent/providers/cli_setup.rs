@@ -272,6 +272,29 @@ async fn is_signed_in(tool: CliTool) -> bool {
     }
 }
 
+/// The tool's state right now, read from the tool. The button's text comes
+/// from this and never from the card's `problem` attribute, which a model can
+/// write: a model-authored card saying `problem="signed_out"` on a Mac with no
+/// CLI must not read "Sign in" and then install (LAC-10048).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CliStatus {
+    Missing,
+    SignedOut,
+    Ready,
+}
+
+/// The same checks `run_setup` makes, in the same order, without acting.
+pub async fn probe_status(tool: CliTool) -> CliStatus {
+    if !is_installed(tool).await {
+        CliStatus::Missing
+    } else if !is_signed_in(tool).await {
+        CliStatus::SignedOut
+    } else {
+        CliStatus::Ready
+    }
+}
+
 /// The one log line a step leaves: which step, how it ended, how much it said
 /// on stderr. Never the text: every log line lands in ~/Library/Logs/Juno for
 /// a week, and an installer's stderr can carry paths and tokens.
@@ -450,9 +473,39 @@ pub async fn cli_setup_run(
     Ok(outcome)
 }
 
+/// What the button should say for `tool`: `missing`, `signed_out` or `ready`.
+#[tauri::command]
+pub async fn cli_setup_status(tool: String) -> Result<CliStatus, String> {
+    let tool = CliTool::from_id(&tool).ok_or_else(|| "Unknown tool".to_string())?;
+    Ok(probe_status(tool).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_ids_match_problem_ids() {
+        // The button and the Rust card speak the same words (LAC-10048).
+        for (status, problem) in [
+            (CliStatus::Missing, CliProblem::Missing),
+            (CliStatus::SignedOut, CliProblem::SignedOut),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&status).ok(),
+                Some(format!("\"{}\"", problem.id()))
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&CliStatus::Ready).as_deref().ok(),
+            Some("\"ready\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_refuses_an_unknown_tool() {
+        assert!(cli_setup_status("nope".to_string()).await.is_err());
+    }
 
     #[test]
     fn ids_round_trip() {
