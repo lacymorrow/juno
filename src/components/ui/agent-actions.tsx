@@ -239,9 +239,12 @@ type CliSetupOutcome =
   | "busy";
 
 /** What `cli_setup_status` reads from the tool itself. */
-type CliStatus = "missing" | "signed_out" | "ready";
+type CliStatus = "missing" | "signed_out" | "ready" | "busy";
 
-const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready"];
+const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready", "busy"];
+
+/** How often a card waiting on another card's setup asks again. */
+const BUSY_RECHECK_MS = 2000;
 
 /**
  * Display only: Rust installs the tool or runs its sign-in, waits for the
@@ -263,11 +266,13 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
   const probeSeq = useRef(0);
 
-  const probe = useCallback(async () => {
+  // `fresh` skips the shared read cards take on mount (LAC-10071): after a
+  // press the label must reflect what the press changed.
+  const probe = useCallback(async (fresh: boolean) => {
     const seq = ++probeSeq.current;
     let next: CliStatus | null = null;
     try {
-      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool });
+      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool, fresh });
       next = typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null;
     } catch {
       next = null;
@@ -276,7 +281,7 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   }, [tool]);
 
   useEffect(() => {
-    void probe();
+    void probe(false);
     return () => {
       probeSeq.current++;
     };
@@ -284,6 +289,15 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
 
   const missing = cliStatus === "missing";
   const signedOut = cliStatus === "signed_out";
+  // Another card is setting this tool up. Wait for it instead of offering a
+  // press that could only answer "Already working on it."
+  const busy = cliStatus === "busy";
+
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => void probe(false), BUSY_RECHECK_MS);
+    return () => clearTimeout(timer);
+  }, [busy, probe]);
 
   const handleClick = useCallback(async () => {
     setStatus("working");
@@ -326,7 +340,7 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
       setStatus("retry");
     } finally {
       // The press may have installed without signing in: say what is left.
-      void probe();
+      void probe(true);
     }
   }, [tool, retry, probe]);
 
@@ -337,10 +351,10 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
         size="card"
         variant={primary ? "default" : "secondary"}
         onClick={handleClick}
-        disabled={status === "working"}
+        disabled={status === "working" || busy}
         className={className}
       >
-        {status === "working"
+        {status === "working" || busy
           ? missing ? "Installing…" : signedOut ? "Waiting for sign in…" : "Setting up…"
           : missing ? "Install" : signedOut ? "Sign in" : "Set up"}
       </Button>

@@ -12,9 +12,9 @@
 
 use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use serde::Serialize;
@@ -71,6 +71,8 @@ impl BusyGuard {
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
+        // A setup just changed the tool: no status read before now still holds.
+        SETUP_EPOCH.fetch_add(1, Ordering::SeqCst);
         self.0.store(false, Ordering::Release);
     }
 }
@@ -282,9 +284,96 @@ pub enum CliStatus {
     Missing,
     SignedOut,
     Ready,
+    /// A setup for this tool is running. The button waits instead of offering
+    /// a press that could only answer "Already working on it."
+    Busy,
 }
 
-/// The same checks `run_setup` makes, in the same order, without acting.
+/// How long a status read answers for a card that just mounted. A
+/// conversation with many setup cards opens with one CLI spawn, not one per
+/// card (LAC-10071).
+const STATUS_TTL: Duration = Duration::from_secs(5);
+
+/// Bumped each time a setup ends, so a read taken before or during it is
+/// never served after it.
+static SETUP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct StatusRead {
+    status: CliStatus,
+    /// When the probe began. A read is only as new as its start.
+    started: Instant,
+    epoch: u64,
+}
+
+/// Per tool, the last read. Holding the lock across the probe is the single
+/// flight: a caller that arrives mid-probe waits, then takes its answer.
+type StatusSlot = tokio::sync::Mutex<Option<StatusRead>>;
+static CLAUDE_STATUS: StatusSlot = tokio::sync::Mutex::const_new(None);
+static CODEX_STATUS: StatusSlot = tokio::sync::Mutex::const_new(None);
+
+/// Serve the cached read if it is still good, else probe once and keep it.
+/// `fresh` asks for a probe that began after this call did: the post-press
+/// read, which must see what the press changed.
+async fn read_through<F, Fut>(
+    slot: &StatusSlot,
+    setups: &AtomicU64,
+    fresh: bool,
+    probe: F,
+) -> CliStatus
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = CliStatus>,
+{
+    let asked = Instant::now();
+    let mut cached = slot.lock().await;
+    let epoch = setups.load(Ordering::SeqCst);
+    if let Some(read) = *cached {
+        let good = read.epoch == epoch
+            && if fresh {
+                read.started >= asked
+            } else {
+                asked.saturating_duration_since(read.started) < STATUS_TTL
+            };
+        if good {
+            return read.status;
+        }
+    }
+    let started = Instant::now();
+    let status = probe().await;
+    *cached = Some(StatusRead {
+        status,
+        started,
+        epoch,
+    });
+    status
+}
+
+fn setup_running(tool: CliTool) -> bool {
+    match tool {
+        CliTool::Claude => CLAUDE_BUSY.load(Ordering::SeqCst),
+        CliTool::Codex => CODEX_BUSY.load(Ordering::SeqCst),
+    }
+}
+
+/// The button's status: `Busy` while a setup holds the slot, else the tool's
+/// state through the shared read.
+async fn button_status(tool: CliTool, fresh: bool) -> CliStatus {
+    if setup_running(tool) {
+        return CliStatus::Busy;
+    }
+    let slot = match tool {
+        CliTool::Claude => &CLAUDE_STATUS,
+        CliTool::Codex => &CODEX_STATUS,
+    };
+    read_through(slot, &SETUP_EPOCH, fresh, || probe_status(tool)).await
+}
+
+/// Reads the tool's state: installed first, then signed in. This is the only
+/// place that order lives; `run_setup` branches on it, so the button's label
+/// and the press's action cannot drift apart (LAC-10071). Never returns
+/// `Busy`: that is the setup slot's state, not the tool's, and
+/// [`cli_setup_status`] adds it.
 pub async fn probe_status(tool: CliTool) -> CliStatus {
     if !is_installed(tool).await {
         CliStatus::Missing
@@ -429,13 +518,21 @@ pub async fn run_setup(tool: CliTool, retry_id: Option<&str>) -> SetupOutcome {
     let Some(_busy) = BusyGuard::acquire(tool) else {
         return SetupOutcome::Busy;
     };
-    if !is_installed(tool).await {
+    // Branch on the same read the button's label came from (LAC-10071).
+    let mut status = probe_status(tool).await;
+    if status == CliStatus::Missing {
         info!("[CliSetup] Installing {}", tool.id());
         if !install(tool).await || !is_installed(tool).await {
             return SetupOutcome::InstallFailed;
         }
+        // Installed now. An earlier sign-in may still be on this Mac.
+        status = if is_signed_in(tool).await {
+            CliStatus::Ready
+        } else {
+            CliStatus::SignedOut
+        };
     }
-    if !is_signed_in(tool).await {
+    if status == CliStatus::SignedOut {
         info!("[CliSetup] Signing in to {}", tool.id());
         sign_in(tool).await;
         if !is_signed_in(tool).await {
@@ -473,11 +570,13 @@ pub async fn cli_setup_run(
     Ok(outcome)
 }
 
-/// What the button should say for `tool`: `missing`, `signed_out` or `ready`.
+/// What the button should say for `tool`: `missing`, `signed_out`, `ready`,
+/// or `busy` while a setup runs. Cards mounting together share one probe;
+/// `fresh` (the read after a press) waits for a new one.
 #[tauri::command]
-pub async fn cli_setup_status(tool: String) -> Result<CliStatus, String> {
+pub async fn cli_setup_status(tool: String, fresh: Option<bool>) -> Result<CliStatus, String> {
     let tool = CliTool::from_id(&tool).ok_or_else(|| "Unknown tool".to_string())?;
-    Ok(probe_status(tool).await)
+    Ok(button_status(tool, fresh.unwrap_or(false)).await)
 }
 
 #[cfg(test)]
@@ -500,11 +599,79 @@ mod tests {
             serde_json::to_string(&CliStatus::Ready).as_deref().ok(),
             Some("\"ready\"")
         );
+        assert_eq!(
+            serde_json::to_string(&CliStatus::Busy).as_deref().ok(),
+            Some("\"busy\"")
+        );
+    }
+
+    /// A probe that counts its calls and takes a moment, like a CLI spawn.
+    fn counted(
+        calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        status: CliStatus,
+    ) -> impl std::future::Future<Output = CliStatus> {
+        let calls = calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            status
+        }
+    }
+
+    #[tokio::test]
+    async fn cards_mounting_together_share_one_probe() {
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = futures::future::join_all((0..20).map(|_| {
+            read_through(&slot, &setups, false, || {
+                counted(&calls, CliStatus::SignedOut)
+            })
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(reads.iter().all(|s| *s == CliStatus::SignedOut));
+    }
+
+    #[tokio::test]
+    async fn the_read_after_a_press_probes_again() {
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Missing)
+        })
+        .await;
+        let after = read_through(&slot, &setups, true, || counted(&calls, CliStatus::Ready)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(after, CliStatus::Ready);
+        // And the fresh read now serves the cards that mount next.
+        let next = read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Missing)
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(next, CliStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_finished_setup_retires_the_cached_read() {
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Missing)
+        })
+        .await;
+        setups.fetch_add(1, Ordering::SeqCst);
+        let after = read_through(&slot, &setups, false, || counted(&calls, CliStatus::Ready)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(after, CliStatus::Ready);
     }
 
     #[tokio::test]
     async fn status_refuses_an_unknown_tool() {
-        assert!(cli_setup_status("nope".to_string()).await.is_err());
+        assert!(cli_setup_status("nope".to_string(), None).await.is_err());
     }
 
     #[test]
@@ -647,11 +814,16 @@ mod tests {
 
     #[test]
     fn only_one_setup_runs_per_tool() {
+        let before = SETUP_EPOCH.load(Ordering::SeqCst);
         let first = BusyGuard::acquire(CliTool::Codex);
         assert!(first.is_some());
         assert!(BusyGuard::acquire(CliTool::Codex).is_none());
+        // A card that probes now reads `busy`, not the tool's stale state.
+        assert!(setup_running(CliTool::Codex));
         assert!(BusyGuard::acquire(CliTool::Claude).is_some());
         drop(first);
+        assert!(!setup_running(CliTool::Codex));
+        assert!(SETUP_EPOCH.load(Ordering::SeqCst) > before);
         assert!(BusyGuard::acquire(CliTool::Codex).is_some());
     }
 
