@@ -34,9 +34,15 @@ export interface SwatchPickerProps {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
+/** Model-written text going into a query: one line, control characters out, capped. */
+function clean(text: string | undefined, max: number): string {
+  // eslint-disable-next-line no-control-regex
+  return (text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
 /** The one query a swatch sends. Fixed, so a press always means the same thing. */
 export function repaintQuery({ hex, name, role }: Swatch): string {
-  return `Repaint the ${role?.trim() || "walls"} in ${name} ${hex.toUpperCase()}`;
+  return `Repaint the ${clean(role, 24) || "walls"} in ${clean(name, 40)} ${hex.toUpperCase()}`;
 }
 
 function SwatchRow({ swatch }: { swatch: Swatch }) {
@@ -95,8 +101,9 @@ export function SwatchPicker({ title, swatches = [], className }: SwatchPickerPr
       )}
       <CardContent>
         <ul className="divide-y divide-border">
-          {valid.map((s) => (
-            <SwatchRow key={`${s.hex}-${s.name}`} swatch={s} />
+          {valid.map((s, i) => (
+            // The model can repeat a swatch; the index keeps each row's own state.
+            <SwatchRow key={`${i}-${s.hex}`} swatch={s} />
           ))}
         </ul>
       </CardContent>

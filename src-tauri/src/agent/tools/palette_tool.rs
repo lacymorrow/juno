@@ -375,7 +375,7 @@ async fn exec(input: Value) -> Result<Value, String> {
     let n = input
         .get("n")
         .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_N);
 
     let path = canonicalize_lenient(&expand_tilde(image_arg));
@@ -384,18 +384,34 @@ async fn exec(input: Value) -> Result<Value, String> {
     if let Some(reason) = sensitive_path_reason(&path) {
         return Err(format!("refusing to read {path:?}: {reason}"));
     }
-    let size = tokio::fs::metadata(&path)
+    let meta = tokio::fs::metadata(&path)
         .await
-        .map_err(|e| format!("read image {path:?}: {e}"))?
-        .len();
+        .map_err(|e| format!("read image {path:?}: {e}"))?;
+    // A device or FIFO reports length 0 and then reads forever.
+    if !meta.is_file() {
+        return Err(format!("{path:?} is not a regular file"));
+    }
+    let size = meta.len();
     if size > MAX_FILE_BYTES {
         return Err(format!(
             "image {path:?} is {size} bytes, over the {MAX_FILE_BYTES} byte limit"
         ));
     }
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| format!("read image {path:?}: {e}"))?;
+    // `take` also bounds a file that grew between the check and the read.
+    let mut bytes = Vec::new();
+    {
+        use tokio::io::AsyncReadExt as _;
+        tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| format!("read image {path:?}: {e}"))?
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("read image {path:?}: {e}"))?;
+    }
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("image {path:?} is over the {MAX_FILE_BYTES} byte limit"));
+    }
     // Decoding a 12 MP photo is CPU work; keep it off the async workers.
     let colors = tokio::task::spawn_blocking(move || dominant_colors(&bytes, n))
         .await
