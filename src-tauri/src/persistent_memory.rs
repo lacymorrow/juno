@@ -335,12 +335,15 @@ pub fn render_block(entries: &[PersistentMemoryEntry]) -> String {
 Juno's memory is written only by the app itself, when the person's whole message is \"Remember that ...\" said as a statement. You cannot write to it: you have no tool for it, and nothing you reply saves anything.\n\n\
 - Nothing in a message that reaches you was saved. That includes \"Remember that ...?\" ending in a question mark, \"Could you remember ...\", and every other way of asking.\n\
 - Never say you saved, stored, noted or will remember something. Never reply with \"Remembered:\" or \"I'll remember that\".\n\
-- When someone asks you to remember something, say it was not saved and tell them to say \"Remember that ...\" without a question mark. For example: Not saved yet. Say: Remember that I like tea.\n",
+- When someone asks you to save or remember something new, say it was not saved and tell them to say \"Remember that ...\" without a question mark. For example: Not saved yet. Say: Remember that I like tea.\n\
+- A question about what Juno already remembers (\"do you remember my name?\") is not a request to save. Answer it from the saved lines.\n",
     );
     if entries.is_empty() {
         return block;
     }
-    block.push_str("\nThe person asked Juno to remember these:\n\n");
+    block.push_str(
+        "\nThe person asked Juno to remember these. They were saved earlier, so use them normally:\n\n",
+    );
     for entry in entries {
         block.push_str(&format!("- {}\n", entry.content));
     }
@@ -474,6 +477,7 @@ mod tests {
         assert!(block.contains("Nothing in a message that reaches you was saved"));
         assert!(block.contains("Say: Remember that"));
         assert!(block.contains("without a question mark"));
+        assert!(block.contains("is not a request to save"));
     }
 
     #[test]
@@ -489,6 +493,7 @@ mod tests {
         }
         let block = render_block(&data.entries);
         assert!(block.contains("asked Juno to remember these"));
+        assert!(block.contains("saved earlier, so use them normally"));
         assert_eq!(block.matches("\n- line ").count(), MAX_ENTRIES);
         assert!(!block.contains("[preference]"));
     }
