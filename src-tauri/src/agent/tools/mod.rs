@@ -37,6 +37,7 @@ pub mod enhanced_coding_tools;
 pub mod enhanced_visual_reasoning;
 pub mod exploration_reasoning; // Exploration-Then-Reasoning Paradigm from GUI-Xplore research
 pub mod image_tools; // Image generate + edit tools (LAC-4206; LAC-4204 extends)
+pub mod palette_tool; // dominant_colors: real colors out of a photo (LAC-4184)
 pub mod mac_apps; // Reminders, Calendar and Contacts through EventKit and Contacts
 pub mod mcp_integration;
 pub mod path_security; // Shared canonicalization + workspace-boundary enforcement for file tools

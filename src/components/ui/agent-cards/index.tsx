@@ -18,6 +18,8 @@ export { LinkCard } from "./link-card";
 export type { LinkCardProps } from "./link-card";
 export { ImageCard } from "./image-card";
 export type { ImageCardProps } from "./image-card";
+export { SwatchPicker } from "./swatch-picker";
+export type { SwatchPickerProps, Swatch } from "./swatch-picker";
 export { ListRow } from "./list-row";
 export { TaskSummaryCard } from "./task-summary-card";
 export type { TaskSummaryCardProps, TaskItem, TaskAction } from "./task-summary-card";
