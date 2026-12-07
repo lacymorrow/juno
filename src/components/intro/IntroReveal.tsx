@@ -22,9 +22,7 @@ import { COMMANDS } from "@/lib/constants.generated";
 import {
   FRAG,
   VERT,
-  prefersReducedMotion,
   progressAt,
-  shouldDraw,
   uniformsFor,
   type IntroPlan,
   type IntroUniforms,
@@ -52,11 +50,10 @@ export const IntroReveal = () => {
       } catch {
         return;
       }
+      // Reduce Motion is Rust's call alone: it is read live
+      // (`platform::reduce_motion`), so a reveal that honours it is never
+      // built, and one that reaches this page ("Replay intro") is meant to draw.
       if (cancelled) return;
-      // Reduce Motion, as the backstop for the mid-session change Rust cannot
-      // see, and off for a reveal that was asked for outright. The rule and
-      // why it is shaped this way are on `shouldDraw`.
-      if (!shouldDraw(plan, prefersReducedMotion())) return;
 
       try {
         renderer = new Renderer({ alpha: true, premultipliedAlpha: true });

@@ -16,12 +16,6 @@
 export interface IntroPlan {
   duration_ms: number;
   bar_at_ms: number;
-  /** Does this page's own Reduce Motion check still apply? Rust reads Reduce
-   *  Motion at launch and normally skips the reveal outright, so the check
-   *  here only catches it being switched on mid-session. False for a reveal
-   *  the person asked for outright ("Replay intro"), which overrides both the
-   *  switch and Reduce Motion, and has to override this too. */
-  honour_reduced_motion: boolean;
   /** The bar's drawn footprint, measured by the backend: its centre, size
    *  and corner radius. Only the centre is drawn from. The Pill reports its
    *  hit footprint, which is the shape plus the margin around it, so the
@@ -82,37 +76,6 @@ export interface IntroUniforms {
   uLightness: number;
   uRelief: number;
 }
-
-/** Does this person prefer reduced motion? Unknown counts as no. */
-export const prefersReducedMotion = (): boolean => {
-  try {
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  } catch {
-    return false;
-  }
-};
-
-/**
- * Does this page draw the reveal it has just been handed?
- *
- * Rust reads Reduce Motion too and normally skips a reveal outright, so the
- * answer here is only the backstop for the case it cannot see: Reduce Motion
- * switched on mid-session, after its value was read on the main thread at
- * launch. `honour_reduced_motion` is how a reveal turns that backstop off,
- * and "Replay intro" does: the press is itself someone asking to watch the
- * sequence, so an override that stopped at this line would draw nothing for
- * exactly the people who need that control.
- *
- * Declining is never free. Asking for the plan is what starts the backend's
- * clock, so a page that takes one and then draws nothing leaves the window up
- * and empty until `bar_at_ms` all the same.
- *
- * Pure, and separate from `prefersReducedMotion` so the rule can be tested
- * without a window: the backend half is a pure `skip_reason` for the same
- * reason.
- */
-export const shouldDraw = (plan: IntroPlan, osPrefersReducedMotion: boolean): boolean =>
-  !(plan.honour_reduced_motion && osPrefersReducedMotion);
 
 /**
  * Turn the plan into the first frame's uniforms.

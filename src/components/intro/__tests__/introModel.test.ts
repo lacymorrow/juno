@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { FRAG, LOOK, progressAt, shouldDraw, uniformsFor, type IntroPlan } from "../introModel";
+import { FRAG, LOOK, progressAt, uniformsFor, type IntroPlan } from "../introModel";
 
 const topCentre: IntroPlan = {
   duration_ms: 2600,
   bar_at_ms: 1000,
-  honour_reduced_motion: true,
   pill_x: 280,
   pill_y: 40,
   pill_w: 56,
@@ -81,30 +80,5 @@ describe("the shader", () => {
   it("leaves no hole under the bar: nothing in the shader knows the bar's shape", () => {
     expect(FRAG).not.toMatch(/sdRound|inside|hollow/);
     expect(FRAG).not.toMatch(/uHalf|uRadius/);
-  });
-});
-
-describe("shouldDraw", () => {
-  const launch = { ...topCentre, honour_reduced_motion: true };
-  const replay = { ...topCentre, honour_reduced_motion: false };
-
-  it("draws when nobody asked for less movement", () => {
-    expect(shouldDraw(launch, false)).toBe(true);
-  });
-
-  it("declines a launch reveal when Reduce Motion is on", () => {
-    expect(shouldDraw(launch, true)).toBe(false);
-  });
-
-  // The defect this guards: Rust overrides the switch and Reduce Motion for
-  // "Replay intro", and before the plan carried the override this line
-  // cancelled it, so the one control whose purpose is to show the sequence
-  // opened a window, drew nothing, and still waited out `bar_at_ms`.
-  it("draws a reveal that was asked for outright even with Reduce Motion on", () => {
-    expect(shouldDraw(replay, true)).toBe(true);
-  });
-
-  it("draws a reveal that was asked for outright when Reduce Motion is off too", () => {
-    expect(shouldDraw(replay, false)).toBe(true);
   });
 });

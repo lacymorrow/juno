@@ -126,16 +126,6 @@ const FALLBACK_PILL: (f64, f64) = (56.0, 16.0);
 pub struct IntroPlan {
     pub duration_ms: u64,
     pub bar_at_ms: u64,
-    /// Does the frontend's own Reduce Motion check still apply?
-    ///
-    /// Reduce Motion is read here too and normally skips the reveal outright,
-    /// so that check only catches it being switched on mid-session
-    /// ([`crate::platform::reduce_motion`]). A reveal the person asked for
-    /// outright has to clear it there as well as here: the page takes the plan
-    /// before it decides whether to draw, which is what starts this clock, so
-    /// a page that then declines leaves the window up and empty until
-    /// [`BAR_AT_MS`] all the same.
-    pub honour_reduced_motion: bool,
     /// The pill's centre inside the intro window.
     pub pill_x: f64,
     pub pill_y: f64,
@@ -208,10 +198,6 @@ pub fn place(pill: Rect, screen: Rect) -> (Rect, IntroPlan) {
     let plan = IntroPlan {
         duration_ms: DURATION_MS,
         bar_at_ms: BAR_AT_MS,
-        // Geometry does not know whose reveal this is; [`reveal`] sets it from
-        // the preferences. Honouring is the safe default, so a path that
-        // forgets to set it respects Reduce Motion rather than overrides it.
-        honour_reduced_motion: true,
         pill_x: pill_cx - x,
         pill_y: pill_cy - y,
         pill_w: pill.w,
@@ -515,20 +501,6 @@ enum Preferences {
     Override,
 }
 
-impl Preferences {
-    /// Does the frontend's own Reduce Motion media query still apply?
-    ///
-    /// Matched rather than compared against one variant, so a third has to
-    /// answer this question instead of silently inheriting
-    /// [`Self::Override`]'s answer.
-    fn honour_reduced_motion(self) -> bool {
-        match self {
-            Self::Honour => true,
-            Self::Override => false,
-        }
-    }
-}
-
 /// A skip the person asked for, as a variant rather than a message.
 ///
 /// Every variant is by construction the person's own standing preference, so
@@ -707,14 +679,6 @@ async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), NoRevea
         .and_then(|regions| drawn_bounds(origin, &regions))
         .unwrap_or_else(|| fallback_pill(origin, bar_size));
     let (rect, plan) = place(pill, screen);
-    // The page keeps its own Reduce Motion check as the backstop for a change
-    // made mid-session, which this process cannot see. A reveal that was asked
-    // for outright has to clear that one too, or the override stops at the
-    // boundary and Replay draws nothing for exactly the people it is for.
-    let plan = IntroPlan {
-        honour_reduced_motion: preferences.honour_reduced_motion(),
-        ..plan
-    };
 
     let window = match app
         .get_webview_window(window_labels::INTRO)
@@ -1047,23 +1011,5 @@ mod tests {
                 assert!(skip_reason(Honour, reduce, switch_on).is_some());
             }
         }
-    }
-
-    /// The other half of the override, and the half a pure `skip_reason` test
-    /// cannot see: the page decides for itself whether to draw, so an override
-    /// that does not reach it leaves Replay opening an empty window and
-    /// waiting out the clock behind it.
-    #[test]
-    fn replay_turns_off_the_pages_reduce_motion_backstop() {
-        assert!(Honour.honour_reduced_motion());
-        assert!(!Override.honour_reduced_motion());
-    }
-
-    /// The backstop is on unless a reveal turns it off, so geometry alone
-    /// never overrides Reduce Motion.
-    #[test]
-    fn a_plan_honours_reduce_motion_until_a_reveal_says_otherwise() {
-        let (_, plan) = place(pill_at(756.0, 70.0), SCREEN);
-        assert!(plan.honour_reduced_motion);
     }
 }
