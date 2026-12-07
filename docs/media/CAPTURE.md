@@ -113,6 +113,10 @@ shortcut-sentence-empty.png
 The changelog on junebug.ai and the social posts read from this folder, so a
 name has to make sense to someone who never saw the PR.
 
+No size or source suffix (`-2x`, `-ci`, `-retina`): every still is 2x by
+rule, so a suffix says nothing. A re-shoot replaces the old file in the same
+PR, so a folder never holds two candidates for one shot.
+
 ## Where it goes
 
 1. **The PR description**: every file embedded, stills as a light and dark
