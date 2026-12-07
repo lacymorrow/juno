@@ -116,6 +116,16 @@ describe("CliSetupButton", () => {
     expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
   });
 
+  it("says neutral \"Setting up…\" while working on an unrecognized problem (LAC-10041)", async () => {
+    let finish: (value: unknown) => void = () => {};
+    mockedInvoke.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(<CliSetupButton tool="claude" problem="whatever" />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+    expect(await screen.findByRole("button", { name: "Setting up…" })).toBeTruthy();
+    expect(screen.queryByText("Waiting for sign in…")).toBeNull();
+    await act(async () => finish("busy"));
+  });
+
   it("runs the setup in Rust and sends the refused message again", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen", conversation: "conv-a" } } : undefined,

@@ -641,6 +641,12 @@ mod tests {
         // a GUI-launched app does not control.
         assert!(CLAUDE_INSTALL_SCRIPT.contains("/usr/bin/curl"));
         assert!(CLAUDE_INSTALL_SCRIPT.contains("| /bin/bash"));
+        // And nothing beside them: a bare `curl` or `bash` added next to the
+        // absolute ones would pass both checks above (LAC-10041).
+        assert_eq!(
+            CLAUDE_INSTALL_SCRIPT,
+            "set -o pipefail; /usr/bin/curl -fsSL https://claude.ai/install.sh | /bin/bash"
+        );
     }
 
     #[tokio::test]
