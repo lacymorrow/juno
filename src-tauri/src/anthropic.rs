@@ -810,6 +810,17 @@ async fn announce_query_submission(
 /// itself is logged; its text never reaches the bar or the chat.
 const FAILED_REPLY: &str = "Something went wrong, so I stopped. Try again.";
 
+/// What the chat shows when the brain could not be built. A `NoProvider` error
+/// is already written for the person, so it is shown as is; anything else is
+/// Juno's own fault and gets `FAILED_REPLY`. The error chain only reaches the
+/// log (LAC-10112).
+fn brain_init_failure_reply(error: &AgentError) -> String {
+    match error {
+        AgentError::NoProvider(message) => message.clone(),
+        _ => FAILED_REPLY.to_string(),
+    }
+}
+
 /// What a person sees when a run hit Juno's step limit.
 const MAX_STEPS_REPLY: &str =
     "I stopped before finishing because it was taking too many steps. Ask me to keep going.";
@@ -1415,10 +1426,11 @@ async fn execute_agent_internal(
                             }
                         }
                     }
-                    let err_msg = format!("Failed to initialize single agent brain: {}", e);
-                    error!("{}", err_msg);
+                    // The chain goes to the log; the chat gets one sentence
+                    // written for the person (LAC-10112).
+                    error!("Failed to initialize single agent brain: {}", e);
+                    let reply = brain_init_failure_reply(&e);
 
-                    // Emit error via streaming events
                     let error_message_id = uuid::Uuid::new_v4().to_string();
                     crate::agent::tool_logger::emit_stream_start(
                         &app_handle,
@@ -1426,14 +1438,14 @@ async fn execute_agent_internal(
                     );
                     crate::agent::tool_logger::emit_streaming_text_chunk(
                         &app_handle,
-                        err_msg.clone(),
+                        reply.clone(),
                         Some(error_message_id.clone()),
                         None,
                     );
                     crate::agent::tool_logger::emit_stream_end(
                         &app_handle,
                         error_message_id,
-                        err_msg.clone(),
+                        reply.clone(),
                     );
                     let coordinator =
                         crate::commands::escape_key_coordinator::get_escape_key_coordinator();
@@ -1445,10 +1457,10 @@ async fn execute_agent_internal(
                         &app_handle,
                         &state,
                         crate::agents::AgentSessionStatus::Failed,
-                        &err_msg,
+                        &reply,
                     )
                     .await;
-                    return Err(err_msg);
+                    return Ok(QueryOutcome::Failed(reply));
                 }
             };
             info!("✅ Single agent brain initialized with enriched system prompt");
@@ -2619,7 +2631,25 @@ pub async fn clear_conversation_history(state: State<'_, AppState>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{is_jsx_content, AgentError, QueryOutcome, FAILED_REPLY};
+    use super::{brain_init_failure_reply, is_jsx_content, AgentError, QueryOutcome, FAILED_REPLY};
+
+    /// LAC-10112: with no AI set up the chat showed "Failed to initialize
+    /// single agent brain: Juno has no AI...". The person sees only the
+    /// sentence written for them.
+    #[test]
+    fn brain_init_failure_shows_the_person_facing_sentence_only() {
+        let message = crate::agent::providers::factory::NO_PROVIDER_MESSAGE;
+        let shown = brain_init_failure_reply(&AgentError::NoProvider(message.to_string()));
+        assert_eq!(shown, message);
+        assert!(!shown.contains("single agent brain"));
+        assert!(!shown.contains("Advanced on"));
+
+        // Anything else is Juno's own fault: the plain failure line, no chain.
+        let shown = brain_init_failure_reply(&AgentError::ConfigurationError(
+            "Unknown provider: 'x'".into(),
+        ));
+        assert_eq!(shown, FAILED_REPLY);
+    }
 
     /// LAC-9465: a run that failed inside the agent loop reached its caller as
     /// a plain success.
