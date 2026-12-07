@@ -17,7 +17,7 @@
 //!    [`STOCK_PHRASES`]. A stock phrase inside a sentence is speech.
 //! 2. The segment covers at least [`MIN_DROP_SECONDS`] of audio.
 //! 3. Spread over that span, the phrase is slower than
-//!    [`MIN_WORDS_PER_SECOND`] — slower than anyone talks. Boilerplate
+//!    [`MIN_WORDS_PER_SECOND`], slower than anyone talks. Boilerplate
 //!    invented for eight seconds of room noise is stamped across all eight
 //!    seconds; "thank you" actually spoken takes about a second.
 //!
@@ -28,11 +28,12 @@
 //!    alone would drop. The `no_speech_prob` that would answer this directly
 //!    is not exposed by whisper-rs 0.11 (whisper.cpp 1.5), so this rule looks
 //!    at the audio instead. A burst counts only if [`MIN_VOICED_WINDOWS`] of
-//!    any [`BURST_FRAME`] consecutive 100 ms windows are each above
-//!    [`VOICED_MIN_RMS`] and [`VOICED_OVER_MEDIAN`] times the span's median. One
-//!    keystroke is shorter than that, and so is a slow drift of fan noise, so
-//!    neither can protect a hallucination from the drop. A breath or cough of
-//!    speech level for 300 ms can, and is typed.
+//!    any [`BURST_FRAME`] consecutive 100 ms windows each stand
+//!    [`VOICED_OVER_MEDIAN`] times over the span's median, and the loudest of
+//!    them reaches [`VOICED_MIN_RMS`]. One keystroke is shorter than that, and
+//!    a slow drift of fan noise never stands out, so neither can protect a
+//!    hallucination from the drop. A cough, a sigh or a breath can, and is
+//!    typed.
 //!
 //! A segment is dropped only when rules 1 to 3 hold **and** rule 4 finds no
 //! burst, so a quiet speaker saying "Thank you." keeps it (their segment is
@@ -43,20 +44,44 @@
 //! trustworthy timestamps and is overwritten a moment later anyway.
 //!
 //! The two ways to be wrong are not equal. A hallucination typed is a nuisance;
-//! a real word eaten is the worse bug (juno#868). Rule 4 is the only one that
-//! can cause a false drop through a wrong threshold, and **it does not fully
-//! err toward keeping**: it is solid for ordinary speech and fragile for very
-//! quiet speech.
+//! a real word eaten is the worse bug (juno#868), and rule 4 is the only rule
+//! that can eat one through a wrong threshold. So it was tuned on recordings,
+//! leaning toward keeping.
 //!
-//! **Measured floor (LAC-9952, synthetic).** A 400 ms word shaped as a raised
-//! cosine over a 0.001 noise floor, tried at ten offsets across the 100 ms
-//! grid, is kept at every offset from crest RMS 0.05 up (0.02 keeps 1 of 10,
-//! 0.04 keeps 9). A two-syllable "thank you" with a 50 ms dip is kept at every
-//! offset from 0.04 up (0.02 keeps 4 of 10). The envelope reaches zero at both
-//! ends, so a real word is gentler than this. Below that level a quiet speaker's
-//! one stock phrase, stamped over 2 s or more at under 1 w/s, can be dropped.
-//! Lowering [`VOICED_MIN_RMS`] does not fix it: a one-word envelope at that level
-//! is also what a breath looks like, and the breath tests need it dropped.
+//! **Tuned on real clips (LAC-10034).** The recordings are in
+//! `tests/dictation/clips/`, credited in the README there, and the tests in
+//! `real_clips` below pin each result:
+//!
+//! - `speech-flame-thank-you-very-much.wav`, `speech-sapaa-im-fine-thank-you.wav`
+//!   (from 630 ms, the "thank you"), `speech-wodencafe-you.wav`,
+//!   `speech-grendelkhan-you.wav`: four people saying stock phrases, each set
+//!   so its loudest 100 ms is at a chosen level and placed after 2 to 3 s of
+//!   quiet, tried at 20 grid offsets.
+//! - `noise-heavy-breathing.wav`, `noise-laptop-keyboard.wav`: steady noise.
+//!   `noise-cough.wav`, `noise-sigh.wav`, `noise-breath.wav`,
+//!   `noise-typing.wav`: one-off sounds. All 3.5 s holds.
+//!
+//! The first version of rule 4 required all three windows to clear a 0.01
+//! floor. Real words do not hold their level for 300 ms: "you" and "thank
+//! you" put most of their energy in one or two windows, and the third sits at
+//! 0.18 to 0.29 of the peak. At -30 dBFS, which the bar meter calls a
+//! normal voice, it kept the two "you" recordings at 42 and 30 of 60 tries,
+//! and at -35 dBFS it kept only "thank you very much". So now only the
+//! loudest of the three must clear the floor, and the floor is 0.005: every
+//! speaker is kept at every try down to -40 dBFS, and 42 to 57 of 60 at -45
+//! dBFS. Below that a quiet speaker's lone stock phrase can still be dropped.
+//! The other two windows need only stand out from the median, and reach
+//! [`SUPPORT_MIN_RMS`], so that digital silence (median zero) cannot make every
+//! window stand out.
+//!
+//! What it still drops, at every gain tried (a quarter to four times the
+//! recording): steady noise, whose loudest window is at most 2.0 times its
+//! median, so [`VOICED_OVER_MEDIAN`] at 4.0 holds with room to spare; and
+//! typing, voiced at 1 of 20 offsets. What it keeps, and so types Whisper's
+//! "Thank you." over: a cough, a sigh, and a breath at the level it was
+//! recorded. Level and contrast cannot tell those from a word. The fixed-clip
+//! score carries all six holds with an empty reference, so whatever leaks is
+//! counted.
 //!
 //! **Long end.** The median is taken over the whole span, so once speech fills
 //! more than half of it the median is speech level, nothing is four times that,
@@ -64,11 +89,6 @@
 //! 2.3 s inside a 4.1 s stamp is therefore dropped; at 2.0 s of speech it is
 //! kept. Reaching it needs a span over 4 s, since no stock phrase is longer than
 //! five words, so it is rare. Pinned by test, not fixed.
-//!
-//! **Untuned.** `VOICED_MIN_RMS` (0.01), `VOICED_OVER_MEDIAN` (4.0) and
-//! `MIN_VOICED_WINDOWS` of `BURST_FRAME` (3 of 4) were chosen from reasoning and
-//! synthetic audio, not measured against recorded clips. Tune them against real
-//! quiet-room and quiet-speaker clips before trusting the margins.
 
 use tracing::info;
 
@@ -208,15 +228,20 @@ impl TimedSegment {
 const SAMPLE_RATE: i64 = 16_000;
 /// Analysis window for the burst check: 100 ms.
 const WINDOW: usize = 1_600;
-/// A window's RMS must reach this to count as speech at all. Untuned.
-const VOICED_MIN_RMS: f32 = 0.01;
-/// And be at least this many times the span's median window RMS. Untuned.
+/// The loudest window of a burst must reach this (-46 dBFS). Set on real
+/// clips; see the module docs. It was 0.01, which dropped real short words.
+const VOICED_MIN_RMS: f32 = 0.005;
+/// Every window counted toward a burst stands this many times over the span's
+/// median window RMS. Steady noise on the real clips peaks at 2.0.
 const VOICED_OVER_MEDIAN: f32 = 4.0;
+/// And reaches this (-60 dBFS), so a span of digital silence, whose median is
+/// zero, does not count every window as standing out.
+const SUPPORT_MIN_RMS: f32 = 0.001;
 /// Voiced windows needed inside any [`BURST_FRAME`] consecutive ones. A
 /// transient of 100 ms touches at most two windows, so it can never reach this.
 /// Three of four, not three in a row, because speech has a dip in it: the gap
 /// between two syllables ("thank you") is one quiet window, and a strict run
-/// would read it as two bursts of two. Untuned.
+/// would read it as two bursts of two.
 const MIN_VOICED_WINDOWS: usize = 3;
 /// How many consecutive windows the voiced count is taken over: 400 ms.
 const BURST_FRAME: usize = 4;
@@ -224,11 +249,11 @@ const BURST_FRAME: usize = 4;
 /// Does the audio in `start_ms..end_ms` contain a sustained burst of speech?
 ///
 /// True when [`MIN_VOICED_WINDOWS`] of any [`BURST_FRAME`] consecutive 100 ms
-/// windows are each loud in absolute terms and several times the span's median
-/// window level. Speech
-/// after a pause has that shape (quiet, then loud for a while); a steady or
-/// drifting fan, a breath, a cough or a keystroke does not. A span too short
-/// for a frame of four windows, or outside the buffer, is not judged voiced.
+/// windows stand well over the span's median window level, and the loudest of
+/// them is loud in absolute terms. Speech after a pause has that shape (quiet,
+/// then loud for a while); a steady or drifting fan or a keystroke does not. A
+/// span too short for a frame of four windows, or outside the buffer, is not
+/// judged voiced.
 pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool {
     let lo = (start_ms.max(0) * SAMPLE_RATE / 1000) as usize;
     let hi = ((end_ms.max(0) * SAMPLE_RATE / 1000) as usize).min(audio.len());
@@ -242,13 +267,12 @@ pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool 
     let mut sorted = levels.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2];
-    let voiced: Vec<bool> = levels
-        .iter()
-        .map(|&l| l >= VOICED_MIN_RMS && l >= VOICED_OVER_MEDIAN * median)
-        .collect();
-    voiced
-        .windows(BURST_FRAME)
-        .any(|frame| frame.iter().filter(|&&v| v).count() >= MIN_VOICED_WINDOWS)
+    let stands_out = |l: f32| l >= SUPPORT_MIN_RMS && l >= VOICED_OVER_MEDIAN * median;
+    levels.windows(BURST_FRAME).any(|frame| {
+        let mut out = frame.iter().copied().filter(|&l| stands_out(l));
+        let count = out.clone().count();
+        count >= MIN_VOICED_WINDOWS && out.any(|l| l >= VOICED_MIN_RMS)
+    })
 }
 
 /// Lowercased, with everything that is not a letter, a digit or a space
@@ -512,8 +536,8 @@ mod tests {
 
     #[test]
     fn a_breath_shaped_envelope_in_a_silent_hold_is_still_dropped() {
-        // 400 ms raised-cosine swell peaking at 0.015: only its crest clears
-        // 0.01, for less than 300 ms.
+        // 400 ms raised-cosine swell peaking at 0.015 over a 0.002 floor: only
+        // its crest stands 4x over the median, for less than 300 ms.
         let n = 6_400;
         let breath: Vec<f32> = noise(n, 0.015, 5)
             .iter()
@@ -546,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_quiet_speaker_saying_one_short_word_after_a_pause_is_kept() {
-        // RMS just over the 0.01 floor, 400 ms, three seconds into the hold.
+        // RMS 0.014, 400 ms, three seconds into the hold.
         // This is the false-drop direction: eating this word is the worse bug.
         let word = noise(6_400, 0.014, 9);
         let clip = floor_with(3.4, 0.001, 3_000, &word);
@@ -558,13 +582,22 @@ mod tests {
 
     #[test]
     fn a_sustained_sound_under_the_speech_floor_is_still_dropped() {
-        // 12x the floor and 400 ms long, but RMS 0.006: a soft breath, not a
-        // word. Only the absolute level separates it from speech.
-        let soft = noise(6_400, 0.006, 13);
+        // 8x the floor and 400 ms long, but RMS 0.004, under VOICED_MIN_RMS.
+        // Only the absolute level separates it from speech.
+        let soft = noise(6_400, 0.004, 13);
         let clip = floor_with(5.0, 0.0005, 2_000, &soft);
         let s = five_second_thank_you(&clip);
         assert!(!s.voiced);
         assert!(is_invented(&s));
+    }
+
+    #[test]
+    fn a_click_in_digital_silence_is_not_a_burst() {
+        // Median zero would make every window stand out next to the click,
+        // which is what SUPPORT_MIN_RMS is for.
+        let mut clip = vec![0.0; 5 * 16_000];
+        clip[32_000..33_600].copy_from_slice(&noise(1_600, 0.3, 3));
+        assert!(!span_has_voiced_burst(&clip, 0, 5_000));
     }
 
     #[test]
@@ -633,14 +666,15 @@ mod tests {
     #[test]
     fn a_modulated_word_is_kept_at_and_above_the_measured_floor() {
         // The flat-envelope test above hides the quiet end: real words swell and
-        // fall, so only their crest is at the stated level. These are the
-        // quietest crest RMS levels (to 0.01) that keep the word at every one of
-        // the ten grid offsets (LAC-9952), for a raised-cosine envelope that
-        // reaches zero at both ends, so harsher than a real syllable.
-        assert_eq!(offsets_kept(&one_word(), 0.05), 10);
-        assert_eq!(offsets_kept(&two_syllables(), 0.04), 10);
+        // fall, so only their crest is at the stated level. The quietest crest
+        // RMS (to 0.01) that keeps the word at every one of the ten grid
+        // offsets, for a raised-cosine envelope that reaches zero at both ends.
+        // It was 0.05 and 0.04 when every counted window had to clear the
+        // floor (LAC-9952); the real clips below are why that changed.
+        assert_eq!(offsets_kept(&one_word(), 0.02), 10);
+        assert_eq!(offsets_kept(&two_syllables(), 0.02), 10);
         // Everything louder keeps it too.
-        for crest in [0.06, 0.1, 0.3] {
+        for crest in [0.03, 0.05, 0.1, 0.3] {
             assert_eq!(offsets_kept(&one_word(), crest), 10, "{crest}");
             assert_eq!(offsets_kept(&two_syllables(), crest), 10, "{crest}");
         }
@@ -649,12 +683,10 @@ mod tests {
     #[test]
     fn a_modulated_word_below_the_floor_can_be_dropped() {
         // The honest other half, and why the docs state a floor instead of
-        // claiming the rule errs toward keeping. Measured, not hoped: at 0.02 the
-        // one-word envelope is kept at 1 of 10 offsets, the two-syllable one at
-        // 4 of 10. A one-word envelope at this level is also exactly what a
-        // breath looks like (see the breath test), so no threshold separates them.
-        assert!(offsets_kept(&one_word(), 0.02) <= 2);
-        assert!(offsets_kept(&two_syllables(), 0.02) <= 5);
+        // claiming the rule always keeps a word. At crest 0.01 (modelled at 5
+        // and 7 of 10 offsets) a quiet word can still be dropped.
+        assert!(offsets_kept(&one_word(), 0.01) < 10);
+        assert!(offsets_kept(&two_syllables(), 0.01) < 10);
     }
 
     /// Four-word boilerplate stamped over 4.1 s (0.98 w/s) of `speech_s` seconds
@@ -759,5 +791,111 @@ mod tests {
     #[test]
     fn a_dictation_that_is_only_thank_you_still_types_thank_you() {
         assert_eq!(keep_spoken(&[seg(" Thank you.", 20, 110)]), " Thank you.");
+    }
+
+    /// The recordings rule 4 was tuned on, listed in the module docs and
+    /// credited in `tests/dictation/README.md`.
+    mod real_clips {
+        use super::*;
+        use crate::clip_source::{at_peak_dbfs, room_noise, Clip};
+        use std::path::Path;
+
+        fn read(name: &str) -> Vec<f32> {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/dictation/clips")
+                .join(name);
+            let clip = Clip::read_wav(&path).expect("the clip reads");
+            assert_eq!(clip.sample_rate, 16_000, "{name}");
+            clip.samples
+        }
+
+        fn ms_of(samples: usize) -> i64 {
+            samples as i64 * 1000 / SAMPLE_RATE
+        }
+
+        /// Segment starts 5 ms apart across one 100 ms window, so the
+        /// analysis grid lands at every alignment with the audio.
+        fn starts() -> impl Iterator<Item = i64> {
+            (0..100).step_by(5)
+        }
+
+        fn voiced_starts(audio: &[f32]) -> usize {
+            let end = ms_of(audio.len());
+            starts()
+                .filter(|&start| span_has_voiced_burst(audio, start, end))
+                .count()
+        }
+
+        #[test]
+        fn a_quiet_speaker_after_a_pause_is_kept_at_every_offset() {
+            // -40 dBFS at the loudest 100 ms. The old rule kept none of these
+            // at -35 dBFS but "thank you very much".
+            let words = [
+                (
+                    "speech-flame-thank-you-very-much.wav",
+                    0,
+                    " Thank you very much.",
+                ),
+                ("speech-sapaa-im-fine-thank-you.wav", 630, " Thank you."),
+                ("speech-wodencafe-you.wav", 0, " You."),
+                ("speech-grendelkhan-you.wav", 0, " You."),
+            ];
+            for (name, from_ms, text) in words {
+                let word = &read(name)[from_ms * 16..];
+                let word = at_peak_dbfs(word, 16_000, -40.0);
+                for lead_ms in [2_000, 2_500, 3_000] {
+                    let mut audio = room_noise(lead_ms, 16_000);
+                    audio.extend(&word);
+                    audio.extend(room_noise(300, 16_000));
+                    assert_eq!(voiced_starts(&audio), 20, "{name} after {lead_ms} ms");
+                    // One segment over all of it, the way whisper.cpp stamps
+                    // a phrase after a pause.
+                    let end = ms_of(audio.len());
+                    let s = TimedSegment::from_whisper(text, Some(0), Some(end / 10), &audio);
+                    assert!(!is_invented(&s), "{name} after {lead_ms} ms");
+                    if lead_ms == 3_000 {
+                        // Slower than anyone talks, so the burst is the only
+                        // thing keeping it.
+                        let unheard = TimedSegment {
+                            voiced: false,
+                            ..s.clone()
+                        };
+                        assert!(is_invented(&unheard), "{name}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn steady_noise_is_dropped_at_any_offset_and_gain() {
+            for name in ["noise-heavy-breathing.wav", "noise-laptop-keyboard.wav"] {
+                let clip = read(name);
+                for gain in [0.25_f32, 1.0, 4.0] {
+                    let audio: Vec<f32> = clip.iter().map(|s| s * gain).collect();
+                    assert_eq!(voiced_starts(&audio), 0, "{name} x{gain}");
+                    let end = ms_of(audio.len());
+                    let s =
+                        TimedSegment::from_whisper(" Thank you.", Some(0), Some(end / 10), &audio);
+                    assert!(is_invented(&s), "{name} x{gain}");
+                }
+            }
+        }
+
+        #[test]
+        fn typing_is_almost_always_dropped() {
+            // Measured at 1 of 20 offsets: keys close together can put a click
+            // in three windows of four.
+            assert!(voiced_starts(&read("noise-typing.wav")) <= 2);
+        }
+
+        #[test]
+        fn a_cough_a_sigh_or_a_breath_reads_as_voiced() {
+            // The known limit, pinned so a change that claims otherwise has to
+            // show it: level and contrast cannot tell these from a word, so the
+            // "Thank you." Whisper writes over them is kept.
+            for name in ["noise-cough.wav", "noise-sigh.wav", "noise-breath.wav"] {
+                assert_eq!(voiced_starts(&read(name)), 20, "{name}");
+            }
+        }
     }
 }
