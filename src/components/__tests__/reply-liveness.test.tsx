@@ -80,7 +80,7 @@ describe("a reply's follow-up buttons", () => {
   });
 
   it("go inert once Juno has answered again, and the newer reply's stay live", () => {
-    renderChat([user("a", 1), reply(COLOURS, 2), user("b", 3), reply(COLOURS.replaceAll("Clay", "Moss"), 4)]);
+    renderChat([user("a", 1), reply(COLOURS, 2), user("b", 3), reply(COLOURS.replace(/Clay/g, "Moss"), 4)]);
     expect(screen.getByRole("button", { name: "Clay" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Moss" })).not.toBeDisabled();
   });
