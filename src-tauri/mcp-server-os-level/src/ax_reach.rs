@@ -673,6 +673,18 @@ mod macos_impl {
     }
 
     /// What is topmost in app `pid` at a screen point.
+    ///
+    /// One coordinate space throughout: points (not pixels) with the origin at
+    /// the top left of the primary display, y growing downward, which is what
+    /// `AXPosition` reports and what `AXUIElementCopyElementAtPosition` expects.
+    /// A display left of or above the primary one therefore has negative
+    /// coordinates, and they are passed through unchanged; nothing here
+    /// normalises per display, because the frames being compared come from the
+    /// same space. **Untested on a negative-origin layout**: this Mac has one
+    /// display (LAC-9304).
+    ///
+    /// The `f64` to `f32` narrowing is lossless at screen scale: `f32` holds
+    /// every integer to 2^24, and these are points in the thousands.
     fn topmost_at(pid: i32, point: (f64, f64)) -> Option<AXUIElement> {
         let app = AXUIElement::application(pid);
         let _ = app.set_messaging_timeout(1.0);
