@@ -494,10 +494,21 @@ enum Preferences {
 /// Why there is no smoke, when the reason is the person's rather than an
 /// accident. `None` means go ahead.
 ///
+/// [`Preferences::Override`] answers `None` whatever the other two say, so the
+/// developer control is covered by a test rather than by a line in [`reveal`]
+/// that nothing can reach without an `AppHandle`.
+///
 /// Reduce Motion wins over the switch, in that direction only: the system
 /// preference is the person asking every app for less movement, so it skips
 /// the smoke even with the switch on, and it can never force the smoke on.
-fn skip_reason(reduce_motion: bool, switch_on: bool) -> Option<&'static str> {
+fn skip_reason(
+    preferences: Preferences,
+    reduce_motion: bool,
+    switch_on: bool,
+) -> Option<&'static str> {
+    if preferences == Preferences::Override {
+        return None;
+    }
     if reduce_motion {
         Some("macOS Reduce Motion is on")
     } else if !switch_on {
@@ -551,13 +562,15 @@ async fn reveal(app: &AppHandle, preferences: Preferences) -> Result<(), String>
     // is what "no reveal" means: the bar is shown plainly and the greeting
     // still gets its beat, so turning the animation off never costs the
     // person the hello as well.
-    if preferences == Preferences::Honour {
-        if let Some(reason) = skip_reason(
-            crate::platform::reduce_motion::reduce_motion(),
-            launch_animation_on(app).await,
-        ) {
-            return Err(reason.into());
-        }
+    // Both reads happen on the override path too, which costs one store read
+    // on a developer control and buys the whole decision being one pure,
+    // tested function instead of a guard here that no test can reach.
+    if let Some(reason) = skip_reason(
+        preferences,
+        crate::platform::reduce_motion::reduce_motion(),
+        launch_animation_on(app).await,
+    ) {
+        return Err(reason.into());
     }
 
     let bar = app
@@ -896,15 +909,17 @@ mod tests {
         assert!(off.enable_animations);
     }
 
+    use Preferences::{Honour, Override};
+
     #[test]
     fn the_switch_on_and_no_reduce_motion_is_the_smoke() {
-        assert_eq!(skip_reason(false, true), None);
+        assert_eq!(skip_reason(Honour, false, true), None);
     }
 
     #[test]
     fn the_switch_off_skips_the_smoke() {
         assert_eq!(
-            skip_reason(false, false),
+            skip_reason(Honour, false, false),
             Some("the launch animation is off")
         );
     }
@@ -913,7 +928,10 @@ mod tests {
     /// skips the smoke with the switch still on.
     #[test]
     fn reduce_motion_skips_the_smoke_with_the_switch_on() {
-        assert_eq!(skip_reason(true, true), Some("macOS Reduce Motion is on"));
+        assert_eq!(
+            skip_reason(Honour, true, true),
+            Some("macOS Reduce Motion is on")
+        );
     }
 
     /// And it wins in that direction only. The exact reason is the assertion:
@@ -922,15 +940,27 @@ mod tests {
     /// case where the two orders disagree.
     #[test]
     fn reduce_motion_wins_over_the_switch_and_never_forces_the_smoke_on() {
-        assert_eq!(skip_reason(true, false), Some("macOS Reduce Motion is on"));
+        assert_eq!(
+            skip_reason(Honour, true, false),
+            Some("macOS Reduce Motion is on")
+        );
     }
 
-    /// The developer control asks for the smoke outright, so the two answers
-    /// that are the person's preference are not its answers.
+    /// Replay asks for the smoke outright, so neither answer that is the
+    /// person's standing preference is its answer. Every input that skips
+    /// under `Honour` must go ahead under `Override`, or the one control
+    /// whose purpose is to show the sequence shows nothing.
     #[test]
-    fn the_two_ways_of_saying_no_smoke_are_distinct_from_overriding_them() {
-        assert_ne!(Preferences::Honour, Preferences::Override);
-        assert!(skip_reason(true, false).is_some());
-        assert!(skip_reason(false, false).is_some());
+    fn replay_overrides_reduce_motion_and_the_switch() {
+        for (reduce, switch_on) in [(true, true), (true, false), (false, false), (false, true)] {
+            assert_eq!(
+                skip_reason(Override, reduce, switch_on),
+                None,
+                "replay should still run the reveal with reduce_motion={reduce} switch_on={switch_on}"
+            );
+            if (reduce, switch_on) != (false, true) {
+                assert!(skip_reason(Honour, reduce, switch_on).is_some());
+            }
+        }
     }
 }
