@@ -95,7 +95,10 @@ done
 audio="$work/audio"
 rm -rf "$audio"
 mkdir -p "$audio"
-cp "$data"/clips/*.wav "$audio"/
+for wav in "$data"/clips/*.wav; do
+  [ -e "$wav" ] || continue
+  cp "$wav" "$audio"/
+done
 for flac in "$data"/clips/*.flac; do
   wav="$audio/$(basename "$flac" .flac).wav"
   if command -v afconvert >/dev/null; then

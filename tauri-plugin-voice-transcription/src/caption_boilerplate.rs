@@ -76,12 +76,18 @@
 //!
 //! What it still drops, at every gain tried (a quarter to four times the
 //! recording): steady noise, whose loudest window is at most 2.0 times its
-//! median, so [`VOICED_OVER_MEDIAN`] at 4.0 holds with room to spare; and
-//! typing, voiced at 1 of 20 offsets. What it keeps, and so types Whisper's
+//! median, so [`VOICED_OVER_MEDIAN`] at 4.0 holds; and typing, voiced at 1 of
+//! 20 offsets (the test allows 2). What it keeps, and so types Whisper's
 //! "Thank you." over: a cough, a sigh, and a breath at the level it was
 //! recorded. Level and contrast cannot tell those from a word. The fixed-clip
 //! score carries all six holds with an empty reference, so whatever leaks is
 //! counted.
+//!
+//! This is a small sample: four speakers saying isolated phrases, not running
+//! dictation, two steady-noise recordings, and the scorer's synthetic room
+//! noise as the quiet before each word. A louder real room lowers the contrast
+//! a quiet word has against it. Add a recording before trusting a margin it
+//! does not cover.
 //!
 //! **Long end.** The median is taken over the whole span, so once speech fills
 //! more than half of it the median is speech level, nothing is four times that,
@@ -269,9 +275,12 @@ pub fn span_has_voiced_burst(audio: &[f32], start_ms: i64, end_ms: i64) -> bool 
     let median = sorted[sorted.len() / 2];
     let stands_out = |l: f32| l >= SUPPORT_MIN_RMS && l >= VOICED_OVER_MEDIAN * median;
     levels.windows(BURST_FRAME).any(|frame| {
-        let mut out = frame.iter().copied().filter(|&l| stands_out(l));
-        let count = out.clone().count();
-        count >= MIN_VOICED_WINDOWS && out.any(|l| l >= VOICED_MIN_RMS)
+        let (count, loudest) = frame
+            .iter()
+            .copied()
+            .filter(|&l| stands_out(l))
+            .fold((0, 0.0_f32), |(n, max), l| (n + 1, max.max(l)));
+        count >= MIN_VOICED_WINDOWS && loudest >= VOICED_MIN_RMS
     })
 }
 
@@ -884,7 +893,8 @@ mod tests {
         #[test]
         fn typing_is_almost_always_dropped() {
             // Measured at 1 of 20 offsets: keys close together can put a click
-            // in three windows of four.
+            // in three windows of four. One offset of slack, since a single
+            // offset flipping is not a regression worth failing CI over.
             assert!(voiced_starts(&read("noise-typing.wav")) <= 2);
         }
 
