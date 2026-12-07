@@ -260,7 +260,7 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   const [cliStatus, setCliStatus] = useState<CliStatus | null>(null);
 
   // Only the newest probe may set the state: a slow mount probe must not
-  // overwrite the post-press one, and nothing lands after unmount (LAC-10065).
+  // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
   const probeSeq = useRef(0);
 
   const probe = useCallback(async () => {
