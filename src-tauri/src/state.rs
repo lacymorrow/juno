@@ -2272,6 +2272,21 @@ impl AppState {
         }
     }
 
+    /// Run `f` on the cursor map under its lock. `None` when the lock is
+    /// poisoned. Never emit from inside `f`.
+    pub fn with_agent_cursors<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, AgentCursorState>) -> R,
+    ) -> Option<R> {
+        match self.agent_cursors.lock() {
+            Ok(mut map) => Some(f(&mut map)),
+            Err(e) => {
+                warn!("Failed to read agent cursors: {}", e);
+                None
+            }
+        }
+    }
+
     /// Remove an agent's cursor (call when the agent finishes or is cancelled).
     /// Is nobody driving the pointer any more?
     ///

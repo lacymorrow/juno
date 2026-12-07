@@ -97,6 +97,9 @@ describe("DesktopCursorOverlay", () => {
     expect(tag).not.toBeNull();
     expect(tag!.textContent).toBe("Figma exportClicking Export");
     expect(tag!.getAttribute("aria-label")).toBe("Figma export: Clicking Export");
+    // A live region would announce every step (LAC-10122).
+    expect(tag!.getAttribute("role")).toBe("img");
+    expect(tag!.getAttribute("aria-live")).toBeNull();
     expect(tag!.dataset.needsYou).toBe("false");
     // Black pill, the island hover pill's height and radius.
     expect(tag!.style.background).toBe("rgb(0, 0, 0)");

@@ -27,7 +27,9 @@ export const CursorTag = ({ label, color }: { label: CursorLabel; color: string 
     <div
       className="juno-cursor-tag"
       data-needs-you={needsYou ? "true" : "false"}
-      role="status"
+      // Not role="status": a live region would make VoiceOver read every
+      // step aloud. An image with a name is read only when someone reaches it.
+      role="img"
       aria-label={step ? `${label.name}: ${step}` : label.name}
       style={{
         display: "inline-flex",

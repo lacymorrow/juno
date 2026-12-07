@@ -23,10 +23,10 @@
 //!      level with no Spaces behaviour, so it sat under full-screen apps. The
 //!      level and collection behaviour are now reapplied on every show.
 
-use crate::agents::AgentSessionStatus;
+use crate::agents::{AgentSessionInfo, AgentSessionStatus};
 use crate::state::{AgentCursorState, AppState, CursorLabel};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -232,6 +232,55 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
             tokio::time::sleep(std::time::Duration::from_millis(SHAPE_SETTLE_MS)).await;
             crate::platform::system_cursor::refresh(&app);
         });
+    }
+}
+
+/// Bring each session cursor's tag up to date with its session, and return
+/// the cursors whose tag changed (LAC-10122). `take` builds the tag only when
+/// the cursor moves, and a session waiting on approval does not move, so
+/// without this the solid "needs you" tag never appeared. Only cursors that
+/// already exist are touched: a session that has not acted yet has no cursor
+/// to label.
+pub fn relabel(
+    cursors: &mut HashMap<String, AgentCursorState>,
+    sessions: &[AgentSessionInfo],
+) -> Vec<AgentCursorState> {
+    let mut changed = Vec::new();
+    for session in sessions {
+        let Some(cursor) = cursors.get_mut(&session.id) else {
+            continue;
+        };
+        let label = cursor_label(
+            session.title.clone(),
+            session.current_action.clone(),
+            session.status,
+        );
+        if cursor.label.as_ref() == Some(&label) {
+            continue;
+        }
+        cursor.label = Some(label);
+        // A new tag is not a new click: sending "clicking" again would pulse.
+        cursor.state = "idle".to_string();
+        changed.push(cursor.clone());
+    }
+    changed
+}
+
+/// Re-send the cursors whose session changed status or step. Called with
+/// every session-list broadcast, which already fires on both.
+pub fn relabel_session_cursors(app: &AppHandle, sessions: &[AgentSessionInfo]) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    // Emitted after the lock is released, so nothing listening can deadlock
+    // on the cursor map.
+    let changed = state
+        .with_agent_cursors(|cursors| relabel(cursors, sessions))
+        .unwrap_or_default();
+    for cursor in changed {
+        if let Err(e) = app.emit(crate::constants::events::ui::AGENT_CURSOR_UPDATE, &cursor) {
+            tracing::debug!("agent cursor relabel emit failed: {}", e);
+        }
     }
 }
 

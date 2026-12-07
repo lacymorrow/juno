@@ -591,6 +591,9 @@ pub async fn broadcast_sessions_updated(app: &AppHandle, registry: &Arc<AgentSes
     if let Err(e) = app.emit(events::agent_sessions::UPDATED, &list) {
         warn!("Failed to emit agent-sessions-updated: {}", e);
     }
+    // A status or step change does not move the cursor, so its tag would
+    // keep the old words (and never say "needs you") without this (LAC-10122).
+    crate::cursor_overlay::relabel_session_cursors(app, &list);
 }
 
 /// Register a new run in the parallel-session registry and announce it.
@@ -998,5 +1001,73 @@ mod tests {
         registry.remove(session.id()).await;
         assert!(registry.begin_needs_input(session.id()).await.is_none());
         assert!(!registry.end_needs_input(session.id()).await);
+    }
+
+    /// LAC-10122: a session waiting on approval does not move its cursor, so
+    /// the flip itself has to re-send the cursor with the "needs you" tag.
+    #[tokio::test]
+    async fn flipping_to_needs_input_resends_the_cursor_saying_needs_you() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_title(Some("Figma export".into()));
+        session.set_status(AgentSessionStatus::Running).await;
+        session
+            .set_current_action(Some("Clicking Export".into()))
+            .await;
+
+        let id = session.id().as_str().to_string();
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            id.clone(),
+            AgentCursorState {
+                agent_id: id.clone(),
+                x: 10.0,
+                y: 20.0,
+                state: "clicking".into(),
+                color: session.display_color().to_string(),
+                foreground: false,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                label: None,
+            },
+        );
+        // The running tag, as the cursor's last move would have drawn it.
+        relabel(&mut cursors, &registry.list().await);
+
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1, "the flip re-sends the cursor");
+        let label = sent[0].label.clone().expect("a session cursor has a tag");
+        assert!(label.needs_you);
+        assert_eq!(label.step.as_deref(), Some("needs you: clicking Export"));
+        assert_eq!(sent[0].state, "idle", "a relabel must not pulse a click");
+        assert_eq!((sent[0].x, sent[0].y), (10.0, 20.0), "the cursor stays put");
+
+        // Nothing changed, nothing is sent.
+        assert!(relabel(&mut cursors, &registry.list().await).is_empty());
+
+        assert!(registry.end_needs_input(session.id()).await);
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        let label = sent[0].label.clone().expect("tag");
+        assert!(!label.needs_you);
+        assert_eq!(label.step.as_deref(), Some("Clicking Export"));
+    }
+
+    /// A session that has not acted yet has no cursor, and a relabel must not
+    /// conjure one.
+    #[tokio::test]
+    async fn a_relabel_never_creates_a_cursor() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+
+        let mut cursors = HashMap::new();
+        assert!(crate::cursor_overlay::relabel(&mut cursors, &registry.list().await).is_empty());
+        assert!(cursors.is_empty());
     }
 }
