@@ -1754,13 +1754,12 @@ mod tests {
         // The asking path works: something is there to ask with.
         assert_eq!(unaskable_spawn_refusal(true, true), None);
         // Opted out, by the person's own choice. Nothing was promised.
+        // `(false, false)` is the one that pins the `ask_first` guard: no tool
+        // server, so the argv carries skip-permissions, and only the opt-out
+        // keeps this from refusing. (`(false, true)` passes with the guard
+        // removed, because a tool server alone avoids the flag.)
         assert_eq!(unaskable_spawn_refusal(false, false), None);
         assert_eq!(unaskable_spawn_refusal(false, true), None);
-        // The case that actually exercises the `ask_first` guard: no tool
-        // server, so the argv carries skip-permissions, and only the person's
-        // own opt-out keeps this from refusing. (`(false, true)` above passes
-        // with the guard removed, because a tool server alone avoids the flag.)
-        assert_eq!(unaskable_spawn_refusal(false, false), None);
     }
 
     /// The two guards answer about different things, and neither covers the
