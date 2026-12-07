@@ -455,14 +455,39 @@ export function resetSteady(): void {
   swapTails.clear();
 }
 
-/** Two animation frames: long enough for a committed style to reach the screen. */
+/**
+ * The longest `afterPaint` waits for its two frames. Two frames are about
+ * 33ms; a window that is drawing delivers them well inside this.
+ */
+export const AFTER_PAINT_MAX_MS = 120;
+
+/**
+ * Two animation frames: long enough for a committed style to reach the screen.
+ *
+ * Never longer than `AFTER_PAINT_MAX_MS`. WebKit stops delivering animation
+ * frames to a window it is not drawing: one on a display that has just been
+ * unplugged, one that is covered or off every screen, one mid-way between two
+ * displays. A swap waits here with the shape hidden, and swaps queue behind
+ * one another, so a frame that never comes leaves the bar invisible and every
+ * later move stuck behind it. That fits the report of a bar gone after
+ * switching displays until the tray's "Center Floating Bar" brought it back;
+ * it was not reproduced on a desk, so the wait is bounded rather than trusted.
+ */
 export function afterPaint(): Promise<void> {
   return new Promise((resolve) => {
     if (typeof requestAnimationFrame !== "function") {
       setTimeout(resolve, 32);
       return;
     }
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, AFTER_PAINT_MAX_MS);
+    requestAnimationFrame(() => requestAnimationFrame(finish));
   });
 }
 

@@ -59,6 +59,16 @@ pub enum AgentError {
     /// turn ends with a plain line saying when it comes back.
     #[error("Usage limit reached")]
     UsageLimit(crate::agent::usage_limit::UsageLimit),
+    /// A CLI provider is missing or signed out, and the person can fix it
+    /// with one button (LAC-9324). `tool` and `problem` are the ids in
+    /// `providers::cli_setup`; `message` is the diagnostic for logs and the
+    /// headless CLI.
+    #[error("{message}")]
+    CliSetup {
+        tool: String,
+        problem: String,
+        message: String,
+    },
 }
 
 impl From<&str> for AgentError {
@@ -99,6 +109,16 @@ pub struct Message {
     /// only works if the picture is still in the conversation two turns later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// Whether the tool call this result answers succeeded (LAC-9667).
+    ///
+    /// Written on `Role::Tool` rows only. **Absent means unknown**, never
+    /// `true`: rows stored before this field existed load with `None` and the
+    /// page draws them neutral (LAC-9645). Nothing backfills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+    /// The step was stopped (Escape, cancellation) rather than failing on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
 }
 
 impl Message {
@@ -111,6 +131,8 @@ impl Message {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 

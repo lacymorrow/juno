@@ -52,6 +52,33 @@ const emptyForm: AutomationForm = {
 const formatTime = (unixSeconds?: number | null) =>
   unixSeconds ? new Date(unixSeconds * 1000).toLocaleString() : "not yet";
 
+const SKIPPED_PREFIX = "skipped:";
+
+/**
+ * Why a missed scheduled run was skipped, as a sentence, or null when the last
+ * run was not skipped.
+ *
+ * The backend owns both the decision and the wording: `scheduler.rs` writes
+ * `last_result` as "submitted", "error: ..." or "skipped: <reason>", and leaves
+ * `last_run_at` alone on a skip because nothing ran. This only sentence-cases
+ * the reason for the row, so a new reason there needs no change here.
+ *
+ * The backend writes exactly one shape, "skipped: <reason>", so that is the
+ * only one read: an unrelated result that merely starts with the word
+ * ("skippedfoo") is not a skip. The prefix is pinned on the Rust side by a test
+ * on `SKIPPED_RESULT` in `scheduler.rs`; a reword that drops the colon fails
+ * there instead of silently blanking this row.
+ *
+ * The line leads with "Skipped:" because it sits under "last run <older time>"
+ * and would otherwise read as being about that run.
+ */
+const skipReason = (lastResult?: string | null): string | null => {
+  if (!lastResult?.startsWith(SKIPPED_PREFIX)) return null;
+  const reason = lastResult.slice(SKIPPED_PREFIX.length).trim();
+  if (!reason) return "The scheduled run was skipped.";
+  return `Skipped: ${/[.!?]$/.test(reason) ? reason : `${reason}.`}`;
+};
+
 export default function AutomationsSettings() {
   const [automations, setAutomations] = useState<ScheduledAutomation[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -219,61 +246,73 @@ export default function AutomationsSettings() {
         {automations.length === 0 ? (
           <SettingsRow description="No automations yet. Create one here, or ask the agent to schedule something for you." />
         ) : (
-          automations.map((automation) => (
-            <SettingsRow
-              key={automation.id}
-              label={
-                <span className="flex items-center gap-2">
-                  <span className="truncate font-medium">{automation.name}</span>
-                  {!automation.enabled && <Badge variant="outline">Paused</Badge>}
-                  {automation.last_result?.startsWith("error") && (
-                    <Badge variant="destructive">Last run failed</Badge>
-                  )}
-                </span>
-              }
-              description={
-                <>
-                  <span className="block truncate">{automation.query}</span>
-                  <span className="block">
-                    {automation.natural_language || automation.cron}
-                    {" · next run "}
-                    {automation.enabled ? formatTime(automation.next_run_at) : "paused"}
-                    {automation.last_run_at
-                      ? ` · last run ${formatTime(automation.last_run_at)}`
-                      : ""}
+          automations.map((automation) => {
+            const skipped = skipReason(automation.last_result);
+            return (
+              <SettingsRow
+                key={automation.id}
+                label={
+                  <span className="flex items-center gap-2">
+                    <span className="truncate font-medium">{automation.name}</span>
+                    {!automation.enabled && <Badge variant="outline">Paused</Badge>}
+                    {automation.last_result?.startsWith("error") && (
+                      <Badge variant="destructive">Last run failed</Badge>
+                    )}
+                    {skipped && (
+                      <Badge
+                        variant="outline"
+                        className="border-amber-600/40 bg-amber-500/15 text-amber-800 dark:border-amber-400/40 dark:bg-amber-400/15 dark:text-amber-300"
+                      >
+                        Run skipped
+                      </Badge>
+                    )}
                   </span>
-                </>
-              }
-            >
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => handleRunNow(automation)}
-                >
-                  Run now
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => openEditDialog(automation)}
-                >
-                  Edit
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => handleDelete(automation)}
-                >
-                  Delete
-                </Button>
-                <Switch
-                  checked={automation.enabled}
-                  onCheckedChange={(checked) => handleToggle(automation, checked)}
-                />
-              </div>
-            </SettingsRow>
-          ))
+                }
+                description={
+                  <>
+                    <span className="block truncate">{automation.query}</span>
+                    <span className="block">
+                      {automation.natural_language || automation.cron}
+                      {" · next run "}
+                      {automation.enabled ? formatTime(automation.next_run_at) : "paused"}
+                      {automation.last_run_at
+                        ? ` · last run ${formatTime(automation.last_run_at)}`
+                        : ""}
+                    </span>
+                    {skipped && <span className="block">{skipped}</span>}
+                  </>
+                }
+              >
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleRunNow(automation)}
+                  >
+                    Run now
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => openEditDialog(automation)}
+                  >
+                    Edit
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleDelete(automation)}
+                  >
+                    Delete
+                  </Button>
+                  <Switch
+                    checked={automation.enabled}
+                    onCheckedChange={(checked) => handleToggle(automation, checked)}
+                  />
+                </div>
+              </SettingsRow>
+            );
+          })
         )}
       </SettingsGroup>
 

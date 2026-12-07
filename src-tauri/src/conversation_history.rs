@@ -210,6 +210,8 @@ pub(crate) fn reply_message(text: &str, interrupted: bool) -> Option<Message> {
         tool_call_id: None,
         name: None,
         images: None,
+        success: None,
+        stopped: None,
     })
 }
 
@@ -235,11 +237,11 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
     if messages.is_empty() {
         return Ok(());
     }
-    let created_at = read_index(app)
+    let saved_at = read_index(app)
         .into_iter()
         .find(|m| m.id == id)
-        .map(|m| m.created_at)
-        .unwrap_or_else(now_secs);
+        .map(|m| m.created_at);
+    let created_at = saved_at.unwrap_or_else(now_secs);
     let updated_at = now_secs();
     let file = build_file(id, messages, created_at, updated_at);
     let title = file.title.clone();
@@ -260,6 +262,232 @@ fn save_conversation(app: &AppHandle, id: &str, messages: &[Message]) -> Result<
             updated_at,
             message_count: messages.len(),
         },
+    )?;
+    if saved_at.is_none() {
+        crate::drafts::conversation_saved(app, id);
+    }
+    Ok(())
+}
+
+/// Most characters of earlier conversation handed to a provider that starts
+/// from nothing. The newest turns win. Also keeps a one-shot CLI spawn, which
+/// carries the query on argv, well under the OS limit.
+const EARLIER_TURNS_MAX_CHARS: usize = 60_000;
+
+/// Largest chat export Juno loads. Everything in it is saved and then sent to
+/// the model, pictures included.
+const IMPORT_MAX_BYTES: usize = 20 * 1024 * 1024;
+
+/// Pictures every vision API accepts. Another type would be refused on this
+/// turn and on every later one, since the message stays in the conversation.
+fn is_sendable_image(url: &str) -> bool {
+    ["png", "jpeg", "gif", "webp"]
+        .iter()
+        .any(|kind| url.starts_with(&format!("data:image/{kind};base64,")))
+}
+
+/// Most pictures an import keeps, newest first. Providers limit how many one
+/// request may carry, and every later turn sends them all again.
+const IMPORT_MAX_IMAGES: usize = 20;
+
+/// Drop all but the newest [`IMPORT_MAX_IMAGES`] pictures.
+fn keep_newest_images(messages: &mut [Message]) {
+    let mut room = IMPORT_MAX_IMAGES;
+    for message in messages.iter_mut().rev() {
+        let Some(images) = message.images.as_mut() else {
+            continue;
+        };
+        let extra = images.len().saturating_sub(room);
+        images.drain(..extra);
+        room -= images.len();
+        if images.is_empty() {
+            message.images = None;
+        }
+    }
+}
+
+/// The parts of a chat export Juno reads back.
+#[derive(Deserialize)]
+struct ChatExport {
+    conversation: Vec<ExportedMessage>,
+}
+
+#[derive(Deserialize)]
+struct ExportedMessage {
+    role: ExportedRole,
+    /// Required of what the person and the assistant said. The rows that are
+    /// not imported are not held to it.
+    #[serde(default)]
+    content: Option<String>,
+    /// Not kept, since a saved message has no time of its own. Declared so
+    /// that a value which is not a number marks the file as damaged.
+    #[serde(default, rename = "timestamp")]
+    _timestamp: Option<f64>,
+    #[serde(default)]
+    images: Option<Vec<String>>,
+    /// Guidance the app wrote about itself, not part of the conversation.
+    #[serde(default)]
+    notice: bool,
+}
+
+/// Every role the chat window can write into an export.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExportedRole {
+    User,
+    Assistant,
+    System,
+    ToolCallRequest,
+    ToolCallResult,
+    Thinking,
+}
+
+/// Turn an exported chat file into messages the model can be given.
+///
+/// Only what the person and the assistant said comes across. Tool calls are
+/// left out on purpose: a file cannot vouch that a tool ran or what it
+/// returned, and providers reject a replayed call that lacks its original
+/// result and thinking blocks.
+pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
+    if json.len() > IMPORT_MAX_BYTES {
+        return Err("That chat export is too large to import (limit 20 MB)".to_string());
+    }
+    if json.trim().is_empty() {
+        return Err("That file is empty".to_string());
+    }
+    // One bad message refuses the whole file: loading the rest would quietly
+    // give the model a different conversation from the one that was saved.
+    let export: ChatExport = serde_json::from_str(json).map_err(|e| {
+        log::warn!("[History] import refused: {e}");
+        format!(
+            "That file is not a Juno chat export, or it is damaged (line {})",
+            e.line()
+        )
+    })?;
+    let damaged = export.conversation.iter().position(|m| {
+        matches!(m.role, ExportedRole::User | ExportedRole::Assistant) && m.content.is_none()
+    });
+    if let Some(index) = damaged {
+        return Err(format!(
+            "That chat export is damaged: message {} has no text",
+            index + 1
+        ));
+    }
+    let said = export
+        .conversation
+        .into_iter()
+        .filter(|m| !m.notice)
+        .filter_map(|m| match m.role {
+            ExportedRole::User => {
+                let mut images = m.images.unwrap_or_default();
+                images.retain(|url| is_sendable_image(url));
+                let images = (!images.is_empty()).then_some(images);
+                let content = m.content.unwrap_or_default();
+                if content.trim().is_empty() && images.is_none() {
+                    return None;
+                }
+                let mut message = Message::new(Role::User, content);
+                message.images = images;
+                Some(message)
+            }
+            ExportedRole::Assistant => reply_message(&m.content.unwrap_or_default(), false),
+            ExportedRole::System
+            | ExportedRole::ToolCallRequest
+            | ExportedRole::ToolCallResult
+            | ExportedRole::Thinking => None,
+        });
+    // Dropping tool rows leaves one reply in several pieces. Providers expect
+    // the two sides to take turns, so the pieces are joined.
+    let mut messages: Vec<Message> = Vec::new();
+    for next in said {
+        match messages.last_mut() {
+            Some(last) if last.role == next.role => {
+                if !last.content.is_empty() && !next.content.is_empty() {
+                    last.content.push_str("\n\n");
+                }
+                last.content.push_str(&next.content);
+                if let Some(images) = next.images {
+                    last.images.get_or_insert_with(Vec::new).extend(images);
+                }
+            }
+            _ => messages.push(next),
+        }
+    }
+    keep_newest_images(&mut messages);
+    // A message that was only a picture may have just lost it.
+    messages.retain(|m| !m.content.trim().is_empty() || m.images.is_some());
+    if messages.is_empty() {
+        return Err("That chat export has no messages in it".to_string());
+    }
+    Ok(messages)
+}
+
+/// `messages` as a chat export file, the shape [`parse_chat_export`] reads.
+/// System messages stay behind: they are Juno's, not the conversation.
+pub fn chat_export_json(messages: &[Message]) -> Result<String, String> {
+    let mut conversation = Vec::new();
+    for message in messages.iter().filter(|m| m.role != Role::System) {
+        for mut shown in to_ui_messages(std::slice::from_ref(message)) {
+            if let (Role::User, Some(images)) = (&message.role, &message.images) {
+                shown["images"] = serde_json::json!(images);
+            }
+            conversation.push(shown);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": "1.0",
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "metadata": { "total_messages": conversation.len(), "export_type": "filtered" },
+        "conversation": conversation,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+/// Save `messages` as a new conversation and return its id.
+pub fn create(app: &AppHandle, messages: &[Message]) -> Result<String, String> {
+    let id = new_id();
+    save_conversation(app, &id, messages)?;
+    Ok(id)
+}
+
+/// `query`, preceded by what was said before it.
+///
+/// For the CLI providers, which are sent one message and keep the rest in
+/// their own session. A session that is just starting (an imported chat, one
+/// reopened after a restart) has nothing, so the earlier turns go with the
+/// first message. With no earlier turns the query comes back unchanged.
+pub(crate) fn with_earlier_turns(messages: &[Message], query: &str) -> String {
+    let Some(latest) = messages.iter().rposition(|m| m.role == Role::User) else {
+        return query.to_string();
+    };
+    let mut room = EARLIER_TURNS_MAX_CHARS;
+    let mut turns: Vec<String> = Vec::new();
+    for message in messages[..latest].iter().rev() {
+        let (speaker, text) = match message.role {
+            Role::User => ("User", visible_user_text(&message.content)),
+            Role::Assistant => ("Assistant", message.content.as_str()),
+            Role::System | Role::Tool => continue,
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        // The turn that no longer fits keeps its beginning.
+        let turn: String = format!("{speaker}: {text}").chars().take(room).collect();
+        room -= turn.chars().count();
+        turns.push(turn);
+        if room == 0 {
+            break;
+        }
+    }
+    if turns.is_empty() {
+        return query.to_string();
+    }
+    turns.reverse();
+    format!(
+        "Earlier in this conversation:\n\n{}\n\nEnd of the earlier conversation. \
+         Reply to this new message:\n\n{query}",
+        turns.join("\n\n")
     )
 }
 
@@ -294,7 +522,36 @@ pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
 /// reloaded conversation drops straight into the UI. The backend keeps only
 /// role/content/tool-calls, so a reload shows text, tool calls and results, but
 /// not thinking blocks or per-tool screenshots (those are frontend-only).
+///
+/// Steps are left as stored: a request with no result stays open. Use
+/// [`to_ui_messages_for`] when the conversation is not running.
 pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    to_ui_messages_for(messages, false)
+}
+
+/// [`to_ui_messages`], optionally closing the steps nobody will ever answer.
+///
+/// Every request gets exactly one terminal result, and Rust guarantees it
+/// (LAC-9644). The one case the live emitters cannot cover is Juno itself
+/// quitting or crashing mid-step. So when the conversation is **not running**
+/// (`close_open_steps`), a stored request with no matching result loads with a
+/// `stopped` result materialized right after it, before the rows reach the
+/// page. A running conversation is left alone: its open step is genuinely open.
+///
+/// **Recomputed on every load, never persisted.** The synthetic `stopped` row
+/// is not written to the store, so a real result that reaches the store later
+/// replaces it on the next load: the store stays the truth, and there is no
+/// window where a "registry says not running" check races a resume that is
+/// still starting. "Running" is the backend turn registry, the flag
+/// `handle_agent_execution_state_transition` writes together with `agent-active`
+/// (`AppState::is_agent_executing`), never a UI flag; it is set when a turn
+/// starts, so a resume that is starting already counts as running.
+pub fn to_ui_messages_for(messages: &[Message], close_open_steps: bool) -> Vec<serde_json::Value> {
+    let answered: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| matches!(m.role, Role::Tool))
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
     let mut out = Vec::new();
     for m in messages {
         match m.role {
@@ -314,28 +571,95 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
                             "tool_name": call.name,
                             "tool_args": call.input,
                             "tool_id": call.id,
+                            "tool_use_id": call.id,
+                            "title": crate::agent::tool_title::step_title(&call.name, &call.input),
                         }));
+                        if close_open_steps && !answered.contains(call.id.as_str()) {
+                            out.push(serde_json::json!({
+                                "role": "tool_call_result",
+                                "content": "",
+                                "tool_name": call.name,
+                                "tool_output": { "stopped": true },
+                                "tool_id": call.id,
+                                "tool_use_id": call.id,
+                                "success": false,
+                                "stopped": true,
+                            }));
+                        }
                     }
                 }
             }
-            Role::Tool => out.push(serde_json::json!({
-                "role": "tool_call_result",
-                "content": m.content,
-                "tool_name": m.name,
-                "tool_output": m.content,
-                "tool_id": m.tool_call_id,
-                "success": true,
-            })),
+            Role::Tool => {
+                let mut row = serde_json::json!({
+                    "role": "tool_call_result",
+                    "content": m.content,
+                    "tool_name": m.name,
+                    "tool_output": m.content,
+                    "tool_id": m.tool_call_id,
+                    "tool_use_id": m.tool_call_id,
+                });
+                // Carried only when stored. A legacy row has neither field and
+                // loads without them, so the page draws it neutral (LAC-9645).
+                if let Some(success) = m.success {
+                    row["success"] = serde_json::json!(success);
+                }
+                if let Some(stopped) = m.stopped {
+                    row["stopped"] = serde_json::json!(stopped);
+                }
+                out.push(row);
+            }
         }
     }
     out
 }
 
 /// Emit the reloaded conversation to the frontend so it repopulates the chat.
-pub fn emit_loaded(app: &AppHandle, messages: &[Message]) -> Result<(), String> {
+///
+/// `agent_running`: a turn is in flight, so an unanswered step is still open.
+/// Otherwise it is closed as `stopped` on the way out (see [`to_ui_messages_for`]).
+pub fn emit_loaded(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+) -> Result<(), String> {
+    emit_loaded_at(app, messages, agent_running, None)
+}
+
+/// Whether a UI row is something a person said or Juno answered (the rows a
+/// search can match), as opposed to a tool step.
+pub(crate) fn is_spoken_row(row: &serde_json::Value) -> bool {
+    matches!(
+        row.get("role").and_then(|r| r.as_str()),
+        Some("user") | Some("assistant")
+    )
+}
+
+/// Row index (in the payload sent to the chat, which indexes its conversation
+/// array 1:1 and puts it in `data-message-index`) of the `n`th user or
+/// assistant row.
+pub(crate) fn focus_row_index(rows: &[serde_json::Value], n: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| is_spoken_row(row))
+        .nth(n)
+        .map(|(i, _)| i)
+}
+
+/// Same, and ask the chat to bring one message into view (a search hit's match).
+/// `focus_ordinal` counts user and assistant rows only, which does not move when
+/// `to_ui_messages_for` adds "stopped" rows; it is resolved to a row of the
+/// payload actually sent, so the chat scrolls to the right one either way.
+pub fn emit_loaded_at(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+    focus_ordinal: Option<usize>,
+) -> Result<(), String> {
+    let rows = to_ui_messages_for(messages, !agent_running);
+    let focus_index = focus_ordinal.and_then(|n| focus_row_index(&rows, n));
     app.emit(
         events::messages::CONVERSATION_LOADED,
-        serde_json::json!({ "messages": to_ui_messages(messages) }),
+        serde_json::json!({ "messages": rows, "focus_index": focus_index }),
     )
     .map_err(|e| e.to_string())
 }
@@ -425,7 +749,188 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
+    }
+
+    #[test]
+    fn an_export_comes_back_as_what_was_said() {
+        let json = r#"{"version":"1.0","conversation":[
+            {"role":"user","content":"my cat is Miso","timestamp":1},
+            {"role":"assistant","content":"Welcome to Juno","notice":true},
+            {"role":"tool_call_request","content":"","tool_name":"bash"},
+            {"role":"tool_call_result","content":"done"},
+            {"role":"thinking","content":"hmm"},
+            {"role":"assistant","content":"<TTS>Noted.</TTS>"},
+            {"role":"user","content":"  "}
+        ]}"#;
+        let said: Vec<(Role, String)> = parse_chat_export(json)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Role::User, "my cat is Miso".to_string()),
+                (Role::Assistant, "Noted.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_export_can_be_imported_again() {
+        let mut asked = msg(
+            Role::User,
+            "Current time: noon\n\nUser Query: what is this?",
+        );
+        asked.images = Some(vec!["data:image/png;base64,AA==".to_string()]);
+        let messages = [
+            msg(Role::System, "be brief"),
+            asked,
+            msg(Role::Assistant, "A cat."),
+            // Written to the file, and must not make import refuse it.
+            msg(Role::Tool, "done"),
+        ];
+        let json = chat_export_json(&messages).unwrap();
+        assert!(!json.contains("be brief"));
+        assert!(!json.contains("Current time"));
+        let back = parse_chat_export(&json).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].content, "what is this?");
+        assert_eq!(back[0].images.as_ref().map(Vec::len), Some(1));
+        assert_eq!(back[1].content, "A cat.");
+    }
+
+    #[test]
+    fn an_exported_picture_stays_on_its_message() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"","images":["data:image/png;base64,AA=="]}
+        ]}"#;
+        let messages = parse_chat_export(json).unwrap();
+        assert_eq!(messages[0].images.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn only_the_newest_pictures_are_kept() {
+        let picture = |n: usize| format!("data:image/png;base64,{n}");
+        let turns: Vec<String> = (0..IMPORT_MAX_IMAGES + 2)
+            .map(|n| {
+                format!(
+                    r#"{{"role":"user","content":"q{n}","images":["{}"]}},{{"role":"assistant","content":"a"}}"#,
+                    picture(n)
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"conversation":[{}]}}"#, turns.join(","));
+        let kept: Vec<String> = parse_chat_export(&json)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| m.images)
+            .flatten()
+            .collect();
+        assert_eq!(kept.len(), IMPORT_MAX_IMAGES);
+        assert_eq!(kept.first(), Some(&picture(2)));
+    }
+
+    #[test]
+    fn a_tool_row_without_text_does_not_refuse_the_file() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"hi"},
+            {"role":"tool_call_result"}
+        ]}"#;
+        assert_eq!(parse_chat_export(json).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_picture_the_model_would_refuse_is_dropped() {
+        let json = r#"{"conversation":[{"role":"user","content":"see","images":[
+            "data:image/svg+xml;base64,AA==","https://example.com/a.png"
+        ]}]}"#;
+        assert_eq!(parse_chat_export(json).unwrap()[0].images, None);
+    }
+
+    #[test]
+    fn a_reply_split_by_a_tool_call_is_one_message() {
+        let json = r#"{"conversation":[
+            {"role":"user","content":"look"},
+            {"role":"assistant","content":"Looking."},
+            {"role":"tool_call_request","content":""},
+            {"role":"assistant","content":"Found it."}
+        ]}"#;
+        let messages = parse_chat_export(json).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "Looking.\n\nFound it.");
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused() {
+        let json = " ".repeat(IMPORT_MAX_BYTES + 1);
+        assert!(parse_chat_export(&json).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn an_empty_file_is_refused_with_a_reason() {
+        for json in ["", " \n"] {
+            assert_eq!(parse_chat_export(json).unwrap_err(), "That file is empty");
+        }
+    }
+
+    #[test]
+    fn one_bad_message_refuses_the_file() {
+        for bad in [
+            r#"{"content":"no role"}"#,
+            r#"{"role":"wizard","content":"hi"}"#,
+            r#"{"role":"user"}"#,
+            r#"{"role":"user","content":7}"#,
+            r#"{"role":"user","content":"hi","timestamp":"noon"}"#,
+        ] {
+            let json = format!(r#"{{"conversation":[{{"role":"user","content":"fine"}},{bad}]}}"#);
+            assert!(parse_chat_export(&json).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_nothing_to_load_is_refused() {
+        assert!(parse_chat_export("not json").is_err());
+        assert!(parse_chat_export(r#"{"messages":[]}"#).is_err());
+        assert!(parse_chat_export(r#"{"conversation":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_first_message_is_sent_as_is() {
+        assert_eq!(with_earlier_turns(&[msg(Role::User, "hi")], "hi"), "hi");
+    }
+
+    #[test]
+    fn a_fresh_session_is_told_what_was_said() {
+        let messages = [
+            msg(
+                Role::User,
+                "Current time: noon\n\nUser Query: my cat is Miso",
+            ),
+            msg(Role::Assistant, "Noted."),
+            msg(Role::User, "what is my cat called?"),
+        ];
+        let sent = with_earlier_turns(&messages, "what is my cat called?");
+        assert!(sent.contains("User: my cat is Miso\n\nAssistant: Noted."));
+        assert!(!sent.contains("Current time"));
+        assert!(sent.ends_with("what is my cat called?"));
+        assert_eq!(sent.matches("what is my cat called?").count(), 1);
+    }
+
+    #[test]
+    fn a_long_history_keeps_the_newest_turns() {
+        let old = "é".repeat(EARLIER_TURNS_MAX_CHARS);
+        let messages = [
+            msg(Role::User, &old),
+            msg(Role::Assistant, "the newest reply"),
+            msg(Role::User, "next"),
+        ];
+        let sent = with_earlier_turns(&messages, "next");
+        assert!(sent.contains("the newest reply"));
+        assert!(sent.chars().count() < EARLIER_TURNS_MAX_CHARS + 200);
     }
 
     #[test]
@@ -554,5 +1059,152 @@ mod tests {
         let ui = to_ui_messages(&file.messages);
         assert_eq!(ui.len(), 1);
         assert_eq!(ui[0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_stored_request_with_no_result_loads_as_stopped_when_nothing_is_running() {
+        let mut assistant = msg(Role::Assistant, "");
+        assistant.tool_calls = Some(vec![
+            crate::agent::core::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "git status"}),
+            },
+            crate::agent::core::ToolCall {
+                id: "t2".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "/a/b.rs"}),
+            },
+        ]);
+        let mut answered = msg(Role::Tool, "clean");
+        answered.tool_call_id = Some("t1".into());
+        answered.name = Some("Bash".into());
+        let history = [msg(Role::User, "hi"), assistant, answered];
+
+        // Not running: t2 never got a result, so one is materialized for it.
+        let ui = to_ui_messages_for(&history, true);
+        let results: Vec<_> = ui
+            .iter()
+            .filter(|row| row["role"] == "tool_call_result")
+            .collect();
+        assert_eq!(results.len(), 2, "one result per request: {ui:?}");
+        let stopped = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t2")
+            .expect("t2 closed");
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(stopped["success"], false);
+        let answered_row = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1")
+            .expect("t1 kept");
+        assert!(
+            answered_row.get("stopped").is_none(),
+            "a real result stays real"
+        );
+        // Requests carry the shared title.
+        let request = ui
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1" && row["role"] == "tool_call_request")
+            .expect("request row");
+        assert_eq!(request["title"], "Running `git status`");
+
+        // Running: the open step is genuinely open, so it is left alone.
+        let live = to_ui_messages_for(&history, false);
+        assert_eq!(
+            live.iter()
+                .filter(|row| row["role"] == "tool_call_result")
+                .count(),
+            1
+        );
+    }
+
+    /// The store's own write and read path (`save_conversation` /
+    /// `load_messages`), minus the Tauri store handle.
+    fn through_the_store(messages: &[Message]) -> Vec<Message> {
+        let file = build_file("c", messages, 1, 2);
+        let value = serde_json::to_value(&file).expect("serialize");
+        let back: ConversationFile = serde_json::from_value(value).expect("deserialize");
+        back.messages
+    }
+
+    fn tool_row(id: &str, success: Option<bool>, stopped: Option<bool>) -> Message {
+        let mut m = msg(Role::Tool, "out");
+        m.tool_call_id = Some(id.to_string());
+        m.name = Some("bash".to_string());
+        m.success = success;
+        m.stopped = stopped;
+        m
+    }
+
+    #[test]
+    fn focus_ordinal_lands_on_the_same_row_when_stopped_rows_are_added() {
+        // The loader inserts a "stopped" result for the unanswered call, which
+        // shifts every later row; the ordinal must still find the right one.
+        let mut asst = msg(Role::Assistant, "clicking");
+        asst.tool_calls = Some(vec![ToolCall {
+            id: "c".to_string(),
+            name: "click".to_string(),
+            input: serde_json::json!({}),
+        }]);
+        let messages = [
+            msg(Role::User, "first"),
+            asst,
+            msg(Role::User, "second"),
+            msg(Role::Assistant, "done"),
+        ];
+        let rows = to_ui_messages_for(&messages, true);
+        let at = |n: usize| focus_row_index(&rows, n).map(|i| rows[i]["content"].clone());
+        assert_eq!(at(0), Some(serde_json::json!("first")));
+        assert_eq!(at(1), Some(serde_json::json!("clicking")));
+        assert_eq!(at(2), Some(serde_json::json!("second")));
+        assert_eq!(at(3), Some(serde_json::json!("done")));
+        assert_eq!(focus_row_index(&rows, 4), None);
+        // A shift really happened: ordinal 2 is not row 2.
+        assert_ne!(focus_row_index(&rows, 2), Some(2));
+    }
+
+    #[test]
+    fn a_failed_and_a_stopped_step_keep_their_outcome_across_a_reload() {
+        let loaded = through_the_store(&[
+            tool_row("ok", Some(true), Some(false)),
+            tool_row("bad", Some(false), Some(false)),
+            tool_row("esc", Some(false), Some(true)),
+        ]);
+        let ui = to_ui_messages(&loaded);
+        let by = |id: &str| {
+            ui.iter()
+                .find(|r| r["tool_use_id"] == id)
+                .cloned()
+                .expect("row")
+        };
+        assert_eq!(by("ok")["success"], true);
+        assert_eq!(by("bad")["success"], false);
+        assert_eq!(by("bad")["stopped"], false);
+        assert_eq!(by("esc")["success"], false);
+        assert_eq!(by("esc")["stopped"], true);
+    }
+
+    #[test]
+    fn a_row_stored_before_the_fields_existed_loads_without_them() {
+        // Exactly what an older build wrote: no `success`, no `stopped`.
+        let legacy = serde_json::json!({
+            "version": 1, "id": "c", "title": "t", "created_at": 1, "updated_at": 2,
+            "messages": [{
+                "role": "Tool", "content": "out",
+                "tool_call_id": "old", "name": "bash"
+            }]
+        });
+        let file: ConversationFile = serde_json::from_value(legacy).expect("legacy row loads");
+        assert_eq!(file.messages[0].success, None);
+        assert_eq!(file.messages[0].stopped, None);
+        let ui = to_ui_messages(&file.messages);
+        let row = ui[0].as_object().expect("object");
+        assert!(!row.contains_key("success"), "absent, not backfilled true");
+        assert!(!row.contains_key("stopped"));
+        // And a rewrite does not invent them either.
+        let rewritten = through_the_store(&file.messages);
+        assert_eq!(rewritten[0].success, None);
+        assert_eq!(rewritten[0].stopped, None);
     }
 }

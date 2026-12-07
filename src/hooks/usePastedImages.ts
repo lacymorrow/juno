@@ -12,6 +12,10 @@ export interface PastedImages {
   /** The text box's `onPaste`. Text pastes are left to the browser. */
   onPaste: (event: ClipboardEvent) => void;
   remove: (index: number) => void;
+  /** Show exactly these pictures (a restored draft). */
+  replace: (images: string[]) => void;
+  /** Put pictures back (a queued message returned to the box). */
+  add: (urls: string[]) => void;
   clear: () => void;
 }
 
@@ -39,9 +43,12 @@ export function usePastedImages(): PastedImages {
   const remove = useCallback((index: number) => {
     setImages((prev) => prev.filter((_, i) => i !== index));
   }, []);
+  const add = useCallback((urls: string[]) => {
+    if (urls.length > 0) setImages((prev) => [...urls, ...prev]);
+  }, []);
   const clear = useCallback(() => setImages([]), []);
 
-  return { images, onPaste, remove, clear };
+  return { images, onPaste, remove, replace: setImages, add, clear };
 }
 
 /**

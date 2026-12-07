@@ -96,7 +96,9 @@ const INSTRUCTIONS_KEY: &str = "spare_developer_instructions";
 // Pure pieces: framing, parsing, the fallback decision. Unit-tested below.
 // ---------------------------------------------------------------------------
 
-/// `-c` overrides that hand Codex Juno's computer tool. The URL is not a
+/// `-c` overrides that hand Codex Juno's computer and settings tools (the same
+/// two the Claude CLI is allowed, `cli_approval::ALLOWED_TOOLS`; without
+/// `settings` Codex cannot act on "stop saying hello", LAC-9891). The URL is not a
 /// secret; the token travels in [`MCP_TOKEN_ENV`].
 pub fn mcp_config_args(url: &str) -> Vec<String> {
     let name = MCP_SERVER_NAME;
@@ -111,7 +113,7 @@ pub fn mcp_config_args(url: &str) -> Vec<String> {
         "-c".to_string(),
         format!("mcp_servers.{name}.default_tools_approval_mode=\"approve\""),
         "-c".to_string(),
-        format!("mcp_servers.{name}.enabled_tools=[\"computer\"]"),
+        format!("mcp_servers.{name}.enabled_tools=[\"computer\",\"settings\"]"),
     ]
 }
 
@@ -951,6 +953,8 @@ pub struct TurnRequest<'a> {
     pub thread: ThreadConfig,
     pub conversation_id: &'a str,
     pub query: &'a str,
+    /// Sent instead of `query` on a thread that has no turns yet.
+    pub opening: &'a str,
     /// This turn's pictures, as base64 data URLs.
     pub images: &'a [String],
     pub app_handle: &'a tauri::AppHandle,
@@ -1005,6 +1009,10 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
     // Whatever arrived while no turn was listening belongs to nobody.
     while events.try_recv().is_ok() {}
 
+    let input = match origin {
+        Origin::Warm => req.query,
+        Origin::Spare | Origin::Cold => req.opening,
+    };
     crate::turn_timing::note_llm(origin.timing_label(), &req.thread.model);
     crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
     let started = server
@@ -1012,7 +1020,7 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": turn_input(req.query, req.images),
+                "input": turn_input(input, req.images),
                 "model": req.thread.model,
             }),
         )
@@ -1532,7 +1540,7 @@ mod tests {
         assert!(joined.contains(r#"mcp_servers.juno.url="http://127.0.0.1:51234/mcp""#));
         assert!(joined.contains(r#"mcp_servers.juno.bearer_token_env_var="JUNO_MCP_TOKEN""#));
         assert!(joined.contains(r#"mcp_servers.juno.default_tools_approval_mode="approve""#));
-        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer"]"#));
+        assert!(joined.contains(r#"mcp_servers.juno.enabled_tools=["computer","settings"]"#));
         assert_eq!(args.iter().filter(|a| *a == "-c").count(), 4);
     }
 

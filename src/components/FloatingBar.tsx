@@ -40,7 +40,10 @@ import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { useBarConversation } from "@/hooks/useBarConversation";
+import { useStepLine } from "@/hooks/useStepLine";
+import { conversationActivity } from "@/lib/stepActivity";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
 import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { BarFlameBorder } from "@/components/bar/BarFlameBorder";
@@ -138,6 +141,8 @@ interface BarStateData {
   isDictationMode: boolean;
   isAlwaysListening: boolean;
   agentState: string | null;
+  /** The step Juno is on, one line with its clock; falls back before "working". */
+  runningStep?: string | null;
 }
 
 /** Matches UIInteractionEvent in ui_commands.rs */
@@ -641,7 +646,7 @@ function statusLabel(state: UIState, data: BarStateData): string | null {
       return "sending";
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return data.agentState || "working";
+      return data.runningStep || data.agentState || "thinking";
     case UI.BAR_STATES_FINISHING:
       return "finishing";
     case UI.BAR_STATES_STOPPING:
@@ -682,7 +687,7 @@ export function composerPlaceholder({
   }
   // Working, sending, speaking, done, stopping: the status row's word, said
   // the way a placeholder says it. Ongoing work gets the ellipsis.
-  const label = statusLabel(state, data) ?? "working";
+  const label = statusLabel(state, data) ?? "thinking";
   const said = `${label.charAt(0).toUpperCase()}${label.slice(1)}`;
   return working ? `${said}…` : said;
 }
@@ -953,6 +958,9 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // === CONVERSATION (same pipeline as the main window) ===
 
   const chat = useBarConversation();
+  const pillStep = useStepLine(
+    useMemo(() => conversationActivity(chat.messages), [chat.messages]),
+  );
 
   // Whether the pane is up is its own answer, not something inferred from the
   // message count. It used to be `messages.length > 0 && !dismissed`, which
@@ -1177,8 +1185,10 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setComposerGrowth((prev) => (prev === grown ? prev : grown));
   }, [composer.height]);
 
+  // Rust emptying its copy as the bar shrinks is not the person clearing the
+  // box, so only text it holds is shown.
   useEffect(() => {
-    setLocalInputValue(barState.inputValue);
+    if (barState.inputValue) setLocalInputValue(barState.inputValue);
   }, [barState.inputValue]);
 
   /** The type button: open the input and make sure typing lands in it. */
@@ -1187,13 +1197,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setInputOpen(true);
   }, [activateWindow]);
 
-  /** Escape / empty blur: back to the pill. */
+  /** Escape / empty blur: back to the pill. What was typed stays in the box. */
   const closeInput = useCallback(() => {
     setInputOpen(false);
-    setLocalInputValue("");
   }, []);
 
-  /** The X in the input: drop what was typed and go back to the idle pill. */
+  /** The X in the input: close it and go back to the idle pill. */
   const abandonInput = useCallback(() => {
     closeInput();
     // Without this the input reopens immediately, because an open pane keeps
@@ -1257,8 +1266,13 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   const {
     images: pastedImages,
     onPaste: handlePaste,
+    replace: replacePastedImages,
     clear: clearPastedImages,
   } = usePastedImages();
+  useDraft(localInputValue, setLocalInputValue, {
+    images: pastedImages,
+    replace: replacePastedImages,
+  });
 
   /**
    * The one way a message leaves the bar. Typed follow-ups and the empty
@@ -1515,8 +1529,8 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       void chat.stop();
       return;
     }
-    // Nothing is running. The only thing left to put down is the draft, and
-    // the pane with it, because an open pane keeps the composer up.
+    // Nothing is running. Close the composer, and the pane with it, because
+    // an open pane keeps the composer up. The draft stays.
     abandonInput();
   }, [
     currentUiState,
@@ -1561,7 +1575,9 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     overlayOpen: paneOpen,
     composerOpen: inputOpen,
     popupOpen: false,
-    draftPresent: localInputValue.trim() !== "" || pastedImages.length > 0,
+    draftPresent:
+      (inputOpen || paneOpen) &&
+      (localInputValue.trim() !== "" || pastedImages.length > 0),
     collapse: collapseToIdle,
     report: reportEscape,
     climb: climbLadder,
@@ -1872,6 +1888,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
             driving: isDriving,
             voicePaused: voiceConfigured && !voiceListening,
             loading: warmingUp,
+            step: pillStep,
           })}
           forcedOpen={hoveredButton === "dot"}
           side={tooltipSide}
@@ -2023,7 +2040,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
               onBlur={handleInputBlur}
               placeholder={composerPlaceholder({
                 state: currentUiState,
-                data: barState,
+                data: { ...barState, runningStep: pillStep },
                 recording: isRecording,
                 working: isWorking,
                 paneOpen,

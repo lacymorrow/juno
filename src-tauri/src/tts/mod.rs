@@ -26,6 +26,50 @@ use tracing::{debug, error, info, warn};
 // Global flags for TTS coordination
 static TTS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TTS_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Unix millis when playback last stopped; 0 until Juno has spoken (LAC-9596).
+static TTS_LAST_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long after Juno stops speaking an overheard "send it" still counts as
+/// her own voice (room reverb, transcriber lag), not the person's.
+///
+/// Capture unmutes the instant playback ends, so tail audio is captured at
+/// about end+0.3s, but a pause-split fragment can be delivered 2.5s or more
+/// later (LAC-6492). The window is tested at delivery, so it has to outlast
+/// that lag.
+pub const POST_SPEECH_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(4000);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+        .as_millis() as u64
+}
+
+/// Pure rule behind [`heard_own_voice_recently`].
+fn within_echo_window(
+    playing: bool,
+    queued: bool,
+    last_end_ms: u64,
+    now_ms: u64,
+    window_ms: u64,
+) -> bool {
+    // `playing` drops between chunks while the next one renders, so a queued
+    // chunk counts as speaking too.
+    playing || queued || (last_end_ms != 0 && now_ms.saturating_sub(last_end_ms) < window_ms)
+}
+
+/// True while Juno speaks and for a short tail afterwards. An ambient
+/// transcript in this span may be her own read-aloud body, so it must never
+/// approve a send (LAC-9596).
+pub fn heard_own_voice_recently() -> bool {
+    within_echo_window(
+        is_tts_playing(),
+        with_queue(|queue| queue.is_busy()),
+        TTS_LAST_ENDED_MS.load(Ordering::SeqCst),
+        now_unix_ms(),
+        POST_SPEECH_ECHO_WINDOW.as_millis() as u64,
+    )
+}
 
 // Global mutex for preventing concurrent TTS operations
 static TTS_MUTEX: Mutex<()> = Mutex::const_new(());
@@ -137,6 +181,9 @@ impl SpeechQueue {
 
 static SPEECH_QUEUE: StdMutex<SpeechQueue> = StdMutex::new(SpeechQueue::new());
 
+/// Woken each time playback ends.
+static SPEECH_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Woken on every push, so the worker can start rendering the next chunk while
 /// the current one is still playing.
 static SPEECH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -151,6 +198,9 @@ fn with_queue<R>(f: impl FnOnce(&mut SpeechQueue) -> R) -> R {
 
 /// True when a status string came back instead of audio. Base64 has no
 /// underscore, so the `TTS_` prefix cannot be audio.
+///
+/// `renders_ahead` treats any `Ok` that is not a status as audio, so a new status
+/// string must start with `TTS_` and be added to `statuses_are_told_apart_from_audio`.
 fn is_status_result(result: &str) -> bool {
     result.starts_with("TTS_")
 }
@@ -868,10 +918,31 @@ pub fn is_tts_playing() -> bool {
 // Set TTS playing state
 fn set_tts_playing(playing: bool) {
     TTS_PLAYING.store(playing, Ordering::SeqCst);
+    if !playing {
+        TTS_LAST_ENDED_MS.store(now_unix_ms(), Ordering::SeqCst);
+    }
     // Echo guard: mute the always-listening mic while Juno speaks so she never
     // wakes on her own TTS, and unmute the instant playback ends. This is the
     // single choke point for both (start at play, stop when playback finishes).
     tauri_plugin_voice_transcription::set_capture_suppressed(playing);
+    if !playing {
+        SPEECH_ENDED.notify_waiters();
+    }
+}
+
+/// Resolves once nothing is being spoken and nothing is waiting to be. A
+/// queued message waits on this, so sending it never cuts the reply off.
+pub async fn wait_until_quiet() {
+    loop {
+        let ended = SPEECH_ENDED.notified();
+        tokio::pin!(ended);
+        // Registered before the check, so an end between the two still wakes.
+        ended.as_mut().enable();
+        if !is_tts_playing() && !with_queue(|queue| queue.is_busy()) {
+            return;
+        }
+        ended.await;
+    }
 }
 
 // Register escape key for TTS cancellation - CENTRALIZED
@@ -1364,19 +1435,33 @@ fn spawn_prefetch(
     (text, generation, handle)
 }
 
+/// Whether the next chunk can be rendered while this one plays: yes when this
+/// one came back as audio. A status means there is nothing to play over the
+/// render (`say` has already spoken, or nothing could).
+///
+/// The configured engine says nothing about this. With the Mac's voice
+/// configured and the System Voice not a Siri voice, Kokoro is what speaks
+/// (see `fallback_chain`), and asking the setting left every sentence waiting
+/// for the one before it to finish playing (LAC-9077).
+fn renders_ahead(rendered: &Result<String, String>) -> bool {
+    matches!(rendered, Ok(result) if !is_status_result(result))
+}
+
 /// The one worker that speaks a turn's queued chunks, in order.
 ///
 /// Holds `TTS_MUTEX`, the playing flag (echo guard) and the Escape key for the
 /// whole run. While chunk N plays, chunk N+1 is already being rendered when
-/// the engine returns audio (Kokoro, Supertonic, ElevenLabs, Replicate), so
-/// the next sentence starts the moment the last one ends. The Mac's own voice
-/// speaks straight out of `say`, which starts in about a tenth of a second,
-/// so it has nothing to render ahead.
+/// the engine that spoke chunk N returns audio (Kokoro, Supertonic,
+/// ElevenLabs, Replicate), so the wait between sentences is only whatever
+/// rendering takes beyond playback. The Mac's own voice speaks straight out
+/// of `say`, which starts in about a tenth of a second, so it has nothing to
+/// render ahead.
 async fn drain_speech_queue(app_handle: AppHandle) {
     let _guard = TTS_MUTEX.lock().await;
 
     let Some(state) = app_handle.try_state::<AppState>() else {
         with_queue(|queue| queue.abandon());
+        SPEECH_ENDED.notify_waiters();
         return;
     };
     let app_state: AppState = (*state).clone();
@@ -1441,10 +1526,7 @@ async fn drain_speech_queue(app_handle: AppHandle) {
             text.chars().count()
         );
 
-        // Audio that came back (not a status) can be played while the next
-        // chunk is rendered. The system voice is never rendered ahead.
-        let can_render_ahead = !provider.eq_ignore_ascii_case("system")
-            && matches!(&rendered, Ok(result) if !is_status_result(result));
+        let can_render_ahead = renders_ahead(&rendered);
 
         let play = play_rendered(rendered, &app_state);
         tokio::pin!(play);
@@ -2299,6 +2381,18 @@ pub async fn set_supertonic_settings_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn echo_window_covers_playback_and_a_short_tail_only() {
+        assert!(within_echo_window(true, false, 0, 10_000, 4_000));
+        assert!(within_echo_window(false, false, 8_000, 10_000, 4_000));
+        // A fragment delivered just outside the window is not echo.
+        assert!(!within_echo_window(false, false, 5_999, 10_000, 4_000));
+        // Between chunks: not playing, tail long expired, queue still busy.
+        assert!(within_echo_window(false, true, 1_000, 10_000, 4_000));
+        // Never spoke: not in the window.
+        assert!(!within_echo_window(false, false, 0, 10, 4_000));
+    }
+
     use super::*;
 
     /// LAC-7987. On a Mac the default engine *is* the Mac's own voice, so the
@@ -2857,6 +2951,18 @@ mod tests {
         assert_eq!(queue.try_pop().as_deref(), Some("b"));
         assert_eq!(queue.try_pop(), None);
         assert!(queue.is_busy(), "only pop_or_finish ends the run");
+    }
+
+    /// Kokoro standing in for a Mac voice that is not Siri hands back audio
+    /// while the setting still says "system", so only the result can decide.
+    #[test]
+    fn only_audio_is_rendered_ahead_of() {
+        assert!(renders_ahead(&Ok(
+            "UklGRiQAAABXQVZFZm10IBAAAAABAAEA+/8=".to_string()
+        )));
+        assert!(!renders_ahead(&Ok("TTS_COMPLETED".to_string())));
+        assert!(!renders_ahead(&Ok(NO_VOICE.to_string())));
+        assert!(!renders_ahead(&Err("engine failed".to_string())));
     }
 
     #[test]

@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -16,6 +17,8 @@ import { EVENTS, UI, COMMANDS, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
@@ -263,6 +266,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
 
   // ── The current take ──
   const script = useMemo(() => scriptFor(chat.messages), [chat.messages]);
+  const stepText = useStepLine(script);
   const key = answerKey(script);
   const { spoken, visible } = replyChannels(script.answer);
   const streaming = !!script.answer?.isStreaming;
@@ -339,6 +343,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
   inputRef.current = input;
   const typeInputRef = useRef<HTMLInputElement>(null);
   const followUpRef = useRef<HTMLInputElement>(null);
@@ -348,11 +353,6 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     onAccept: setInput,
     enabled: typeOpen || scriptOpen,
   });
-  // Rust clears its copy when it shrinks; follow it. It is never followed
-  // while typing, so a slow echo cannot clobber a fast typist.
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -416,15 +416,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(typeInputRef) || isOnScreen(followUpRef));
 
   const idle = isIdleState(bar.barState) && !scriptOpen;
   const onDeckClick = useCallback(() => {
@@ -512,7 +504,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: script.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
   });
   // What the engine has committed so far, for the teleprompter's split.
@@ -640,7 +632,7 @@ export function VoiceAIBar(_props: VoiceAIBarProps = {}) {
               </div>
             ) : working && !script.approval ? (
               <p className="m-0 text-[12px] italic text-black/45">
-                {script.runningTool ? `Juno runs ${script.runningTool}` : "Juno is working"}
+                {stepText ?? "Thinking…"}
               </p>
             ) : null}
           </div>

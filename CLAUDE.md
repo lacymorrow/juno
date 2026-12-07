@@ -34,6 +34,11 @@ grep TurnTiming ~/Library/Logs/Juno/juno-$(date +%F).log
 grep '\[Web:' ~/Library/Logs/Juno/juno-$(date +%F).log
 # Panics (with backtrace), and runs that ended without quitting (crash_marker.rs)
 grep -A40 '\[Crash\]' ~/Library/Logs/Juno/juno-$(date +%F).log
+# Panic text is logged as written: the first 500 characters of the message,
+# unredacted. So no payloads in `panic!`/`assert!` messages, and a slicing error
+# quotes the string. `running.json` holds the text until the next launch, which
+# logs it again. `.github/ISSUE_TEMPLATE/bug_report.yml` asks people to paste
+# logs into a public issue.
 
 # Debug mode with self-awareness tools
 RUST_LOG=debug bun run tauri dev
@@ -99,7 +104,7 @@ The same gate enforces the `eslint-plugin-react-hooks` rules that report zero fi
 
 ## Model Policy
 
-- **Default model: `claude-opus-5-5`** (Anthropic provider), the owner's choice (2026-10-04). Juno defaults to a model in Anthropic's *current* lineup that Juno can also drive the desktop with; never default to a model outside the docs' "Latest models" table (the page's second section is now "All models", which lists the current lineup alongside every older model, so it is not itself a legacy list). Existing saved model choices are untouched; new installs and Reset get Opus.
+- **Default model: `claude-opus-5-5`** (Anthropic provider), the owner's choice (2026-10-04). Juno defaults to a model in Anthropic's *current* lineup that Juno can also drive the desktop with; never default to a model outside the docs' "Latest models" table (the page's second section is now "All models", which lists the current lineup alongside every older model, so it is not itself a legacy list). Saved model choices are untouched while the catalog still lists them; new installs and Reset get Opus. **A saved model the catalog no longer lists is ported to the latest `Current` model of the same line** (Sonnet 4.5 to 5.5, Opus 4.5 to 5.5, and onward), with one inline line in the chat and the new choice saved (Lacy, 2026-12-01, LAC-6399; `Provider::port_retired_model`, `retired_model.rs`). It is derived from the catalog, so a new version needs no map entry, only the old row going `Legacy`.
 - **Opus 5.5 takes computer use only through `computer_toolset_20260801`** (a `computer_20251124` tool returns a 400, [what's new in Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5#computer-20251124-is-not-supported)). The toolset ships 17 member tool definitions and costs roughly **2x the input-token overhead on every request** (4,530 vs 2,152 input tokens on an identical call, measured 2026-09-22). That cost is accepted for the default.
 - **Which computer-use shape Juno sends is a per-model decision, and the toolset is the exception, not the upgrade.** A model gets `computer_toolset_20260801` only when it accepts nothing earlier — today that is the whole current lineup (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5), each of which 400s on `computer_20251124` on the Claude API. Every other toolset-GA model (Fable 5.1, Fable 5, Opus 5, Sonnet 5, Opus 4.8) is wire-verified to accept `computer_20251124` and gets that. `toolset_ga` records which models *could* take the toolset; `computer_use` records what Juno actually sends, and a test asserts Juno never sends the toolset to a model that is not toolset-GA. The reverse is intentionally not asserted.
 - **The toolset is a different request shape, not a version bump**: no `name` field on the tool entry, no display dimensions, **no beta header at all** (it is GA), 17 member tools instead of one `computer` tool with an `action` field, `toolset_name: "computer"` echoed on results, and batches that halt on the first failure. Both paths are live; changing one must not touch the other.
@@ -286,7 +291,7 @@ format!("{}...", content.chars().take(50).collect::<String>());
 ```
 
 ### Rust: Escape Key Management
-Register escape key ONLY during agent execution (`submit_query`, the single entry point; `submit_orchestrated_query` and the other thirteen orchestrator commands were removed with the ungated executor behind them). Always unregister on **every** exit path — including early returns, errors, and cancellation. The stop key is *observed* with a passive NSEvent monitor (`platform/stop_key_monitor.rs`) that never consumes the key — never register a bare Escape as an exclusive global hotkey (LAC-3746).
+Register escape key ONLY during agent execution. The run registers it in `execute_agent_internal`, which every entry point reaches (`submit_query`, `submit_person_message` and queued messages all go through `run_turn`); `submit_orchestrated_query` and the other thirteen orchestrator commands were removed with the ungated executor behind them. Always unregister on **every** exit path — including early returns, errors, and cancellation. The stop key is *observed* with a passive NSEvent monitor (`platform/stop_key_monitor.rs`) that never consumes the key — never register a bare Escape as an exclusive global hotkey (LAC-3746).
 
 ### Rust: Deadlock Prevention
 Never hold an async mutex while calling a function that acquires another (or the same) mutex. Use check-init-recheck for lazy initialization:

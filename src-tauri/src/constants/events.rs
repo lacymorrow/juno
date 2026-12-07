@@ -148,6 +148,16 @@ pub mod voice_capture {
     pub const DEVICE_SUBSTITUTED: &str = "voice-capture:device-substituted";
 }
 
+/// The Mac's audio hardware, as it is now.
+pub mod audio_devices {
+    /// A device was plugged in or unplugged, or macOS picked a different
+    /// default. The payload is the whole answer `list_audio_devices` gives,
+    /// already re-read, so a window showing the pickers draws it rather than
+    /// asking again. Emitted whatever the microphone permission is: listing
+    /// devices never opens one.
+    pub const CHANGED: &str = "audio-devices:changed";
+}
+
 /// Hearing Juno's voice before you choose it.
 ///
 /// The sample is reported rather than awaited. Choosing a voice answers
@@ -222,22 +232,14 @@ pub mod menu {
     pub const TOGGLE_FLOATING_BAR_REQUESTED: &str = "toggle-floating-bar-requested";
     pub const CENTER_FLOATING_BAR_REQUESTED: &str = "center-floating-bar-requested";
     pub const TOGGLE_DEV_PANEL_REQUESTED: &str = "toggle-dev-panel-requested";
-    pub const UPDATE_CHECK_REQUESTED: &str = "update-check-requested";
     pub const ABOUT_REQUESTED: &str = "about-requested";
 
     // View menu events
     pub const VIEW_CHAT: &str = "menu-view-chat";
     pub const VIEW_DEVTOOLS: &str = "menu-view-devtools";
-    pub const VIEW_PERMISSIONS: &str = "menu-view-permissions";
 
     // Chat menu events
     pub const CLEAR_CHAT: &str = "menu-clear-chat";
-
-    // Modal events
-    pub const SHOW_HELP: &str = "menu-show-help";
-    pub const SHOW_FEEDBACK: &str = "menu-show-feedback";
-    pub const EXPORT_CHAT: &str = "menu-export-chat";
-    pub const IMPORT_CHAT: &str = "menu-import-chat";
     pub const OPEN_SETTINGS: &str = "menu-open-settings";
 
     // Reload events
@@ -303,6 +305,14 @@ pub mod stt_models {
     /// The active model changed. Fields: model_id, automatic (bool: it was a
     /// download finishing, not a tap on Use).
     pub const CHANGED: &str = "stt-model-changed";
+}
+
+/// Whether model weights can be fetched from Hugging Face on this network.
+/// One answer for every download Juno makes.
+pub mod model_host {
+    /// The answer changed. Payload: one of "unknown", "reachable", "offline",
+    /// "blocked".
+    pub const CHANGED: &str = "model-host-changed";
 }
 
 /// Always listening events
@@ -371,6 +381,12 @@ pub mod messages {
     /// A past conversation was reloaded; payload carries a `messages` array of
     /// ChatMessage for the frontend to drop straight into the chat.
     pub const CONVERSATION_LOADED: &str = "conversation-loaded";
+    /// A message box should show a different draft: another conversation is
+    /// on screen, or another window typed. Payload: `drafts::Draft`.
+    pub const DRAFT_CHANGED: &str = "draft-changed";
+    /// The queue of messages sent while Juno works changed. Payload:
+    /// `message_queue::Snapshot` (`revision`, `items`, `returnedTo`).
+    pub const QUEUE_CHANGED: &str = "message-queue-changed";
 }
 
 /// Cloud and connection events
@@ -458,6 +474,12 @@ pub mod bar {
     /// The cursor moved to a different display; payload carries the cursor's
     /// `x`/`y` in global points so the bar re-homes to the same drag-well slot there.
     pub const CURSOR_DISPLAY_CHANGED: &str = "bar-cursor-display-changed";
+    /// The set of displays changed (one plugged in, unplugged, rearranged, or
+    /// its resolution changed) and has held still since. Payload: the cursor's
+    /// `x`/`y` in global points and `follow`, whether the bar follows the
+    /// cursor between displays. The bar puts itself back in its well on a
+    /// display that exists.
+    pub const DISPLAYS_CHANGED: &str = "bar-displays-changed";
     /// The full-size chat window is now on screen. The bar shows the same
     /// conversation, so it collapses to the idle pill and stays out of the way.
     pub const MAIN_WINDOW_OPENED: &str = "bar-main-window-opened";
@@ -551,6 +573,12 @@ pub mod scheduler {
     pub const AUTOMATIONS_CHANGED: &str = "scheduled-automations-changed";
     /// Emitted when a scheduled automation fires, with id/name/query/success payload
     pub const AUTOMATION_FIRED: &str = "scheduled-automation-fired";
+}
+
+/// What Juno remembers about the person (`persistent_memory.rs`)
+pub mod memory {
+    /// Emitted whenever a remembered line is added, changed or deleted
+    pub const CHANGED: &str = "persistent-memory-changed";
 }
 
 /// Plugin events (namespaced with plugin:)

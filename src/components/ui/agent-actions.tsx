@@ -15,6 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { shapeOf } from "@/lib/logShape";
 import { COMMANDS } from "@/lib/constants.generated";
 import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
 
@@ -26,8 +27,17 @@ import { Children, cloneElement, isValidElement, useState, useCallback, useEffec
  * submitting state, and the promise resolves once the query is accepted
  * rather than after the entire agent run.
  */
-export async function dispatchQuery(query: string): Promise<void> {
-  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, { query });
+export async function dispatchQuery(
+  query: string,
+  conversation?: string | null,
+  retryId?: string | null,
+): Promise<void> {
+  // `conversation` and `retryId` are only sent when a card names them, so the plain call stays `{ query }`.
+  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
+    query,
+    ...(conversation ? { conversation } : {}),
+    ...(retryId ? { retryId } : {}),
+  });
 }
 
 /**
@@ -199,6 +209,143 @@ export function OpenButton({ url, path, app, label, primary, className }: OpenBu
       </Button>
       {status === "error" && (
         <span className="text-[11px] text-muted-foreground">Could not open that.</span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================
+// CliSetupButton — sign in to, or install, the AI tool (LAC-9324)
+// ============================================================
+
+interface CliSetupButtonProps extends ButtonCommonProps {
+  /** Which tool: "claude" or "codex" */
+  tool: string;
+  /**
+   * Accepted so model-authored JSX still parses, and ignored: a model can write
+   * any value here. The text comes from the tool's state, read in Rust (LAC-10048).
+   */
+  problem?: string;
+  /** Accepted so model-authored JSX still parses, and ignored, like `problem`. */
+  label?: string;
+  /** Id of the refused message to send again. Without a known one nothing is sent. */
+  retry?: string;
+}
+
+type CliSetupOutcome =
+  | { ready: { retry: string | null; conversation: string | null } }
+  | "still_signed_out"
+  | "install_failed"
+  | "busy";
+
+/** What `cli_setup_status` reads from the tool itself. */
+type CliStatus = "missing" | "signed_out" | "ready";
+
+const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready"];
+
+/**
+ * Display only: Rust installs the tool or runs its sign-in, waits for the
+ * browser, reads the sign-in state from the tool, and hands back the message
+ * to send again. This button just asks and sends it.
+ *
+ * The text comes from the tool's state as Rust reads it (`cli_setup_status`),
+ * never from the `problem` or `label` props. A model-authored reply can render
+ * this component and write any props, and must not be able to call an install
+ * button "Sign in" or "Continue" (LAC-9836, LAC-10048). Until the state is
+ * known, or if it cannot be read, the button says the neutral "Set up".
+ */
+export function CliSetupButton({ tool, retry, primary, className }: CliSetupButtonProps) {
+  const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
+  const [hint, setHint] = useState("");
+  const [cliStatus, setCliStatus] = useState<CliStatus | null>(null);
+
+  // Only the newest probe may set the state: a slow mount probe must not
+  // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
+  const probeSeq = useRef(0);
+
+  const probe = useCallback(async () => {
+    const seq = ++probeSeq.current;
+    let next: CliStatus | null = null;
+    try {
+      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool });
+      next = typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null;
+    } catch {
+      next = null;
+    }
+    if (seq === probeSeq.current) setCliStatus(next);
+  }, [tool]);
+
+  useEffect(() => {
+    void probe();
+    return () => {
+      probeSeq.current++;
+    };
+  }, [probe]);
+
+  const missing = cliStatus === "missing";
+  const signedOut = cliStatus === "signed_out";
+
+  const handleClick = useCallback(async () => {
+    setStatus("working");
+    try {
+      const outcome = await invoke<CliSetupOutcome>(COMMANDS.AGENT_CLI_SETUP_RUN, {
+        tool,
+        retry: retry ?? null,
+      });
+      if (typeof outcome === "object" && "ready" in outcome) {
+        setStatus("idle");
+        if (outcome.ready.retry) {
+          try {
+            await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
+          } catch (err) {
+            // The backend kept the message; the same card can send it again.
+            // Length only: the error text can quote the message.
+            console.warn("CliSetupButton: send failed", shapeOf(err));
+            // Matches `CONVERSATION_GONE` in conversations.rs.
+            setHint(
+              err === "conversation_gone"
+                ? "That conversation is gone."
+                : "Couldn't send your message. Try again.",
+            );
+            setStatus("retry");
+          }
+        }
+        return;
+      }
+      setHint(
+        outcome === "install_failed"
+          ? "That didn't install. Try again."
+          : outcome === "busy"
+            ? "Already working on it."
+            : "Not signed in yet. Try again.",
+      );
+      setStatus("retry");
+    } catch (err) {
+      console.warn("CliSetupButton: setup failed", shapeOf(err));
+      setHint("That didn't finish. Try again.");
+      setStatus("retry");
+    } finally {
+      // The press may have installed without signing in: say what is left.
+      void probe();
+    }
+  }, [tool, retry, probe]);
+
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "working"}
+        className={className}
+      >
+        {status === "working"
+          ? missing ? "Installing…" : signedOut ? "Waiting for sign in…" : "Setting up…"
+          : missing ? "Install" : signedOut ? "Sign in" : "Set up"}
+      </Button>
+      {status === "retry" && (
+        <span className="text-[11px] text-muted-foreground">{hint}</span>
       )}
     </span>
   );

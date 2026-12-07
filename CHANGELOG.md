@@ -7,6 +7,193 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.342] - 2026-12-07
+
+### Added
+
+- **agents:** CLI computer steps carry their session (LAC-9971) (#1217) (cd07ef69)
+
+### Fixed
+
+- **audio:** retry a refused output watch and a failed device re-read (LAC-9939) (#1213) (7a792c9b)
+- **dictation:** one 100 ms transient no longer defeats the caption-boilerplate drop (LAC-9942) (#1211) (17e93f37)
+- **setup:** CliSetupButton ignores the label prop, installer uses absolute curl/bash (LAC-9836) (#1212) (7b9fd712)
+- **tts:** zip 9 entry-name errors fail the weight load (LAC-9911) (#1203) (04c6a9bd)
+
+## [0.8.341] - 2026-12-06
+
+### Added
+
+- **agents:** every agent event carries its session (LAC-9898) (#1200) (98f23ba2)
+- **cli:** tripwire for a permission pin that stops holding (LAC-8393) (#1208) (fb6126ce)
+
+### Fixed
+
+- **providers:** CLI setup card follow-ups from the #1186 review (LAC-9854) (#1188) (d5971061)
+- **cli-approval:** Critical floor asks in every permission mode (LAC-8390) (#1210) (cff6bc99)
+
+## [0.8.339] - 2026-12-06
+
+### Added
+
+- **history:** search past conversations (LAC-9322) (#1129) (ec73f8a6)
+
+### Fixed
+
+- **chat:** show what Juno is doing, and stop calling a stopped step failed (LAC-9841) (#1190) (1fba56de)
+- **dictation:** never type Whisper's caption boilerplate for a silent hold (LAC-3738) (#873) (03578094)
+- **audio:** the device list follows the hardware, live (LAC-5068) (#869) (d30d4478)
+- **cli:** honour Ask me first on the Claude CLI provider (LAC-8366) (#1019) (75d3a0dc)
+
+## [0.8.338] - 2026-12-05
+
+### Added
+
+- **providers:** Sign in / Install button when the AI tool is signed out or missing (LAC-9324) (#1130) (fc3243e0)
+- **settings:** offer a settings change from a link, applied only on one press (LAC-9740) (#1166) (188e0b3b)
+- **models:** port a saved retired model to the latest of its line (LAC-6399) (#1155) (567ea8a2)
+- **settings:** Juno can turn off the launch greeting (#1183) (ee3c11ed)
+- **logs:** log each sound cue decision, played or skipped (LAC-9894) (#1199) (52fd1417)
+- **memory:** "Remember that ..." saves a line to Memory (LAC-9410) (#1164) (bbca2c69)
+
+### Fixed
+
+- **security:** ambient mic cannot approve a send inside Juno's own speech window (LAC-9596) (#1136) (2e65bfc9)
+- **dictation:** the start sound waits for the microphone to be on (LAC-5281) (#1135) (8bee37d7)
+- **deps:** backend-server picomatch 2.3.2 (LAC-9910) (#1202) (f49ff219)
+- **dictation:** the heal offers the download instead of starting it (LAC-9296) (#1154) (c136177b)
+- **automations:** pin the skipped: prefix, drop the dead branch, label the reason line (LAC-9431) (#1172) (c3114dc8)
+- **settings:** make the Run skipped badge separate from its card (LAC-9780) (#1174) (eca48307)
+- **settings:** offer the settings tool to API-key providers (LAC-9893) (#1198) (48cebcf4)
+- **codex:** offer the settings tool to Codex CLI (LAC-9891) (#1197) (03d5a434)
+
+## [0.8.337] - 2026-12-05
+
+### Fixed
+
+- **deps:** clear the critical zip advisory from the lock (LAC-9858) (#1189) (05fe5735)
+
+## [0.8.336] - 2026-12-05
+
+### Fixed
+
+- **logs:** stop logging the signed-in account email on CLI sign-in (LAC-9865) (#1193) (cccc77e6)
+- **single-instance:** chmod failure keeps the lock, 0700 at create, pin socket limit (LAC-9828) (#1195) (8bf0f8ff)
+
+## [0.8.335] - 2026-12-05
+
+### Fixed
+
+- **windows:** a juno:// argument starts the app instead of failing to parse (LAC-9370) (#1102) (b928333f)
+- **ci:** gui-smoke review follow-ups from #995 (LAC-9851) (#1187) (a6c23b19)
+
+## [0.8.334] - 2026-12-05
+
+### Fixed
+
+- **copilot:** status copy without backticks, footer only when signed in (LAC-9759) (#1171) (f66fd074)
+- **chat:** a stale window cannot lower the New-line watermark (LAC-9583) (#1134) (7fe98602)
+- **lifecycle:** single-instance follow-ups from #1083 (LAC-9817) (#1179) (d1a44c56)
+
+## [0.8.333] - 2026-12-05
+
+### Added
+
+- **lifecycle:** a second launch brings the running Juno forward (LAC-9318) (#1083) (6b683e29)
+- **history:** persist success and stopped on tool-step results (LAC-9667) (#1153) (5da1c39d)
+
+### Fixed
+
+- **ci:** main red, Message fixtures in openai.rs miss success/stopped (LAC-9823) (#1181) (ce6a6808)
+- **macos:** declare the macOS floor the app actually runs on (LAC-9424) (#1100) (f4a46c43)
+- **permissions:** tell a locked screen apart from a missing permission (LAC-9311) (#1158) (74feaea9)
+- **providers:** relay computer-tool screenshots to OpenAI-compatible models (LAC-9782) (#1175) (a3e9f467)
+- **chat:** juno:// links in a reply are pressable again (LAC-9802) (#1177) (68c3754b)
+- **copilot:** don't offer a plan with no model Juno can call (LAC-9241) (#1076) (6c56c1bd)
+- **island:** one vertical scrollbar on a wide table, and a test pinning the CSS to Streamdown's markup (LAC-9075) (#1170) (06e1f725)
+
+## [0.8.331] - 2026-12-04
+
+### Added
+
+- **dictation:** drop thinking sounds, and stop the dictionary eating real words (LAC-9301) (#1109) (f2abf106)
+
+## [0.8.330] - 2026-12-04
+
+### Fixed
+
+- **computer:** one-prefix element ids, full:true hint on changes (LAC-9708) (#1160) (e431e8f5)
+
+## [0.8.329] - 2026-12-04
+
+### Added
+
+- **computer:** keep element ids stable and send only what changed (LAC-9306) (#1114) (43d645b5)
+- **chat:** type your next message while Juno is working (LAC-9319) (#1080) (6ae25bed)
+
+## [0.8.328] - 2026-12-03
+
+### Fixed
+
+- **scheduler:** record a failed automation run as failed (LAC-9465) (#1116) (ae81101c)
+
+## [0.8.326] - 2026-12-03
+
+### Added
+
+- **settings:** see and delete what Juno remembers (LAC-9327) (#1094) (f40e6852)
+- **onboarding:** finish screen names the CLI plan in one line (LAC-7686) (#972) (49c63a7c)
+- **chat:** hide legacy models from the chat input's model picker (LAC-9116) (#1067) (f986b0ef)
+
+### Fixed
+
+- **settings:** hide Providers pane until Advanced is on (#1016) (31c230c4)
+- **image:** ImageCard shows the picture, and edits upload at 1K (LAC-4204) (#1048) (82e6673b)
+- **island:** show a table or list answer with buttons in full (LAC-9069) (#1052) (514767b9)
+- **settings:** say when a missed automation run was skipped (LAC-9384) (#1093) (23c702e7)
+- **dictation:** move a Mac Juno left on Fast back up to Balanced (LAC-9296) (#1107) (0f3b9370)
+- **agent:** follow-ups from LAC-9644 review (LAC-9658) (#1151) (dface69d)
+
+## [0.8.324] - 2026-12-03
+
+### Fixed
+
+- **menu:** open menu views without the chat window (LAC-9188) (ef59aa45)
+
+## [0.8.323] - 2026-12-02
+
+### Added
+
+- **agent:** every tool call is a durable step with a title, id and duration (LAC-9644) (#1145) (6ee98ada)
+
+## [0.8.322] - 2026-12-02
+
+### Fixed
+
+- **bar:** the bar survives display changes, wells land right on the first drag, and a click away no longer cancels dictation (#1143) (29b12eb8)
+
+## [0.8.320] - 2026-12-02
+
+### Fixed
+
+- **tts:** name the speaker opened and fail over when one disappears (LAC-9186) (#1070) (970039a1)
+- **scheduler:** walk the first pass of the DST fall-back hour (LAC-9449) (#1138) (d26620ad)
+
+## [0.8.319] - 2026-12-02
+
+### Fixed
+
+- **cli:** print a headless result once, logs to stderr, exit 1 on failure (LAC-9443) (#1132) (7b5f5813)
+- **chat:** give the model the imported chat (LAC-9187) (#1071) (c6c54ed5)
+- **restart:** always reach RunEvent::Exit, pin release strip, document panic text (LAC-9417) (#1140) (ceb8908e)
+
+## [0.8.318] - 2026-12-02
+
+### Fixed
+
+- **voice:** speak faster than real time on Intel Macs and stop waiting between sentences (LAC-9077) (#1064) (4827a6cd)
+- **cost:** move gpt-5.6-sol to its standard rate after the promo ended (LAC-8441) (#1115) (489b07fe)
+
 ## [0.8.317] - 2026-12-02
 
 ### Added
@@ -2043,7 +2230,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.317...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.342...HEAD
+[0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
+[0.8.341]: https://github.com/lacymorrow/juno/compare/cua-v0.8.340...v0.8.341
+[0.8.339]: https://github.com/lacymorrow/juno/compare/cua-v0.8.338...v0.8.339
+[0.8.338]: https://github.com/lacymorrow/juno/compare/cua-v0.8.337...v0.8.338
+[0.8.337]: https://github.com/lacymorrow/juno/compare/cua-v0.8.336...v0.8.337
+[0.8.336]: https://github.com/lacymorrow/juno/compare/cua-v0.8.335...v0.8.336
+[0.8.335]: https://github.com/lacymorrow/juno/compare/cua-v0.8.334...v0.8.335
+[0.8.334]: https://github.com/lacymorrow/juno/compare/cua-v0.8.333...v0.8.334
+[0.8.333]: https://github.com/lacymorrow/juno/compare/cua-v0.8.332...v0.8.333
+[0.8.331]: https://github.com/lacymorrow/juno/compare/cua-v0.8.330...v0.8.331
+[0.8.330]: https://github.com/lacymorrow/juno/compare/cua-v0.8.329...v0.8.330
+[0.8.329]: https://github.com/lacymorrow/juno/compare/cua-v0.8.328...v0.8.329
+[0.8.328]: https://github.com/lacymorrow/juno/compare/cua-v0.8.327...v0.8.328
+[0.8.326]: https://github.com/lacymorrow/juno/compare/cua-v0.8.325...v0.8.326
+[0.8.324]: https://github.com/lacymorrow/juno/compare/cua-v0.8.323...v0.8.324
+[0.8.323]: https://github.com/lacymorrow/juno/compare/cua-v0.8.322...v0.8.323
+[0.8.322]: https://github.com/lacymorrow/juno/compare/cua-v0.8.321...v0.8.322
+[0.8.320]: https://github.com/lacymorrow/juno/compare/cua-v0.8.319...v0.8.320
+[0.8.319]: https://github.com/lacymorrow/juno/compare/cua-v0.8.318...v0.8.319
+[0.8.318]: https://github.com/lacymorrow/juno/compare/cua-v0.8.317...v0.8.318
 [0.8.317]: https://github.com/lacymorrow/juno/compare/cua-v0.8.316...v0.8.317
 [0.8.316]: https://github.com/lacymorrow/juno/compare/cua-v0.8.315...v0.8.316
 [0.8.313]: https://github.com/lacymorrow/juno/compare/cua-v0.8.312...v0.8.313

@@ -123,7 +123,9 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                 : settings.activeProvider === "codex_cli"
                   ? "Nothing to enter. Juno talks to Codex on this Mac."
                   : settings.activeProvider === "copilot"
-                    ? "Nothing to enter. Juno uses the GitHub sign-in already on this Mac."
+                    ? copilot.status?.signed_in
+                      ? "Nothing to enter. Juno uses the GitHub sign-in already on this Mac."
+                      : undefined
                     : "Changes save when you leave a field."
           }
         >

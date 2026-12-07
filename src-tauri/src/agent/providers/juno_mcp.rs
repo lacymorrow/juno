@@ -64,7 +64,41 @@ const HOOK_ROUTE: &str = "/hook/pretooluse";
 /// The overlay cursor identity for work the Claude CLI drives.
 ///
 /// One identity, because the CLI is one agent however many turns it takes.
-const CLI_CURSOR_ID: &str = "claude-cli";
+pub(crate) const CLI_CURSOR_ID: &str = "claude-cli";
+
+/// The header MCP's streamable HTTP transport uses to name one client
+/// connection. The server mints it on `initialize`; the client echoes it on
+/// every later request. Each Claude CLI process opens its own connection, so
+/// this is what tells two CLI sessions apart (LAC-9898).
+///
+/// It names a *connection*, which is one CLI process, and that is all it can
+/// name. It is deliberately **not** how a step finds its owning
+/// `AgentSession`: `initialize` happens once per process, before the warm
+/// spare belongs to any conversation, and a persistent process then serves
+/// many turns, each of which is its own session. A map from this header to a
+/// session would bind nothing for the spare and go stale on the second turn.
+/// [`CLAUDE_TOOL_USE_ID_META`] is per call, which is the granularity the
+/// question actually has.
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+
+/// The cursor identity for the CLI connection that sent `headers`: one id per
+/// connection, `claude-cli` when the client sent none (or a malformed one).
+///
+/// The id is a label only. The server keeps no per-connection state, so any
+/// well-formed value is accepted; the bearer token (`authorized`) is what
+/// gates the route. Only the first 8 characters are used, so two ids that
+/// differ only after character 8 share a cursor, by design.
+fn cursor_id_for(headers: &HeaderMap) -> String {
+    let presented = headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 64)
+        .filter(|v| v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    match presented {
+        Some(id) => format!("{CLI_CURSOR_ID}:{}", id.chars().take(8).collect::<String>()),
+        None => CLI_CURSOR_ID.to_string(),
+    }
+}
 
 /// The primary cursor slot: the CLI is one agent, so its cursor wears the
 /// color chosen in Settings, Appearance, like any single run (see
@@ -141,6 +175,20 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
     Ok(ENDPOINT.get_or_init(|| endpoint).clone())
 }
 
+/// Juno's own `computer` tool as the Claude CLI names it.
+///
+/// The CLI prefixes an MCP tool with the server it came from, so Juno's tool
+/// arrives as `mcp__<server>__computer`, where `<server>` is the key
+/// [`mcp_config`] writes. A test below fails if the two drift apart.
+///
+/// This is the name to match on, never the friendly one: [`friendly_tool_name`]
+/// strips the prefix, and `computer` with the prefix off is a name anybody's
+/// MCP server may use. Account connectors load by default (LAC-4056), so one
+/// is reachable in an ordinary turn, and Juno does not run it (LAC-10031).
+///
+/// [`friendly_tool_name`]: crate::agent::tool_title::friendly_tool_name
+pub const CLI_COMPUTER_TOOL: &str = "mcp__juno__computer";
+
 /// The `--mcp-config` contents pointing the CLI at this server.
 pub fn mcp_config(endpoint: &Endpoint) -> Value {
     json!({
@@ -189,8 +237,8 @@ pub fn hook_auth_header(endpoint: &Endpoint) -> String {
 ///
 /// `header_file` holds [`hook_auth_header`] and nothing else, and is the
 /// caller's to write at mode 0600; no secret appears here. `curl` has read
-/// headers from a file since 7.55, and macOS 12.3, the oldest Juno runs on,
-/// ships 7.79.
+/// headers from a file since 7.55 (2017), so every macOS at or above Juno's
+/// floor ships a `curl` well past it.
 ///
 /// `curl` by absolute path: the hook runs through the person's shell, and a
 /// `curl` shadowed on their `PATH` would turn the screen off silently.
@@ -284,7 +332,7 @@ async fn handle_rpc(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
-        "tools/call" => call_tool(&state.app, &request).await,
+        "tools/call" => call_tool(&state.app, &request, &cursor_id_for(&headers)).await,
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -292,7 +340,22 @@ async fn handle_rpc(
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
     };
-    (StatusCode::OK, Json(body)).into_response()
+    (StatusCode::OK, response_headers(method), Json(body)).into_response()
+}
+
+/// `initialize` opens a connection: hand it an id the client will echo back.
+/// Every other method answers with no extra headers.
+fn response_headers(method: &str) -> HeaderMap {
+    let mut extra = HeaderMap::new();
+    if method == "initialize" {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
+            extra.insert(
+                axum::http::HeaderName::from_static(MCP_SESSION_HEADER),
+                value,
+            );
+        }
+    }
+    extra
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
@@ -370,7 +433,11 @@ fn tool_list() -> Vec<Value> {
     tools
 }
 
-async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, RpcError> {
+async fn call_tool(
+    app: &tauri::AppHandle,
+    request: &Value,
+    cursor_id: &str,
+) -> Result<Value, RpcError> {
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
 
@@ -420,7 +487,17 @@ async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, Rpc
         return Err(RpcError::method_not_found(name));
     }
 
-    match run_computer_action(app, arguments, None, CLI_CURSOR_ID, CLI_CURSOR_COLOR).await {
+    // This task is the whole reason the step needs an owner handed to it: it is
+    // an axum task serving a subprocess, so it inherits no session from the turn
+    // that asked for the work. Inside the scope the step's rows carry their
+    // `session_id` and the roster shows what the CLI is doing; outside it they
+    // carry none, which is what every CLI `computer` step did until LAC-9971.
+    let action = run_computer_action(app, arguments, None, cursor_id, CLI_CURSOR_COLOR);
+    let outcome = match owning_session(&params) {
+        Some(session) => crate::agent::tool_logger::scope_session(session, action).await,
+        None => action.await,
+    };
+    match outcome {
         Ok(value) => Ok(to_mcp_content(value)),
         // A tool that failed is reported through `isError`, not as a protocol
         // error: the model is supposed to read it and try something else, and a
@@ -430,6 +507,26 @@ async fn call_tool(app: &tauri::AppHandle, request: &Value) -> Result<Value, Rpc
             "isError": true
         })),
     }
+}
+
+/// Where Claude Code puts its own `tool_use` id on a `tools/call`.
+///
+/// Vendor-specific and undocumented, so it is read defensively: a `claude`
+/// that stops sending it leaves the step untagged, exactly as it was before
+/// LAC-9971, rather than failing the call. Wire-verified present on 2.1.337,
+/// on the one-shot path and on `--input-format stream-json`.
+const CLAUDE_TOOL_USE_ID_META: &str = "claudecode/toolUseId";
+
+/// The session that owns this call, named by the id the turn claimed.
+///
+/// `None` when the client sent no id Juno recognises, when the turn is one the
+/// CLI started for itself, or when the step's claim has already been released.
+fn owning_session(params: &Value) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
+    let tool_use_id = params
+        .get("_meta")?
+        .get(CLAUDE_TOOL_USE_ID_META)?
+        .as_str()?;
+    crate::agent::tool_logger::step_owner(tool_use_id)
 }
 
 /// The permission preflight for one Mac app tool (`mac_apps::preflight`).
@@ -468,24 +565,42 @@ fn is_mac_app_tool(name: &str) -> bool {
         .any(|tool| tool.name == name)
 }
 
+/// The person's permission mode, or `None` when it could not be read.
+///
+/// Two ways to get `None`: no [`crate::settings::manager::SettingsManager`] in
+/// state (the headless and test paths), or a settings file the store refuses
+/// to open. A missing or malformed *section* is not one of them, because
+/// `get_agent_settings` reads sections infallibly and degrades them to
+/// defaults, so `Err` here means the store itself.
+///
+/// Separate from [`permission_mode`] because one caller cannot use a default.
+/// A per-call gate that guesses [`PermissionMode::AskWhenRisky`] still asks
+/// about risky work and still asks about everything Critical, so the guess is
+/// safe there. The spawn-time read in `claude_cli::turn_environment` decides
+/// whether anything can be asked at all, so a guess there is not recoverable
+/// later in the turn, and it fails closed instead
+/// ([`super::cli_approval::asks_before_every_change`]).
+pub(crate) async fn permission_mode_known(app: &tauri::AppHandle) -> Option<PermissionMode> {
+    use tauri::Manager;
+    let manager = app.try_state::<crate::settings::manager::SettingsManager>()?;
+    match manager.get_agent_settings().await {
+        Ok(settings) => Some(PermissionMode::from_setting(&settings.permission_mode)),
+        Err(e) => {
+            warn!("[JunoMCP] Could not read the permission mode: {}", e);
+            None
+        }
+    }
+}
+
 /// The person's permission mode, read fresh so a change in Settings applies to
 /// the next call. Unreadable settings fall back to the default, which asks more
 /// than "do not ask", never less.
-async fn permission_mode(app: &tauri::AppHandle) -> PermissionMode {
-    use tauri::Manager;
-    let Some(manager) = app.try_state::<crate::settings::manager::SettingsManager>() else {
-        return PermissionMode::default();
-    };
-    match manager.get_agent_settings().await {
-        Ok(settings) => PermissionMode::from_setting(&settings.permission_mode),
-        Err(e) => {
-            warn!(
-                "[JunoMCP] Could not read the permission mode, using the default: {}",
-                e
-            );
-            PermissionMode::default()
-        }
-    }
+///
+/// Only for per-call gates, which keep the Critical floor whatever this
+/// returns. The spawn-time decision reads [`permission_mode_known`] instead,
+/// because there the default is weaker than a choice the person may have made.
+pub(crate) async fn permission_mode(app: &tauri::AppHandle) -> PermissionMode {
+    permission_mode_known(app).await.unwrap_or_default()
 }
 
 /// Run one Mac app tool behind Juno's own permission gate.
@@ -960,6 +1075,146 @@ mod tests {
 
     use std::path::PathBuf;
 
+    #[test]
+    fn two_cli_connections_get_two_cursor_ids() {
+        let mut a = HeaderMap::new();
+        a.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("aaaaaaaa-1111"),
+        );
+        let mut b = HeaderMap::new();
+        b.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("bbbbbbbb-2222"),
+        );
+        assert_eq!(cursor_id_for(&a), "claude-cli:aaaaaaaa");
+        assert_eq!(cursor_id_for(&b), "claude-cli:bbbbbbbb");
+        assert_ne!(cursor_id_for(&a), cursor_id_for(&b));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_session_header_keeps_the_shared_cursor() {
+        assert_eq!(cursor_id_for(&HeaderMap::new()), CLI_CURSOR_ID);
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            MCP_SESSION_HEADER,
+            axum::http::HeaderValue::from_static("has space"),
+        );
+        assert_eq!(cursor_id_for(&bad), CLI_CURSOR_ID);
+
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            if let Ok(value) = axum::http::HeaderValue::from_str(v) {
+                h.insert(MCP_SESSION_HEADER, value);
+            }
+            h
+        };
+        // Empty header.
+        assert_eq!(cursor_id_for(&with("")), CLI_CURSOR_ID);
+        // Longer than 64 characters, though every character is valid.
+        assert_eq!(cursor_id_for(&with(&"a".repeat(65))), CLI_CURSOR_ID);
+        assert_eq!(cursor_id_for(&with(&"a".repeat(64))), "claude-cli:aaaaaaaa");
+        // Non-ASCII: `to_str` refuses it outright, so build the header from bytes.
+        let mut non_ascii = HeaderMap::new();
+        let bytes = axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
+            .expect("header values accept obs-text bytes");
+        non_ascii.insert(MCP_SESSION_HEADER, bytes);
+        // Guard the premise: the header is present and non-empty, so it is the
+        // ASCII filter, not a missing header, that sends this to the default.
+        assert!(non_ascii
+            .get(MCP_SESSION_HEADER)
+            .is_some_and(|v| !v.is_empty()));
+        assert_eq!(cursor_id_for(&non_ascii), CLI_CURSOR_ID);
+    }
+
+    #[test]
+    fn two_ids_differing_only_after_char_8_share_a_cursor() {
+        let with = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(MCP_SESSION_HEADER, axum::http::HeaderValue::from_static(v));
+            h
+        };
+        assert_eq!(
+            cursor_id_for(&with("aaaaaaaa-1111")),
+            cursor_id_for(&with("aaaaaaaa-2222"))
+        );
+    }
+
+    #[test]
+    fn initialize_returns_a_fresh_session_id_and_nothing_else_does() {
+        let first = response_headers("initialize");
+        let second = response_headers("initialize");
+        let a = first
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let b = second
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert!(a.is_some(), "initialize must mint mcp-session-id");
+        assert_ne!(a, b, "each connection gets its own id");
+        // What it mints must be an id cursor_id_for accepts.
+        assert_ne!(cursor_id_for(&first), CLI_CURSOR_ID);
+        assert!(response_headers("tools/call").is_empty());
+        assert!(response_headers("ping").is_empty());
+    }
+
+    /// The key is spelled out here rather than taken from the constant: it is
+    /// Claude Code's wire shape, measured on 2.1.337, and a change to the
+    /// constant is a change to what Juno reads off the wire.
+    #[tokio::test]
+    async fn a_call_is_owned_by_the_session_that_claimed_its_tool_use_id() {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            std::sync::Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        let session = match registry.create("t".to_string()).await {
+            Ok(session) => session,
+            Err(e) => panic!("could not create a test session: {e}"),
+        };
+        let want = session.id().to_string();
+        let _claim = crate::agent::tool_logger::scope_session(session, async {
+            crate::agent::tool_logger::claim_step("toolu_mcp_owned")
+        })
+        .await;
+
+        let params = json!({
+            "name": "computer",
+            "arguments": { "action": "screenshot" },
+            "_meta": { "claudecode/toolUseId": "toolu_mcp_owned", "progressToken": 2 }
+        });
+        assert_eq!(
+            owning_session(&params).map(|s| s.id().to_string()),
+            Some(want)
+        );
+    }
+
+    /// Every shape that names no session Juno is holding a step for. All of
+    /// them run the action untagged, which is what it did before LAC-9971 —
+    /// never a failed call.
+    #[test]
+    fn a_call_with_no_claimed_tool_use_id_has_no_owner() {
+        for params in [
+            // A client that sends no `_meta` at all: any MCP client but Claude Code.
+            json!({ "name": "computer", "arguments": {} }),
+            // `_meta`, but not this key.
+            json!({ "name": "computer", "_meta": { "progressToken": 2 } }),
+            // The key, with something that is not an id in it.
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": 7 } }),
+            json!({ "name": "computer", "_meta": "claudecode/toolUseId" }),
+            // A well-formed id that no turn claimed, or whose step is over.
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": "toolu_never_claimed" } }),
+        ] {
+            assert!(
+                owning_session(&params).is_none(),
+                "unexpected owner for {params}"
+            );
+        }
+    }
+
     fn test_endpoint() -> Endpoint {
         Endpoint {
             url: "http://127.0.0.1:51234/mcp".to_string(),
@@ -1052,6 +1307,25 @@ mod tests {
         assert_eq!(server["type"], "http");
         assert_eq!(server["url"], "http://127.0.0.1:51234/mcp");
         assert_eq!(server["headers"]["Authorization"], "Bearer secret");
+    }
+
+    /// `CLI_COMPUTER_TOOL` spells out a prefix this config decides. Renaming
+    /// the server key here would silently stop every match on that constant
+    /// from recognising Juno's own tool, which is the LAC-10031 bug again
+    /// with the blame moved one file over.
+    #[test]
+    fn the_cli_tool_name_follows_the_server_key_in_the_config() {
+        let config = mcp_config(&test_endpoint());
+        let servers = config["mcpServers"]
+            .as_object()
+            .expect("mcpServers is an object");
+        let keys: Vec<&String> = servers.keys().collect();
+        assert_eq!(keys.len(), 1, "one server, so one prefix: {keys:?}");
+        assert_eq!(
+            CLI_COMPUTER_TOOL,
+            format!("mcp__{}__computer", keys[0]).as_str(),
+            "rename the server and CLI_COMPUTER_TOOL has to move with it"
+        );
     }
 
     #[test]

@@ -284,7 +284,7 @@ impl TrayIconManager {
 /// once, already marked as a template. On Windows and Linux, where there is no
 /// such flag, it falls through to a plain `set_icon`.
 fn apply_tray_frame(tray_icon: &TrayIcon<tauri::Wry>, image: TauriImage<'_>) -> tauri::Result<()> {
-    tray_icon.set_icon_with_as_template(Some(image), true)
+    tray_icon.set_icon_templated(Some(image))
 }
 
 /// One frame decoded to raw RGBA, so a running animation never has to touch a
@@ -902,8 +902,7 @@ pub fn setup_tray_icon(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>
     let tray_icon = TrayIconBuilder::new()
         .menu(&tray_menu)
         .show_menu_on_left_click(true)
-        .icon(default_icon)
-        .icon_as_template(true)
+        .icon_templated(default_icon)
         .tooltip(TrayIconState::Idle.tooltip())
         .on_tray_icon_event(|tray, event| {
             handle_tray_icon_event(tray.app_handle(), event);
@@ -1323,7 +1322,10 @@ pub fn handle_tray_menu_events(app_handle: AppHandle, event_id: &str) {
                 let app_handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<AppState>();
-                    if let Err(e) = crate::commands::conversations::new_conversation(state).await {
+                    if let Err(e) =
+                        crate::commands::conversations::new_conversation(app_handle.clone(), state)
+                            .await
+                    {
                         warn!("[TrayMenu] could not start a new conversation: {e}");
                     }
                 });
@@ -1415,6 +1417,8 @@ pub fn handle_tray_menu_events(app_handle: AppHandle, event_id: &str) {
 /// Quit Juno. The one quit path: the tray menu's Quit row and the "quit"
 /// voice/typed command both call this.
 pub fn quit_app(app_handle: &AppHandle) {
+    // Before the exit starts, so a launch in flight waits (LAC-9538).
+    crate::single_instance::quitting();
     app_handle.exit(0);
 }
 

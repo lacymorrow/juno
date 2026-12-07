@@ -12,8 +12,12 @@
 //! Dictation and Talk to Juno sound different, so the ear knows which one it
 //! just started: dictation is a short tick, Juno is a two-note chime.
 //!
-//! A cue belongs to the gesture, not to the work behind it. It plays on the
-//! key edge (or the hold threshold) and never waits on the microphone or on
+//! A cue belongs to the gesture, not to the work behind it, with one
+//! exception: the start cue never plays before the microphone is on, because
+//! it tells the person to talk and a first word said into a closed
+//! microphone is lost (see [`StartCueGate`]). It plays when the gesture has
+//! decided or when the microphone opens, whichever is later. The release cue
+//! and the rest play on the key edge and never wait on the microphone or on
 //! speech-to-text, because a sound that lands late does not sound like it
 //! came from the key.
 //!
@@ -57,6 +61,15 @@ impl Cue {
         Cue::GotIt(VoiceTarget::Dictation),
         Cue::Failed,
     ];
+
+    /// The name a log line uses for this cue: ids only, never a payload.
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Cue::Listening(_) => "listening",
+            Cue::GotIt(_) => "got_it",
+            Cue::Failed => "failed",
+        }
+    }
 
     /// The clip's resource-relative path for this platform.
     pub fn file_path(self) -> String {
@@ -166,6 +179,28 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
     final_path
 }
 
+/// The skip reason logged when a cue's clip cannot be found on disk.
+const CLIP_NOT_FOUND: &str = "clip not found";
+
+/// Why a cue is not played, or `None` when it is. The one place the decision
+/// is made, so the log line and the behavior cannot disagree.
+fn skip_reason(sounds_enabled: bool) -> Option<&'static str> {
+    if sounds_enabled {
+        None
+    } else {
+        Some("sounds off")
+    }
+}
+
+/// The log line for one cue decision: `Cue got_it played` or
+/// `Cue got_it skipped (sounds off)`.
+fn decision_line(cue: Cue, reason: Option<&str>) -> String {
+    match reason {
+        None => format!("Cue {} played", cue.log_name()),
+        Some(reason) => format!("Cue {} skipped ({})", cue.log_name(), reason),
+    }
+}
+
 /// Play a cue now.
 ///
 /// Returns at once, so the gesture that triggered it is never held up. On
@@ -174,21 +209,27 @@ fn resolve_sound_path(app: &AppHandle, file_path: &str) -> Option<PathBuf> {
 /// start an `afplay` process per cue, and the process launch alone put the
 /// sound a few hundred milliseconds behind the key.
 pub fn play_cue(app: &AppHandle, cue: Cue) {
-    // Respect the user's sound toggle — a cheap in-memory read. Default to
+    // Every decision leaves one INFO line, so a cue setting can be checked
+    // from the log instead of from audio-device activity (LAC-9894).
+    //
+    // Respect the user's sound toggle: a cheap in-memory read. Default to
     // playing if state is somehow unavailable.
     let enabled = app
         .try_state::<crate::state::AppState>()
         .and_then(|s| s.get_sound_enabled().ok())
         .unwrap_or(true);
-    if !enabled {
+    if let Some(reason) = skip_reason(enabled) {
+        info!("{}", decision_line(cue, Some(reason)));
         return;
     }
 
     let file_path = cue.file_path();
     let Some(path) = resolve_sound_path(app, &file_path) else {
         error!("[Cue] Sound file not found: {}", file_path);
+        info!("{}", decision_line(cue, Some(CLIP_NOT_FOUND)));
         return;
     };
+    info!("{}", decision_line(cue, None));
 
     #[cfg(target_os = "macos")]
     {
@@ -223,9 +264,149 @@ pub fn play_start_cue(app: &AppHandle, session: crate::state::VoiceSession) {
     if let Ok(mut since) = RECORDING_SINCE.lock() {
         *since = Some(std::time::Instant::now());
     }
+    // A new session: whatever the last one learned about its microphone is
+    // over, and so is any cue it was still waiting to play.
+    with_gate(|gate| gate.session_began());
     match session.method {
         VoiceStartMethod::PushToTalk | VoiceStartMethod::WakePhrase => {}
-        _ => play_cue(app, Cue::Listening(session.target)),
+        _ => cue_when_mic_is_on(app, session),
+    }
+}
+
+/// Play the start cue for `session` once its microphone is on, or now if it
+/// already is. See [`StartCueGate`].
+fn cue_when_mic_is_on(app: &AppHandle, session: crate::state::VoiceSession) {
+    if let Some(target) = with_gate(|gate| gate.cue_due(session.id, session.target)).flatten() {
+        play_cue(app, Cue::Listening(target));
+        return;
+    }
+    // The microphone has not announced itself. A press that starts no new
+    // recording (one already running, or a start that never answers) never
+    // will, so a late tick beats no tick.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(START_CUE_FALLBACK).await;
+        let standing = app
+            .try_state::<crate::state::AppState>()
+            .and_then(|state| state.current_voice_session())
+            .map(|session| session.id);
+        if let Some(target) = with_gate(|gate| gate.give_up_waiting(session.id, standing)).flatten()
+        {
+            info!(
+                "[Cue] No microphone announcement for session {}; playing the start cue late",
+                session.id
+            );
+            play_cue(&app, Cue::Listening(target));
+        }
+    });
+}
+
+/// How long a start cue waits for the microphone's announcement before it
+/// plays anyway. Past the 2.4 s worst start measured, so a slow device is
+/// still waited for.
+const START_CUE_FALLBACK: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+/// The microphone of the standing session just opened (the plugin's
+/// `DICTATION_STARTED`, sent from the audio thread once the device is open).
+/// Plays the start cue if it was waiting for exactly this.
+pub fn mic_is_on(app: &AppHandle) {
+    let standing = app
+        .try_state::<crate::state::AppState>()
+        .and_then(|state| state.current_voice_session())
+        .map(|session| session.id);
+    if let Some(target) = with_gate(|gate| gate.mic_opened(standing)).flatten() {
+        play_cue(app, Cue::Listening(target));
+    }
+}
+
+/// When a start cue may play.
+///
+/// The cue says "go ahead and talk", so it must not come before the
+/// microphone can hear. A tap decides at once and a hold at 0.4 s, but the
+/// device takes 0.2 s typically and over 0.4 s on one press in ten (up to 2.4 s
+/// under load, measured from `[CaptureTiming]`), so a cue that fires on the
+/// gesture alone invites a first word that is then lost (LAC-5281, GH #868).
+/// The cue plays at whichever comes later: the gesture deciding, or the
+/// microphone opening. When the microphone is already on at that point, as it
+/// is for most holds, nothing is delayed.
+#[derive(Debug, Default)]
+struct StartCueGate {
+    mic_on: bool,
+    waiting: Option<(crate::state::VoiceSessionId, VoiceTarget)>,
+}
+
+impl StartCueGate {
+    /// A new session opened: forget the last one's microphone and cue.
+    fn session_began(&mut self) {
+        self.mic_on = false;
+        self.waiting = None;
+    }
+
+    /// The gesture has decided to cue. `Some` means play it now.
+    fn cue_due(
+        &mut self,
+        session: crate::state::VoiceSessionId,
+        target: VoiceTarget,
+    ) -> Option<VoiceTarget> {
+        if self.mic_on {
+            return Some(target);
+        }
+        self.waiting = Some((session, target));
+        None
+    }
+
+    /// The wait has run out. Plays the cue only if it is still this session's
+    /// and the session still stands.
+    fn give_up_waiting(
+        &mut self,
+        session: crate::state::VoiceSessionId,
+        standing: Option<crate::state::VoiceSessionId>,
+    ) -> Option<VoiceTarget> {
+        match self.waiting {
+            Some((waiting, target)) if waiting == session && standing == Some(session) => {
+                self.waiting = None;
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// The microphone opened. `standing` is the session open right now, if
+    /// any: a cue whose session has since ended is dropped, not played late.
+    fn mic_opened(
+        &mut self,
+        standing: Option<crate::state::VoiceSessionId>,
+    ) -> Option<VoiceTarget> {
+        // With no session standing, this is a late announcement from one that
+        // already ended (or a source that is not a cue session). It says
+        // nothing about the next press's microphone, so it must not mark it on.
+        standing?;
+        self.mic_on = true;
+        match self.waiting.take() {
+            Some((session, target)) if standing == Some(session) => Some(target),
+            Some((session, _)) => {
+                debug!("[Cue] Dropped the start cue for session {session}: another session stands");
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+static START_CUE_GATE: StdMutex<StartCueGate> = StdMutex::new(StartCueGate {
+    mic_on: false,
+    waiting: None,
+});
+
+/// Run `f` on the gate. `None` only if the lock is poisoned, in which case
+/// there is no cue: a missing tick is better than a panic on the key thread.
+fn with_gate<T>(f: impl FnOnce(&mut StartCueGate) -> T) -> Option<T> {
+    match START_CUE_GATE.lock() {
+        Ok(mut gate) => Some(f(&mut gate)),
+        Err(e) => {
+            error!("[Cue] Start cue gate poisoned: {e}");
+            None
+        }
     }
 }
 
@@ -236,11 +417,11 @@ pub fn play_hold_cue(app: &AppHandle, target: VoiceTarget) {
     let held = app
         .try_state::<crate::state::AppState>()
         .and_then(|state| state.current_voice_session())
-        .is_some_and(|session| {
+        .filter(|session| {
             session.target == target && session.method == crate::state::VoiceStartMethod::PushToTalk
         });
-    if held {
-        play_cue(app, Cue::Listening(target));
+    if let Some(session) = held {
+        cue_when_mic_is_on(app, session);
     }
 }
 
@@ -456,6 +637,134 @@ mod tests {
             let path = public.join(cue.file_path());
             assert!(path.exists(), "{:?} has no clip at {:?}", cue, path);
         }
+    }
+
+    fn id(n: u64) -> crate::state::VoiceSessionId {
+        n
+    }
+
+    #[test]
+    fn a_cue_waits_for_a_microphone_that_is_not_on_yet() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        assert_eq!(gate.cue_due(id(1), VoiceTarget::Dictation), None);
+        assert_eq!(
+            gate.mic_opened(Some(id(1))),
+            Some(VoiceTarget::Dictation),
+            "the cue plays the moment the microphone opens"
+        );
+    }
+
+    #[test]
+    fn a_cue_is_not_delayed_when_the_microphone_is_already_on() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        assert_eq!(gate.mic_opened(Some(id(1))), None, "nothing was waiting");
+        assert_eq!(
+            gate.cue_due(id(1), VoiceTarget::Agent),
+            Some(VoiceTarget::Agent),
+            "a hold that reaches 0.4 s after the microphone opened plays at once"
+        );
+    }
+
+    #[test]
+    fn a_cue_plays_once() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert!(gate.mic_opened(Some(id(1))).is_some());
+        assert_eq!(gate.mic_opened(Some(id(1))), None);
+    }
+
+    #[test]
+    fn a_cue_for_a_session_that_has_ended_is_dropped() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert_eq!(gate.mic_opened(None), None, "released before it opened");
+        gate.session_began();
+        gate.cue_due(id(2), VoiceTarget::Dictation);
+        assert_eq!(
+            gate.mic_opened(Some(id(3))),
+            None,
+            "a different session now stands"
+        );
+    }
+
+    #[test]
+    fn a_cue_whose_microphone_never_answers_plays_late_once() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert_eq!(
+            gate.give_up_waiting(id(1), Some(id(1))),
+            Some(VoiceTarget::Dictation)
+        );
+        assert_eq!(gate.give_up_waiting(id(1), Some(id(1))), None, "once");
+    }
+
+    #[test]
+    fn a_fallback_for_an_ended_or_replaced_session_plays_nothing() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.cue_due(id(1), VoiceTarget::Dictation);
+        assert_eq!(gate.give_up_waiting(id(1), None), None, "session ended");
+        gate.session_began();
+        gate.cue_due(id(2), VoiceTarget::Dictation);
+        assert_eq!(gate.give_up_waiting(id(1), Some(id(2))), None, "old timer");
+        assert!(
+            gate.mic_opened(Some(id(2))).is_some(),
+            "the new cue is intact"
+        );
+    }
+
+    #[test]
+    fn a_late_announcement_with_no_session_does_not_mark_the_next_mic_on() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        assert_eq!(gate.mic_opened(None), None);
+        assert_eq!(
+            gate.cue_due(id(2), VoiceTarget::Dictation),
+            None,
+            "the stale event said nothing about this press's microphone"
+        );
+    }
+
+    #[test]
+    fn a_new_session_does_not_inherit_the_last_ones_microphone() {
+        let mut gate = StartCueGate::default();
+        gate.session_began();
+        gate.mic_opened(Some(id(1)));
+        gate.session_began();
+        assert_eq!(
+            gate.cue_due(id(2), VoiceTarget::Dictation),
+            None,
+            "the second press has not opened its microphone yet"
+        );
+    }
+
+    #[test]
+    fn a_cue_skipped_because_sounds_are_off_says_so() {
+        let reason = skip_reason(false);
+        assert_eq!(reason, Some("sounds off"));
+        assert_eq!(
+            decision_line(Cue::Listening(VoiceTarget::Agent), reason),
+            "Cue listening skipped (sounds off)"
+        );
+        assert_eq!(skip_reason(true), None);
+        assert_eq!(decision_line(Cue::Failed, None), "Cue failed played");
+        assert_eq!(
+            decision_line(Cue::GotIt(VoiceTarget::Dictation), None),
+            "Cue got_it played"
+        );
+    }
+
+    #[test]
+    fn a_cue_whose_clip_is_missing_is_not_logged_as_played() {
+        assert_eq!(
+            decision_line(Cue::Failed, Some(CLIP_NOT_FOUND)),
+            "Cue failed skipped (clip not found)"
+        );
     }
 
     #[test]

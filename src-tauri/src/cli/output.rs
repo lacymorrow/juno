@@ -7,6 +7,20 @@
 
 use std::fmt::Arguments;
 use std::io::{ErrorKind, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
+
+/// A CLI command failed: the process exits 1 instead of 0, so a script
+/// (`juno ... && next`) can tell. Read by `exit_code`.
+pub(crate) fn mark_failed() {
+    EXIT_CODE.store(1, Ordering::Relaxed);
+}
+
+/// The status the process should exit with once `run` returns.
+pub(crate) fn exit_code() -> u8 {
+    EXIT_CODE.load(Ordering::Relaxed)
+}
 
 pub(crate) fn write_line(mut to: impl Write, line: Arguments<'_>) {
     if let Err(e) = writeln!(to, "{line}") {
@@ -38,6 +52,14 @@ pub(crate) use {errln, outln};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_command_sets_a_nonzero_exit_code() {
+        // The only test that touches the flag, so it cannot race another.
+        assert_eq!(exit_code(), 0);
+        mark_failed();
+        assert_eq!(exit_code(), 1);
+    }
 
     #[test]
     fn a_line_is_written_with_its_newline() {

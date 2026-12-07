@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
@@ -18,7 +19,10 @@ import { COMMANDS, EVENTS, UI } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -249,6 +253,7 @@ export function PersonaBar(_props: PersonaBarProps) {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -310,14 +315,12 @@ export function PersonaBar(_props: PersonaBarProps) {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composerOpen = isInputState(bar.barState);
   const skill = useSkillAutocomplete({ value: input, onAccept: setInput, enabled: composerOpen });
-  // Rust clears its copy when it shrinks; follow it, never while typing.
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -419,15 +422,7 @@ export function PersonaBar(_props: PersonaBarProps) {
     },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(composerRef));
 
   const idle = isIdleState(bar.barState);
   const onHeadClick = useCallback(() => {
@@ -494,7 +489,7 @@ export function PersonaBar(_props: PersonaBarProps) {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     answerOpen,
     hasAnswerContent,

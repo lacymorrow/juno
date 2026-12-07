@@ -245,6 +245,9 @@ pub struct TurnRequest<'a> {
     pub app_handle: &'a tauri::AppHandle,
     pub message_id: Option<String>,
     pub cancel_rx: Option<crate::state::CancelReceiver>,
+    /// The person chose "Ask me first": the turn runs under the pin tripwire
+    /// (LAC-8393).
+    pub ask_first: bool,
 }
 
 /// What [`run_turn`] did, and in which CLI session.
@@ -1167,7 +1170,10 @@ fn user_content_blocks(query: &str, images: &[String]) -> Vec<Value> {
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    blocks.push(json!({ "type": "text", "text": query }));
+    // A picture on its own carries no text block: the API rejects an empty one.
+    if !query.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": query }));
+    }
     blocks
 }
 
@@ -1355,7 +1361,7 @@ struct TurnRenderer {
     // Partial-message bookkeeping, exactly as the one-shot `process_stream`
     // keeps it. Fresh per turn: block indices and message ids restart.
     blocks: HashMap<u64, super::claude_cli::StreamBlock>,
-    pending_tools: HashMap<String, String>,
+    pending_tools: super::claude_cli::PendingTools,
     streamed_messages: std::collections::HashSet<String>,
     partial_message_id: Option<String>,
     saw_text_delta: bool,
@@ -1379,11 +1385,12 @@ struct TurnRenderer {
 
 impl TurnRenderer {
     fn new(app: Option<tauri::AppHandle>, msg_id: String) -> Self {
+        let pending_tools = super::claude_cli::PendingTools::new(app.clone());
         Self {
             app,
             msg_id,
             blocks: HashMap::new(),
-            pending_tools: HashMap::new(),
+            pending_tools,
             streamed_messages: std::collections::HashSet::new(),
             partial_message_id: None,
             saw_text_delta: false,
@@ -1395,6 +1402,25 @@ impl TurnRenderer {
             muted: false,
             limit: None,
             model: String::new(),
+        }
+    }
+
+    /// The turn is being interrupted (Escape, Stop, or a turn that went
+    /// silent). Mutes the renderer and tells the pending steps, so the
+    /// `tool_result` the CLI sends back for the step it abandoned is recorded
+    /// as stopped rather than failed (LAC-9720 defect 1).
+    fn mute_for_interrupt(&mut self) {
+        self.muted = true;
+        self.pending_tools.mark_interrupted();
+    }
+
+    /// A turn Claude started on its own while an interrupt is already in
+    /// flight belongs to that interrupt: mute it the same way, so the step it
+    /// abandons is stopped, not failed. Never set `muted` directly; it would
+    /// leave the pending steps thinking the turn is live.
+    fn follow_interrupt(&mut self, interrupting: bool) {
+        if interrupting {
+            self.mute_for_interrupt();
         }
     }
 
@@ -1456,6 +1482,11 @@ impl TurnRenderer {
                 if already_streamed {
                     return None;
                 }
+                super::claude_cli::begin_whole_message_tool_steps(
+                    message,
+                    &self.app,
+                    &mut self.pending_tools,
+                );
                 if self.fallback_message_id != message_id {
                     self.fallback_message_id = message_id;
                     self.previous_chars = 0;
@@ -1752,7 +1783,7 @@ async fn run_own_turn(
                 } => {
                     info!("[CliSession] Cancelled Claude's own turn; interrupting it");
                     send_interrupt(session);
-                    turn.renderer.muted = true;
+                    turn.renderer.mute_for_interrupt();
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
                 }
@@ -1781,7 +1812,7 @@ async fn run_own_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                turn.renderer.muted = true;
+                turn.renderer.mute_for_interrupt();
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
             }
         }
@@ -1894,6 +1925,7 @@ async fn stream_turn(
     let mut surface = TurnSurface::new(req.app_handle, msg_id.clone(), true);
     let mut renderer =
         TurnRenderer::new(Some(req.app_handle.clone()), msg_id).with_model(&req.launch.model);
+    renderer.pending_tools.gate = super::cli_gate_watch::GateWatch::for_turn(req.ask_first);
     let mut correlator = Correlator::new(command_uuid);
     // A turn Claude started on its own, in progress ahead of ours.
     let mut own: Option<OwnTurn> = None;
@@ -1933,9 +1965,9 @@ async fn stream_turn(
                 _ = until_set(&mut cancel_rx) => {
                     info!("[CliSession] Cancelled; interrupting the turn (process stays alive)");
                     send_interrupt(session);
-                    renderer.muted = true;
+                    renderer.mute_for_interrupt();
                     if let Some(turn) = own.as_mut() {
-                        turn.renderer.muted = true;
+                        turn.renderer.mute_for_interrupt();
                     }
                     cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                     continue;
@@ -2002,7 +2034,7 @@ async fn stream_turn(
                     TURN_IDLE_TIMEOUT.as_secs()
                 );
                 send_interrupt(session);
-                renderer.muted = true;
+                renderer.mute_for_interrupt();
                 timed_out = true;
                 cancel_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                 continue;
@@ -2051,7 +2083,7 @@ async fn stream_turn(
                         &req.launch.model,
                     )
                     .await;
-                    turn.renderer.muted = cancel_deadline.is_some();
+                    turn.renderer.follow_interrupt(cancel_deadline.is_some());
                     own = Some(turn);
                 }
                 let ended = own.as_mut().and_then(|turn| turn.renderer.feed(&frame));
@@ -2268,6 +2300,14 @@ mod tests {
         assert_eq!(blocks[0]["source"]["data"], "YQ==");
         assert_eq!(blocks[1]["type"], "text");
         assert_eq!(blocks[1]["text"], "what is this?");
+    }
+
+    #[test]
+    fn a_picture_with_no_words_sends_no_empty_text_block() {
+        let images = vec!["data:image/jpeg;base64,YQ==".to_string()];
+        let blocks = user_content_blocks("", &images);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
     }
 
     #[test]
@@ -2758,6 +2798,95 @@ mod tests {
         let display = turn.complete(end.text);
         assert_eq!(turn.spoken, vec!["Only the result carried this."]);
         assert_eq!(display, "Shown.");
+    }
+
+    /// Escape sends an `interrupt`; the CLI closes the turn itself with an
+    /// aborted `result`. A tool that was mid-flight has no `tool_result` and
+    /// never will: the wind-down gives it its one terminal result, `stopped`.
+    #[test]
+    fn an_interrupt_on_the_persistent_session_stops_the_step_in_flight() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "m1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "s-done", "name": "Read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a/b.rs\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block":
+                {"type": "tool_use", "id": "s-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-done", "content": "ok" }] } }));
+
+        // Escape: the renderer is muted, the CLI ends the turn aborted.
+        turn.muted = true;
+        let end = turn
+            .feed(
+                &json!({ "type": "result", "subtype": "error_during_execution",
+                "terminal_reason": "aborted_streaming" }),
+            )
+            .expect("ended");
+        assert!(end.aborted);
+        turn.wind_down();
+
+        assert_eq!(
+            turn.pending_tools.terminals,
+            vec![("s-done".to_string(), false), ("s-live".to_string(), true)],
+            "one terminal result each; the unanswered one is stopped"
+        );
+        // A frame the dying process still flushes adds nothing.
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "s-live", "content": "late" }] } }));
+        assert_eq!(turn.pending_tools.terminals.len(), 2);
+    }
+
+    /// Claude starts a turn of its own while Juno's interrupt is still in
+    /// flight. That turn belongs to the interrupt: it is muted and marked
+    /// interrupted, and the step it abandons is never recorded as failed. Setting `muted` alone left `interrupted` false and
+    /// recorded the step as a failure (PR #1190 review, item 1).
+    #[test]
+    fn an_own_turn_begun_during_an_interrupt_stops_its_step() {
+        let mut idle = TurnRenderer::new(None, "own".to_string());
+        idle.follow_interrupt(false);
+        assert!(!idle.muted && !idle.pending_tools.is_interrupted());
+
+        let mut turn = TurnRenderer::new(None, "own".to_string());
+        turn.follow_interrupt(true);
+        assert!(turn.muted);
+        assert!(turn.pending_tools.is_interrupted());
+
+        let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+        for event in [
+            json!({"type": "message_start", "message": {"id": "o1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "o-live", "name": "Bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": "{\"command\":\"sleep 60\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ] {
+            assert!(turn.feed(&stream(event)).is_none());
+        }
+        turn.feed(&json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "o-live", "is_error": true,
+              "content": "Interrupted by user" }] } }));
+        // A turn muted from its first frame never shows the step, so the
+        // abandoned result has nothing to settle. What matters is that it is
+        // never recorded as a failure.
+        assert!(
+            turn.pending_tools
+                .terminals
+                .iter()
+                .all(|(_, stopped)| *stopped),
+            "the abandoned step is never recorded as failed: {:?}",
+            turn.pending_tools.terminals
+        );
     }
 
     #[test]

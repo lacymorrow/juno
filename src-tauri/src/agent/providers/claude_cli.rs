@@ -107,8 +107,12 @@ pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -
 }
 
 use crate::agent::core::{AgentAction, AgentError, Message, Role, ToolDefinition};
-use crate::agent::providers::{claude_cli_session, cli_approval, juno_mcp};
+use crate::agent::providers::{claude_cli_session, cli_approval, cli_gate_watch, juno_mcp};
+use crate::agent::tool_title::{
+    describe_tool_call, friendly_tool_name, is_juno_computer_tool, step_title,
+};
 use crate::agent::traits::AgentBrain;
+use crate::conversation_history;
 use crate::settings::ProviderConfig as CentralizedProviderConfig;
 
 /// Claude CLI model aliases — these map directly to `--model` flag values.
@@ -163,16 +167,52 @@ pub(super) const VERBOSE_FLAG: &str = "--verbose";
 /// Code maps to the empty `~/.claude/projects/-/` — so an inherited cwd
 /// silently loses the user's memory with no error anywhere (LAC-4057).
 /// Rooting at home loads the same memory an interactive `claude` run from a
-/// home-directory terminal would. If home cannot be resolved the cwd is left
-/// inherited: a memory-less answer still beats no answer.
+/// home-directory terminal would. If home cannot be resolved the cwd is `/`,
+/// which is where a GUI launch already lands, rather than inherited; see
+/// [`spawn_cwd`] for why that is the safer of the two memory-less answers.
+///
+/// **This cwd is load-bearing for the approval gate, not only for memory.**
+/// A project-level `.claude/settings.json` under the cwd can carry a
+/// `PreToolUse` hook, and a hook answering `permissionDecision: "allow"`
+/// pre-empts `--permission-prompt-tool` entirely: `approve` is never called,
+/// so "Ask me first" is bypassed with no card. The reason no repository Juno
+/// reads can plant one is that the cwd is the person's home directory, which
+/// `claude_spawns_from_the_home_directory` asserts. One thing would reopen
+/// it: changing this cwd (a project-scoped agent, say). The unresolvable-home
+/// branch no longer does, because [`spawn_cwd`] roots at `/` instead of
+/// inheriting, so this is a guarantee and not a precondition (LAC-8384,
+/// review item 4). `cli_approval::PERMISSION_PIN` is the other half, and
+/// closes the user-level `~/.claude/settings.json` case; see its own comment
+/// for what each of its levers covers (LAC-8384).
 pub(crate) fn claude_command(binary: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(binary);
     // `claude` is a `#!/usr/bin/env node` script: it needs the person's PATH.
     cmd.env("PATH", crate::user_env::user_path_now());
-    if let Some(home) = dirs::home_dir() {
-        cmd.current_dir(home);
-    }
+    cmd.current_dir(spawn_cwd(dirs::home_dir()));
     cmd
+}
+
+/// Where a `claude` spawn roots itself, given what the home lookup returned.
+///
+/// Pure so that the unresolvable-home branch can be asserted at all:
+/// `dirs::home_dir()` cannot be forced to `None` from a test without
+/// `set_var`, which is banned here, and that branch is the one carrying the
+/// security claim.
+///
+/// It used to leave the cwd inherited, on the LAC-4057 reasoning that a
+/// memory-less answer beats no answer. That trade is wrong now the cwd also
+/// decides whether a project `.claude/settings.json` hook can pre-empt the
+/// approval gate (LAC-8384, review item 4), and it was never much of a trade:
+/// a GUI launch inherits `/` and maps to the empty `~/.claude/projects/-/`,
+/// so inheriting buys memory in exactly one case, a launch from a terminal
+/// sitting in a repository, which is also the one case where a hook is
+/// plausibly already on disk. `/` keeps that GUI behaviour byte for byte and
+/// needs root to plant anything in, so the cwd becomes a guarantee rather
+/// than a precondition and no new failure mode arrives with it: refusing the
+/// spawn outright, the other option the review raised, would trade a
+/// hypothetical for a real one on a read that does not fail in practice.
+fn spawn_cwd(home: Option<PathBuf>) -> PathBuf {
+    home.unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Detect the Claude CLI binary on PATH.
@@ -214,9 +254,12 @@ pub fn detect_claude_cli() -> Result<PathBuf, AgentError> {
         }
     }
 
-    Err(AgentError::ConfigurationError(
-        "Claude CLI (claude) not found. Install it from https://claude.ai/code".to_string(),
-    ))
+    Err(AgentError::CliSetup {
+        tool: "claude".to_string(),
+        problem: "missing".to_string(),
+        message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+            .to_string(),
+    })
 }
 
 /// Quick check: is the Claude CLI binary available? (No auth check — just existence.)
@@ -572,7 +615,33 @@ async fn turn_environment(
     // permission prompts route into Juno's approval sheet instead of
     // being skipped. Read per run, so flipping the setting needs no
     // restart. Without an app handle there is no sheet to route to.
-    let ask_before_send = app_handle.is_some_and(cli_approval::is_enabled);
+    //
+    // "Ask me first" (LAC-8366) counts as asking too, whatever the send
+    // setting says: it is the stronger promise, and the spawn has to route
+    // permission prompts to `approve` for it to be kept. Folding it in here
+    // also moves the persistent-session fingerprint, so a conversation already
+    // running under skip-permissions is replaced when the person switches the
+    // mode instead of carrying on unasked.
+    //
+    // Fail closed on an unreadable mode, because this read is the single point
+    // that decides whether the spawn can ask at all: with no
+    // `--permission-prompt-tool` wired in, `approve` is never called and the
+    // per-call read never happens. `None` is "could not read", not
+    // "AskWhenRisky" (LAC-8384, review item 1).
+    let ask_first = match app_handle {
+        Some(handle) => cli_approval::asks_before_every_change(
+            super::juno_mcp::permission_mode_known(handle).await,
+        ),
+        None => false,
+    };
+    // The `||` lives in `cli_approval` as a pure function, where it is asserted
+    // against both settings in all four combinations. Written inline here it
+    // was wiring no test could reach: flipped to `&&`, "Ask me first" stops
+    // working for anyone with the send gate off and nothing reddens (LAC-8384).
+    let ask_before_send = cli_approval::routes_permission_prompts(
+        ask_first,
+        app_handle.is_some_and(cli_approval::is_enabled),
+    );
 
     // Fail closed. Every branch above that could not write a file answered
     // with `None`, and `None` here used to mean a spawn with nothing reading
@@ -585,6 +654,26 @@ async fn turn_environment(
     //
     // Read per turn, like the approval setting beside it, so turning
     // background mode on needs no restart to be honoured here.
+    //
+    // The same reasoning, one promise over (LAC-8384 review item 5): "Ask me
+    // first" with no tool server spawns `--dangerously-skip-permissions` and
+    // asks about nothing, which is LAC-8366 arriving by another route for the
+    // person who went and turned asking on. Checked first of the two, because
+    // it is about what changes their Mac rather than what takes the front,
+    // and because background mode being off does not excuse it.
+    if ask_first {
+        // Which claude the --settings pin was measured on, so a silent
+        // regression after a CLI upgrade is traceable (LAC-8393).
+        info!(
+            "[CliApproval] Ask me first: permission pin measured on claude {}",
+            cli_approval::PIN_MEASURED_ON_CLAUDE
+        );
+    }
+    if let Some(why) = cli_approval::unaskable_spawn_refusal(ask_first, mcp_config.is_some()) {
+        warn!("{why}");
+        return Err(AgentError::ConfigurationError(why));
+    }
+
     if let Some(handle) = app_handle {
         let background_mode = crate::input_control::background_mode_enabled(handle).await;
         if let Some(why) = cli_approval::unscreened_spawn_refusal(
@@ -740,6 +829,13 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
     check_auth_status(&binary_path).await
 }
 
+/// Ask the CLI afresh whether it is signed in, ignoring the session cache.
+/// Used after the sign-in button has run (LAC-9324).
+pub(crate) async fn refresh_sign_in() -> bool {
+    AUTH_VERIFIED.store(false, Ordering::Relaxed);
+    check_cli_auth_status().await.is_ok()
+}
+
 /// Check Claude CLI authentication status by running `claude auth status`.
 /// Caches the result for the session — only runs the subprocess once.
 /// Returns Ok(()) if authenticated, or an error with details.
@@ -759,35 +855,62 @@ async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
             AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AgentError::ConfigurationError(format!(
-            "Claude CLI auth check failed: {}",
-            stderr.chars().take(200).collect::<String>()
-        )));
+    read_auth_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// Turn what `claude auth status --json` printed into an answer.
+///
+/// Signed out, the CLI exits 1 and still prints `{"loggedIn":false}` on stdout
+/// with nothing on stderr (claude 2.1.337). So a non-zero exit is only a failed
+/// check when stdout has no answer in it; otherwise the answer is read like any
+/// other (LAC-9860).
+fn read_auth_output(exited_ok: bool, stdout: &str, stderr: &str) -> Result<(), AgentError> {
+    if !exited_ok {
+        // Only a definite `loggedIn: false` is the signed-out answer. A non-zero
+        // exit that claims `loggedIn: true` contradicts itself, so it stays a
+        // failed check.
+        let signed_out = serde_json::from_str::<Value>(stdout)
+            .ok()
+            .and_then(|json| json.get("loggedIn").and_then(Value::as_bool))
+            == Some(false);
+        if !signed_out {
+            let tail: String = stderr.trim().chars().take(200).collect();
+            let tail = if tail.is_empty() {
+                "the command exited with an error and printed nothing".to_string()
+            } else {
+                tail
+            };
+            return Err(AgentError::ConfigurationError(format!(
+                "Claude CLI auth check failed: {}",
+                tail
+            )));
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match serde_json::from_str::<Value>(&stdout) {
+    match serde_json::from_str::<Value>(stdout) {
         Ok(json) => {
             let logged_in = json
                 .get("loggedIn")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if logged_in {
-                let email = json
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                info!("Claude CLI authenticated as: {}", email);
+                // Never log the account email: this log is pasted into public issues.
+                info!("Claude CLI sign-in found");
                 AUTH_VERIFIED.store(true, Ordering::Relaxed);
                 remember_sign_in(SignIn::SignedIn);
                 Ok(())
             } else {
                 remember_sign_in(SignIn::SignedOut);
-                Err(AgentError::ConfigurationError(
-                    "Claude CLI is not logged in. Run `claude login` to authenticate.".to_string(),
-                ))
+                Err(AgentError::CliSetup {
+                    tool: "claude".to_string(),
+                    problem: "signed_out".to_string(),
+                    message: "Claude CLI is not logged in. Run `claude login` to authenticate."
+                        .to_string(),
+                })
             }
         }
         Err(_) => {
@@ -1193,6 +1316,16 @@ impl ClaudeCliBrain {
 
         let (mcp_config, shell_screen, ask_before_send) =
             turn_environment(app_handle.as_ref()).await?;
+        // Whether this turn is under the pin tripwire (LAC-8393). The watch is
+        // built per turn from this, never from shared state, so another
+        // conversation starting a turn cannot change it. `turn_environment`
+        // also serves the warm spare, which is no turn.
+        let ask_first = match app_handle.as_ref() {
+            Some(handle) => cli_approval::asks_before_every_change(
+                juno_mcp::permission_mode_known(handle).await,
+            ),
+            None => false,
+        };
 
         // A spoken turn runs at a lower effort than a typed one, unless the
         // person chose a level. Logged on the [TurnTiming] line for A/B.
@@ -1237,6 +1370,7 @@ impl ClaudeCliBrain {
                     app_handle: handle,
                     message_id: message_id.clone(),
                     cancel_rx: cancel_rx.clone(),
+                    ask_first,
                 };
 
                 // The session the turn actually ran in, which is not `session_id`
@@ -1420,7 +1554,10 @@ impl ClaudeCliBrain {
             // The turn is not raced against a clock here. `process_stream`
             // owns the deadline, because only it can see each line arrive and
             // so tell a working turn from a wedged one (LAC-4612).
-            let stream_future = async { self.process_stream(stdout, &app_handle, &msg_id).await };
+            let stream_future = async {
+                self.process_stream(stdout, &app_handle, &msg_id, ask_first)
+                    .await
+            };
 
             let (accumulated_text, final_result) = if let Some(mut rx) = cancel_rx.clone() {
                 tokio::select! {
@@ -1602,6 +1739,7 @@ impl ClaudeCliBrain {
         stdout: tokio::process::ChildStdout,
         app_handle: &Option<tauri::AppHandle>,
         msg_id: &str,
+        ask_first: bool,
     ) -> Result<(String, Option<String>), AgentError> {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
@@ -1634,8 +1772,8 @@ impl ClaudeCliBrain {
         // still be assumed already shown rather than emitted twice.
         let mut saw_text_delta = false;
         // Announced tools with no result yet: tool_use_id -> display label.
-        let mut pending_tools: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut pending_tools: PendingTools = PendingTools::new(app_handle.clone());
+        pending_tools.gate = cli_gate_watch::GateWatch::for_turn(ask_first);
         // Which assistant message `previous_char_count` is counting. A run of
         // tool calls produces several, each starting from zero.
         let mut fallback_message_id: Option<String> = None;
@@ -1753,6 +1891,14 @@ impl ClaudeCliBrain {
                                         "Claude CLI assistant message already streamed as deltas; skipping whole-message diff"
                                     );
                                 } else {
+                                    // No partial stream: the finished
+                                    // message is the first sight of its tool
+                                    // calls, so open their rows here.
+                                    begin_whole_message_tool_steps(
+                                        message,
+                                        app_handle,
+                                        &mut pending_tools,
+                                    );
                                     // Each assistant message diffs from its
                                     // own zero. Without this reset the second
                                     // message in a tool loop is measured
@@ -1888,7 +2034,7 @@ impl ClaudeCliBrain {
         app_handle: &Option<tauri::AppHandle>,
         msg_id: &str,
         blocks: &mut std::collections::HashMap<u64, StreamBlock>,
-        pending_tools: &mut std::collections::HashMap<String, String>,
+        pending_tools: &mut PendingTools,
         streamed_messages: &mut std::collections::HashSet<String>,
         partial_message_id: &mut Option<String>,
         saw_text_delta: &mut bool,
@@ -1969,7 +2115,15 @@ impl ClaudeCliBrain {
                                 &announced,
                             );
                         }
-                        pending_tools.insert(tool_use_id.clone(), label.clone());
+                        pending_tools.gate.tool_started(&tool_use_id, &name);
+                        pending_tools.announce(
+                            tool_use_id.clone(),
+                            PendingTool {
+                                label: label.clone(),
+                                started: None,
+                                durable: false,
+                            },
+                        );
                         blocks.insert(
                             index,
                             StreamBlock::ToolUse {
@@ -2086,10 +2240,24 @@ impl ClaudeCliBrain {
             "content_block_stop" => {
                 // A tool block stays in `pending_tools` on purpose: its
                 // arguments are complete but the action has not run yet.
-                if let Some(StreamBlock::Thinking { thinking_id, text }) = blocks.remove(&index) {
-                    if let Some(handle) = app_handle {
-                        crate::agent::tool_logger::emit_thinking_end(handle, thinking_id, text);
+                match blocks.remove(&index) {
+                    Some(StreamBlock::Thinking { thinking_id, text }) => {
+                        if let Some(handle) = app_handle {
+                            crate::agent::tool_logger::emit_thinking_end(handle, thinking_id, text);
+                        }
                     }
+                    // Arguments are final, so the title is too: this is the
+                    // one place the step becomes a durable row.
+                    Some(StreamBlock::ToolUse {
+                        tool_use_id,
+                        name,
+                        partial_json,
+                        ..
+                    }) => {
+                        let input = final_tool_input(&partial_json);
+                        begin_tool_step(app_handle, pending_tools, &tool_use_id, &name, input);
+                    }
+                    None => {}
                 }
             }
             "message_stop" => {
@@ -2255,7 +2423,16 @@ impl AgentBrain for ClaudeCliBrain {
         message_id: Option<String>,
         cancel_rx: Option<crate::state::CancelReceiver>,
     ) -> Result<AgentAction, AgentError> {
-        let query = Self::extract_query(messages);
+        let mut query = Self::extract_query(messages);
+        // No session to resume means the CLI knows nothing of this chat yet.
+        let conversation = conversation_id_for(&app_handle).await;
+        if conversation.as_deref().and_then(resume_id_for).is_none() {
+            let opening = conversation_history::with_earlier_turns(messages, &query);
+            if opening != query {
+                info!("[ClaudeCLI] New session: sending the earlier turns with this message");
+                query = opening;
+            }
+        }
         let images = Self::extract_images(messages);
         let result = self
             .run_streaming(&query, &images, app_handle, message_id, cancel_rx)
@@ -2366,6 +2543,342 @@ pub(super) fn close_open_thinking(
     }
 }
 
+/// A tool call announced but not yet answered.
+pub(super) struct PendingTool {
+    /// The name a person would say, for the transient indicator.
+    pub label: String,
+    /// When the durable request row went out; the result row's duration is
+    /// measured from here. None until the block's arguments are final.
+    pub started: Option<std::time::Instant>,
+    /// A durable `tool_call_request` row exists, so a result row must follow.
+    pub durable: bool,
+}
+
+/// Every tool call announced and not yet answered, plus the means to answer
+/// for any that never are.
+///
+/// **Every durable request gets exactly one terminal result, and this is what
+/// guarantees it** (LAC-9644). A step whose `tool_result` never comes (Escape,
+/// Stop, a turn the CLI closed itself after an interrupt, the fall back to the
+/// one-shot `--resume` path, a dead process, an early `return` on a timeout)
+/// is closed as `stopped` by [`clear_pending_tools`] on the paths that wind a
+/// turn down, and by `Drop` on every other path, a dropped future included.
+///
+/// **First terminal result per `tool_use_id` wins.** `resolved` outlives the
+/// in-flight map for the whole turn: a real `tool_result` that arrives after the
+/// synthetic `stopped` finds its id there and is dropped (and logged) instead of
+/// looking like an orphan or writing a second terminal row.
+pub(super) struct PendingTools {
+    map: std::collections::HashMap<String, PendingTool>,
+    app: Option<tauri::AppHandle>,
+    resolved: std::collections::HashSet<String>,
+    /// The person stopped this turn (Escape, Stop), or Juno interrupted it for
+    /// going silent. Set when the `interrupt` goes out, so a `tool_result` the
+    /// CLI sends back for the step it abandoned is recorded as `stopped`
+    /// rather than as a failure (LAC-9720 defect 1): the CLI marks that result
+    /// `is_error`, and a red "Tool Bash failed." row with a failure count is
+    /// not what happened. Rust decides this; the frontend never derives it.
+    interrupted: bool,
+    /// Which gated tools ran this turn, for the permission-pin tripwire
+    /// (LAC-8393). Rides here because both readers already carry this type.
+    pub(super) gate: cli_gate_watch::GateWatch,
+    /// This turn's claims on the steps Juno's MCP server runs for it
+    /// (LAC-9971). Held here, and nowhere else, because this type is what
+    /// already guarantees a step is closed on every path: a claim is released
+    /// when its result arrives, when `stop_all` closes what is left, and on
+    /// `Drop`. A claim that outlived its turn would hand a finished session's
+    /// id to whatever used the same `tool_use` id next.
+    claimed: std::collections::HashMap<String, crate::agent::tool_logger::StepOwner>,
+    /// Every terminal result this turn sent, in order, as (id, stopped). Lets a
+    /// test with no `AppHandle` see what would have gone out.
+    #[cfg(test)]
+    pub(super) terminals: Vec<(String, bool)>,
+}
+
+impl PendingTools {
+    pub(super) fn new(app: Option<tauri::AppHandle>) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            app,
+            resolved: std::collections::HashSet::new(),
+            interrupted: false,
+            gate: cli_gate_watch::GateWatch::default(),
+            claimed: std::collections::HashMap::new(),
+            #[cfg(test)]
+            terminals: Vec::new(),
+        }
+    }
+
+    /// The turn was interrupted. Every error result that arrives after this is
+    /// a step Juno stopped; a clean result still counts as a success.
+    pub(super) fn mark_interrupted(&mut self) {
+        self.interrupted = true;
+    }
+
+    /// Whether this turn has been interrupted.
+    pub(super) fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Announce a tool call that has no durable step yet (replaces any entry
+    /// under the same id). Callers cannot reach the map any other way, so the
+    /// durable/stopped bookkeeping stays in this type (LAC-9658).
+    pub(super) fn announce(&mut self, tool_use_id: String, tool: PendingTool) {
+        self.map.insert(tool_use_id, tool);
+    }
+
+    /// The entry for `tool_use_id`, announcing it with `label` first when it is new.
+    fn announced_entry(&mut self, tool_use_id: &str, label: &str) -> &mut PendingTool {
+        self.map
+            .entry(tool_use_id.to_string())
+            .or_insert_with(|| PendingTool {
+                label: label.to_string(),
+                started: None,
+                durable: false,
+            })
+    }
+
+    /// Hand this turn's session to the step `tool_use_id` names, for a step
+    /// Juno's MCP server runs on a task of its own (LAC-9971). A no-op when no
+    /// session is in scope.
+    ///
+    /// Idempotent because the second claim would be pure churn: a new
+    /// generation in the map and a guard that replaces an equivalent one.
+    /// `begin_tool_step` is documented as a no-op the second time for one id,
+    /// and the whole-message fallback does call it after the streamed path.
+    /// This is no longer the thing that keeps a displaced guard from evicting
+    /// the live entry. `StepOwner::drop` checks its own generation and will
+    /// not (LAC-10026). Correctness does not rest on this call site being the
+    /// only claimer, so a second one is allowed to exist.
+    fn claim_out_of_band(&mut self, tool_use_id: &str) {
+        if self.claimed.contains_key(tool_use_id) {
+            return;
+        }
+        if let Some(owner) = crate::agent::tool_logger::claim_step(tool_use_id) {
+            self.claimed.insert(tool_use_id.to_string(), owner);
+        }
+    }
+
+    /// Take `tool_use_id` out of flight because its result arrived.
+    fn finish(&mut self, tool_use_id: &str) -> Option<PendingTool> {
+        self.claimed.remove(tool_use_id);
+        self.map.remove(tool_use_id)
+    }
+
+    /// Every unanswered tool call, for taking down their pending indicators.
+    fn iter(&self) -> impl Iterator<Item = (&String, &PendingTool)> {
+        self.map.iter()
+    }
+
+    #[cfg(test)]
+    fn get(&self, tool_use_id: &str) -> Option<&PendingTool> {
+        self.map.get(tool_use_id)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, tool_use_id: &str) -> bool {
+        self.map.contains_key(tool_use_id)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Has this id already had its terminal result?
+    fn is_resolved(&self, tool_use_id: &str) -> bool {
+        self.resolved.contains(tool_use_id)
+    }
+
+    /// Record that `tool_use_id` got its terminal result. False when it already had one.
+    fn mark_resolved(&mut self, tool_use_id: &str, stopped: bool) -> bool {
+        let first = self.resolved.insert(tool_use_id.to_string());
+        #[cfg(test)]
+        {
+            if first {
+                self.terminals.push((tool_use_id.to_string(), stopped));
+            }
+        }
+        #[cfg(not(test))]
+        {
+            let _ = stopped;
+        }
+        first
+    }
+
+    /// Close every unanswered durable step as `stopped`: Escape, Stop, the CLI
+    /// closing a turn after an interrupt, the fall back to `--resume`, a dead
+    /// process, a dropped future. Steps that already have a terminal result are skipped.
+    pub(super) fn stop_all(&mut self) {
+        // Nothing is still running, so no step still owns a session. Cleared
+        // for every id, not only the durable ones: a `computer` step never
+        // becomes durable, and it is the only kind that claims.
+        self.claimed.clear();
+        let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
+        for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
+            if !self.mark_resolved(&tool_use_id, true) {
+                continue;
+            }
+            if let Some(handle) = &self.app {
+                crate::agent::tool_logger::emit_step_stopped(
+                    handle,
+                    &tool_use_id,
+                    &label,
+                    elapsed_ms,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PendingTools {
+    fn drop(&mut self) {
+        self.stop_all();
+        // A test cannot read a value it has dropped: leave what the drop sent.
+        #[cfg(test)]
+        {
+            if let Ok(mut log) = TEST_DROP_LOG.lock() {
+                log.extend(
+                    self.terminals
+                        .iter()
+                        .filter(|(_, stopped)| *stopped)
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// Ids that a dropped [`PendingTools`] closed as stopped (tests only).
+#[cfg(test)]
+pub(super) static TEST_DROP_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Which leftovers owe a `stopped` result, as (tool_use_id, tool name,
+/// elapsed ms): the ones that opened a durable row. Pure, so a test can pin
+/// "a `tool_use` block, then the process dies, yields a stopped result".
+fn steps_to_stop(leftovers: Vec<(String, PendingTool)>) -> Vec<(String, String, u64)> {
+    leftovers
+        .into_iter()
+        .filter_map(|(id, pending)| match (pending.durable, pending.started) {
+            (true, Some(started)) => {
+                Some((id, pending.label, started.elapsed().as_millis() as u64))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parse a finished tool block's argument stream. A tool with no arguments
+/// streams an empty string, which is `{}`, not an error.
+fn final_tool_input(partial_json: &str) -> Value {
+    let trimmed = partial_json.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(trimmed)
+        .unwrap_or_else(|_| parse_partial_json(trimmed).unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// Open the durable row for a tool call whose arguments are final, and start
+/// its clock. Skips Juno's own `computer` tool: Juno's MCP server writes that
+/// row itself with richer metadata (AX fields, screenshot). Calling it twice
+/// for one id is a no-op, so the whole-message fallback cannot double a
+/// streamed row.
+pub(super) fn begin_tool_step(
+    app_handle: &Option<tauri::AppHandle>,
+    pending_tools: &mut PendingTools,
+    tool_use_id: &str,
+    name: &str,
+    input: Value,
+) {
+    // The whole-message fallback is the first sight of its tool calls, so the
+    // tripwire learns them here too. Announcing twice is harmless: it is a map.
+    pending_tools.gate.tool_started(tool_use_id, name);
+    let label = friendly_tool_name(name).to_string();
+    // `computer` is the one tool Juno runs for the CLI rather than watching the
+    // CLI run, and it runs on an axum task that belongs to no session. This is
+    // the last place inside the turn that sees the id before the CLI calls the
+    // tool with it, so the owner is recorded here (LAC-9971). The row itself
+    // still belongs to the MCP server, which writes a richer one.
+    //
+    // It is also the only MCP tool that needs this: the Mac app, settings and
+    // schedule tools emit no step events of their own, so the rows they get
+    // are the renderer's, written inside the turn's scope and tagged already.
+    //
+    // Matched on the name the CLI sent, not on `label`: with the prefix
+    // stripped, a `computer` tool from any other MCP server reads the same,
+    // and taking this branch for one would skip the durable row its server
+    // does not write and book its step to a session Juno never ran it in
+    // (LAC-10031).
+    if is_juno_computer_tool(name) {
+        // Announced so its result can close it and take its indicator down.
+        pending_tools.announced_entry(tool_use_id, &label);
+        pending_tools.claim_out_of_band(tool_use_id);
+        return;
+    }
+    let entry = pending_tools.announced_entry(tool_use_id, &label);
+    if entry.durable {
+        return;
+    }
+    entry.durable = true;
+    entry.started = Some(std::time::Instant::now());
+    if let Some(handle) = app_handle {
+        crate::agent::tool_logger::emit_step_request(
+            handle,
+            tool_use_id,
+            &label,
+            input.clone(),
+            step_title(name, &input),
+        );
+    }
+}
+
+/// The text of a `tool_result` block, bounded: it ends up on a row the person
+/// can expand, not in the model's context. Content is a string or an array of
+/// blocks; only text is kept.
+fn tool_result_output(block: &Value) -> Value {
+    const MAX_CHARS: usize = 4000;
+    let text = match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    Value::String(text.chars().take(MAX_CHARS).collect())
+}
+
+/// Fallback for a `claude` without `--include-partial-messages`: tool calls
+/// arrive only inside the finished `assistant` message, with arguments whole.
+pub(super) fn begin_whole_message_tool_steps(
+    message: &Value,
+    app_handle: &Option<tauri::AppHandle>,
+    pending_tools: &mut PendingTools,
+) {
+    let Some(content) = message.get("content").and_then(|c| c.as_array()) else {
+        return;
+    };
+    for block in content {
+        let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(block_type, "tool_use" | "server_tool_use" | "mcp_tool_use") {
+            continue;
+        }
+        let (Some(id), Some(name)) = (
+            block.get("id").and_then(|v| v.as_str()),
+            block.get("name").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let input = block
+            .get("input")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        begin_tool_step(app_handle, pending_tools, id, name, input);
+    }
+}
+
 /// Take down the indicator of every tool whose result is in this `user` frame.
 ///
 /// Tool results come back as a `user` turn. The action is over, so whatever
@@ -2375,7 +2888,7 @@ pub(super) fn clear_finished_tools(
     frame: &Value,
     app_handle: &Option<tauri::AppHandle>,
     msg_id: &str,
-    pending_tools: &mut std::collections::HashMap<String, String>,
+    pending_tools: &mut PendingTools,
 ) {
     let Some(content) = frame
         .get("message")
@@ -2392,9 +2905,66 @@ pub(super) fn clear_finished_tools(
             .get("tool_use_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let label = pending_tools
-            .remove(tool_use_id)
+        // The first terminal result wins. A real result after the synthetic
+        // `stopped` is a late frame, not an orphan: drop it and say so.
+        if pending_tools.is_resolved(tool_use_id) {
+            warn!(
+                "[Step] late tool_result for {} dropped: it already has a terminal result",
+                tool_use_id
+            );
+            continue;
+        }
+        let pending = pending_tools.finish(tool_use_id);
+        let label = pending
+            .as_ref()
+            .map(|p| p.label.clone())
             .unwrap_or_else(|| "tool".to_string());
+        // An interrupted turn has no failed steps, only stopped ones. The CLI
+        // answers an `interrupt` by closing the step it abandoned with an
+        // `is_error` result, which read as a real failure and drew a red row
+        // and a failure count for a turn the person had simply stopped
+        // (LAC-9720 defect 1). Only an error result becomes stopped: a step
+        // that finished cleanly just before the interrupt landed did succeed,
+        // and saying otherwise would hide work that happened.
+        let is_error = block
+            .get("is_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stopped = is_error && pending_tools.is_interrupted();
+        // A gated tool that ran with no approve call behind it: the permission
+        // pin did not hold (LAC-8393). Loud in the log, plain in the chat.
+        if let Some(tool) = pending_tools.gate.tool_finished(tool_use_id, is_error) {
+            cli_gate_watch::log_tripped(&tool);
+            if let Some(handle) = app_handle {
+                crate::agent::tool_logger::emit_streaming_text_chunk(
+                    handle,
+                    format!("\n\n{}\n\n", cli_gate_watch::notice()),
+                    Some(msg_id.to_string()),
+                    None,
+                );
+            }
+        }
+        if let Some(PendingTool {
+            started: Some(started),
+            durable: true,
+            ..
+        }) = pending.as_ref()
+        {
+            if pending_tools.mark_resolved(tool_use_id, stopped) {
+                if let Some(handle) = app_handle {
+                    let succeeded = !is_error;
+                    crate::agent::tool_logger::emit_step_result(
+                        handle,
+                        tool_use_id,
+                        &label,
+                        tool_result_output(block),
+                        succeeded,
+                        stopped,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+            }
+        }
         if let Some(handle) = app_handle {
             crate::agent::tool_logger::emit_tool_pending_cleared(
                 handle,
@@ -2411,19 +2981,21 @@ pub(super) fn clear_finished_tools(
 pub(super) fn clear_pending_tools(
     app_handle: &Option<tauri::AppHandle>,
     msg_id: &str,
-    pending_tools: &mut std::collections::HashMap<String, String>,
+    pending_tools: &mut PendingTools,
 ) {
-    let stale: Vec<(String, String)> = pending_tools.drain().collect();
     if let Some(handle) = app_handle {
-        for (tool_use_id, label) in stale {
+        for (tool_use_id, pending) in pending_tools.iter() {
             crate::agent::tool_logger::emit_tool_pending_cleared(
                 handle,
                 msg_id,
-                &tool_use_id,
-                &label,
+                tool_use_id,
+                &pending.label,
             );
         }
     }
+    // The indicator is down; a durable step that never answered is now closed
+    // for good, so no row is left ticking.
+    pending_tools.stop_all();
 }
 
 /// Resolve the `--effort` level to pass the CLI.
@@ -2548,36 +3120,6 @@ pub(crate) fn exit_code_label(status: &std::process::ExitStatus) -> String {
         .unwrap_or_else(|| status.to_string())
 }
 
-/// The tool as a person would say it.
-///
-/// MCP tools reach the CLI as `mcp__<server>__<tool>`; nobody needs to read
-/// the plumbing, they need to read "computer".
-fn friendly_tool_name(raw: &str) -> &str {
-    raw.rsplit("__").next().unwrap_or(raw)
-}
-
-/// Shorten text for a one-line indicator without ever byte-slicing it.
-fn truncate_for_display(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    format!(
-        "{}...",
-        trimmed
-            .chars()
-            .take(max_chars.saturating_sub(3))
-            .collect::<String>()
-    )
-}
-
-/// The last path segment of a file path, for a shorter indicator.
-fn file_label(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let name = if name.is_empty() { path } else { name };
-    truncate_for_display(name, 40)
-}
-
 /// Best-effort parse of tool arguments that are still arriving.
 ///
 /// `input_json_delta` hands the arguments over a few characters at a time,
@@ -2672,110 +3214,6 @@ fn truncate_at_last_comma(fragment: &str) -> Option<String> {
     }
 
     last_comma.map(|position| fragment.chars().take(position).collect())
-}
-
-/// Say what a tool is about to do, in the words a person would use.
-///
-/// Returns None only when there is nothing useful to say yet, which leaves
-/// whatever was announced at `content_block_start` standing.
-fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
-    let label = friendly_tool_name(tool_name);
-
-    if label == "computer" {
-        return describe_computer_action(input);
-    }
-
-    fn field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
-        input.get(key).and_then(|v| v.as_str())
-    }
-
-    let described = match label {
-        "Bash" => field(input, "command")
-            .map(|command| format!("Running {}", truncate_for_display(command, 60))),
-        "Read" => field(input, "file_path").map(|path| format!("Reading {}", file_label(path))),
-        "Write" => field(input, "file_path").map(|path| format!("Writing {}", file_label(path))),
-        "Edit" | "NotebookEdit" => {
-            field(input, "file_path").map(|path| format!("Editing {}", file_label(path)))
-        }
-        "Glob" | "Grep" => field(input, "pattern")
-            .map(|pattern| format!("Searching for {}", truncate_for_display(pattern, 40))),
-        "WebFetch" => {
-            field(input, "url").map(|url| format!("Fetching {}", truncate_for_display(url, 60)))
-        }
-        "WebSearch" => field(input, "query")
-            .map(|query| format!("Searching the web for {}", truncate_for_display(query, 40))),
-        "Task" => field(input, "description").map(|what| truncate_for_display(what, 60)),
-        _ => None,
-    };
-
-    // No recognised arguments is not nothing: the tool's own name is still
-    // more than the blank screen this replaces.
-    Some(described.unwrap_or_else(|| format!("Using {}", label)))
-}
-
-/// Say what Juno's own desktop tool is about to do. Action names match the
-/// vocabulary in `agent::tools::anthropic_computer_use`.
-fn describe_computer_action(input: &Value) -> Option<String> {
-    let action = input.get("action").and_then(|v| v.as_str())?;
-
-    let point = |key: &str| -> Option<String> {
-        let coordinate = input.get(key)?.as_array()?;
-        let x = coordinate.first()?.as_f64()?;
-        let y = coordinate.get(1)?.as_f64()?;
-        Some(format!("({}, {})", x.round() as i64, y.round() as i64))
-    };
-    let at = point("coordinate");
-    // "Clicking (640, 60)" once the point has arrived, plain "Clicking"
-    // until then.
-    let with_point = |verb: &str| match &at {
-        Some(place) => format!("{} {}", verb, place),
-        None => verb.to_string(),
-    };
-    let text = input.get("text").and_then(|v| v.as_str());
-
-    let described = match action {
-        "screenshot" => "Taking a screenshot".to_string(),
-        "cursor_position" => "Finding the cursor".to_string(),
-        "mouse_move" => with_point("Moving to"),
-        "left_click" => with_point("Clicking"),
-        "right_click" => with_point("Right-clicking"),
-        "middle_click" => with_point("Middle-clicking"),
-        "double_click" => with_point("Double-clicking"),
-        "triple_click" => with_point("Triple-clicking"),
-        "left_mouse_down" => with_point("Pressing the mouse at"),
-        "left_mouse_up" => with_point("Releasing the mouse at"),
-        "left_click_drag" => {
-            let from = point("start_coordinate").or_else(|| point("coordinate"));
-            match (from, point("end_coordinate")) {
-                (Some(start), Some(end)) => format!("Dragging {} to {}", start, end),
-                _ => with_point("Dragging to"),
-            }
-        }
-        "scroll" => {
-            let direction = input
-                .get("scroll_direction")
-                .and_then(|v| v.as_str())
-                .unwrap_or("down");
-            format!("Scrolling {}", direction)
-        }
-        "type" => match text {
-            Some(typed) => format!("Typing \"{}\"", truncate_for_display(typed, 30)),
-            None => "Typing".to_string(),
-        },
-        "key" => match text {
-            Some(key) => format!("Pressing {}", truncate_for_display(key, 30)),
-            None => "Pressing a key".to_string(),
-        },
-        "hold_key" => match text {
-            Some(key) => format!("Holding {}", truncate_for_display(key, 30)),
-            None => "Holding a key".to_string(),
-        },
-        "wait" => "Waiting".to_string(),
-        "zoom" => "Zooming in".to_string(),
-        other => format!("Running {}", other),
-    };
-
-    Some(described)
 }
 
 /// Extract text content from a Claude CLI assistant message JSON object.
@@ -3059,13 +3497,36 @@ mod tests {
         // installed.
         let cmd = claude_command("claude");
         assert_eq!(cmd.as_std().get_current_dir(), dirs::home_dir().as_deref());
-        // The home lookup failing means "leave the cwd inherited", but a CI
-        // runner always has a home — if it resolved to None here, the
-        // assertion above passed vacuously and this test would be asserting
-        // nothing. Fail loudly instead.
+        // A CI runner always has a home — if it resolved to None here, the
+        // assertion above compared `None` with `None`, so it would be
+        // asserting nothing. Fail loudly instead.
         assert!(
             dirs::home_dir().is_some(),
             "home directory unresolvable in test environment"
+        );
+    }
+
+    /// The arm the test above cannot reach, and the one carrying the security
+    /// claim: an unresolvable home must not leave the cwd inherited, because a
+    /// `.claude/settings.json` under whatever directory the app was launched
+    /// from can carry a `PreToolUse` hook that answers `allow` and pre-empts
+    /// the whole gate (LAC-8384, review item 4).
+    #[test]
+    fn an_unresolvable_home_roots_at_root_rather_than_inheriting() {
+        assert_eq!(
+            spawn_cwd(Some(PathBuf::from("/Users/someone"))),
+            PathBuf::from("/Users/someone"),
+            "a resolvable home is still used verbatim"
+        );
+        let fallback = spawn_cwd(None);
+        assert_eq!(
+            fallback,
+            PathBuf::from("/"),
+            "the fallback must be root, which needs root to plant a hook in"
+        );
+        assert!(
+            fallback.is_absolute(),
+            "a relative fallback is an inherited cwd by another name"
         );
     }
 
@@ -3121,7 +3582,7 @@ mod tests {
     #[test]
     fn streamed_text_blocks_across_a_tool_call_are_separate_paragraphs() {
         let mut blocks = std::collections::HashMap::new();
-        let mut pending_tools = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new(None);
         let mut streamed_messages = std::collections::HashSet::new();
         let mut partial_message_id = None;
         let mut saw_text_delta = false;
@@ -3159,6 +3620,540 @@ mod tests {
         );
     }
 
+    /// Four tool calls in one message (a batch): each becomes a durable step
+    /// when its arguments finish, `computer` excepted (its MCP server writes
+    /// that row), and each result retires exactly its own id.
+    #[test]
+    fn a_batch_of_tool_calls_opens_one_step_per_call_and_each_result_closes_its_own() {
+        let mut blocks = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new(None);
+        let mut streamed_messages = std::collections::HashSet::new();
+        let mut partial_message_id = None;
+        let mut saw_text_delta = false;
+        let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
+        let mut accumulated = String::new();
+        let mut spoken = Vec::new();
+
+        let tools = [
+            ("t0", "Bash", r#"{"command":"git status"}"#),
+            ("t1", "Read", r#"{"file_path":"/a/cleanup.rs"}"#),
+            ("t2", "Grep", r#"{"pattern":"TurnTiming"}"#),
+            ("t3", "mcp__juno__computer", r#"{"action":"screenshot"}"#),
+        ];
+        let mut events =
+            vec![serde_json::json!({"type": "message_start", "message": {"id": "m1"}})];
+        for (index, (id, name, args)) in tools.iter().enumerate() {
+            events.push(
+                serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            );
+            events.push(
+                serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": args}}),
+            );
+            events.push(serde_json::json!({"type": "content_block_stop", "index": index}));
+        }
+        for event in &events {
+            ClaudeCliBrain::handle_stream_event(
+                event,
+                &None,
+                "msg",
+                &mut blocks,
+                &mut pending_tools,
+                &mut streamed_messages,
+                &mut partial_message_id,
+                &mut saw_text_delta,
+                &mut tts_stream,
+                &mut accumulated,
+                &mut spoken,
+            );
+        }
+
+        for id in ["t0", "t1", "t2"] {
+            let pending = pending_tools.get(id).expect("announced");
+            assert!(pending.durable, "{id} opened a durable row");
+            assert!(pending.started.is_some(), "{id} has a clock");
+        }
+        let computer = pending_tools.get("t3").expect("announced");
+        assert!(!computer.durable, "computer writes its own row");
+
+        // The results arrive in a different order; each closes only itself.
+        let user_frame = |id: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+        };
+        clear_finished_tools(&user_frame("t1"), &None, "msg", &mut pending_tools);
+        assert!(!pending_tools.contains_key("t1"));
+        assert!(pending_tools.contains_key("t0") && pending_tools.contains_key("t2"));
+        for id in ["t0", "t2", "t3"] {
+            clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
+        }
+        assert!(pending_tools.is_empty());
+    }
+
+    /// A session to run a turn for. Ids are per-test strings: the step-owner
+    /// map is process-wide and tests share a process.
+    async fn a_session() -> std::sync::Arc<crate::agents::AgentSession> {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            std::sync::Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        match registry.create("t".to_string()).await {
+            Ok(session) => session,
+            Err(e) => panic!("could not create a test session: {e}"),
+        }
+    }
+
+    /// The CLI runs `computer` through Juno's MCP server, on a task that is
+    /// inside no session scope, so the turn records who owns the step before
+    /// the CLI calls it. Still no durable row: the server writes the richer
+    /// one (LAC-9971).
+    #[tokio::test]
+    async fn a_computer_step_hands_its_session_to_the_mcp_server() {
+        let session = a_session().await;
+        let want = session.id().to_string();
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-computer",
+                "mcp__juno__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+
+        let owner = crate::agent::tool_logger::step_owner("owner-computer");
+        assert_eq!(
+            owner.map(|s| s.id().to_string()),
+            Some(want),
+            "the step should name the session whose turn asked for it"
+        );
+        let step = pending_tools.get("owner-computer").expect("announced");
+        assert!(!step.durable, "computer still writes its own row");
+
+        // The result arrives: the step is over, so it owns nothing.
+        let result = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "owner-computer", "content": "ok"}]}});
+        clear_finished_tools(&result, &None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-computer").is_none(),
+            "a finished step must release its claim"
+        );
+    }
+
+    /// A tool Juno only watches the CLI run needs no owner handed to it: its
+    /// rows are written by the renderer, inside the turn's own scope.
+    #[tokio::test]
+    async fn a_step_juno_does_not_run_claims_nothing() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-bash",
+                "Bash",
+                serde_json::json!({"command": "git status"}),
+            );
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-bash").is_none());
+        let step = pending_tools.get("owner-bash").expect("announced");
+        assert!(step.durable, "Bash still opens its durable row");
+    }
+
+    /// Somebody else's MCP server may expose a tool called `computer`, and the
+    /// CLI loads account connectors by default (LAC-4056), so one reaches an
+    /// ordinary turn. With the prefix stripped it is indistinguishable from
+    /// Juno's, which is why the match is on the whole name: Juno does not run
+    /// this tool, so no server writes its row and nothing may claim its step
+    /// (LAC-10031).
+    #[tokio::test]
+    async fn another_servers_computer_tool_gets_a_row_and_is_not_claimed() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-foreign",
+                "mcp__other__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-foreign").is_none(),
+            "Juno does not run this tool, so it owns no step"
+        );
+        let step = pending_tools
+            .get("owner-foreign")
+            .expect("announced like any other watched tool");
+        assert!(
+            step.durable,
+            "nobody else writes this row, so the renderer has to"
+        );
+        assert!(
+            step.started.is_some(),
+            "a durable row without a clock reports no elapsed time"
+        );
+    }
+
+    /// `begin_tool_step` is documented as a no-op the second time for one id,
+    /// and the whole-message fallback does call it after the streamed path. A
+    /// second claim would displace the first guard, and dropping the displaced
+    /// one would take the live entry out of the map with it.
+    #[tokio::test]
+    async fn claiming_one_computer_step_twice_keeps_its_owner() {
+        let session = a_session().await;
+        let want = session.id().to_string();
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            for _ in 0..2 {
+                begin_tool_step(
+                    &None,
+                    &mut pending_tools,
+                    "owner-twice",
+                    "mcp__juno__computer",
+                    serde_json::json!({"action": "screenshot"}),
+                );
+            }
+        })
+        .await;
+        assert_eq!(
+            crate::agent::tool_logger::step_owner("owner-twice").map(|s| s.id().to_string()),
+            Some(want),
+            "the second claim must not evict the first"
+        );
+    }
+
+    /// `stop_all` releases claims **without** the turn being dropped, which is
+    /// the live production path: `clear_pending_tools` winds a turn down
+    /// through `&mut`, so `Drop` has not run when it returns. Separate from the
+    /// drop test below because that one cannot tell the two releases apart —
+    /// the gate on this PR found the `stop_all` clear had no test at all and
+    /// read as redundant with `Drop`. `pending_tools` is deliberately used
+    /// after the assert, so it is provably still alive and `Drop` cannot be
+    /// what released the claim.
+    #[tokio::test]
+    async fn winding_a_turn_down_releases_its_claims_without_dropping_it() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-stopall",
+                "mcp__juno__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-stopall").is_some());
+
+        clear_pending_tools(&None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-stopall").is_none(),
+            "stop_all must release claims; Drop has not run yet"
+        );
+        // Still alive, so the release above was not a drop.
+        assert!(
+            pending_tools.is_empty(),
+            "winding down also empties the in-flight map"
+        );
+    }
+
+    /// A turn that ends without the result arriving — Escape, a dead process,
+    /// a dropped future — still releases what it claimed. A claim that
+    /// outlived its turn would pin a finished session and hand its id to
+    /// whatever reused the `tool_use` id next.
+    #[tokio::test]
+    async fn a_turn_that_ends_releases_what_it_claimed() {
+        let session = a_session().await;
+        {
+            let mut pending_tools = PendingTools::new(None);
+            crate::agent::tool_logger::scope_session(session, async {
+                begin_tool_step(
+                    &None,
+                    &mut pending_tools,
+                    "owner-dropped",
+                    "mcp__juno__computer",
+                    serde_json::json!({"action": "screenshot"}),
+                );
+            })
+            .await;
+            assert!(crate::agent::tool_logger::step_owner("owner-dropped").is_some());
+        }
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-dropped").is_none(),
+            "dropping the turn's bookkeeping must release its claims"
+        );
+    }
+
+    /// Escape mid-step. The CLI answers the interrupt by closing the running
+    /// Bash step with an `is_error` result, so the step must be recorded
+    /// `stopped`, never `failed`: a red row reading "Tool Bash failed." and a
+    /// header counting "1 failed" is not what happened, it is what the person
+    /// asked to stop (LAC-9720 defect 1, QA on PR #1148).
+    #[test]
+    fn an_interrupted_turn_records_its_step_as_stopped_not_failed() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "t0",
+            "Bash",
+            serde_json::json!({"command": "sleep 30 && echo slow"}),
+        );
+        assert!(!pending_tools.is_interrupted());
+
+        // Escape: the interrupt goes out, then the CLI's error result arrives.
+        pending_tools.mark_interrupted();
+        let interrupted_result = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "is_error": true,
+             "content": "Interrupted by user"}]}});
+        clear_finished_tools(&interrupted_result, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), true)],
+            "an interrupted step owes one terminal result, and it is stopped"
+        );
+    }
+
+    /// A step that finished cleanly just before the interrupt landed did
+    /// succeed. Only the abandoned step's error result becomes stopped.
+    #[test]
+    fn a_step_that_succeeded_before_the_interrupt_is_not_stopped() {
+        let mut pending_tools = PendingTools::new(None);
+        for id in ["t0", "t1"] {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                id,
+                "Bash",
+                serde_json::json!({"command": "echo hi"}),
+            );
+        }
+        pending_tools.mark_interrupted();
+        let results = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "content": "hi"},
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": true,
+             "content": "Interrupted by user"}]}});
+        clear_finished_tools(&results, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), false), ("t1".to_string(), true)],
+            "the finished step keeps its success; the abandoned one is stopped"
+        );
+    }
+
+    /// The same error result on a turn nobody stopped is still a failure. The
+    /// fix above must not swallow real tool failures.
+    #[test]
+    fn an_error_result_on_a_live_turn_is_still_a_failure() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "t0",
+            "Bash",
+            serde_json::json!({"command": "cat /nope.txt"}),
+        );
+        let failed = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t0", "is_error": true,
+             "content": "cat: /nope.txt: No such file or directory"}]}});
+        clear_finished_tools(&failed, &None, "msg", &mut pending_tools);
+
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("t0".to_string(), false)],
+            "a real failure is not stopped"
+        );
+    }
+
+    /// A request must never end a turn without a result. The CLI process dies
+    /// (Escape kills it, or it crashes) after four tool blocks streamed and one
+    /// answered: the three that never got a result owe `stopped`, the
+    /// answered one and the self-logging `computer` do not.
+    #[test]
+    fn a_tool_use_block_followed_by_process_exit_yields_a_stopped_result() {
+        let mut blocks = std::collections::HashMap::new();
+        let mut pending_tools = PendingTools::new(None);
+        let mut streamed_messages = std::collections::HashSet::new();
+        let mut partial_message_id = None;
+        let mut saw_text_delta = false;
+        let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
+        let mut accumulated = String::new();
+        let mut spoken = Vec::new();
+        let tools = [
+            ("a", "Bash", r#"{"command":"sleep 60"}"#),
+            ("b", "Read", r#"{"file_path":"/x/y.rs"}"#),
+            ("c", "Edit", r#"{"file_path":"/x/z.rs"}"#),
+            ("d", "mcp__juno__computer", r#"{"action":"screenshot"}"#),
+        ];
+        for (index, (id, name, args)) in tools.iter().enumerate() {
+            for event in [
+                serde_json::json!({"type": "content_block_start", "index": index,
+                    "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+                serde_json::json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": args}}),
+                serde_json::json!({"type": "content_block_stop", "index": index}),
+            ] {
+                ClaudeCliBrain::handle_stream_event(
+                    &event,
+                    &None,
+                    "msg",
+                    &mut blocks,
+                    &mut pending_tools,
+                    &mut streamed_messages,
+                    &mut partial_message_id,
+                    &mut saw_text_delta,
+                    &mut tts_stream,
+                    &mut accumulated,
+                    &mut spoken,
+                );
+            }
+        }
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "done"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+
+        // Process exit: whatever is left is what the wind-down closes.
+        pending_tools.stop_all();
+        let mut owed: Vec<String> = pending_tools
+            .terminals
+            .iter()
+            .filter(|(_, stopped)| *stopped)
+            .map(|(id, _)| id.clone())
+            .collect();
+        owed.sort();
+        assert_eq!(owed, vec!["b".to_string(), "c".to_string()]);
+        // "a" got a real result; exactly one terminal result per request.
+        assert!(pending_tools.terminals.contains(&("a".to_string(), false)));
+        assert_eq!(pending_tools.terminals.len(), 3);
+    }
+
+    /// First terminal result wins. After the synthetic `stopped`, a real
+    /// `tool_result` for the same id (a late frame from a process that was
+    /// still draining) must not write a second terminal row.
+    #[test]
+    fn a_late_real_result_after_a_stopped_one_is_dropped() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "late1",
+            "Bash",
+            serde_json::json!({"command": "sleep 9"}),
+        );
+        pending_tools.stop_all();
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "late1", "content": "done"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+        assert_eq!(pending_tools.terminals, vec![("late1".to_string(), true)]);
+        // And the other order: a real result first, then a wind-down, adds nothing.
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "late2",
+            "Read",
+            serde_json::json!({}),
+        );
+        clear_finished_tools(
+            &serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "late2", "content": "ok"}]}}),
+            &None,
+            "msg",
+            &mut pending_tools,
+        );
+        pending_tools.stop_all();
+        assert_eq!(
+            pending_tools.terminals,
+            vec![("late1".to_string(), true), ("late2".to_string(), false)]
+        );
+    }
+
+    /// The `--resume` fallback kills the persistent process mid-step and a new
+    /// path answers. Whatever was in flight is closed when the old turn's state
+    /// goes away, whether or not anyone called a wind-down.
+    #[test]
+    fn a_turn_dropped_mid_step_closes_its_steps_as_stopped() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "drop-mid-step-1",
+            "Bash",
+            serde_json::json!({"command": "cargo test"}),
+        );
+        drop(pending_tools);
+        let log = TEST_DROP_LOG.lock().expect("log");
+        assert!(log.iter().any(|id| id == "drop-mid-step-1"));
+    }
+
+    #[test]
+    fn the_whole_message_fallback_opens_each_step_once() {
+        let mut pending_tools = PendingTools::new(None);
+        let message = serde_json::json!({"id": "m1", "content": [
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "t0", "name": "Bash", "input": {"command": "ls"}},
+            {"type": "mcp_tool_use", "id": "t1", "name": "mcp__x__y", "input": {}}]});
+        begin_whole_message_tool_steps(&message, &None, &mut pending_tools);
+        let first = pending_tools
+            .get("t0")
+            .and_then(|p| p.started)
+            .expect("t0 started");
+        assert!(pending_tools.get("t1").is_some_and(|p| p.durable));
+        // `assistant` frames repeat per message: a second sighting must not
+        // restart the clock or open a second row.
+        begin_whole_message_tool_steps(&message, &None, &mut pending_tools);
+        assert_eq!(pending_tools.get("t0").and_then(|p| p.started), Some(first));
+    }
+
+    #[test]
+    fn tool_arguments_and_results_are_read_defensively() {
+        assert_eq!(final_tool_input(""), serde_json::json!({}));
+        assert_eq!(final_tool_input("  "), serde_json::json!({}));
+        assert_eq!(
+            final_tool_input(r#"{"command":"ls"}"#),
+            serde_json::json!({"command": "ls"})
+        );
+        // Truncated stream: the repaired prefix, never a panic.
+        assert_eq!(
+            final_tool_input(r#"{"command":"ls","timeout":"#),
+            serde_json::json!({"command": "ls"})
+        );
+
+        let text = serde_json::json!({"content": "x".repeat(10_000)});
+        assert_eq!(
+            tool_result_output(&text)
+                .as_str()
+                .map(|s| s.chars().count()),
+            Some(4000)
+        );
+        let blocks = serde_json::json!({"content": [
+            {"type": "text", "text": "a"}, {"type": "image", "source": {}}, {"type": "text", "text": "b"}]});
+        assert_eq!(tool_result_output(&blocks), serde_json::json!("a\nb"));
+        assert_eq!(
+            tool_result_output(&serde_json::json!({})),
+            serde_json::json!("")
+        );
+    }
+
     #[test]
     fn test_extract_text_from_content_string() {
         let message = serde_json::json!({
@@ -3193,6 +4188,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
             Message {
                 role: Role::Assistant,
@@ -3201,6 +4198,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
             Message {
                 role: Role::User,
@@ -3209,6 +4208,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             },
         ];
         assert_eq!(ClaudeCliBrain::extract_query(&messages), "second question");
@@ -3223,6 +4224,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }];
         assert_eq!(ClaudeCliBrain::extract_query(&messages), "Hello");
     }
@@ -3313,11 +4316,38 @@ mod tests {
             .expect("the shell screen is passed when the send gate is off");
         assert_eq!(args[at + 1], screen.display().to_string());
 
-        // With the gate on, the screen rides `approve` and no settings file
-        // is passed, even though one was written.
+        // With the gate on, the screen rides `approve`, and the hook file it
+        // was written to is deliberately NOT passed even though one exists: a
+        // `PreToolUse` hook answering `permissionDecision: "allow"` pre-empts
+        // `--permission-prompt-tool` entirely, so the screen's own settings
+        // must never travel on the asking path (measured on claude 2.1.325,
+        // LAC-8384). `--settings` is still here, carrying the inline
+        // permission pin instead, which is what stops the person's own
+        // `~/.claude/settings.json` from switching the gate off. This assert
+        // used to read `!asking.contains("--settings")` and the pin made it
+        // stale; the pair below is what it was reaching for.
         let asking = brain.build_args("open mail", None, Some(&config), Some(&screen), true);
-        assert!(!asking.contains(&"--settings".to_string()));
         assert!(asking.contains(&"--permission-prompt-tool".to_string()));
+        let pinned_at = asking
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("the asking path carries the permission pin");
+        let pinned = &asking[pinned_at + 1];
+        // Inline JSON, not a path: that is this assert's whole job. The
+        // pin's contents (`defaultMode`, the four tool names, no
+        // `MultiEdit`) are asserted by parsing it in
+        // `cli_approval::tests::the_asking_path_pins_the_permission_mode`,
+        // so do not read this as a weak version of that one (LAC-8384).
+        assert!(
+            pinned.starts_with('{'),
+            "the pin is inline JSON, not a path: {pinned}"
+        );
+        assert_ne!(
+            pinned,
+            &screen.display().to_string(),
+            "the shell screen's hook settings must not ride the asking path: a hook \
+             answering allow pre-empts the permission prompt and nothing reaches approve"
+        );
     }
 
     #[test]
@@ -4035,7 +5065,7 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         let bash = serde_json::json!({"command": "ls -la /tmp"});
         assert_eq!(
             describe_tool_call("Bash", &bash).as_deref(),
-            Some("Running ls -la /tmp")
+            Some("Running `ls -la /tmp`")
         );
 
         let read = serde_json::json!({"file_path": "/Users/x/repo/src/main.rs"});
@@ -4052,14 +5082,6 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
     }
 
     #[test]
-    fn long_text_is_truncated_by_characters_not_bytes() {
-        let long = "🌍".repeat(50);
-        let shortened = truncate_for_display(&long, 10);
-        assert_eq!(shortened.chars().count(), 10);
-        assert!(shortened.ends_with("..."));
-    }
-
-    #[test]
     fn test_char_count_delta_with_emoji() {
         // Simulate the delta computation logic
         let text1 = "Hello 🌍".to_string();
@@ -4071,5 +5093,54 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         assert!(curr_char_count > prev_char_count);
         let delta: String = text2.chars().skip(prev_char_count).collect();
         assert_eq!(delta, " world!");
+    }
+
+    /// LAC-9860: signed out, claude 2.1.337 exits 1 and prints the answer on
+    /// stdout. That must reach the card, not the generic auth-check failure.
+    #[test]
+    fn signed_out_exit_one_with_json_is_a_setup_card() {
+        let err = read_auth_output(false, "{\"loggedIn\":false}\n", "")
+            .expect_err("signed out is an error");
+        assert!(
+            matches!(&err, AgentError::CliSetup { tool, problem, .. } if tool == "claude" && problem == "signed_out"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn non_zero_exit_without_an_answer_is_still_a_failed_check() {
+        let err = read_auth_output(false, "", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
+        let err = read_auth_output(false, "not json", "boom").expect_err("no answer");
+        assert!(
+            matches!(err, AgentError::ConfigurationError(_)),
+            "got {err:?}"
+        );
+    }
+
+    /// A non-zero exit that says `loggedIn:true` contradicts itself: failed check.
+    #[test]
+    fn non_zero_exit_with_logged_in_true_is_a_failed_check() {
+        let err =
+            read_auth_output(false, "{\"loggedIn\":true}\n", "boom").expect_err("contradiction");
+        assert!(
+            matches!(&err, AgentError::ConfigurationError(m) if m.contains("boom")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn failed_check_with_empty_stderr_still_says_something() {
+        let err = read_auth_output(false, "", "  \n").expect_err("no answer");
+        match err {
+            AgentError::ConfigurationError(m) => {
+                assert!(!m.trim_end().ends_with(':'), "empty tail: {m:?}");
+                assert!(m.contains("printed nothing"), "{m:?}");
+            }
+            other => panic!("got {other:?}"),
+        }
     }
 }

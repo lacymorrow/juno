@@ -59,6 +59,7 @@ function row(
     speed: 3,
     accuracy: 3,
     removal_activates: null,
+    mirrored: false,
     ...overrides,
   };
 }
@@ -72,8 +73,15 @@ function status(models: SttModelInfo[], extra: Partial<SttModelsStatus> = {}): S
     download: null,
     offer_recommended: false,
     quality_notice: null,
+    network: "reachable",
+    network_note: null,
     ...extra,
   };
+}
+
+/** The work-laptop case: the internet is up, Hugging Face is not reachable. */
+function blockedStatus(models: SttModelInfo[]): SttModelsStatus {
+  return status(models, { network: "blocked", network_note: "Not available on this network." });
 }
 
 function mockBackend(current: () => SttModelsStatus, advanced = false) {
@@ -249,7 +257,7 @@ describe("Models pane: exactly one action per row state, exactly one Active", ()
     mockBackend(() => status(arm64Models()));
     invokeMock.mockImplementation(async (command: string) => {
       if (command === COMMANDS.STT_MODELS_GET_STATUS) return status(arm64Models());
-      if (command === COMMANDS.STT_MODELS_DOWNLOAD) throw new Error("Could not reach huggingface.co");
+      if (command === COMMANDS.STT_MODELS_DOWNLOAD) throw new Error("the host refused the request");
       return false;
     });
     await mount();
@@ -259,7 +267,77 @@ describe("Models pane: exactly one action per row state, exactly one Active", ()
     );
     // A plain line, never the backend's reason (which can carry a URL).
     expect(screen.getByRole("alert")).toHaveTextContent("The download didn't start. Try again.");
-    expect(screen.getByRole("alert")).not.toHaveTextContent(/huggingface/);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/host refused/);
+  });
+
+  it("says one calm line when the network blocks the model host, and never names it", async () => {
+    mockBackend(() => blockedStatus(arm64Models()));
+    await mount();
+    const note = await screen.findByTestId("model-network-note");
+    expect(note).toHaveTextContent("Not available on this network.");
+    // Said once above the list, not repeated on each row it applies to.
+    expect(screen.getAllByTestId("model-network-note")).toHaveLength(1);
+    // Nothing names Hugging Face, and nothing is a dialog or an error.
+    expect(document.body.textContent).not.toMatch(/hugging\s*face/i);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // Downloaded models are untouched.
+    expect(screen.getByTestId("active-tiny-en")).toBeInTheDocument();
+  });
+
+  it("offers Try again on a blocked network, and it re-checks rather than re-downloading", async () => {
+    let network: SttModelsStatus["network"] = "blocked";
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === COMMANDS.STT_MODELS_GET_STATUS)
+        return network === "blocked"
+          ? blockedStatus(arm64Models())
+          : status(arm64Models());
+      if (command === COMMANDS.SETTINGS_GET_ADVANCED_SETTINGS_ENABLED) return false;
+      if (command === COMMANDS.MODEL_HOST_RECHECK) {
+        network = "reachable";
+        return network;
+      }
+      return undefined;
+    });
+    await mount();
+    const retry = await screen.findByRole("button", { name: "Try again: Balanced" });
+    // Enabled: pressing it is how someone says "try this network again".
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    // It asks the network, not for the file: a download that cannot work is
+    // not started just to fail.
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(COMMANDS.MODEL_HOST_RECHECK));
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      COMMANDS.STT_MODELS_DOWNLOAD,
+      expect.anything(),
+    );
+    // Once the network answers, the row goes back to offering the download.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Download: Balanced" })).toBeEnabled(),
+    );
+    expect(screen.queryByTestId("model-network-note")).not.toBeInTheDocument();
+  });
+
+  it("on a blocked network, a model Juno keeps a copy of still downloads", async () => {
+    const models = arm64Models().map((m) => ({ ...m, mirrored: m.recommended }));
+    mockBackend(() => blockedStatus(models));
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Download: Balanced" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(COMMANDS.STT_MODELS_DOWNLOAD, expect.anything()),
+    );
+    expect(invokeMock).not.toHaveBeenCalledWith(COMMANDS.MODEL_HOST_RECHECK);
+    // The others still say what they can do here.
+    expect(screen.getByRole("button", { name: "Try again: Most accurate" })).toBeEnabled();
+  });
+
+  it("with no internet, the state reads offline and never blames the model host", async () => {
+    setOnline(false);
+    mockBackend(() => status(arm64Models(), { network: "offline", network_note: null }));
+    await mount();
+    expect(screen.getByText(/No internet connection/)).toBeInTheDocument();
+    expect(screen.queryByTestId("model-network-note")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/this network/i);
   });
 
   it("disables Download with a reason when offline; downloaded models are unaffected", async () => {
@@ -460,5 +538,206 @@ describe("LAC-6448: a downgrade is never silent, and never forced", () => {
     mockBackend(() => status(arm64Models()));
     await mount();
     expect(screen.queryByTestId("model-quality-notice")).toBeNull();
+  });
+});
+
+/**
+ * A `juno://settings/models?suggest=<tier>` link offers a model. The link only
+ * navigated; Rust handed the pane one option as display state. Everything here
+ * is about the gap between "offered" and "changed" (LAC-9740).
+ */
+describe("a link's offer: one button, and nothing changes until it is pressed", () => {
+  async function mountOffering(tier: string | null, onSettled = vi.fn()) {
+    render(
+      <AdvancedSettingsProvider>
+        <ModelsSettings suggestedTier={tier} onOfferSettled={onSettled} />
+      </AdvancedSettingsProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("model-row-tiny-en")).toBeInTheDocument());
+    return onSettled;
+  }
+
+  /** The commands that change something, as opposed to reading status. */
+  function writeCalls() {
+    return invokeMock.mock.calls.filter(
+      ([command]) =>
+        command === COMMANDS.STT_MODELS_USE || command === COMMANDS.STT_MODELS_DOWNLOAD,
+    );
+  }
+
+  it("is the one row the registry anchors, so a highlight has something to point at", async () => {
+    mockBackend(() => status(arm64Models()));
+    await mountOffering(null);
+    // `settings-row-dictation-model`: the anchor `revealRow` looks up and the
+    // row `models.dictation_model` declares. A rename on either side without
+    // the other is caught in Rust by `every_pane_and_row_exists_in_the_settings_window`.
+    const anchor = document.getElementById("settings-row-dictation-model");
+    expect(anchor).not.toBeNull();
+    // With no offer it is a summary, which is what makes it an honest anchor.
+    expect(within(anchor!).getByText("Using Fast.")).toBeInTheDocument();
+    expect(screen.queryByTestId("take-suggestion")).toBeNull();
+  });
+
+  it("shows no write of any kind from merely showing an offer", async () => {
+    mockBackend(() => status(arm64Models()));
+    await mountOffering("balanced");
+    // The whole point of the feature: the link navigated, the pane drew a
+    // button, and the model is untouched.
+    expect(screen.getByTestId("take-suggestion")).toBeInTheDocument();
+    expect(writeCalls()).toEqual([]);
+    expect(screen.getByTestId("active-tiny-en")).toBeInTheDocument();
+  });
+
+  it("offers Download and use for a model that is not on disk, and activates it on landing", async () => {
+    mockBackend(() => status(arm64Models()));
+    const onSettled = await mountOffering("balanced");
+    const button = screen.getByTestId("take-suggestion");
+    expect(button).toHaveTextContent("Download and use");
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    // `activate: true` is what makes this one press rather than two: the
+    // backend switches the moment it lands (`download_activates`, LAC-9296).
+    expect(invokeMock).toHaveBeenCalledWith(COMMANDS.STT_MODELS_DOWNLOAD, {
+      modelId: "parakeet-ctc",
+      activate: true,
+    });
+    expect(onSettled).toHaveBeenCalled();
+  });
+
+  it("offers Use <tier> for a model already on disk and switches to it", async () => {
+    const models = arm64Models().map((m) =>
+      m.id === "parakeet-ctc" ? { ...m, downloaded: true } : m,
+    );
+    mockBackend(() => status(models));
+    const onSettled = await mountOffering("balanced");
+    const button = screen.getByTestId("take-suggestion");
+    // Named for the outcome, like every other name on this pane.
+    expect(button).toHaveTextContent("Use Balanced");
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith(COMMANDS.STT_MODELS_USE, { modelId: "parakeet-ctc" });
+    expect(onSettled).toHaveBeenCalled();
+  });
+
+  /**
+   * A refused press must keep the offer. Neither `stt.use` nor `stt.download`
+   * rejects — both turn the refusal into the hook's error state and resolve —
+   * so settling the offer on every press (an `onSettled()` in `finally`) took
+   * the button away and showed nothing, and the only way back to the
+   * suggestion was the original link. Reviewer's call on #1166, by a
+   * different mechanism than the one reported: there is no rejection to
+   * catch, so the fix is to settle on the returned verdict.
+   */
+  it("keeps the offer and says why when the switch is refused", async () => {
+    const models = arm64Models().map((m) =>
+      m.id === "parakeet-ctc" ? { ...m, downloaded: true } : m,
+    );
+    const current = status(models);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === COMMANDS.STT_MODELS_GET_STATUS) return current;
+      if (command === COMMANDS.SETTINGS_GET_ADVANCED_SETTINGS_ENABLED) return false;
+      if (command === COMMANDS.STT_MODELS_USE) throw new Error("Model file is unreadable");
+      return undefined;
+    });
+    const onSettled = await mountOffering("balanced");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("take-suggestion"));
+    });
+
+    // The refusal is named, in the row that offered.
+    await waitFor(() =>
+      expect(screen.getByTestId("take-suggestion-error")).toHaveTextContent(
+        "Model file is unreadable",
+      ),
+    );
+    // And the button survives, so the person can try again without the link.
+    expect(screen.getByTestId("take-suggestion")).toBeInTheDocument();
+    expect(screen.getByTestId("take-suggestion")).not.toBeDisabled();
+    // The offer is not retired: nothing changed, so there is still an offer.
+    expect(onSettled).not.toHaveBeenCalled();
+    // And dictation is still on the model it was on.
+    expect(screen.getByTestId("active-tiny-en")).toBeInTheDocument();
+  });
+
+  it("shows nothing extra when the suggestion is already the current model", async () => {
+    mockBackend(() => status(arm64Models()));
+    await mountOffering("fast");
+    // tiny-en is Fast and is active. A button for a thing that is already
+    // true is noise.
+    expect(screen.queryByTestId("take-suggestion")).toBeNull();
+    expect(screen.getByText("Using Fast.")).toBeInTheDocument();
+  });
+
+  it("shows nothing for a tier with no row on this Mac, and for an unknown option", async () => {
+    // Rust refuses an option outside the allowlist before it ever reaches the
+    // window, so `null` is the shape that arrives. Checked anyway, because a
+    // pane that trusted its props would be the second place the allowlist
+    // lives.
+    for (const tier of [null, "speedy", "parakeet-tdt", ""]) {
+      invokeMock.mockReset();
+      mockBackend(() => status(arm64Models()));
+      const { unmount } = render(
+        <AdvancedSettingsProvider>
+          <ModelsSettings suggestedTier={tier} />
+        </AdvancedSettingsProvider>,
+      );
+      await waitFor(() => expect(screen.getByTestId("model-row-tiny-en")).toBeInTheDocument());
+      expect(screen.queryByTestId("take-suggestion")).toBeNull();
+      expect(writeCalls()).toEqual([]);
+      unmount();
+    }
+  });
+
+  it("drops the offer when the person picks a different model by hand", async () => {
+    const models = arm64Models().map((m) =>
+      m.id === "large-v3" ? { ...m, downloaded: true } : m,
+    );
+    mockBackend(() => status(models));
+    const onSettled = await mountOffering("balanced");
+    expect(screen.getByTestId("take-suggestion")).toBeInTheDocument();
+
+    // Use on another row: the person has answered, by acting.
+    const other = screen.getByTestId("model-row-large-v3");
+    await act(async () => {
+      fireEvent.click(within(other).getByRole("button", { name: "Use Most accurate" }));
+    });
+
+    expect(onSettled).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith(COMMANDS.STT_MODELS_USE, { modelId: "large-v3" });
+  });
+
+  it("hides the button while the offered model is downloading, since the notice says it", async () => {
+    mockBackend(() =>
+      status(arm64Models(), {
+        download: {
+          model_id: "parakeet-ctc",
+          bytes_downloaded: 1,
+          total_bytes: 2,
+          percent: 50,
+          activate_when_done: true,
+        },
+      }),
+    );
+    await mountOffering("balanced");
+    expect(screen.queryByTestId("take-suggestion")).toBeNull();
+    // One statement of the fact, not two.
+    expect(screen.getByText(/Downloading Balanced/)).toBeInTheDocument();
+    expect(screen.getByText(/switches over when this lands/)).toBeInTheDocument();
+  });
+
+  it("will not start a download it cannot finish, and says why", async () => {
+    setOnline(false);
+    mockBackend(() => status(arm64Models()));
+    await mountOffering("balanced");
+    const button = screen.getByTestId("take-suggestion");
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", "No internet connection");
   });
 });

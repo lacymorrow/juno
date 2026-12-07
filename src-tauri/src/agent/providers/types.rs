@@ -41,6 +41,13 @@ pub mod model_ids {
     // still answers requests until then, so removing it early breaks
     // working function rather than tidying up after it.
     //
+    // Removing a row no longer strands anyone who had it saved: a saved id
+    // the catalog does not know is ported to the latest `Current` model of
+    // its line, with a one-time notice in the chat (`Provider::port_retired_model`,
+    // `retired_model.rs`, LAC-6399). That needs no per-model entry. It does
+    // need each line to keep exactly one `Current` row, so when a new version
+    // ships, the old row goes `Legacy` in the same change (a test enforces it).
+    //
     // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
     // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
     // (verified live 2026-12-01, LAC-9474).
@@ -271,13 +278,9 @@ impl ComputerUse {
 /// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
 /// so it is not itself the legacy list.
 ///
-/// `Legacy` models stay callable and stay **visible**: nothing filters on this
-/// field. The Settings picker had a filter that read the same advanced toggle
-/// that gated the group it lived in, so its first clause was always true and it
-/// hid nothing; it is deleted (LAC-8407). The chat picker (`ChatInput`) never
-/// had one, so every model the backend reports is offered to everyone. Whether
-/// it should filter is an open product question (LAC-8418). Treat this field as
-/// the provider's label and a badge input, not as a visibility rule.
+/// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
+/// except the selected one (LAC-9116). The Settings picker, mounted only while
+/// advanced settings are on, lists every model the backend reports (LAC-8407).
 ///
 /// Toolset GA is a *separate* axis: see `ModelDefinition::toolset_ga`. #580
 /// conflated the two, which is how a model Anthropic had already moved to
@@ -413,8 +416,8 @@ pub struct ModelInfo {
     pub category: ModelCategory,
     pub supports_computer_use: bool,
     pub is_recommended: bool,
-    /// True when the provider lists the model as legacy. Nothing hides these:
-    /// both pickers list every model the backend reports. See `Availability`.
+    /// True when the provider lists the model as legacy. The chat picker hides
+    /// these unless selected; the Settings picker lists them. See `Availability`.
     pub is_legacy: bool,
 }
 
@@ -1266,6 +1269,43 @@ impl Provider {
         self.model_definitions().iter().any(|def| def.id == model)
     }
 
+    /// The newer model a saved `model` should be ported to, when the catalog
+    /// no longer knows it (LAC-6399).
+    ///
+    /// This is the standing policy for every Claude line, not a Sonnet 4.5
+    /// special case: a saved id that has left the catalog moves to the latest
+    /// `Current` model of the same line (Sonnet 4.5 to 5.5, Opus 4.5 to 5.5,
+    /// and whatever comes after). Removing a row therefore never strands the
+    /// person who had it selected, and nothing here names a model.
+    ///
+    /// `None` means leave the saved choice alone: the catalog knows it, it
+    /// is not a Claude id, its line has no `Current` model (Mythos), or it is
+    /// not older than that model (a newer id the catalog has not caught up
+    /// with is never walked back).
+    // Scope: ids shaped `claude-<line>-<version>` (4-5, 5.5). Old-style
+    // `claude-3-5-sonnet-...` ids have no line this parser can read, so they are
+    // not ported (LAC-6399 review, deliberate). Version segments of six digits or
+    // more are treated as date stamps (`model_version`), which holds for every id
+    // Anthropic has shipped.
+    //
+    // Custom ids: Juno has no base-URL override and the picker lists only
+    // catalog rows, so a `claude-` id the catalog lacks is a retired or
+    // hand-edited one. Unlisted ids on a non-Anthropic/Copilot provider are
+    // never touched (see the guard below).
+    pub fn port_retired_model(&self, model: &str) -> Option<&'static ModelDefinition> {
+        if !matches!(self, Provider::Anthropic | Provider::Copilot) || self.knows_model(model) {
+            return None;
+        }
+        let line = model_line(model)?;
+        let saved_version = model_version(model);
+        self.model_definitions()
+            .iter()
+            .find(|def| {
+                def.availability == Availability::Current && model_line(def.id) == Some(line)
+            })
+            .filter(|latest| saved_version < model_version(latest.id))
+    }
+
     /// The image tier `model` accepts. Unknown models get the standard tier:
     /// too small is a worse screenshot, too big is a rejected request.
     pub fn image_tier(&self, model: &str) -> ImageTier {
@@ -1404,6 +1444,55 @@ pub const RETIRED_GEMINI_IDS: &[&str] = &[
     "gemini-2.5-flash-image-preview",
     "gemini-2.5-computer-use-preview-10-2025",
 ];
+
+/// The model line a Claude id belongs to: `claude-sonnet-4-5-20250929` and
+/// `claude-sonnet-5` are both `claude-sonnet`. The line is everything before
+/// the first `-<digit>`. `None` for anything that is not a Claude id.
+fn model_line(id: &str) -> Option<&str> {
+    if !id.starts_with("claude-") {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    // `-` and the digit after it are ASCII, so the slice is on a char boundary.
+    let dash = (0..bytes.len().saturating_sub(1))
+        .find(|&i| bytes[i] == b'-' && bytes[i + 1].is_ascii_digit())?;
+    Some(&id[..dash])
+}
+
+/// The version numbers in a Claude id, oldest-first comparable: `4-5-2025…`
+/// is `[4, 5]`, `5.5` is `[5, 5]`. A date stamp (six digits or more) is not a
+/// version and is skipped.
+fn model_version(id: &str) -> Vec<u32> {
+    let rest = model_line(id).map_or("", |line| &id[line.len()..]);
+    rest.split(['-', '.'])
+        .filter(|seg| seg.len() < 6)
+        .filter_map(|seg| seg.parse().ok())
+        .collect()
+}
+
+/// A person-readable name for a Claude id the catalog no longer carries:
+/// `claude-sonnet-4-5-20250929` is `Claude Sonnet 4.5`. The row (and its
+/// `name`) is gone by the time this is needed.
+pub fn display_name_from_id(id: &str) -> String {
+    let Some(line) = model_line(id) else {
+        return id.to_string();
+    };
+    let words: Vec<String> = line
+        .split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    let version: Vec<String> = model_version(id).iter().map(u32::to_string).collect();
+    if version.is_empty() {
+        return words.join(" ");
+    }
+    format!("{} {}", words.join(" "), version.join("."))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2813,5 +2902,139 @@ mod tests {
             Provider::Anthropic.computer_use_beta_flag(id),
             Some("computer-use-2025-01-24")
         );
+    }
+}
+
+#[cfg(test)]
+mod port_retired_model_tests {
+    use super::*;
+
+    fn ported(provider: Provider, saved: &str) -> Option<(&'static str, &'static str)> {
+        provider
+            .port_retired_model(saved)
+            .map(|def| (def.id, def.name))
+    }
+
+    #[test]
+    fn a_retired_sonnet_moves_to_the_current_sonnet() {
+        // The id LAC-6399 is about: gone from the catalog, still saved.
+        let (id, _) = ported(Provider::Anthropic, "claude-sonnet-4-5-20250929")
+            .expect("a retired Sonnet must be ported");
+        let def = Provider::Anthropic
+            .model_definitions()
+            .iter()
+            .find(|d| d.id == id)
+            .expect("target is in the catalog");
+        assert_eq!(def.availability, Availability::Current);
+        assert_eq!(model_line(id), Some("claude-sonnet"));
+    }
+
+    #[test]
+    fn the_mechanism_covers_every_line_not_just_sonnet() {
+        // None of these ids is in the catalog; each must land on its own line.
+        for (retired, line) in [
+            ("claude-opus-4-1-20250805", "claude-opus"),
+            ("claude-haiku-3-5-20241022", "claude-haiku"),
+            ("claude-fable-4", "claude-fable"),
+        ] {
+            let (id, _) = ported(Provider::Anthropic, retired)
+                .unwrap_or_else(|| panic!("{retired} must be ported"));
+            assert_eq!(model_line(id), Some(line), "{retired} -> {id}");
+        }
+    }
+
+    #[test]
+    fn copilot_dotted_ids_port_within_the_copilot_catalog() {
+        let (id, _) = ported(Provider::Copilot, "claude-sonnet-4.5")
+            .expect("a retired Copilot Sonnet must be ported");
+        assert!(Provider::Copilot.knows_model(id));
+    }
+
+    #[test]
+    fn a_choice_the_catalog_knows_is_left_alone() {
+        for def in Provider::Anthropic.model_definitions() {
+            assert!(
+                Provider::Anthropic.port_retired_model(def.id).is_none(),
+                "{} is in the catalog and must not be ported",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_unlisted_id_is_never_walked_back() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-opus-9")
+            .is_none());
+    }
+
+    #[test]
+    fn lines_without_a_current_model_and_other_providers_are_left_alone() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-mythos-5")
+            .is_none());
+        assert!(Provider::Anthropic
+            .port_retired_model("my-custom-model")
+            .is_none());
+        assert!(Provider::OpenAI
+            .port_retired_model("claude-sonnet-4-5-20250929")
+            .is_none());
+    }
+
+    /// `claude-3-5-sonnet-...` puts the version before the family name, so
+    /// `model_line` cannot read a line from it. Pinned so a parser change that
+    /// starts guessing one (and so rewrites a model the person chose) fails
+    /// here (LAC-9719).
+    #[test]
+    fn a_pre_4_naming_scheme_id_has_no_line_and_is_left_alone() {
+        assert!(Provider::Anthropic
+            .port_retired_model("claude-3-5-sonnet-20241022")
+            .is_none());
+    }
+
+    #[test]
+    fn each_line_has_exactly_one_current_model() {
+        // "The latest of the line" is only well defined if this holds. When a
+        // new version ships, the old row must go Legacy in the same change.
+        for provider in [Provider::Anthropic, Provider::Copilot] {
+            let mut lines: Vec<&str> = provider
+                .model_definitions()
+                .iter()
+                .filter(|d| d.availability == Availability::Current)
+                .filter_map(|d| model_line(d.id))
+                .collect();
+            let total = lines.len();
+            lines.sort_unstable();
+            lines.dedup();
+            assert_eq!(
+                lines.len(),
+                total,
+                "{provider:?}: two Current models in one line"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_major_is_older_than_its_point_release() {
+        // `claude-sonnet-5` must port to `claude-sonnet-5.5`: relies on
+        // `[5] < [5, 5]`, the ordering of Vec<u32>.
+        assert!(model_version("claude-sonnet-5") < model_version("claude-sonnet-5.5"));
+        assert!(model_version("claude-sonnet-4-5-20250929") < model_version("claude-sonnet-5"));
+        assert_eq!(model_version("claude-opus-4-5-20251101"), vec![4, 5]);
+    }
+
+    #[test]
+    fn display_name_reads_like_a_model_name() {
+        assert_eq!(
+            display_name_from_id("claude-sonnet-4-5-20250929"),
+            "Claude Sonnet 4.5"
+        );
+        assert_eq!(display_name_from_id("claude-opus-5.5"), "Claude Opus 5.5");
+        assert_eq!(display_name_from_id("not-a-claude-id"), "not-a-claude-id");
+        assert_eq!(display_name_from_id("claude-opus-4-5"), "Claude Opus 4.5");
+        assert_eq!(display_name_from_id("claude-haiku-4.5"), "Claude Haiku 4.5");
+        // No parsable version: no trailing space.
+        let name = display_name_from_id("claude-opus-20250101");
+        assert_eq!(name, name.trim());
     }
 }

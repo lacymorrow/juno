@@ -263,9 +263,8 @@ describe("escape rungs", () => {
 
 describe("pasted images", () => {
   it("a picture on its own can be sent, and counts as a draft for the small bar", () => {
-    expect(canSend({ draft: "", images: 1, working: false })).toBe(true);
-    expect(canSend({ draft: "  ", images: 0, working: false })).toBe(false);
-    expect(canSend({ draft: "", images: 1, working: true })).toBe(false);
+    expect(canSend({ draft: "", images: 1 })).toBe(true);
+    expect(canSend({ draft: "  ", images: 0 })).toBe(false);
     // The island passes a pasted picture as composerActive.
     expect(composeIsCompact({ face: "compose", state: UI.BAR_STATES_DEFAULT, composerActive: true, livePartials: false })).toBe(false);
     expect(at(UI.BAR_STATES_DEFAULT, { composerActive: true })).toBe("compose");
@@ -477,8 +476,8 @@ describe("placeholder", () => {
     expect(say(UI.BAR_STATES_LISTENING).text).toBe("Listening…");
     expect(say(UI.BAR_STATES_TRANSCRIBING).text).toBe("Transcribing…");
     expect(say(UI.BAR_STATES_SUBMITTING).text).toBe("Sending…");
-    expect(say(UI.BAR_STATES_LOADING).text).toBe("Working…");
-    expect(say(UI.BAR_STATES_LOADING, { runningTool: "Reading the page" }).text).toBe("Reading the page…");
+    expect(say(UI.BAR_STATES_LOADING).text).toBe("Thinking…");
+    expect(say(UI.BAR_STATES_LOADING, { runningTool: "Reading the page" }).text).toBe("Reading the page");
     expect(say(UI.BAR_STATES_STOPPING).text).toBe("Stopping…");
     expect(say(UI.BAR_STATES_ERROR, { currentError: "Connection unavailable" })).toEqual({
       text: "Connection unavailable",
@@ -603,7 +602,7 @@ describe("words", () => {
     expect(
       wordsFor({ ...base, state: UI.BAR_STATES_LOADING, question: "Send it", runningTool: "Reading the page" }),
     ).toEqual({ text: "Reading the page", tone: "plain" });
-    expect(wordsFor({ ...base, state: UI.BAR_STATES_LOADING })).toEqual({ text: "Working", tone: "dim" });
+    expect(wordsFor({ ...base, state: UI.BAR_STATES_LOADING })).toEqual({ text: "Thinking…", tone: "dim" });
   });
 
   it("says what went wrong, in red, and stays in sentence case", () => {

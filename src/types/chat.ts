@@ -45,6 +45,22 @@ export type ChatMessage = {
    */
   result_content?: string;
   timestamp?: number;
+  /**
+   * What the step is, in words, written by Rust (`describe_tool_call`). The
+   * page renders it and never parses `tool_args` to build a sentence.
+   */
+  title?: string;
+  /** Joins a request to its result. Absent on history from before it existed. */
+  tool_use_id?: string;
+  /** How long the step ran, from the result's `execution_time_ms`. */
+  duration_ms?: number;
+  /** When the request reached the page: the clock of a running step starts here. */
+  requested_at?: number;
+  /**
+   * Rust ended this step without a real result (Escape, turn end, the process
+   * died). Set only from the backend's terminal result; the page never decides it.
+   */
+  stopped?: boolean;
   isStreaming?: boolean;
   messageId?: string;
   agent_state?: string;
