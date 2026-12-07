@@ -548,14 +548,12 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
         }
         K::PlaySounds => json!(manager(app)?.get_audio_settings().await?.sound_enabled),
         K::LaunchGreeting => json!(manager(app)?.get_audio_settings().await?.launch_greeting),
-        K::LaunchAnimation => {
-            json!(
-                manager(app)?
-                    .get_floating_bar_settings()
-                    .await?
-                    .launch_animation
-            )
-        }
+        K::LaunchAnimation => json!(
+            manager(app)?
+                .get_floating_bar_settings()
+                .await?
+                .launch_animation
+        ),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }

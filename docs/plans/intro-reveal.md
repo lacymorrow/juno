@@ -85,7 +85,7 @@ Nothing drawn. The bar still arrives at 1.0 s and the greeting follows it. The b
 1. Ten seconds: above.
 2. Removed: above.
 3. One action: none. It is a picture; it takes no clicks (the window is click-through).
-4. Defaults: the "Launch animation" switch, on (Settings > General > Startup, `floating_bar.launch_animation`). Reduce Motion is read from the system and skips the reveal whatever the switch says.
+4. Defaults: the "Animate her arrival" switch, on (Settings > General > Startup, `floating_bar.launch_animation`). Reduce Motion is read from the system and skips the reveal whatever the switch says.
 5. States: no WebGL (empty window, bar shows at 1.5 s), no regions (fallback pill), no display (plain show), already running (plain show). Nothing is said to the person in any of them.
 6. Feedback: the smoke starts the frame the window is shown.
 7. Seams: the bar's own `show()` is a hard cut, hidden inside the densest smoke. The greeting's existing wait for the bar means the voice lands after the pill, as before.

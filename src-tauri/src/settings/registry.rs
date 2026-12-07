@@ -595,7 +595,7 @@ impl SettingKey {
             K::LaunchAnimation => row(
                 self,
                 "general.launch_animation",
-                "Launch animation",
+                "Animate her arrival",
                 Pane::General,
                 "launch-animation",
                 V::Bool,

@@ -3,7 +3,7 @@
 //! Whether the person has asked macOS for less movement (System Settings >
 //! Accessibility > Display > Reduce motion). Juno reads it in one place and
 //! only the launch reveal asks today: the smoke is skipped when Reduce Motion
-//! is on, whatever the "Launch animation" switch says, because the system
+//! is on, whatever the "Animate her arrival" switch says, because the system
 //! preference is the person saying it about every app at once.
 //!
 //! The answer is **cached, resolved on the main thread**, which is the pattern

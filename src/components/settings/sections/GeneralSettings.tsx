@@ -253,8 +253,8 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         </SettingsRow>
         <SettingsRow
           htmlFor="launch-animation"
-          label="Launch animation"
-          description="Smoke gathers and clears as the bar arrives. Off, she appears at once."
+          label="Animate her arrival"
+          description="Smoke gathers and clears as she comes onto the screen. With this off she appears at once."
         >
           <Switch
             id="launch-animation"
