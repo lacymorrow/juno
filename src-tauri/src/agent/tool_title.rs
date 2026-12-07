@@ -735,7 +735,8 @@ mod tests {
 
     /// A `computer` tool from any other MCP server is not Juno's, and the
     /// friendly name cannot tell them apart. Juno writes no richer row for it,
-    /// so an empty title would leave the row blank, and Juno's own action
+    /// so an empty title would show only the bare tool name (the renderer's
+    /// fallback, `stepTitle` in `src/lib/stepActivity.ts`), and Juno's own action
     /// vocabulary would describe an action it is not running (LAC-10031).
     #[test]
     fn another_servers_computer_tool_is_titled_like_any_other_tool() {
