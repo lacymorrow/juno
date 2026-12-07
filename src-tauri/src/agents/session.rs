@@ -656,10 +656,13 @@ mod tests {
     async fn a_sync_action_write_counts_as_activity_and_clears() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        // Activity starts equal to the start time; wait so a write that
+        // never touched the clock cannot pass.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         s.set_current_action_sync(Some("Reading a.rs".to_string()));
         let snap = s.snapshot(false).await;
         assert_eq!(snap.current_action.as_deref(), Some("Reading a.rs"));
-        assert!(snap.last_activity_ms >= snap.started_at_ms);
+        assert!(snap.last_activity_ms > snap.started_at_ms);
         s.set_current_action_sync(None);
         assert_eq!(s.snapshot(false).await.current_action, None);
     }

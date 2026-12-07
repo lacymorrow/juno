@@ -26,6 +26,17 @@ pub async fn scope_session<F: std::future::Future>(
     out
 }
 
+/// Set while a roster broadcast is queued but has not started reading yet.
+static SESSIONS_BROADCAST_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The session this task runs for.
+///
+/// Only step and pending events are tagged with it (and drive the roster's
+/// `current_action`). Stream, thinking and text events are not: the session
+/// dots need none of them. Steps of the Claude CLI's `computer` tool run on
+/// an axum task outside `scope_session`, so they carry no session either
+/// (LAC-9967, needs an `Mcp-Session-Id` to session map).
 fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
     EVENT_SESSION.try_with(Arc::clone).ok()
 }
@@ -701,11 +712,17 @@ fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
     if let (Some(session), Some(action)) = (session, action_for(&event.payload)) {
         session.set_current_action_sync(action);
         if let Some(state) = app_handle.try_state::<crate::state::AppState>() {
-            let registry = state.agent_sessions();
-            let app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::agents::broadcast_sessions_updated(&app, &registry).await;
-            });
+            // Coalesce: a broadcast already queued will read this write too
+            // (it snapshots after clearing the flag), so only the first
+            // event of a burst spawns one.
+            if !SESSIONS_BROADCAST_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let registry = state.agent_sessions();
+                let app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    SESSIONS_BROADCAST_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                    crate::agents::broadcast_sessions_updated(&app, &registry).await;
+                });
+            }
         }
     }
     // Step rows log one compact line: what ran, how long, did it work. Their
