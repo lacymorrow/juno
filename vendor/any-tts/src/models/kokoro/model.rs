@@ -443,8 +443,12 @@ impl KokoroModel {
 
         // Find the .pkl file and the data directory prefix
         let pkl_name = {
-            // JUNO PATCH (LAC-9858): zip 9 file_names() yields Result.
-            let names: Vec<String> = zip.file_names().filter_map(|s| s.ok().map(|n| n.into_owned())).collect();
+            // JUNO PATCH (LAC-9858, LAC-9911): zip 9 file_names() yields Result;
+            // a bad entry name fails the load instead of being skipped.
+            let names: Vec<String> = crate::zip_names::collect_entry_names(zip.file_names())
+                .map_err(|e| {
+                    TtsError::WeightLoadError(format!("Invalid entry name in .pt ZIP: {}", e))
+                })?;
             names
                 .into_iter()
                 .find(|n| n.ends_with("data.pkl"))
@@ -815,11 +819,12 @@ impl KokoroModel {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| {
             TtsError::WeightLoadError(format!("Failed to open .pth archive: {}", e))
         })?;
-        // JUNO PATCH (LAC-9858): zip 9 file_names() yields Result.
-        let zip_file_names = zip
-            .file_names()
-            .filter_map(|name| name.ok().map(|n| n.into_owned()))
-            .collect::<Vec<_>>();
+        // JUNO PATCH (LAC-9858, LAC-9911): zip 9 file_names() yields Result;
+        // a bad entry name fails the load instead of being skipped.
+        let zip_file_names =
+            crate::zip_names::collect_entry_names(zip.file_names()).map_err(|e| {
+                TtsError::WeightLoadError(format!("Invalid entry name in .pth archive: {}", e))
+            })?;
 
         let mut tensor_infos = Vec::new();
         for file_name in zip_file_names
