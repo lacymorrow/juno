@@ -550,11 +550,24 @@ pub fn decode_segment(
     if is_near_silent(audio_16k, 16_000) {
         return Ok(String::new());
     }
-    if committed_so_far.iter().all(|t| t.trim().is_empty()) {
-        return session.transcribe_final(audio_16k);
-    }
-    let context = prompt_tail(&join_segments(committed_so_far));
-    session.transcribe_final_segment(audio_16k, &context)
+    let text = if committed_so_far.iter().all(|t| t.trim().is_empty()) {
+        session.transcribe_final(audio_16k)?
+    } else {
+        let context = prompt_tail(&join_segments(committed_so_far));
+        session.transcribe_final_segment(audio_16k, &context)?
+    };
+    Ok(if has_words(&text) {
+        text
+    } else {
+        String::new()
+    })
+}
+
+/// False for text with no letter or digit in it. Whisper answers a burst of
+/// noise with a lone "." (large-v3-turbo on the `noise-tap` clip, once
+/// LAC-10093 padded short decodes), and that is nothing anyone said.
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 /// Converts captured audio to the 16 kHz the engines take.
@@ -1418,6 +1431,40 @@ pub(crate) mod tests {
         thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(log.calls.lock().unwrap().len(), n);
         assert!(n <= 5);
+    }
+
+    struct Says(&'static str);
+
+    impl TranscriptionSession for Says {
+        fn transcribe_partial(&mut self, _audio: &[f32]) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn transcribe_final(&mut self, _audio: &[f32]) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+        fn transcribe_final_segment(
+            &mut self,
+            _audio: &[f32],
+            _context: &str,
+        ) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    #[test]
+    fn a_decode_with_no_words_in_it_is_no_text() {
+        let audio = speech(1_000, RATE);
+        for said in [".", " . ", "...", "?!", "\u{2026}"] {
+            assert_eq!(decode_segment(&mut Says(said), &audio, &[]).unwrap(), "");
+            let committed = ["One.".to_string()];
+            assert_eq!(
+                decode_segment(&mut Says(said), &audio, &committed).unwrap(),
+                ""
+            );
+        }
+        for said in ["Mode.", "4.", "\u{e9}t\u{e9}"] {
+            assert_eq!(decode_segment(&mut Says(said), &audio, &[]).unwrap(), said);
+        }
     }
 
     #[test]
