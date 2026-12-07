@@ -292,33 +292,64 @@ static HARDWARE_CHANGES: ChangeCoalescer = ChangeCoalescer::new();
 
 /// The single worker: wait for the burst to settle, read, emit only if the
 /// read is still the newest, and go round again while changes keep coming.
-async fn report_hardware_changes(app: AppHandle) {
+///
+/// A read that fails is tried once more after another settle, inside the same
+/// worker, so a change arriving meanwhile still coalesces and no second worker
+/// starts. A device just plugged in may not answer at once, and without the
+/// retry the pane stays stale until some later hardware event.
+///
+/// `list` and `emit` are passed in so a test can drive the loop on paused time.
+async fn run_report_worker<T, F, Fut>(
+    changes: &ChangeCoalescer,
+    mut list: F,
+    mut emit: impl FnMut(T),
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut retried = false;
     loop {
         tokio::time::sleep(HARDWARE_SETTLE).await;
-        let seen = HARDWARE_CHANGES.snapshot();
-        let result = list_audio_devices(app.clone()).await;
-        if !HARDWARE_CHANGES.is_current(seen) {
+        let seen = changes.snapshot();
+        let result = list().await;
+        if !changes.is_current(seen) {
             // Something changed during the read: this answer may already be
             // old. Settle and read again rather than show it.
             continue;
         }
         match result {
-            Ok(choices) => {
-                info!(
-                    "[AudioDevices] The Mac's audio devices changed: {} in, {} out",
-                    choices.inputs.len(),
-                    choices.outputs.len()
-                );
-                if let Err(e) = app.emit(events::audio_devices::CHANGED, choices) {
-                    warn!("[AudioDevices] Could not report the new device list: {e}");
-                }
+            Ok(choices) => emit(choices),
+            Err(e) if !retried => {
+                warn!("[AudioDevices] Could not re-read the device list, trying once more: {e}");
+                retried = true;
+                continue;
             }
             Err(e) => warn!("[AudioDevices] Could not re-read the device list: {e}"),
         }
-        if !HARDWARE_CHANGES.finish(seen) {
+        retried = false;
+        if !changes.finish(seen) {
             break;
         }
     }
+}
+
+async fn report_hardware_changes(app: AppHandle) {
+    let reader = app.clone();
+    run_report_worker(
+        &HARDWARE_CHANGES,
+        move || list_audio_devices(reader.clone()),
+        |choices: AudioDeviceChoices| {
+            info!(
+                "[AudioDevices] The Mac's audio devices changed: {} in, {} out",
+                choices.inputs.len(),
+                choices.outputs.len()
+            );
+            if let Err(e) = app.emit(events::audio_devices::CHANGED, choices) {
+                warn!("[AudioDevices] Could not report the new device list: {e}");
+            }
+        },
+    )
+    .await;
 }
 
 /// Send every window the device lists again whenever the Mac's audio hardware
@@ -335,7 +366,8 @@ async fn report_hardware_changes(app: AppHandle) {
 ///
 /// Safe to call more than once: the audio settings are loaded again after a
 /// reset, and that must not stack a second listener on the same change. Each
-/// call does ask CoreAudio again if an earlier watch was refused.
+/// call does ask CoreAudio again for any watch it refused earlier, the
+/// default-output one included.
 pub fn watch_audio_hardware(app: &AppHandle) {
     static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if INSTALLED.set(()).is_ok() {
@@ -741,5 +773,86 @@ mod coalescer_tests {
         assert!(!c.note_change());
         let last = c.snapshot();
         assert!(!c.finish(last));
+    }
+}
+
+/// The worker loop on paused time, with the list read and the emit injected.
+#[cfg(test)]
+mod worker_tests {
+    use super::{run_report_worker, ChangeCoalescer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A list that fails once (a device not answering yet) is read again, and
+    /// the second answer is the one emitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_retried_once() {
+        let changes = ChangeCoalescer::new();
+        assert!(changes.note_change());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let (r, e) = (reads.clone(), emitted.clone());
+        run_report_worker(
+            &changes,
+            move || {
+                let n = r.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err("busy".to_string())
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+            move |v| e.lock().map(|mut g| g.push(v)).unwrap_or(()),
+        )
+        .await;
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(*emitted.lock().unwrap(), vec![1]);
+        assert!(changes.note_change(), "the worker released its slot");
+    }
+
+    /// Two failures in a row stop at one retry: no endless loop, nothing emitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_failure_gives_up() {
+        let changes = ChangeCoalescer::new();
+        assert!(changes.note_change());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = reads.clone();
+        run_report_worker(
+            &changes,
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                async { Err::<u32, _>("busy".to_string()) }
+            },
+            |_| panic!("nothing to emit"),
+        )
+        .await;
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(changes.note_change());
+    }
+
+    /// A change landing during a read drops that read (stale) and emits only
+    /// the newer one; the change starts no second worker.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_read_is_dropped_not_emitted() {
+        let changes = Arc::new(ChangeCoalescer::new());
+        assert!(changes.note_change());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let (c, r, e) = (changes.clone(), reads.clone(), emitted.clone());
+        run_report_worker(
+            &changes,
+            move || {
+                let n = r.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert!(!c.note_change(), "the running worker owns it");
+                }
+                async move { Ok::<usize, String>(n) }
+            },
+            move |v| e.lock().map(|mut g| g.push(v)).unwrap_or(()),
+        )
+        .await;
+        assert_eq!(*emitted.lock().unwrap(), vec![1]);
     }
 }

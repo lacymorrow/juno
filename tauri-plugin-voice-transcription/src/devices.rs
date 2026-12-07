@@ -838,7 +838,26 @@ static FRESHNESS: Freshness = Freshness::new();
 
 /// CoreAudio accepted the listeners for a new default microphone and for one
 /// plugged in or out, so those changes reach [`FRESHNESS`].
+///
+/// This is the **microphone-only** answer and nothing else: the warm stream's
+/// trust gate reads it. A refused default-output watch must not clear it, or
+/// every press would distrust and rebuild a perfectly good stream.
 static SYSTEM_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Every system listener is in place, the default-output one included. Gates
+/// the early returns in [`watch_audio_hardware`] so a refused output watch is
+/// asked for again, without ever touching [`SYSTEM_WATCHED`].
+static EVERYTHING_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// What one round of asking CoreAudio for system listeners achieved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SystemWatch {
+    /// The default input and the device list are heard: the only changes that
+    /// can stale the warm microphone stream.
+    pub microphone: bool,
+    /// Those two and the default output are all heard.
+    pub everything: bool,
+}
 
 /// Something about the Mac's microphones changed: mark the waiting stream
 /// stale, then ask for it to be made ready again. In that order, so a press
@@ -874,7 +893,8 @@ fn notify_listener(slot: &HardwareListener) {
 }
 
 /// Have `report` called whenever a device is plugged in or unplugged, or
-/// macOS picks a different default. Call once, during setup.
+/// macOS picks a different default. Call once, during setup: a second call is
+/// a no-op (the first listener stays and a warning is logged).
 pub fn on_hardware_change(report: impl Fn() + Send + Sync + 'static) {
     if !install_listener(&HARDWARE_CHANGED, report) {
         tracing::warn!("[VoiceDevices] Something is already listening for hardware changes");
@@ -1054,27 +1074,50 @@ pub fn request_warm() {
 ///
 /// A watch CoreAudio refused is asked for again on the next call (each
 /// listener is added once and only once; see `watch::system_changes`), so a
-/// refusal at launch is not permanent. Once everything is heard, a call is one
-/// atomic load.
+/// refusal at launch is not permanent. That includes the default-output watch,
+/// which the warm microphone does not depend on. Once everything is heard, a
+/// call is one atomic load.
 pub fn watch_audio_hardware() {
     static ASKING: Mutex<()> = Mutex::new(());
-    if SYSTEM_WATCHED.load(Ordering::SeqCst) {
+    ask_for_watches(
+        &SYSTEM_WATCHED,
+        &EVERYTHING_WATCHED,
+        &ASKING,
+        watch::system_changes,
+    );
+}
+
+/// The body of [`watch_audio_hardware`], over its own state so a test can
+/// drive it. Both early returns gate on `everything`; `microphone` is only
+/// ever written from the microphone-only answer.
+fn ask_for_watches(
+    microphone: &AtomicBool,
+    everything: &AtomicBool,
+    asking: &Mutex<()>,
+    ask: impl FnOnce() -> SystemWatch,
+) {
+    if everything.load(Ordering::SeqCst) {
         return;
     }
     // One caller at a time, so two cannot both add the same listener.
-    let _asking = ASKING
+    let _asking = asking
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if SYSTEM_WATCHED.load(Ordering::SeqCst) {
+    if everything.load(Ordering::SeqCst) {
         return;
     }
-    let watched = watch::system_changes();
-    SYSTEM_WATCHED.store(watched, Ordering::SeqCst);
-    if !watched && cfg!(target_os = "macos") {
+    let watch = ask();
+    microphone.store(watch.microphone, Ordering::SeqCst);
+    everything.store(watch.everything, Ordering::SeqCst);
+    if !watch.everything && cfg!(target_os = "macos") {
         tracing::warn!(
             "[VoiceDevices] Not every audio hardware change is being heard; \
-             the device list may go stale and every press checks the microphone. \
-             Will ask CoreAudio again next time."
+             the device list may go stale{}. Will ask CoreAudio again next time.",
+            if watch.microphone {
+                ""
+            } else {
+                " and every press checks the microphone"
+            }
         );
     }
 }
@@ -1174,6 +1217,7 @@ fn ensure_warm() {
 /// be made ready again.
 #[cfg(target_os = "macos")]
 mod watch {
+    use super::SystemWatch;
     use coreaudio::sys::{
         kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultInputDevice,
         kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
@@ -1271,11 +1315,11 @@ mod watch {
         ok
     }
 
-    /// A device plugged in or out, and a new default either way. The returned
-    /// bool answers only the microphone's question: are both the changes that
-    /// could stale the warm stream being heard. Safe to call again after a
-    /// refusal; the caller serializes calls.
-    pub fn system_changes() -> bool {
+    /// A device plugged in or out, and a new default either way. `microphone`
+    /// answers only the warm stream's question (are both the changes that could
+    /// stale it being heard); `everything` adds the default output. Safe to
+    /// call again after a refusal; the caller serializes calls.
+    pub fn system_changes() -> SystemWatch {
         static DEFAULT_INPUT: AtomicBool = AtomicBool::new(false);
         static DEVICES: AtomicBool = AtomicBool::new(false);
         static DEFAULT_OUTPUT: AtomicBool = AtomicBool::new(false);
@@ -1286,14 +1330,18 @@ mod watch {
         );
         let devices = listen_once(&DEVICES, kAudioHardwarePropertyDevices, hardware_changed);
         // The speaker half of the settings list moves with the default output,
-        // which the microphone does not care about. Kept out of the answer so
-        // a failure to watch it cannot make the warm stream distrust itself.
-        listen_once(
+        // which the microphone does not care about. Kept out of `microphone`
+        // so a failure to watch it cannot make the warm stream distrust itself.
+        let default_output = listen_once(
             &DEFAULT_OUTPUT,
             kAudioHardwarePropertyDefaultOutputDevice,
             output_changed,
         );
-        default_input && devices
+        let microphone = default_input && devices;
+        SystemWatch {
+            microphone,
+            everything: microphone && default_output,
+        }
     }
 
     fn device_id(device: &cpal::Device) -> AudioObjectID {
@@ -1329,11 +1377,15 @@ mod watch {
 
 #[cfg(not(target_os = "macos"))]
 mod watch {
+    use super::SystemWatch;
     use cpal::traits::DeviceTrait;
 
     /// Nothing is heard here, so every press checks.
-    pub fn system_changes() -> bool {
-        false
+    pub fn system_changes() -> SystemWatch {
+        SystemWatch {
+            microphone: false,
+            everything: false,
+        }
     }
 
     pub fn same_device(a: &cpal::Device, b: &cpal::Device) -> bool {
@@ -1778,5 +1830,98 @@ mod warm_claim_tests {
             true
         ));
         assert!(!named_choice_is_served(&shure(), &laptop(), None, true));
+    }
+}
+
+/// The retry of a refused watch, and the line that keeps it off the warm
+/// stream's trust gate. Pure state: `ask` stands in for CoreAudio.
+#[cfg(test)]
+mod watch_retry_tests {
+    use super::{ask_for_watches, SystemWatch};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const OUTPUT_REFUSED: SystemWatch = SystemWatch {
+        microphone: true,
+        everything: false,
+    };
+    const ALL_HEARD: SystemWatch = SystemWatch {
+        microphone: true,
+        everything: true,
+    };
+
+    fn call(
+        mic: &AtomicBool,
+        all: &AtomicBool,
+        asking: &Mutex<()>,
+        asked: &AtomicUsize,
+        answer: SystemWatch,
+    ) {
+        ask_for_watches(mic, all, asking, || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            answer
+        });
+    }
+
+    /// The bug: a refused output watch used to be final, because the early
+    /// returns keyed on the microphone answer.
+    #[test]
+    fn a_refused_output_watch_is_asked_for_again() {
+        let (mic, all, asking, asked) = (
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            Mutex::new(()),
+            AtomicUsize::new(0),
+        );
+        call(&mic, &all, &asking, &asked, OUTPUT_REFUSED);
+        call(&mic, &all, &asking, &asked, OUTPUT_REFUSED);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "both early returns let it through"
+        );
+
+        call(&mic, &all, &asking, &asked, ALL_HEARD);
+        call(&mic, &all, &asking, &asked, ALL_HEARD);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            3,
+            "once everything is heard, no more asks"
+        );
+    }
+
+    /// The warm stream's gate (`SYSTEM_WATCHED`) must stay true while only the
+    /// output is refused, or every press rebuilds the microphone.
+    #[test]
+    fn a_refused_output_watch_leaves_the_microphone_trusted() {
+        let (mic, all, asking, asked) = (
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            Mutex::new(()),
+            AtomicUsize::new(0),
+        );
+        call(&mic, &all, &asking, &asked, OUTPUT_REFUSED);
+        assert!(
+            mic.load(Ordering::SeqCst),
+            "microphone answer is untouched by the output"
+        );
+        assert!(!all.load(Ordering::SeqCst));
+    }
+
+    /// A refused microphone watch is still reported as such.
+    #[test]
+    fn a_refused_microphone_watch_is_not_trusted() {
+        let (mic, all, asking, asked) = (
+            AtomicBool::new(true),
+            AtomicBool::new(false),
+            Mutex::new(()),
+            AtomicUsize::new(0),
+        );
+        let refused = SystemWatch {
+            microphone: false,
+            everything: false,
+        };
+        call(&mic, &all, &asking, &asked, refused);
+        assert!(!mic.load(Ordering::SeqCst));
     }
 }
