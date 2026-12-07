@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useDraft } from "@/hooks/useDraft";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
