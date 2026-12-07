@@ -177,7 +177,10 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
       console.error("Failed to update launch animation:", error);
       setLaunchAnimation(previous);
       toast.error("Failed to update setting", {
-        description: error as string,
+        // `error as string` is a cast, not a conversion: an IPC failure
+        // rejects with an Error and the toast would render an object. The
+        // three neighbouring handlers still do that (pre-existing).
+        description: String(error),
       });
     } finally {
       setLaunchAnimationSaving(false);
