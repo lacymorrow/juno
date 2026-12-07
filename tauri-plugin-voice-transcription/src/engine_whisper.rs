@@ -69,7 +69,7 @@ fn decode_threads() -> i32 {
 /// counts `1 + (samples + 200 - 400) / 160` frames, so it needs 16,200
 /// samples; 1.0 s of audio is 99 frames. A short word said after a pause cut,
 /// or a sub-second hold, came back empty (LAC-10093). 16,800 is 104 frames.
-const MIN_FINAL_SAMPLES: usize = 16_800;
+pub(crate) const MIN_FINAL_SAMPLES: usize = 16_800;
 
 /// `audio`, with trailing digital silence added up to [`MIN_FINAL_SAMPLES`].
 ///
