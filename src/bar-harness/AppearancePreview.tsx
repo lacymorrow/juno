@@ -44,7 +44,8 @@
  * The Island also takes `demo=hover` (the pointer over the capsule; with
  * `tip=<control>` the native forwarded hover rests on that control, e.g.
  * `tip=dot` or `tip=listen`, so its tooltip opens), `demo=paste` (a picture
- * pasted into the composer), `demo=chat` (two turns, the answer, then the
+ * pasted into the composer; `pictures=2` pastes two, and with `drafts=full`
+ * the second is too big to keep with the draft), `demo=chat` (two turns, the answer, then the
  * chat face, then Escape back to the answer) and the backend facts
  * `net=offline`, `wake=on|paused` and `agents=<n>` (see `barHarnessTauri`).
  *
@@ -445,12 +446,15 @@ function playPasteDemo(later: (fn: () => void, ms: number) => void): void {
       g.fillRect(18, 40, 44, 8);
       g.fillRect(18, 58, 52, 8);
     }
+    const count = Math.max(1, Number(new URLSearchParams(window.location.search).get("pictures")) || 1);
     canvas.toBlob((blob) => {
       if (!blob) return;
-      const data = new DataTransfer();
-      data.items.add(new File([blob], "screenshot.png", { type: "image/png" }));
       box.focus();
-      box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      for (let i = 0; i < count; i += 1) {
+        const data = new DataTransfer();
+        data.items.add(new File([blob], `screenshot-${i + 1}.png`, { type: "image/png" }));
+        box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      }
       box.dispatchEvent(new Event("input", { bubbles: true }));
     }, "image/png");
   }, 800);

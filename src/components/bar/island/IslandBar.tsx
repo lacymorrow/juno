@@ -25,13 +25,14 @@ import {
   Square,
   Volume2,
   X,
+  AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { EVENTS, UI, COMMANDS } from "@/lib/constants.generated";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useTypeToFocus } from "@/hooks/useTypeToFocus";
-import { useDraft } from "@/hooks/useDraft";
+import { leftOutNotice, useDraft } from "@/hooks/useDraft";
 import { useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
@@ -77,6 +78,8 @@ import {
   ROSTER_GAP,
   ROSTER_HEIGHT,
   THUMB_GAP,
+  NOTICE_GAP,
+  NOTICE_PX,
   THUMB_PX,
   canSend,
   chatSizeInWindow,
@@ -377,7 +380,9 @@ export function IslandBar() {
   // The draft is Rust's to keep, so it outlives this page. One put back (after
   // a restart, or from another window) waits out of sight like a put-away one,
   // unless the person is at the box.
-  useDraft(draft, setDraft, pasted, () => {
+  // Positions of pasted pictures too big to keep with the draft: they are
+  // marked, and a line under them says so, as in the chat window.
+  const tooBig = useDraft(draft, setDraft, pasted, () => {
     if (!composerFocused) setDismissed(true);
   });
   // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
@@ -472,7 +477,7 @@ export function IslandBar() {
     maxHeightPx: COMPOSER_MAX_TEXT_PX,
     minHeightPx: COMPOSER_LINE_PX,
   });
-  const composerH = composerHeightFor(composer.height, pasted.images.length) + queuedHeight(queued.length);
+  const composerH = composerHeightFor(composer.height, pasted.images.length, tooBig.length > 0) + queuedHeight(queued.length);
   // Returned text taller than the box opens at its end, where the caret is.
   useLayoutEffect(() => {
     const el = composer.ref.current;
@@ -1329,9 +1334,21 @@ export function IslandBar() {
     >
       {!miniVoice && <QueuedMessages items={queued} className="dark shrink-0 pr-0.5" />}
       {pasted.images.length > 0 && (
-        <div className="flex shrink-0 items-center gap-1.5" style={{ height: THUMB_PX, marginBottom: THUMB_GAP }} data-testid="island-thumbs">
+        <div
+          className="flex shrink-0 items-center gap-1.5"
+          style={{ height: THUMB_PX, marginBottom: tooBig.length > 0 ? NOTICE_GAP : THUMB_GAP }}
+          data-testid="island-thumbs"
+        >
           {pasted.images.map((src, i) => (
-            <div key={`${i}-${src.length}`} className="relative shrink-0 overflow-hidden rounded-[7px] ring-1 ring-white/15" style={{ width: THUMB_PX, height: THUMB_PX }}>
+            <div
+              key={`${i}-${src.length}`}
+              data-too-big={tooBig.includes(i) || undefined}
+              className={cn(
+                "relative shrink-0 overflow-hidden rounded-[7px] ring-1",
+                tooBig.includes(i) ? "ring-red-400" : "ring-white/15",
+              )}
+              style={{ width: THUMB_PX, height: THUMB_PX }}
+            >
               <img src={src} alt={`Pasted image ${i + 1}`} className="size-full object-cover" draggable={false} />
               {tip(
                 `remove-${i}`,
@@ -1353,6 +1370,17 @@ export function IslandBar() {
             </div>
           ))}
         </div>
+      )}
+      {pasted.images.length > 0 && tooBig.length > 0 && (
+        <p
+          role="status"
+          className="flex shrink-0 items-center gap-1 text-[11px] leading-none text-red-300"
+          style={{ height: NOTICE_PX, marginBottom: THUMB_GAP }}
+          data-testid="island-too-big"
+        >
+          <AlertCircle className="size-3 shrink-0" aria-hidden />
+          {leftOutNotice(tooBig.length)}
+        </p>
       )}
       {miniVoice && (
         // The capsule shows no words; this is what a screen reader hears.

@@ -29,6 +29,13 @@ const samePictures = (a: string[], b: string[]) =>
 const samePositions = (a: number[], b: number[]) =>
   a.length === b.length && a.every((n, index) => n === b[index]);
 
+/** The line shown under the pictures a draft could not keep (`useDraft`'s answer). */
+export function leftOutNotice(count: number): string {
+  return count === 1
+    ? "One picture was too big to keep with your draft"
+    : `${count} pictures were too big to keep with your draft`;
+}
+
 /** Anything else is no answer at all: the box is left as it is. */
 function isDraft(value: unknown): value is Draft {
   const draft = value as Partial<Draft> | null | undefined;

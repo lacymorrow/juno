@@ -4,7 +4,7 @@ import {
   PromptInputHeader,
   usePromptInputAttachments,
 } from "@/components/ai-elements/prompt-input";
-import { useDraft } from "@/hooks/useDraft";
+import { leftOutNotice, useDraft } from "@/hooks/useDraft";
 import { dataUrlToFile } from "@/lib/dataUrlToFile";
 
 interface ComposerDraftProps {
@@ -71,10 +71,6 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
 
   const shown = files.filter((file) => file.mediaType?.startsWith("image/"));
   if (shown.length === 0) return null;
-  const notice =
-    tooBig.length === 1
-      ? "One picture was too big to keep with your draft"
-      : `${tooBig.length} pictures were too big to keep with your draft`;
   return (
     <PromptInputHeader className="flex-wrap gap-2">
       {shown.map((file, index) => (
@@ -107,7 +103,7 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
           className="flex basis-full items-center gap-1 text-xs text-destructive"
         >
           <AlertCircle className="size-3" aria-hidden />
-          {notice}
+          {leftOutNotice(tooBig.length)}
         </p>
       )}
     </PromptInputHeader>
