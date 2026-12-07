@@ -104,6 +104,12 @@ pub fn claim_step(tool_use_id: &str) -> Option<StepOwner> {
 }
 
 /// The session that owns `tool_use_id`, while its claim is still held.
+///
+/// The one exported route to a scoped session, and `juno_mcp::owning_session`
+/// is meant to be its only caller. That is not a compile error, so it is held
+/// by `only_the_mcp_path_reaches_a_scoped_session` instead: adding a caller
+/// outside the MCP path, or a public wrapper in this file that returns what
+/// this returns, fails that test rather than this one.
 pub fn step_owner(tool_use_id: &str) -> Option<Arc<crate::agents::AgentSession>> {
     STEP_OWNERS.lock().ok()?.get(tool_use_id).cloned()
 }
@@ -2263,7 +2269,12 @@ mod tests {
         // have exempted the production half this entry exists to police.
         fn tests_start(lines: &[&str]) -> Option<usize> {
             lines.iter().enumerate().find_map(|(i, line)| {
-                let anchored = line.starts_with("mod tests {")
+                // `mod tests{` as well as `mod tests {`: rustfmt writes the
+                // space, but an anchor that misses on whitespace fails closed
+                // for a tests-only entry and silently widens a whole-file one.
+                let anchored = line
+                    .strip_prefix("mod tests")
+                    .is_some_and(|rest| rest.trim_start().starts_with('{'))
                     && lines[..i]
                         .iter()
                         .rev()
@@ -2309,8 +2320,8 @@ mod tests {
                 let code = line.trim_start();
                 !code.starts_with("//")
                     && markers.iter().any(|marker| {
-                        code.find(marker)
-                            .is_some_and(|at| !code[..at].ends_with('"'))
+                        code.match_indices(marker)
+                            .any(|(at, _)| !code[..at].ends_with('"'))
                     })
             })
         }
@@ -2347,15 +2358,17 @@ mod tests {
                     continue;
                 }
                 for marker in MARKERS {
-                    let Some(at) = code.find(marker) else {
-                        continue;
-                    };
-                    // The marker spelled inside a string, like the list above.
-                    // `find` returns a char boundary, so this slice is safe.
-                    if code[..at].ends_with('"') {
-                        continue;
+                    // Every occurrence, not just the first: a line that spells
+                    // a marker in a string and then uses it for real would
+                    // otherwise be read as the string alone and skipped.
+                    // `match_indices` yields char boundaries, so the slice is
+                    // safe.
+                    if code
+                        .match_indices(marker)
+                        .any(|(at, _)| !code[..at].ends_with('"'))
+                    {
+                        hits.push((i, format!("{rel}:{}: {marker}", i + 1)));
                     }
-                    hits.push((i, format!("{rel}:{}: {marker}", i + 1)));
                 }
             }
 
