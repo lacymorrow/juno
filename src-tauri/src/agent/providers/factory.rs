@@ -732,6 +732,9 @@ impl BrainFactory {
         // the `image_edits` entitlement; LAC-4134 wires the hook.
         crate::agent::tools::image_tools::register_image_tools(provider).await;
 
+        // Register the local palette tool (LAC-4184): free, no key, no network.
+        crate::agent::tools::palette_tool::register_palette_tool(provider).await;
+
         // Register self-awareness and introspection tools (per-provider instance, development mode only)
         crate::agent::tools::register_self_awareness_tools(provider).await;
 

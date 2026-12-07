@@ -1,0 +1,471 @@
+//! # Palette tool (LAC-4184)
+//!
+//! `dominant_colors(image, n)` reads the real colors out of a photo so the
+//! swatches Juno offers are true to the pixels. A vision model guessing a
+//! wall color is usually off by a shade; this is k-means over a downscaled
+//! copy, deterministic (farthest-point seeding, no randomness), local, free.
+//!
+//! Each color comes back with its hex, a rough name ("dark blue", "warm
+//! gray"), its share of the frame, and where in the frame it mostly sits, so
+//! the agent can say "the walls are this blue" and offer swatches that fit.
+
+use crate::agent::core::ToolDefinition;
+use crate::agent::implementations::tool_provider::LocalToolProvider;
+use crate::constants::agent;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tracing::info;
+
+/// Longest edge of the copy we cluster. 96 px is ~9k pixels: enough to find
+/// every color that covers a visible part of the frame, cheap enough to run
+/// a dozen k-means passes in a few milliseconds.
+const SAMPLE_EDGE: u32 = 96;
+const DEFAULT_N: usize = 6;
+const MAX_N: usize = 10;
+const ITERATIONS: usize = 12;
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DominantColor {
+    pub hex: String,
+    pub name: String,
+    /// Share of the frame, 0-100, rounded.
+    pub share: u32,
+    /// Where in the frame its pixels mostly sit ("top left", "center", ...).
+    pub region: String,
+}
+
+/// One sampled pixel: color plus its position, both normalised.
+#[derive(Clone, Copy)]
+struct Sample {
+    rgb: [f32; 3],
+    x: f32,
+    y: f32,
+}
+
+fn dist2(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    let (dr, dg, db) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dr * dr + dg * dg + db * db
+}
+
+fn nearest(centers: &[[f32; 3]], rgb: &[f32; 3]) -> usize {
+    let mut best = 0;
+    let mut best_d = f32::MAX;
+    for (i, c) in centers.iter().enumerate() {
+        let d = dist2(c, rgb);
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Cluster the samples into at most `n` colors, largest share first.
+fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
+    if samples.is_empty() || n == 0 {
+        return Vec::new();
+    }
+
+    // Farthest-point seeding from the pixel nearest the mean. Deterministic,
+    // so the same photo always gives the same palette.
+    let count = samples.len() as f32;
+    let mean = samples.iter().fold([0.0f32; 3], |acc, s| {
+        [acc[0] + s.rgb[0], acc[1] + s.rgb[1], acc[2] + s.rgb[2]]
+    });
+    let mean = [mean[0] / count, mean[1] / count, mean[2] / count];
+    let first = samples
+        .iter()
+        .min_by(|a, b| dist2(&a.rgb, &mean).total_cmp(&dist2(&b.rgb, &mean)))
+        .map(|s| s.rgb)
+        .unwrap_or(mean);
+    let mut centers = vec![first];
+    let mut min_d: Vec<f32> = samples.iter().map(|s| dist2(&s.rgb, &first)).collect();
+    while centers.len() < n {
+        let (idx, d) = min_d
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, d)| (i, *d))
+            .unwrap_or((0, 0.0));
+        // Every pixel already sits on a center: the photo has fewer colors.
+        if d < 1.0 {
+            break;
+        }
+        let c = samples[idx].rgb;
+        centers.push(c);
+        for (m, s) in min_d.iter_mut().zip(samples) {
+            *m = m.min(dist2(&s.rgb, &c));
+        }
+    }
+
+    let k = centers.len();
+    let mut assign = vec![0usize; samples.len()];
+    for _ in 0..ITERATIONS {
+        let mut sums = vec![[0.0f32; 3]; k];
+        let mut counts = vec![0u32; k];
+        for (a, s) in assign.iter_mut().zip(samples) {
+            *a = nearest(&centers, &s.rgb);
+            for (sum, v) in sums[*a].iter_mut().zip(s.rgb) {
+                *sum += v;
+            }
+            counts[*a] += 1;
+        }
+        let mut moved = false;
+        for ((center, sum), n) in centers.iter_mut().zip(&sums).zip(&counts) {
+            if *n == 0 {
+                continue;
+            }
+            let c = *n as f32;
+            let next = [sum[0] / c, sum[1] / c, sum[2] / c];
+            if dist2(&next, center) > 0.25 {
+                moved = true;
+            }
+            *center = next;
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    let mut counts = vec![0u32; k];
+    let mut pos = vec![(0.0f32, 0.0f32); k];
+    for (a, s) in assign.iter().zip(samples) {
+        counts[*a] += 1;
+        pos[*a].0 += s.x;
+        pos[*a].1 += s.y;
+    }
+
+    let mut out: Vec<(u32, DominantColor)> = (0..k)
+        .filter(|i| counts[*i] > 0)
+        .map(|i| {
+            let c = counts[i] as f32;
+            let rgb = [
+                centers[i][0].round().clamp(0.0, 255.0) as u8,
+                centers[i][1].round().clamp(0.0, 255.0) as u8,
+                centers[i][2].round().clamp(0.0, 255.0) as u8,
+            ];
+            (
+                counts[i],
+                DominantColor {
+                    hex: format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                    name: color_name(rgb),
+                    share: ((c / count) * 100.0).round() as u32,
+                    region: region_name(pos[i].0 / c, pos[i].1 / c),
+                },
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// "top left", "center", "bottom", ... from a normalised centroid.
+fn region_name(x: f32, y: f32) -> String {
+    let v = if y < 1.0 / 3.0 {
+        "top"
+    } else if y < 2.0 / 3.0 {
+        "middle"
+    } else {
+        "bottom"
+    };
+    let h = if x < 1.0 / 3.0 {
+        "left"
+    } else if x < 2.0 / 3.0 {
+        "center"
+    } else {
+        "right"
+    };
+    match (v, h) {
+        ("middle", "center") => "center".to_string(),
+        ("middle", h) => h.to_string(),
+        (v, "center") => v.to_string(),
+        (v, h) => format!("{v} {h}"),
+    }
+}
+
+/// A rough, human name for a color: good enough to say out loud, never a
+/// paint brand. The hex is the truth; this is the label.
+pub fn color_name(rgb: [u8; 3]) -> String {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let s = if d == 0.0 {
+        0.0
+    } else {
+        d / (1.0 - (2.0 * l - 1.0).abs())
+    };
+
+    if l < 0.1 {
+        return "black".to_string();
+    }
+    if l > 0.94 {
+        return "white".to_string();
+    }
+    if s < 0.12 || d < 0.06 {
+        return match l {
+            l if l < 0.3 => "charcoal",
+            l if l < 0.55 => "gray",
+            l if l < 0.8 => "light gray",
+            _ => "off-white",
+        }
+        .to_string();
+    }
+
+    let mut hue = if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+
+    let base = match hue {
+        h if h < 15.0 => "red",
+        h if h < 40.0 => {
+            if l < 0.45 {
+                "brown"
+            } else if l > 0.75 {
+                "beige"
+            } else {
+                "orange"
+            }
+        }
+        h if h < 65.0 => {
+            if l < 0.4 {
+                "olive"
+            } else if l > 0.8 {
+                "cream"
+            } else {
+                "yellow"
+            }
+        }
+        h if h < 165.0 => "green",
+        h if h < 195.0 => "teal",
+        h if h < 255.0 => "blue",
+        h if h < 290.0 => "purple",
+        h if h < 340.0 => "pink",
+        _ => "red",
+    };
+    // Muted colors read as "soft"/"dusty" in a room more than as the hue.
+    let base = if s < 0.3 && matches!(base, "green" | "blue" | "teal" | "purple" | "pink") {
+        format!("muted {base}")
+    } else {
+        base.to_string()
+    };
+    if matches!(base.as_str(), "brown" | "beige" | "cream" | "olive") {
+        return base;
+    }
+    match l {
+        l if l < 0.3 => format!("dark {base}"),
+        l if l > 0.72 => format!("light {base}"),
+        _ => base,
+    }
+}
+
+/// Decode, apply EXIF orientation, shrink, and sample every pixel.
+fn sample_image(bytes: &[u8]) -> Result<Vec<Sample>, String> {
+    use image::ImageDecoder as _;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("guess image format: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("open image decoder: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("read image orientation: {e}"))?;
+    let mut decoded =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode image: {e}"))?;
+    decoded.apply_orientation(orientation);
+
+    let small = decoded.thumbnail(SAMPLE_EDGE, SAMPLE_EDGE).to_rgba8();
+    let (w, h) = (small.width().max(1) as f32, small.height().max(1) as f32);
+    Ok(small
+        .enumerate_pixels()
+        // Transparent pixels are not part of the room.
+        .filter(|(_, _, p)| p[3] >= 128)
+        .map(|(x, y, p)| Sample {
+            rgb: [p[0] as f32, p[1] as f32, p[2] as f32],
+            x: (x as f32 + 0.5) / w,
+            y: (y as f32 + 0.5) / h,
+        })
+        .collect())
+}
+
+/// The dominant colors of an encoded image, largest share first.
+pub fn dominant_colors(bytes: &[u8], n: usize) -> Result<Vec<DominantColor>, String> {
+    let samples = sample_image(bytes)?;
+    if samples.is_empty() {
+        return Err("image has no opaque pixels".to_string());
+    }
+    Ok(cluster(&samples, n.clamp(1, MAX_N)))
+}
+
+fn definition() -> ToolDefinition {
+    ToolDefinition {
+        name: agent::tool_names::DOMINANT_COLORS.to_string(),
+        description: concat!(
+            "Reads the real dominant colors out of a photo or screenshot, locally and free. ",
+            "Call this before naming or offering colors for something in an image (the walls ",
+            "of a pasted room, a logo, an outfit): your own read of a photo is usually off by ",
+            "a shade, this is measured from the pixels. Returns hex, a rough name, the share ",
+            "of the frame, and where in the frame each color sits. Use the result to build a ",
+            "<SwatchPicker>."
+        )
+        .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "image": {
+                    "type": "string",
+                    "description": "Path of the attached photo, a screenshot, or a file on disk."
+                },
+                "n": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_N,
+                    "default": DEFAULT_N,
+                    "description": "How many colors to return."
+                }
+            },
+            "required": ["image"]
+        }),
+        api_type: None,
+        beta_flag: None,
+    }
+}
+
+fn expand_tilde(input: &str) -> PathBuf {
+    match (input.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ if input == "~" => dirs::home_dir().unwrap_or_else(|| PathBuf::from(input)),
+        _ => PathBuf::from(input),
+    }
+}
+
+async fn exec(input: Value) -> Result<Value, String> {
+    let image_arg = input
+        .get("image")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing image".to_string())?;
+    let n = input
+        .get("n")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_N);
+
+    let path = expand_tilde(image_arg);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("read image {path:?}: {e}"))?;
+    // Decoding a 12 MP photo is CPU work; keep it off the async workers.
+    let colors = tokio::task::spawn_blocking(move || dominant_colors(&bytes, n))
+        .await
+        .map_err(|e| format!("palette task: {e}"))??;
+
+    info!(count = colors.len(), "dominant_colors read a palette");
+    Ok(json!({
+        "ok": true,
+        "colors": colors,
+    }))
+}
+
+/// Register `dominant_colors` with the given tool provider.
+pub async fn register_palette_tool(provider: &mut LocalToolProvider) {
+    provider.register_async_tool(definition(), exec).await;
+    info!("Registered palette tool: dominant_colors");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode a w x h PNG whose pixel color is `f(x, y)`.
+    fn png(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y)));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("encode png: {e}"));
+        out
+    }
+
+    #[test]
+    fn a_blue_room_with_a_wood_floor_reads_both_colors_and_where_they_are() {
+        // 288 px shrinks to 96 px exactly, so no row blends the two.
+        // Top two thirds wall blue, bottom third floor brown.
+        let bytes = png(288, 288, |_, y| {
+            if y < 192 {
+                [0x3B, 0x5B, 0x8C]
+            } else {
+                [0x7A, 0x52, 0x30]
+            }
+        });
+        let colors = dominant_colors(&bytes, 4).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(colors.len(), 2, "two flat colors, two swatches: {colors:?}");
+        assert_eq!(colors[0].hex, "#3B5B8C");
+        assert_eq!(colors[0].name, "blue");
+        assert_eq!(colors[0].share, 67);
+        assert_eq!(colors[0].region, "top");
+        assert_eq!(colors[1].hex, "#7A5230");
+        assert_eq!(colors[1].name, "brown");
+        assert_eq!(colors[1].region, "bottom");
+    }
+
+    #[test]
+    fn the_same_photo_always_gives_the_same_palette() {
+        let bytes = png(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, ((x + y) % 255) as u8]);
+        let a = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
+        let b = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 6);
+        let total: u32 = a.iter().map(|c| c.share).sum();
+        assert!((97..=103).contains(&total), "shares sum to ~100: {total}");
+    }
+
+    #[test]
+    fn n_is_clamped_and_never_zero() {
+        let bytes = png(10, 10, |x, _| if x < 5 { [255, 0, 0] } else { [0, 0, 255] });
+        assert_eq!(dominant_colors(&bytes, 0).map(|c| c.len()), Ok(1));
+        assert_eq!(dominant_colors(&bytes, 50).map(|c| c.len()), Ok(2));
+    }
+
+    #[test]
+    fn bytes_that_are_not_an_image_are_an_error_not_a_panic() {
+        assert!(dominant_colors(b"not an image", 4).is_err());
+    }
+
+    #[test]
+    fn color_names_are_plain_words() {
+        assert_eq!(color_name([0x7A, 0x9E, 0x7E]), "muted green");
+        assert_eq!(color_name([0x22, 0x44, 0xAA]), "blue");
+        assert_eq!(color_name([0x0A, 0x0A, 0x0A]), "black");
+        assert_eq!(color_name([0xF8, 0xF8, 0xF8]), "white");
+        assert_eq!(color_name([0x80, 0x80, 0x80]), "gray");
+        assert_eq!(color_name([0xE8, 0xD9, 0xBE]), "beige");
+        assert_eq!(color_name([0x1E, 0x2A, 0x4A]), "dark blue");
+    }
+
+    #[test]
+    fn regions_name_the_nine_cells() {
+        assert_eq!(region_name(0.1, 0.1), "top left");
+        assert_eq!(region_name(0.5, 0.5), "center");
+        assert_eq!(region_name(0.5, 0.9), "bottom");
+        assert_eq!(region_name(0.9, 0.5), "right");
+    }
+}

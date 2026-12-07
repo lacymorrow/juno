@@ -20,6 +20,7 @@ const CARD_HEIGHTS: Record<string, number> = {
   MessageCard: 128,
   PermissionAskCard: 56,
   ImageCard: 260,
+  SwatchPicker: 200,
   FileListCard: 190,
   MetricList: 150,
   SystemStatusCard: 150,

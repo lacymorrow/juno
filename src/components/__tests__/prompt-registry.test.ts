@@ -16,8 +16,12 @@ const prompt = readFileSync(
 /** Not components: the spoken channel and the collapsed rationale (lifted out before parsing). */
 const NOT_COMPONENTS = new Set(["TTS", "Why"]);
 
-/** Cut from the registry: the demo kit and ActionButton. */
-const CUT = ["SwatchPicker", "Circle", "Rectangle", "Triangle", "ColorShowcase", "VisualDemo", "StatusCard", "ProgressBar", "ActionButton"];
+/**
+ * Cut from the registry: the demo kit and ActionButton. SwatchPicker left this
+ * list in LAC-4184: the audit's "remove or register" (component-redesign-audit.md
+ * step 6) first removed it, then the palette tool gave it a real job.
+ */
+const CUT = ["Circle", "Rectangle", "Triangle", "ColorShowcase", "VisualDemo", "StatusCard", "ProgressBar", "ActionButton"];
 
 function taughtTags(): Set<string> {
   const tags = new Set<string>();
