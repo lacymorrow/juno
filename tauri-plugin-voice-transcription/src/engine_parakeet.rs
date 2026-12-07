@@ -16,6 +16,7 @@
 
 use crate::engine::{TranscriptionEngine, TranscriptionSession};
 use crate::parakeet_model::ParakeetVariant;
+use crate::streaming_commit::trim_quiet_edges;
 use crate::utils::correct_name_mishearings;
 use parakeet_rs::{ExecutionConfig, Parakeet, ParakeetTDT, Transcriber};
 use std::path::{Path, PathBuf};
@@ -367,8 +368,10 @@ impl ParakeetSession {
 
         // Partials, segments and finals all come through here. Juno's name is
         // the only thing rewritten; Whisper's artifact filters do not apply.
+        // The quiet edges go first: a long one hides a quiet word from the
+        // model's per-band scaling (see `trim_quiet_edges`).
         model
-            .transcribe(audio)
+            .transcribe(trim_quiet_edges(audio, 16_000))
             .map(|text| correct_name_mishearings(&text))
             .map_err(|e| e.to_string())
     }
