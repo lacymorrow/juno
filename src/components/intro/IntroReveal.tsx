@@ -24,6 +24,7 @@ import {
   VERT,
   prefersReducedMotion,
   progressAt,
+  shouldDraw,
   uniformsFor,
   type IntroPlan,
   type IntroUniforms,
@@ -51,14 +52,11 @@ export const IntroReveal = () => {
       } catch {
         return;
       }
-      // Rust reads Reduce Motion too and normally skips the reveal outright,
-      // so the bar appears at once rather than waiting out a clock with
-      // nothing drawn around it (`platform::reduce_motion`). This stays as the
-      // backstop for the case Rust cannot catch: its answer is resolved on the
-      // main thread at launch, so Reduce Motion switched on mid-session is
-      // seen here first. Then the old behaviour applies and the bar arrives on
-      // time with an empty window.
-      if (cancelled || prefersReducedMotion()) return;
+      if (cancelled) return;
+      // Reduce Motion, as the backstop for the mid-session change Rust cannot
+      // see, and off for a reveal that was asked for outright. The rule and
+      // why it is shaped this way are on `shouldDraw`.
+      if (!shouldDraw(plan, prefersReducedMotion())) return;
 
       try {
         renderer = new Renderer({ alpha: true, premultipliedAlpha: true });
