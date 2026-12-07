@@ -375,13 +375,79 @@ async fn button_status(tool: CliTool, fresh: bool) -> CliStatus {
 /// `Busy`: that is the setup slot's state, not the tool's, and
 /// [`cli_setup_status`] adds it.
 pub async fn probe_status(tool: CliTool) -> CliStatus {
-    if !is_installed(tool).await {
+    read_status(&ToolSteps(tool)).await
+}
+
+/// The four things a setup can ask of a tool. The real ones spawn the CLI; a
+/// test can swap in fakes to pin the order of a whole press.
+trait SetupSteps {
+    async fn installed(&self) -> bool;
+    async fn signed_in(&self) -> bool;
+    async fn install(&self) -> bool;
+    async fn sign_in(&self) -> bool;
+}
+
+struct ToolSteps(CliTool);
+
+impl SetupSteps for ToolSteps {
+    async fn installed(&self) -> bool {
+        is_installed(self.0).await
+    }
+    async fn signed_in(&self) -> bool {
+        is_signed_in(self.0).await
+    }
+    async fn install(&self) -> bool {
+        info!("[CliSetup] Installing {}", self.0.id());
+        install(self.0).await
+    }
+    async fn sign_in(&self) -> bool {
+        info!("[CliSetup] Signing in to {}", self.0.id());
+        sign_in(self.0).await
+    }
+}
+
+async fn read_status(steps: &impl SetupSteps) -> CliStatus {
+    if !steps.installed().await {
         CliStatus::Missing
-    } else if !is_signed_in(tool).await {
+    } else if !steps.signed_in().await {
         CliStatus::SignedOut
     } else {
         CliStatus::Ready
     }
+}
+
+/// How a press ends before the retry is handed back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepsEnd {
+    Ready,
+    InstallFailed,
+    StillSignedOut,
+}
+
+/// Install if needed, then sign in if needed. This falls through: one press
+/// on a Mac without the tool installs it and then signs in, because a fresh
+/// install is normally signed out. Each action is re-verified from the tool.
+async fn run_steps(steps: &impl SetupSteps) -> StepsEnd {
+    // Branch on the same read the button's label came from (LAC-10071).
+    let mut status = read_status(steps).await;
+    if status == CliStatus::Missing {
+        if !steps.install().await || !steps.installed().await {
+            return StepsEnd::InstallFailed;
+        }
+        // Installed now. An earlier sign-in may still be on this Mac.
+        status = if steps.signed_in().await {
+            CliStatus::Ready
+        } else {
+            CliStatus::SignedOut
+        };
+    }
+    if status == CliStatus::SignedOut {
+        steps.sign_in().await;
+        if !steps.signed_in().await {
+            return StepsEnd::StillSignedOut;
+        }
+    }
+    StepsEnd::Ready
 }
 
 /// The one log line a step leaves: which step, how it ended, how much it said
@@ -518,26 +584,10 @@ pub async fn run_setup(tool: CliTool, retry_id: Option<&str>) -> SetupOutcome {
     let Some(_busy) = BusyGuard::acquire(tool) else {
         return SetupOutcome::Busy;
     };
-    // Branch on the same read the button's label came from (LAC-10071).
-    let mut status = probe_status(tool).await;
-    if status == CliStatus::Missing {
-        info!("[CliSetup] Installing {}", tool.id());
-        if !install(tool).await || !is_installed(tool).await {
-            return SetupOutcome::InstallFailed;
-        }
-        // Installed now. An earlier sign-in may still be on this Mac.
-        status = if is_signed_in(tool).await {
-            CliStatus::Ready
-        } else {
-            CliStatus::SignedOut
-        };
-    }
-    if status == CliStatus::SignedOut {
-        info!("[CliSetup] Signing in to {}", tool.id());
-        sign_in(tool).await;
-        if !is_signed_in(tool).await {
-            return SetupOutcome::StillSignedOut;
-        }
+    match run_steps(&ToolSteps(tool)).await {
+        StepsEnd::Ready => {}
+        StepsEnd::InstallFailed => return SetupOutcome::InstallFailed,
+        StepsEnd::StillSignedOut => return SetupOutcome::StillSignedOut,
     }
     // Peek, never take: the message is spent only when `dispatch_query`
     // accepts it (`finish_retry`). If the switch to its conversation fails,
@@ -616,6 +666,105 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             status
         }
+    }
+
+    /// A Mac in memory: what is installed and signed in, and what each action
+    /// does to it. Records the actions in order.
+    struct FakeMac {
+        installed: std::cell::Cell<bool>,
+        signed_in: std::cell::Cell<bool>,
+        install_works: bool,
+        install_keeps_old_sign_in: bool,
+        sign_in_works: bool,
+        log: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeMac {
+        fn new(installed: bool, signed_in: bool) -> Self {
+            Self {
+                installed: std::cell::Cell::new(installed),
+                signed_in: std::cell::Cell::new(signed_in),
+                install_works: true,
+                install_keeps_old_sign_in: false,
+                sign_in_works: true,
+                log: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+        fn actions(&self) -> Vec<&'static str> {
+            self.log.borrow().clone()
+        }
+    }
+
+    impl SetupSteps for FakeMac {
+        async fn installed(&self) -> bool {
+            self.installed.get()
+        }
+        async fn signed_in(&self) -> bool {
+            self.installed.get() && self.signed_in.get()
+        }
+        async fn install(&self) -> bool {
+            self.log.borrow_mut().push("install");
+            if self.install_works {
+                self.installed.set(true);
+                if !self.install_keeps_old_sign_in {
+                    self.signed_in.set(false);
+                }
+            }
+            self.install_works
+        }
+        async fn sign_in(&self) -> bool {
+            self.log.borrow_mut().push("sign_in");
+            if self.sign_in_works {
+                self.signed_in.set(true);
+            }
+            self.sign_in_works
+        }
+    }
+
+    #[tokio::test]
+    async fn one_press_installs_then_signs_in() {
+        // A fresh install is signed out: the same press must go on to sign in.
+        let mac = FakeMac::new(false, false);
+        assert_eq!(read_status(&mac).await, CliStatus::Missing);
+        assert_eq!(run_steps(&mac).await, StepsEnd::Ready);
+        assert_eq!(mac.actions(), vec!["install", "sign_in"]);
+    }
+
+    #[tokio::test]
+    async fn an_install_that_finds_an_old_sign_in_skips_the_browser() {
+        let mut mac = FakeMac::new(false, true);
+        mac.install_keeps_old_sign_in = true;
+        assert_eq!(run_steps(&mac).await, StepsEnd::Ready);
+        assert_eq!(mac.actions(), vec!["install"]);
+    }
+
+    #[tokio::test]
+    async fn the_press_does_what_the_label_said() {
+        // Whatever `read_status` labels the button, the press's first action
+        // matches it (LAC-10071 item 1).
+        for (installed, signed_in, label, first) in [
+            (false, false, CliStatus::Missing, Some("install")),
+            (true, false, CliStatus::SignedOut, Some("sign_in")),
+            (true, true, CliStatus::Ready, None),
+        ] {
+            let mac = FakeMac::new(installed, signed_in);
+            assert_eq!(read_status(&mac).await, label);
+            run_steps(&mac).await;
+            assert_eq!(mac.actions().first().copied(), first);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_stops_the_press_where_it_failed() {
+        let mut mac = FakeMac::new(false, false);
+        mac.install_works = false;
+        assert_eq!(run_steps(&mac).await, StepsEnd::InstallFailed);
+        assert_eq!(mac.actions(), vec!["install"]);
+
+        let mut mac = FakeMac::new(true, false);
+        mac.sign_in_works = false;
+        assert_eq!(run_steps(&mac).await, StepsEnd::StillSignedOut);
+        assert_eq!(mac.actions(), vec!["sign_in"]);
     }
 
     #[tokio::test]
