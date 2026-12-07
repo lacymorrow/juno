@@ -913,9 +913,70 @@ fn capture_display_buffer(
         }
     }
 
-    // Legacy fallback: CGDisplay::screenshot (deprecated in macOS 15.0)
+    // CoreGraphics, still without Juno's own windows. This runs on every host
+    // below macOS 14 and whenever ScreenCaptureKit errors above it.
+    match capture_screenshot_cgimage_excluding_self(display_id) {
+        Ok(cg_image) => return cgimage_to_imagebuffer(cg_image),
+        Err(e) => warn!(
+            "CoreGraphics capture without Juno's windows failed, capturing the whole display: {}",
+            e
+        ),
+    }
+
+    // Last resort: CGDisplay::screenshot (deprecated in macOS 15.0). This one
+    // shows Juno's own windows, which is still better than no screenshot.
     let cg_image = capture_screenshot_cgimage_legacy(display_id)?;
     cgimage_to_imagebuffer(cg_image)
+}
+
+/// The display, composited by CoreGraphics from every on-screen window except
+/// this process's own.
+///
+/// The CoreGraphics counterpart of the self-exclusion in
+/// `capture_via_screencapturekit`. `CGDisplay::screenshot` has no way to leave
+/// a window out, so the cursor overlay (with the session tag naming the
+/// person's request), the floating bar and the panel all reached the model
+/// (LAC-10124). Juno's windows are filtered out of the window list instead of
+/// being marked `NSWindowSharingNone`, which would also hide them from screen
+/// sharing and QA recordings.
+fn capture_screenshot_cgimage_excluding_self(
+    display_id: Option<CGDirectDisplayID>,
+) -> Result<CGImage, AutomationError> {
+    use core_foundation::array::CFArray;
+    use core_graphics::window::{create_image_from_array, kCGWindowImageDefault};
+    use std::os::raw::c_void;
+
+    let records = super::display::list_screen_window_records();
+    if records.is_empty() {
+        return Err(AutomationError::PlatformError(
+            "The window list is empty, so there is nothing to composite".to_string(),
+        ));
+    }
+    let own_pid = i32::try_from(std::process::id()).map_err(|_| {
+        AutomationError::PlatformError("This process id does not fit in i32".to_string())
+    })?;
+    let ids = crate::window_target::window_ids_excluding_pid(&records, own_pid);
+    debug!(
+        "CoreGraphics: compositing {} of {} on-screen window(s), leaving out Juno's own",
+        ids.len(),
+        records.len()
+    );
+
+    // The array holds bare CGWindowIDs cast to pointers, with no retain
+    // callbacks: the layout `CGWindowListCreateImageFromArray` documents.
+    let pointers: Vec<*const c_void> = ids.iter().map(|&id| id as usize as *const c_void).collect();
+    let window_array = CFArray::from_copyable(&pointers);
+
+    let target_display_id = display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() });
+    let bounds = unsafe { CGDisplayBounds(target_display_id) };
+
+    create_image_from_array(bounds, window_array, kCGWindowImageDefault).ok_or_else(|| {
+        AutomationError::PlatformError(format!(
+            "CoreGraphics returned no image for display {} \
+             (Screen Recording permission may be missing)",
+            target_display_id
+        ))
+    })
 }
 
 /// Legacy screenshot capture using CGDisplay::screenshot.
