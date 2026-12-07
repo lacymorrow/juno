@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.342] - 2026-12-07
+
+### Added
+
+- **agents:** CLI computer steps carry their session (LAC-9971) (#1217) (cd07ef69)
+
+### Fixed
+
+- **audio:** retry a refused output watch and a failed device re-read (LAC-9939) (#1213) (7a792c9b)
+- **dictation:** one 100 ms transient no longer defeats the caption-boilerplate drop (LAC-9942) (#1211) (17e93f37)
+- **setup:** CliSetupButton ignores the label prop, installer uses absolute curl/bash (LAC-9836) (#1212) (7b9fd712)
+- **tts:** zip 9 entry-name errors fail the weight load (LAC-9911) (#1203) (04c6a9bd)
+
 ## [0.8.341] - 2026-12-06
 
 ### Added
@@ -2217,7 +2230,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.341...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.342...HEAD
+[0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
 [0.8.341]: https://github.com/lacymorrow/juno/compare/cua-v0.8.340...v0.8.341
 [0.8.339]: https://github.com/lacymorrow/juno/compare/cua-v0.8.338...v0.8.339
 [0.8.338]: https://github.com/lacymorrow/juno/compare/cua-v0.8.337...v0.8.338

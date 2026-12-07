@@ -1,6 +1,6 @@
 [package]
 name = "juno"
-version = "0.8.341"
+version = "0.8.342"
 description = "A Tauri App"
 authors = ["Lacy Morrow <me@lacymorrow.com>"]
 edition = "2021"
@@ -175,6 +175,7 @@ cargo-clippy = []
 
 [dev-dependencies]
 tokio-test = "0.4"
+tokio = { version = "1", features = ["test-util"] }
 
 [[test]]
 name = "headless_runtime"

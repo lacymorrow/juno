@@ -785,10 +785,13 @@ mod tests {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
         let _run = s.enter_action_scope();
+        // Activity starts equal to the start time; wait so a write that
+        // never touched the clock cannot pass.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         s.begin_action("Reading a.rs".to_string());
         let snap = s.snapshot(false).await;
         assert_eq!(snap.current_action.as_deref(), Some("Reading a.rs"));
-        assert!(snap.last_activity_ms >= snap.started_at_ms);
+        assert!(snap.last_activity_ms > snap.started_at_ms);
         s.end_action();
         assert_eq!(s.snapshot(false).await.current_action, None);
     }

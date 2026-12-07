@@ -35,6 +35,17 @@ pub async fn scope_session<F: std::future::Future>(
     EVENT_SESSION.scope(session.clone(), fut).await
 }
 
+/// Set while a roster broadcast is queued but has not started reading yet.
+static SESSIONS_BROADCAST_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The session this task runs for.
+///
+/// Only step and pending events are tagged with it (and drive the roster's
+/// `current_action`). Stream, thinking and text events are not: the session
+/// dots need none of them. Steps of the Claude CLI's `computer` tool run on
+/// an axum task outside `scope_session`, so they carry no session either
+/// (LAC-9967, needs an `Mcp-Session-Id` to session map).
 fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
     EVENT_SESSION.try_with(Arc::clone).ok()
 }
@@ -69,9 +80,19 @@ pub fn current_session_id() -> Option<String> {
 /// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
 /// one entry per in-flight out-of-band step, which is the width of one tool
 /// batch.
-static STEP_OWNERS: std::sync::Mutex<
-    std::collections::BTreeMap<String, Arc<crate::agents::AgentSession>>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static STEP_OWNERS: std::sync::Mutex<std::collections::BTreeMap<String, StepClaim>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Hands out a distinct `generation` to every claim ever made. `const fn`, so
+/// `STEP_OWNERS` stays a plain `static`.
+static NEXT_STEP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the map holds: the session, plus which claim put it there.
+struct StepClaim {
+    /// Identity of the *claim*, not of the session. See [`StepOwner`].
+    generation: u64,
+    session: Arc<crate::agents::AgentSession>,
+}
 
 /// One session's claim on one out-of-band step, released when dropped.
 ///
@@ -80,8 +101,22 @@ static STEP_OWNERS: std::sync::Mutex<
 /// the Claude CLI path), and every path that ends a step drops it, a dropped
 /// future included. A leaked claim would pin a finished session in memory and
 /// hand its id to whatever reused the `tool_use` id next.
+///
+/// The guard carries a `generation` because the key alone does not identify
+/// what it owns (LAC-10026). A `tool_use` id is unique only as far as one CLI
+/// turn, and `claim_step` replaces whatever sits under the key, so a second
+/// claim on one id leaves the first guard holding a key whose entry is now
+/// somebody else's. Removing by key there would evict the live claim and leave
+/// the running step ownerless, the roster back to showing a session doing
+/// nothing while the pointer moves, which is the whole defect LAC-9971 fixed.
+/// `drop` therefore removes the entry only while it is still the one this
+/// guard inserted. An `Arc::ptr_eq` on the session would not do: two claims by
+/// the *same* session share one `Arc`, so ptr-equality calls the stale guard
+/// the owner too. The token is per claim, which is the granularity the hazard
+/// lives at.
 pub struct StepOwner {
     tool_use_id: String,
+    generation: u64,
 }
 
 /// Claim `tool_use_id` for the session in scope.
@@ -91,22 +126,43 @@ pub struct StepOwner {
 /// that case, so there is nothing to leak and nothing to release.
 pub fn claim_step(tool_use_id: &str) -> Option<StepOwner> {
     let session = event_session()?;
+    // Relaxed: the only thing asked of this counter is that no two claims read
+    // the same value, which `fetch_add` gives on its own. It orders no other
+    // memory, and the map it guards is behind the mutex below.
+    let generation = NEXT_STEP_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut owners = STEP_OWNERS.lock().ok()?;
-    owners.insert(tool_use_id.to_string(), session);
+    owners.insert(
+        tool_use_id.to_string(),
+        StepClaim {
+            generation,
+            session,
+        },
+    );
     Some(StepOwner {
         tool_use_id: tool_use_id.to_string(),
+        generation,
     })
 }
 
 /// The session that owns `tool_use_id`, while its claim is still held.
 pub fn step_owner(tool_use_id: &str) -> Option<Arc<crate::agents::AgentSession>> {
-    STEP_OWNERS.lock().ok()?.get(tool_use_id).cloned()
+    let owners = STEP_OWNERS.lock().ok()?;
+    let claim = owners.get(tool_use_id)?;
+    Some(claim.session.clone())
 }
 
 impl Drop for StepOwner {
     fn drop(&mut self) {
         if let Ok(mut owners) = STEP_OWNERS.lock() {
-            owners.remove(&self.tool_use_id);
+            // Only if the entry is still the one this guard inserted. A
+            // displaced guard releases nothing: the claim that displaced it
+            // owns the step now, and owns taking it out.
+            if owners
+                .get(&self.tool_use_id)
+                .is_some_and(|claim| claim.generation == self.generation)
+            {
+                owners.remove(&self.tool_use_id);
+            }
         }
     }
 }
@@ -679,11 +735,17 @@ fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
             StepBoundary::Ended => session.end_action(),
         }
         if let Some(state) = app_handle.try_state::<crate::state::AppState>() {
-            let registry = state.agent_sessions();
-            let app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::agents::broadcast_sessions_updated(&app, &registry).await;
-            });
+            // Coalesce: a broadcast already queued will read this write too
+            // (it snapshots after clearing the flag), so only the first
+            // event of a burst spawns one.
+            if !SESSIONS_BROADCAST_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let registry = state.agent_sessions();
+                let app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    SESSIONS_BROADCAST_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                    crate::agents::broadcast_sessions_updated(&app, &registry).await;
+                });
+            }
         }
     }
     // Step rows log one compact line: what ran, how long, did it work. Their
@@ -2158,6 +2220,127 @@ mod tests {
             step_owner("toolu_released").is_none(),
             "dropping the claim must take the session out of the map"
         );
+    }
+
+    /// Two claims on one `tool_use` id, first one dropped: the live claim
+    /// survives (LAC-10026). Removing by key alone would evict it and leave the
+    /// running step with no owner at all.
+    #[tokio::test]
+    async fn dropping_a_displaced_claim_leaves_the_live_one() {
+        let first = a_session().await;
+        let second = a_session().await;
+        let first_id = first.id().to_string();
+        let second_id = second.id().to_string();
+        assert_ne!(first_id, second_id, "sessions should be distinguishable");
+
+        let first_guard = scope_session(first, async { claim_step("toolu_displaced") }).await;
+        let _second_guard = scope_session(second, async { claim_step("toolu_displaced") }).await;
+        assert_eq!(
+            step_owner("toolu_displaced").map(|s| s.id().to_string()),
+            Some(second_id.clone()),
+            "the later claim owns the step"
+        );
+
+        drop(first_guard);
+        assert_eq!(
+            step_owner("toolu_displaced").map(|s| s.id().to_string()),
+            Some(second_id),
+            "dropping the displaced claim must not release the live one"
+        );
+    }
+
+    /// The other half: a claim that *is* the live one still releases on drop,
+    /// so the generation check cannot be satisfied by never removing anything.
+    #[tokio::test]
+    async fn dropping_the_live_claim_after_a_displacement_releases_it() {
+        let first = a_session().await;
+        let second = a_session().await;
+        let first_guard = scope_session(first, async { claim_step("toolu_live_drop") }).await;
+        let second_guard = scope_session(second, async { claim_step("toolu_live_drop") }).await;
+        drop(first_guard);
+        drop(second_guard);
+        assert!(
+            step_owner("toolu_live_drop").is_none(),
+            "the live claim owns releasing the step"
+        );
+    }
+
+    /// One session claiming the same id twice, which is the case `Arc::ptr_eq`
+    /// cannot see: both claims hold the one `Arc`, so ptr-equality calls the
+    /// displaced guard the owner and evicts the live claim. Only a per-claim
+    /// token separates them, which is why [`StepOwner`] carries a generation
+    /// and not the session pointer. Without this test the suite is green under
+    /// either implementation, so the reasoning in that doc comment would be an
+    /// unenforced claim (LAC-10026).
+    #[tokio::test]
+    async fn one_session_claiming_twice_releases_only_its_own_claim() {
+        let session = a_session().await;
+        let id = session.id().to_string();
+
+        let displaced = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_same_session")
+        })
+        .await;
+        let live = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_same_session")
+        })
+        .await;
+        assert_eq!(
+            step_owner("toolu_same_session").map(|s| s.id().to_string()),
+            Some(id.clone()),
+            "the session owns its own step"
+        );
+
+        drop(displaced);
+        assert_eq!(
+            step_owner("toolu_same_session").map(|s| s.id().to_string()),
+            Some(id),
+            "a displaced claim by the same session must not release the live one"
+        );
+
+        drop(live);
+        assert!(
+            step_owner("toolu_same_session").is_none(),
+            "the live claim still releases"
+        );
+    }
+
+    /// A displaced guard must also keep its hands off a *later* claim on the
+    /// same id, which is the realistic shape of this hazard: a `tool_use` id is
+    /// unique only as far as one CLI turn, so whatever reuses it next is most
+    /// likely the same session. Removing by key, or by session pointer, evicts
+    /// a claim made long after the guard stopped owning anything.
+    #[tokio::test]
+    async fn a_displaced_guard_does_not_evict_a_later_claim_on_the_same_id() {
+        let session = a_session().await;
+        let id = session.id().to_string();
+
+        let displaced = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        let live = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        drop(live);
+        assert!(
+            step_owner("toolu_reused_id").is_none(),
+            "the live claim released the step"
+        );
+
+        // The id comes round again while the first guard is still alive.
+        let reused = scope_session(Arc::clone(&session), async {
+            claim_step("toolu_reused_id")
+        })
+        .await;
+        drop(displaced);
+        assert_eq!(
+            step_owner("toolu_reused_id").map(|s| s.id().to_string()),
+            Some(id),
+            "a guard that owns nothing must not evict the claim holding the id now"
+        );
+        drop(reused);
     }
 
     #[tokio::test]

@@ -879,6 +879,7 @@ pub fn run() {
             agent::providers::claude_cli_session::get_cli_persistent_session_enabled,
             agent::providers::claude_cli_session::set_cli_persistent_session_enabled,
             agent::providers::cli_setup::cli_setup_run,
+            agent::providers::cli_setup::cli_setup_status,
             // Ask before Juno sends (LAC-4058): per-send approval for connector writes.
             agent::providers::cli_approval::get_cli_ask_before_send_enabled,
             agent::providers::cli_approval::set_cli_ask_before_send_enabled,
