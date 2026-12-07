@@ -208,6 +208,21 @@ describe("CliSetupButton", () => {
     expect(screen.queryByText("Install")).toBeNull();
   });
 
+  it("a press that ends after the card unmounts probes nothing more (LAC-10076)", async () => {
+    let finish: (value: unknown) => void = () => {};
+    mockCli("signed_out", (cmd) =>
+      cmd === "cli_setup_run" ? new Promise((resolve) => { finish = resolve; }) : undefined,
+    );
+    const card = render(<CliSetupButton tool="claude" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", expect.anything()));
+    card.unmount();
+    const before = mockedInvoke.mock.calls.length;
+    await act(async () => finish("still_signed_out"));
+    expect(mockedInvoke.mock.calls.length).toBe(before);
+    expect(mockedInvoke).not.toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: true });
+  });
+
   it("says neutral \"Setting up…\" while working when the state is unknown (LAC-10041)", async () => {
     let finish: (value: unknown) => void = () => {};
     mockCli(null, (cmd) => (cmd === "cli_setup_run" ? new Promise((resolve) => { finish = resolve; }) : undefined));

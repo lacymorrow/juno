@@ -265,10 +265,20 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   // Only the newest probe may set the state: a slow mount probe must not
   // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
   const probeSeq = useRef(0);
+  // A press can end after the card unmounts; its follow-up probe and state
+  // updates must not run then (LAC-10076).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // `fresh` skips the shared read cards take on mount (LAC-10071): after a
   // press the label must reflect what the press changed.
   const probe = useCallback(async (fresh: boolean) => {
+    if (!mounted.current) return;
     const seq = ++probeSeq.current;
     let next: CliStatus | null = null;
     try {
@@ -277,7 +287,7 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
     } catch {
       next = null;
     }
-    if (seq === probeSeq.current) setCliStatus(next);
+    if (mounted.current && seq === probeSeq.current) setCliStatus(next);
   }, [tool]);
 
   useEffect(() => {
@@ -306,12 +316,14 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
         tool,
         retry: retry ?? null,
       });
+      if (!mounted.current) return;
       if (typeof outcome === "object" && "ready" in outcome) {
         setStatus("idle");
         if (outcome.ready.retry) {
           try {
             await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
           } catch (err) {
+            if (!mounted.current) return;
             // The backend kept the message; the same card can send it again.
             // Length only: the error text can quote the message.
             console.warn("CliSetupButton: send failed", shapeOf(err));
@@ -336,6 +348,7 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
       setStatus("retry");
     } catch (err) {
       console.warn("CliSetupButton: setup failed", shapeOf(err));
+      if (!mounted.current) return;
       setHint("That didn't finish. Try again.");
       setStatus("retry");
     } finally {
