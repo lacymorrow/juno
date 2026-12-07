@@ -157,6 +157,25 @@ describe("CliSetupButton", () => {
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
   });
 
+  it("a slow mount probe does not overwrite the newer post-press one (LAC-10065)", async () => {
+    let answerMount: (value: unknown) => void = () => {};
+    let probes = 0;
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cli_setup_status") {
+        probes += 1;
+        return probes === 1 ? new Promise((resolve) => { answerMount = resolve; }) : "signed_out";
+      }
+      if (cmd === "cli_setup_run") return "still_signed_out";
+      return undefined;
+    });
+    render(<CliSetupButton tool="claude" />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
+    await act(async () => answerMount("missing"));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByText("Install")).toBeNull();
+  });
+
   it("says neutral \"Setting up…\" while working when the state is unknown (LAC-10041)", async () => {
     let finish: (value: unknown) => void = () => {};
     mockCli(null, (cmd) => (cmd === "cli_setup_run" ? new Promise((resolve) => { finish = resolve; }) : undefined));

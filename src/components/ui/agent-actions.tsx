@@ -259,17 +259,27 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   const [hint, setHint] = useState("");
   const [cliStatus, setCliStatus] = useState<CliStatus | null>(null);
 
+  // Only the newest probe may set the state: a slow mount probe must not
+  // overwrite the post-press one, and nothing lands after unmount (LAC-10065).
+  const probeSeq = useRef(0);
+
   const probe = useCallback(async () => {
+    const seq = ++probeSeq.current;
+    let next: CliStatus | null = null;
     try {
       const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool });
-      setCliStatus(typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null);
+      next = typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null;
     } catch {
-      setCliStatus(null);
+      next = null;
     }
+    if (seq === probeSeq.current) setCliStatus(next);
   }, [tool]);
 
   useEffect(() => {
     void probe();
+    return () => {
+      probeSeq.current++;
+    };
   }, [probe]);
 
   const missing = cliStatus === "missing";
