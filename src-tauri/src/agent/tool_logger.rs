@@ -43,7 +43,8 @@ fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
 /// honest one. [`step_owner`] stays exported because `juno_mcp` needs it, but
 /// it takes the untrusted `tool_use_id` as an explicit parameter, so a gate
 /// reaching for an owner has to name it and can be grepped for.
-/// `gates_do_not_read_the_scoped_session` is that grep.
+/// `only_the_mcp_path_reaches_a_scoped_session` is that grep, and it scans
+/// every file rather than a list of gates, so a new one is caught by default.
 fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())
 }
@@ -2160,7 +2161,7 @@ mod tests {
         assert_eq!(tags.len(), 2);
     }
 
-    /// No gate reads the scoped session (LAC-10043).
+    /// Nothing but the MCP path reaches the scoped session (LAC-10043).
     ///
     /// `current_session_id` is module-private, so the ambient route to the
     /// owning session is a compile error. [`step_owner`] cannot be: the Claude
@@ -2176,37 +2177,53 @@ mod tests {
     /// and the one before this was an ESLint rule that found a whole
     /// `getUserMedia` pipeline the written rule had not stopped (LAC-3998).
     ///
-    /// Adding a gate means adding its file to `GATES`. If a gate genuinely
-    /// needs the owning session, that is a design change, not a list change.
+    /// It is an allowlist of *permitted callers*, not a list of gates to
+    /// check. Listing the gates would be the same prose rule one level down:
+    /// a fifth gate nobody added to the list would go unpoliced, and the list
+    /// would be maintained by a comment asking people to maintain it. Scanning
+    /// every file instead means a new gate is caught by default, and the only
+    /// way to read an owner is to argue for an entry here.
     #[test]
-    fn gates_do_not_read_the_scoped_session() {
-        // Paths relative to the crate root, which is where the gates live.
-        const GATES: [&str; 4] = [
-            "src/agent/tools/risk_classifier.rs",
-            "src/agent/tools/permission_policy.rs",
-            "src/agent/providers/cli_approval.rs",
-            "src/path_gate.rs",
+    fn only_the_mcp_path_reaches_a_scoped_session() {
+        // Files allowed to name a route to a scoped session, relative to
+        // `src/`, with the reason. Anything else that names one fails.
+        const ALLOWED: [&str; 3] = [
+            // Owns the routes.
+            "agent/tool_logger.rs",
+            // `owning_session`: the one real consumer, for the reason in
+            // `step_owner`'s doc comment.
+            "agent/providers/juno_mcp.rs",
+            // Tests covering the claim/release lifecycle.
+            "agent/providers/claude_cli.rs",
         ];
 
-        // Every spelling that reaches a scoped session. The private two are
-        // listed so that re-exporting one does not quietly reopen the route.
+        // Every spelling that reaches a scoped session. The two private ones
+        // are listed so re-exporting one does not quietly reopen the route.
         const MARKERS: [&str; 3] = ["step_owner", "current_session_id", "event_session"];
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut unreadable = Vec::new();
-        let mut reads = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut seen_allowed = Vec::new();
 
-        for rel in GATES {
-            // A renamed or deleted gate has to fail loudly. Skipping it would
-            // let this test pass while policing nothing.
-            let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
-                unreadable.push(rel);
+        for entry in walkdir::WalkDir::new(&src).into_iter().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(text) = std::fs::read_to_string(path) else {
                 continue;
             };
+
+            let mut hits = Vec::new();
             for (i, line) in text.lines().enumerate() {
                 let code = line.trim_start();
-                // The markers are named in this test and in the module header,
-                // so every comment form is skipped: //, /// and //!.
+                // The markers are named in this test and in the doc comments
+                // above, so every comment form is skipped: //, /// and //!.
                 if code.starts_with("//") {
                     continue;
                 }
@@ -2219,20 +2236,36 @@ mod tests {
                     if code[..at].ends_with('"') {
                         continue;
                     }
-                    reads.push(format!("{rel}:{}: {marker}", i + 1));
+                    hits.push(format!("{rel}:{}: {marker}", i + 1));
                 }
+            }
+
+            if hits.is_empty() {
+                continue;
+            }
+            if ALLOWED.contains(&rel.as_str()) {
+                seen_allowed.push(rel);
+            } else {
+                offenders.append(&mut hits);
             }
         }
 
         assert!(
-            unreadable.is_empty(),
-            "gate source unreadable, so this test proved nothing about it: {unreadable:?}. \
-             A renamed or moved gate needs its new path in GATES."
+            offenders.is_empty(),
+            "a file outside the MCP path reaches the scoped session, which turns a vendor \
+             `_meta` field Juno does not control into a capability (LAC-10043): {offenders:?}"
         );
+
+        // A stale entry is a standing exemption, so the allowlist has to
+        // shrink when a consumer goes away rather than quietly outliving it.
+        let stale: Vec<_> = ALLOWED
+            .iter()
+            .filter(|a| !seen_allowed.iter().any(|s| s.as_str() == **a))
+            .collect();
         assert!(
-            reads.is_empty(),
-            "a gate reads the scoped session, which turns a vendor `_meta` field Juno does \
-             not control into a capability (LAC-10043): {reads:?}"
+            stale.is_empty(),
+            "allowlist entry no longer reaches a scoped session, so it is an exemption for \
+             nothing -- delete it (or fix its path if the file moved): {stale:?}"
         );
     }
 }
