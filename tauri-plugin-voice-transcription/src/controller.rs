@@ -1106,6 +1106,7 @@ impl VoiceController {
                         &last_buffer_arc,
                         Some(committer),
                         committed,
+                        planner.last_cut_threshold(),
                         &last_commit,
                     );
 
@@ -1321,6 +1322,7 @@ impl VoiceController {
         last_buffer_arc: &Arc<Mutex<Option<Vec<f32>>>>,
         committer: Option<SegmentCommitter>,
         committed_samples: usize,
+        tail_pause_threshold: Option<f32>,
         last_commit: &Mutex<Option<CommitOutcome>>,
     ) {
         let released = Instant::now();
@@ -1368,6 +1370,7 @@ impl VoiceController {
             actual_rate,
             committer,
             committed_samples,
+            tail_pause_threshold,
             last_commit,
         );
         info!(
@@ -1408,13 +1411,17 @@ impl VoiceController {
     /// every outstanding segment decode, then decodes only the audio after
     /// the last cut, with the committed text as context, and joins. Without
     /// them, or if any segment failed, decodes the whole recording exactly
-    /// as before. Either way near-silent audio is not decoded at all.
+    /// as before. Either way near-silent audio is not decoded at all, and
+    /// neither is a tail that is only the rest of the pause the last cut was
+    /// made in (`tail_pause_threshold`, see
+    /// [`streaming_commit::is_rest_of_pause`]).
     fn final_transcript(
         session: &mut dyn TranscriptionSession,
         raw: &[f32],
         actual_rate: u32,
         committer: Option<SegmentCommitter>,
         committed_samples: usize,
+        tail_pause_threshold: Option<f32>,
         last_commit: &Mutex<Option<CommitOutcome>>,
     ) -> std::result::Result<String, String> {
         let tail_raw = raw
@@ -1439,6 +1446,18 @@ impl VoiceController {
 
         match committed {
             Some((texts, tail_raw)) => {
+                // Judged on the raw capture, where the planner measured the
+                // threshold, before any resampling.
+                if tail_pause_threshold.is_some_and(|threshold| {
+                    streaming_commit::is_rest_of_pause(tail_raw, actual_rate, threshold)
+                }) {
+                    info!(
+                        "[AudioThread] Streaming commit: {} segment(s) ready, the {:.2}s tail is the rest of a pause, not decoded",
+                        texts.len(),
+                        tail_raw.len() as f32 / actual_rate.max(1) as f32
+                    );
+                    return Ok(streaming_commit::join_segments(&texts));
+                }
                 let tail = resample_for_final(tail_raw, actual_rate)?;
                 info!(
                     "[AudioThread] Streaming commit: {} segment(s) ready, decoding a {:.2}s tail",
