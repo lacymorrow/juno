@@ -760,9 +760,12 @@ impl CodexCliBrain {
         );
 
         match failure {
-            Some(message) if accumulated.trim().is_empty() && spoken_blocks.is_empty() => {
-                Err(AgentError::LlmError(message))
-            }
+            Some(message) if accumulated.trim().is_empty() && spoken_blocks.is_empty() => Err(
+                match crate::agent::usage_limit::UsageLimit::from_reply(&message) {
+                    Some(limit) => AgentError::UsageLimit(limit),
+                    None => AgentError::LlmError(message),
+                },
+            ),
             _ => Ok(accumulated),
         }
     }

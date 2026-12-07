@@ -55,6 +55,10 @@ pub enum AgentError {
     /// it carries no prefix.
     #[error("{0}")]
     NoProvider(String),
+    /// The provider's plan, credit or spend cap ran out. Not a failure: the
+    /// turn ends with a plain line saying when it comes back.
+    #[error("Usage limit reached")]
+    UsageLimit(crate::agent::usage_limit::UsageLimit),
     /// A CLI provider is missing or signed out, and the person can fix it
     /// with one button (LAC-9324). `tool` and `problem` are the ids in
     /// `providers::cli_setup`; `message` is the diagnostic for logs and the

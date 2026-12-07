@@ -1941,6 +1941,37 @@ async fn execute_agent_internal(
                     }
                     ("Failed".to_string(), MAX_STEPS_REPLY.to_string())
                 }
+                AgentError::UsageLimit(limit) if !crate::cli::headless::is_headless_mode() => {
+                    // The plan ran out: not a failure. One plain line, when it
+                    // comes back, and a button that asks again. Silent: the
+                    // line is spoken once, by the reply itself.
+                    warn!("Agent run ended on a usage limit: {:?}", limit);
+                    let reply = crate::agent::usage_limit::reply(
+                        &limit,
+                        crate::connectivity::current().answerer(),
+                        &query,
+                        had_images,
+                    );
+                    let spoken = reply.spoken.clone();
+                    crate::agent::local_intents::emit_reply_message(
+                        &app_handle,
+                        reply,
+                        crate::constants::ui::agent_status::FINISHED,
+                    );
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        spoken,
+                    )
+                }
+                AgentError::UsageLimit(limit) => {
+                    // Headless: no bubble or button, but the same plain line
+                    // the app shows, not "Usage limit reached".
+                    warn!("Agent run ended on a usage limit: {:?}", limit);
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        limit.plain_line(crate::connectivity::current().answerer()),
+                    )
+                }
                 AgentError::LlmError(_) if is_network_error => {
                     // A lost connection is not a failure. End the turn with a
                     // plain answer saying what happened, spoken in whatever
