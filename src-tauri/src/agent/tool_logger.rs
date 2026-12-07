@@ -2196,11 +2196,16 @@ mod tests {
     ///   `step_owner` does not cover `STEP_OWNERS`: make either static `pub`
     ///   and a consumer reads the map or the task-local without ever naming a
     ///   marker.
-    /// * An allowed file may not re-export a route under another name. It is
-    ///   exempt, so a `pub fn owner_of(id)` added to one would hand the owner
-    ///   out, and the consumer would name nothing this scan looks for. That is
-    ///   the third assert rather than a line asking people not to, because a
-    ///   written rule is the thing this test exists to replace.
+    /// * An allowed file may not hand a route out under another name. It is
+    ///   exempt, so a `pub fn owner_of(id)` added to one gives the owner to any
+    ///   file, and the consumer names nothing this scan looks for. The third
+    ///   assert pins that surface rather than a line asking people not to,
+    ///   because a written rule is the thing this test exists to replace. It
+    ///   tests whether a public function returns anything while naming a
+    ///   route, not how its return type is spelled, so it also catches the
+    ///   likelier `-> Option<String>` wrapper that hands out the session
+    ///   identity alone; and a public item that is not a function may not name
+    ///   a route at all, which closes `pub use step_owner as who`.
     #[test]
     fn only_the_mcp_path_reaches_a_scoped_session() {
         // How much of an allowed file may name a route.
@@ -2236,10 +2241,18 @@ mod tests {
             "STEP_OWNERS",
         ];
 
-        // The whole public session surface of the allowed files: the one read
-        // route, and the write side, which takes an owner rather than handing
-        // one out.
-        const PUBLIC_SESSION_FNS: [&str; 2] = ["step_owner", "scope_session"];
+        // Every public function in an allowed file that may both name a route
+        // and return a value. Anything else that does is handing the owner out
+        // under a name no marker catches.
+        const PUBLIC_SESSION_FNS: [&str; 3] = [
+            // The one read route, for the reason in its doc comment.
+            "step_owner",
+            // The write side: it takes the owner and scopes it to a task.
+            "scope_session",
+            // Binds the session in scope to an id. Returns a guard with a
+            // private field and no accessor, so it hands out no session.
+            "claim_step",
+        ];
 
         // Where a file's own test module starts, as a 0-based line index.
         //
@@ -2286,6 +2299,20 @@ mod tests {
             } else {
                 Some(&name[..end])
             }
+        }
+
+        // Whether any line of `span` names a marker in code. Comments and
+        // the markers' own spellings inside string literals do not count,
+        // matching the file scan below.
+        fn names_a_marker(span: &[&str], markers: &[&str]) -> bool {
+            span.iter().any(|line| {
+                let code = line.trim_start();
+                !code.starts_with("//")
+                    && markers.iter().any(|marker| {
+                        code.find(marker)
+                            .is_some_and(|at| !code[..at].ends_with('"'))
+                    })
+            })
         }
 
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -2355,8 +2382,9 @@ mod tests {
                     // longer has, so it covers nothing in it.
                     None if !hits.is_empty() => {
                         offenders.push(format!(
-                            "{rel}: exempt for its `#[cfg(test)] mod tests` block, which this \
-                             file no longer has, so none of the hits below are exempt"
+                            "{rel}: exempt for its `#[cfg(test)] mod tests` block, and no \
+                             column-zero `mod tests {{` with `#[cfg(test)]` above it was \
+                             found, so none of the hits below are exempt"
                         ));
                         offenders.extend(hits.into_iter().map(|(_, hit)| hit));
                     }
@@ -2364,44 +2392,110 @@ mod tests {
                 },
             }
 
-            // An allowed file must not re-export a route under another name.
+            // An allowed file must not hand a route out under another name.
             // Only its production half can: a `pub fn` in `mod tests` is
             // reachable from nowhere else.
+            //
+            // The test is whether a public function *returns* anything while
+            // naming a route, not how its return type is spelled. Keying on
+            // `AgentSession` alone would have missed the likeliest shape --
+            // `pub fn owner_id_of(id) -> Option<String>` wrapping
+            // `step_owner`, which hands out exactly the session identity that
+            // making `current_session_id` private was meant to withhold. And
+            // pinning every `pub fn` in these files instead would red on each
+            // new event emitter, which is how a guard earns a `#[allow]`.
+            //
+            // Returning nothing is what makes the emitters safe rather than
+            // listed: `emit_tool_pending` and `emit_tool_pending_cleared` both
+            // read `current_session_id` to tag a row and hand nothing back, so
+            // they cannot leak and need no entry.
+            //
+            // Two limits, stated rather than papered over. A route reached
+            // through a *private* helper in the same file is invisible here
+            // unless the public wrapper's own return type names a session. And
+            // only a column-zero function's body is read, so a `pub fn` in an
+            // `impl` is covered by its signature alone. Both are narrower than
+            // the claim this test's name makes, which is why that name is
+            // about the MCP path and not about laundering.
             if matches!(exempt, Some(Exempt::WholeFile)) {
                 let production = &lines[..tests_start(&lines).unwrap_or(lines.len())];
-                let mut open: Option<(&str, String)> = None;
-                for line in production {
+                let mut idx = 0;
+                while idx < production.len() {
+                    let line = production[idx];
                     let code = line.trim_start();
                     if code.starts_with("//") {
+                        idx += 1;
                         continue;
                     }
-                    if open.is_none() {
-                        match public_fn_name(code) {
-                            Some(name) => open = Some((name, String::new())),
-                            None => continue,
-                        }
+
+                    // A public item that is not a function gets no entry at
+                    // all, so naming a route in one is always an offence. A
+                    // `pub use step_owner as who` is read by consumers under a
+                    // name no marker catches, and a `pub static` hands the map
+                    // itself out.
+                    if code.starts_with("pub")
+                        && public_fn_name(code).is_none()
+                        && names_a_marker(std::slice::from_ref(&code), &MARKERS)
+                    {
+                        offenders.push(format!(
+                            "{rel}:{}: a public item that is not a function names a route, so \
+                             consumers reach it under a name this scan cannot see",
+                            idx + 1
+                        ));
                     }
-                    if let Some((_, sig)) = open.as_mut() {
-                        sig.push_str(code);
-                        sig.push(' ');
-                    }
-                    let runaway = open.as_ref().is_some_and(|(_, sig)| sig.len() > 4096);
-                    // A signature ends at its body, or at the `;` of a
-                    // declaration. Nothing before either can hold a brace.
-                    if !(runaway || code.contains('{') || code.ends_with(';')) {
-                        continue;
-                    }
-                    let Some((name, sig)) = open.take() else {
+
+                    let Some(name) = public_fn_name(code) else {
+                        idx += 1;
                         continue;
                     };
-                    if runaway {
-                        offenders.push(format!(
-                            "{rel}: no end to `{name}`'s signature, so the public session \
-                             surface below was not read on this file"
-                        ));
-                    } else if sig.contains("AgentSession") {
-                        public_session_fns.push((format!("{rel}: {name}"), name.to_string()));
+
+                    // A signature ends at its body, or at the `;` of a
+                    // declaration. Nothing before either can hold a brace.
+                    let mut sig = String::new();
+                    let mut end = idx;
+                    while end < production.len() {
+                        let part = production[end].trim_start();
+                        sig.push_str(part);
+                        sig.push(' ');
+                        if part.contains('{') || part.ends_with(';') || sig.len() > 4096 {
+                            break;
+                        }
+                        end += 1;
                     }
+                    if end >= production.len() || sig.len() > 4096 {
+                        // Say so rather than pass because the runaway
+                        // swallowed the match.
+                        offenders.push(format!(
+                            "{rel}:{}: no end to `{name}`'s signature, so its public session \
+                             surface was not read",
+                            idx + 1
+                        ));
+                        idx += 1;
+                        continue;
+                    }
+
+                    let returns_value = sig
+                        .split('{')
+                        .next()
+                        .is_some_and(|before_body| before_body.contains("->"));
+
+                    // A column-zero function's closing brace is at column zero
+                    // too, the tree being rustfmt'd, so the body needs no
+                    // brace counting -- which string literals holding a brace
+                    // would otherwise defeat.
+                    let body_names_a_route = line.starts_with("pub") && {
+                        let mut close = end + 1;
+                        while close < production.len() && production[close] != "}" {
+                            close += 1;
+                        }
+                        names_a_marker(&production[(end + 1).min(close)..close], &MARKERS)
+                    };
+
+                    if sig.contains("AgentSession") || (returns_value && body_names_a_route) {
+                        public_session_fns
+                            .push((format!("{rel}:{}: {name}", idx + 1), name.to_string()));
+                    }
+                    idx = end + 1;
                 }
             }
         }
