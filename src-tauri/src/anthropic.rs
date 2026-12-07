@@ -2817,9 +2817,7 @@ mod approval_answer_tests {
 
 #[cfg(test)]
 mod cli_setup_card_tests {
-    use super::{
-        cli_setup_card, run_outcome_text, terminal_outcome, AgentError, FAILED_REPLY,
-    };
+    use super::{cli_setup_card, run_outcome_text, terminal_outcome, AgentError, FAILED_REPLY};
     use crate::agent::providers::cli_setup::retries_registered_here;
     use crate::agents::AgentSessionStatus;
 
