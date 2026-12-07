@@ -2558,6 +2558,13 @@ pub(super) struct PendingTools {
     /// Which gated tools ran this turn, for the permission-pin tripwire
     /// (LAC-8393). Rides here because both readers already carry this type.
     pub(super) gate: cli_gate_watch::GateWatch,
+    /// This turn's claims on the steps Juno's MCP server runs for it
+    /// (LAC-9971). Held here, and nowhere else, because this type is what
+    /// already guarantees a step is closed on every path: a claim is released
+    /// when its result arrives, when `stop_all` closes what is left, and on
+    /// `Drop`. A claim that outlived its turn would hand a finished session's
+    /// id to whatever used the same `tool_use` id next.
+    claimed: std::collections::HashMap<String, crate::agent::tool_logger::StepOwner>,
     /// Every terminal result this turn sent, in order, as (id, stopped). Lets a
     /// test with no `AppHandle` see what would have gone out.
     #[cfg(test)]
@@ -2572,6 +2579,7 @@ impl PendingTools {
             resolved: std::collections::HashSet::new(),
             interrupted: false,
             gate: cli_gate_watch::GateWatch::default(),
+            claimed: std::collections::HashMap::new(),
             #[cfg(test)]
             terminals: Vec::new(),
         }
@@ -2606,8 +2614,27 @@ impl PendingTools {
             })
     }
 
+    /// Hand this turn's session to the step `tool_use_id` names, for a step
+    /// Juno's MCP server runs on a task of its own (LAC-9971). A no-op when no
+    /// session is in scope.
+    ///
+    /// Idempotent, and that is load-bearing rather than tidy: a second claim
+    /// would insert a second guard under the same key, and dropping the one it
+    /// displaced would take the live entry with it. `begin_tool_step` is
+    /// documented as a no-op the second time for one id, and the whole-message
+    /// fallback does call it after the streamed path.
+    fn claim_out_of_band(&mut self, tool_use_id: &str) {
+        if self.claimed.contains_key(tool_use_id) {
+            return;
+        }
+        if let Some(owner) = crate::agent::tool_logger::claim_step(tool_use_id) {
+            self.claimed.insert(tool_use_id.to_string(), owner);
+        }
+    }
+
     /// Take `tool_use_id` out of flight because its result arrived.
     fn finish(&mut self, tool_use_id: &str) -> Option<PendingTool> {
+        self.claimed.remove(tool_use_id);
         self.map.remove(tool_use_id)
     }
 
@@ -2656,6 +2683,10 @@ impl PendingTools {
     /// closing a turn after an interrupt, the fall back to `--resume`, a dead
     /// process, a dropped future. Steps that already have a terminal result are skipped.
     pub(super) fn stop_all(&mut self) {
+        // Nothing is still running, so no step still owns a session. Cleared
+        // for every id, not only the durable ones: a `computer` step never
+        // becomes durable, and it is the only kind that claims.
+        self.claimed.clear();
         let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
         for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
             if !self.mark_resolved(&tool_use_id, true) {
@@ -2736,8 +2767,23 @@ pub(super) fn begin_tool_step(
     // tripwire learns them here too. Announcing twice is harmless: it is a map.
     pending_tools.gate.tool_started(tool_use_id, name);
     let label = friendly_tool_name(name).to_string();
+    // `computer` is the one tool Juno runs for the CLI rather than watching the
+    // CLI run, and it runs on an axum task that belongs to no session. This is
+    // the last place inside the turn that sees the id before the CLI calls the
+    // tool with it, so the owner is recorded here (LAC-9971). The row itself
+    // still belongs to the MCP server, which writes a richer one.
+    //
+    // It is also the only MCP tool that needs this: the Mac app, settings and
+    // schedule tools emit no step events of their own, so the rows they get
+    // are the renderer's, written inside the turn's scope and tagged already.
+    if label == "computer" {
+        // Announced so its result can close it and take its indicator down.
+        pending_tools.announced_entry(tool_use_id, &label);
+        pending_tools.claim_out_of_band(tool_use_id);
+        return;
+    }
     let entry = pending_tools.announced_entry(tool_use_id, &label);
-    if entry.durable || label == "computer" {
+    if entry.durable {
         return;
     }
     entry.durable = true;
@@ -3609,6 +3655,172 @@ mod tests {
             clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
         }
         assert!(pending_tools.is_empty());
+    }
+
+    /// A session to run a turn for. Ids are per-test strings: the step-owner
+    /// map is process-wide and tests share a process.
+    async fn a_session() -> std::sync::Arc<crate::agents::AgentSession> {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            std::sync::Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        match registry.create("t".to_string()).await {
+            Ok(session) => session,
+            Err(e) => panic!("could not create a test session: {e}"),
+        }
+    }
+
+    /// The CLI runs `computer` through Juno's MCP server, on a task that is
+    /// inside no session scope, so the turn records who owns the step before
+    /// the CLI calls it. Still no durable row: the server writes the richer
+    /// one (LAC-9971).
+    #[tokio::test]
+    async fn a_computer_step_hands_its_session_to_the_mcp_server() {
+        let session = a_session().await;
+        let want = session.id().to_string();
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-computer",
+                "mcp__juno__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+
+        let owner = crate::agent::tool_logger::step_owner("owner-computer");
+        assert_eq!(
+            owner.map(|s| s.id().to_string()),
+            Some(want),
+            "the step should name the session whose turn asked for it"
+        );
+        let step = pending_tools.get("owner-computer").expect("announced");
+        assert!(!step.durable, "computer still writes its own row");
+
+        // The result arrives: the step is over, so it owns nothing.
+        let result = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "owner-computer", "content": "ok"}]}});
+        clear_finished_tools(&result, &None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-computer").is_none(),
+            "a finished step must release its claim"
+        );
+    }
+
+    /// A tool Juno only watches the CLI run needs no owner handed to it: its
+    /// rows are written by the renderer, inside the turn's own scope.
+    #[tokio::test]
+    async fn a_step_juno_does_not_run_claims_nothing() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-bash",
+                "Bash",
+                serde_json::json!({"command": "git status"}),
+            );
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-bash").is_none());
+        let step = pending_tools.get("owner-bash").expect("announced");
+        assert!(step.durable, "Bash still opens its durable row");
+    }
+
+    /// `begin_tool_step` is documented as a no-op the second time for one id,
+    /// and the whole-message fallback does call it after the streamed path. A
+    /// second claim would displace the first guard, and dropping the displaced
+    /// one would take the live entry out of the map with it.
+    #[tokio::test]
+    async fn claiming_one_computer_step_twice_keeps_its_owner() {
+        let session = a_session().await;
+        let want = session.id().to_string();
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            for _ in 0..2 {
+                begin_tool_step(
+                    &None,
+                    &mut pending_tools,
+                    "owner-twice",
+                    "mcp__juno__computer",
+                    serde_json::json!({"action": "screenshot"}),
+                );
+            }
+        })
+        .await;
+        assert_eq!(
+            crate::agent::tool_logger::step_owner("owner-twice").map(|s| s.id().to_string()),
+            Some(want),
+            "the second claim must not evict the first"
+        );
+    }
+
+    /// `stop_all` releases claims **without** the turn being dropped, which is
+    /// the live production path: `clear_pending_tools` winds a turn down
+    /// through `&mut`, so `Drop` has not run when it returns. Separate from the
+    /// drop test below because that one cannot tell the two releases apart —
+    /// the gate on this PR found the `stop_all` clear had no test at all and
+    /// read as redundant with `Drop`. `pending_tools` is deliberately used
+    /// after the assert, so it is provably still alive and `Drop` cannot be
+    /// what released the claim.
+    #[tokio::test]
+    async fn winding_a_turn_down_releases_its_claims_without_dropping_it() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                "owner-stopall",
+                "mcp__juno__computer",
+                serde_json::json!({"action": "screenshot"}),
+            );
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-stopall").is_some());
+
+        clear_pending_tools(&None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-stopall").is_none(),
+            "stop_all must release claims; Drop has not run yet"
+        );
+        // Still alive, so the release above was not a drop.
+        assert!(
+            pending_tools.is_empty(),
+            "winding down also empties the in-flight map"
+        );
+    }
+
+    /// A turn that ends without the result arriving — Escape, a dead process,
+    /// a dropped future — still releases what it claimed. A claim that
+    /// outlived its turn would pin a finished session and hand its id to
+    /// whatever reused the `tool_use` id next.
+    #[tokio::test]
+    async fn a_turn_that_ends_releases_what_it_claimed() {
+        let session = a_session().await;
+        {
+            let mut pending_tools = PendingTools::new(None);
+            crate::agent::tool_logger::scope_session(session, async {
+                begin_tool_step(
+                    &None,
+                    &mut pending_tools,
+                    "owner-dropped",
+                    "mcp__juno__computer",
+                    serde_json::json!({"action": "screenshot"}),
+                );
+            })
+            .await;
+            assert!(crate::agent::tool_logger::step_owner("owner-dropped").is_some());
+        }
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-dropped").is_none(),
+            "dropping the turn's bookkeeping must release its claims"
+        );
     }
 
     /// Escape mid-step. The CLI answers the interrupt by closing the running
