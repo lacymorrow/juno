@@ -11,6 +11,7 @@
 
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
+use crate::agent::tools::path_security::{canonicalize_lenient, sensitive_path_reason};
 use crate::constants::agent;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -25,6 +26,12 @@ const MAX_N: usize = 10;
 const ITERATIONS: usize = 12;
 const MAX_DECODE_EDGE: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+/// Largest file we read at all. A 48 MP HEIC-turned-PNG is ~100 MB; past
+/// this the bytes are not a photo someone pasted.
+const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// A cluster under this share of the frame is noise (a lamp highlight, a
+/// stray pixel), not a color anyone would paint with.
+const MIN_SHARE_PCT: f32 = 1.0;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DominantColor {
@@ -139,6 +146,8 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
 
     let mut out: Vec<(u32, DominantColor)> = (0..k)
         .filter(|i| counts[*i] > 0)
+        // Keep noise out, but never return nothing for a real image.
+        .filter(|i| k == 1 || (counts[*i] as f32 / count) * 100.0 >= MIN_SHARE_PCT)
         .map(|i| {
             let c = counts[i] as f32;
             let rgb = [
@@ -369,7 +378,21 @@ async fn exec(input: Value) -> Result<Value, String> {
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_N);
 
-    let path = expand_tilde(image_arg);
+    let path = canonicalize_lenient(&expand_tilde(image_arg));
+    // Same deny list every file tool uses: a prompt-injected path must not
+    // be able to probe ~/.ssh and friends, even though only colors come back.
+    if let Some(reason) = sensitive_path_reason(&path) {
+        return Err(format!("refusing to read {path:?}: {reason}"));
+    }
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("read image {path:?}: {e}"))?
+        .len();
+    if size > MAX_FILE_BYTES {
+        return Err(format!(
+            "image {path:?} is {size} bytes, over the {MAX_FILE_BYTES} byte limit"
+        ));
+    }
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| format!("read image {path:?}: {e}"))?;
@@ -433,9 +456,10 @@ mod tests {
         let a = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
         let b = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(a, b);
-        assert_eq!(a.len(), 6);
+        assert!((3..=6).contains(&a.len()), "{a:?}");
+        // Clusters under 1% are dropped, so the kept shares can fall a little short.
         let total: u32 = a.iter().map(|c| c.share).sum();
-        assert!((97..=103).contains(&total), "shares sum to ~100: {total}");
+        assert!((90..=103).contains(&total), "shares sum to ~100: {total}");
     }
 
     #[test]
@@ -443,6 +467,42 @@ mod tests {
         let bytes = png(10, 10, |x, _| if x < 5 { [255, 0, 0] } else { [0, 0, 255] });
         assert_eq!(dominant_colors(&bytes, 0).map(|c| c.len()), Ok(1));
         assert_eq!(dominant_colors(&bytes, 50).map(|c| c.len()), Ok(2));
+    }
+
+    #[test]
+    fn transparent_pixels_are_not_part_of_the_palette() {
+        // Left half opaque red, right half fully transparent green.
+        let img = image::RgbaImage::from_fn(96, 96, |x, _| {
+            if x < 48 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 255, 0, 0])
+            }
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("encode png: {e}"));
+        let colors = dominant_colors(&bytes, 4).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(colors.len(), 1, "{colors:?}");
+        assert_eq!(colors[0].hex, "#FF0000");
+        assert_eq!(colors[0].share, 100);
+        assert_eq!(colors[0].region, "left");
+    }
+
+    #[test]
+    fn a_speck_under_one_percent_is_noise_not_a_swatch() {
+        // 96x96 = 9216 px; a 6x6 white speck is 0.4% of the frame.
+        let bytes = png(96, 96, |x, y| {
+            if x < 6 && y < 6 {
+                [255, 255, 255]
+            } else {
+                [0x3B, 0x5B, 0x8C]
+            }
+        });
+        let colors = dominant_colors(&bytes, 4).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(colors.len(), 1, "{colors:?}");
+        assert_eq!(colors[0].hex, "#3B5B8C");
     }
 
     #[test]
