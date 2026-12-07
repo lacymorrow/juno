@@ -7,7 +7,7 @@
 //! Over a dark window that is black on black, and the person's contact with
 //! Juno was a voice from nowhere saying hello.
 //!
-//! Now, every time the bar comes onto the screen at launch (and when setup
+//! Now, each time the bar comes onto the screen at launch (and when setup
 //! ends, which is the first such time), a transparent click-through window
 //! opens around the spot where the bar is about to land. Smoke gathers there,
 //! the bar is shown underneath it while it is dense, and the smoke clears. The
@@ -21,6 +21,14 @@
 //! `bar_at_ms` whether or not the frontend got as far as drawing. If anything
 //! about the reveal cannot be arranged, the bar is shown the plain way, with no
 //! word to the person: she simply appears, as she always did.
+//!
+//! Two of those "cannot be arranged" answers are the person's rather than an
+//! accident, and [`reveal`] asks them first, before anything is built or
+//! moved: the "Launch animation" switch (`floating_bar.launch_animation`, on
+//! by default) and macOS Reduce Motion, which skips the smoke whatever the
+//! switch says because it is the person asking every app for less movement.
+//! Either way the bar appears at once and the greeting still gets its beat, so
+//! turning the smoke off never costs the hello as well.
 //!
 //! The smoke keeps clear of the screen edge. The bar docks in a well, which
 //! may be a corner, an edge midpoint or the centre, so the plan carries an
@@ -460,6 +468,33 @@ fn build_window(app: &AppHandle, rect: Rect) -> Result<tauri::WebviewWindow, Str
     Ok(window)
 }
 
+/// Is the launch reveal switched on? An unreadable store counts as on, the
+/// behaviour every install had before there was a switch.
+async fn launch_animation_on(app: &AppHandle) -> bool {
+    match crate::settings::manager::SettingsManager::new(app.clone()) {
+        Ok(manager) => manager
+            .get_floating_bar_settings()
+            .await
+            .map(|bar| bar.launch_animation)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// Save the "Launch animation" switch. Used by the Settings window and by the
+/// agent's `settings` tool.
+#[tauri::command]
+pub async fn set_launch_animation(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = crate::settings::manager::SettingsManager::new(app.clone())
+        .map_err(|e| format!("Failed to initialize settings manager: {e}"))?;
+    manager
+        .update_floating_bar_settings(|bar| bar.launch_animation = enabled)
+        .await
+        .map_err(|e| format!("Failed to save floating bar settings: {e}"))?;
+    info!("[Intro] Launch animation set to {enabled}");
+    Ok(())
+}
+
 /// Build the intro window around the bar's spot, run the clock, and put the
 /// bar up on time. Returns only once the sequence is over.
 ///
@@ -468,6 +503,21 @@ fn build_window(app: &AppHandle, rect: Rect) -> Result<tauri::WebviewWindow, Str
 /// starts, so the first frame drawn is the first frame seen. If the frontend
 /// never asks, the bar is shown at [`READY_WAIT`] and the window goes away.
 async fn reveal(app: &AppHandle) -> Result<(), String> {
+    // Both ways of saying "no smoke", before anything is built or moved. The
+    // caller's error path is what "no reveal" means: the bar is shown plainly
+    // and the greeting still gets its beat, so turning the animation off never
+    // costs the person the hello as well.
+    //
+    // Reduce Motion wins over the switch, in that direction only: the system
+    // preference is the person asking every app for less movement, so it skips
+    // the smoke even with the switch on. It cannot force the smoke on.
+    if crate::platform::reduce_motion::reduce_motion() {
+        return Err("macOS Reduce Motion is on".into());
+    }
+    if !launch_animation_on(app).await {
+        return Err("the launch animation is off".into());
+    }
+
     let bar = app
         .get_webview_window(window_labels::FLOATING_BAR)
         .ok_or("no floating bar")?;
@@ -751,5 +801,51 @@ mod tests {
     fn without_regions_the_pill_is_assumed_centred_in_the_bar_window() {
         let p = fallback_pill((100.0, 50.0), (88.0, 48.0));
         assert_eq!((p.x, p.y, p.w, p.h), (116.0, 66.0, 56.0, 16.0));
+    }
+
+    #[test]
+    fn the_launch_animation_is_on_unless_turned_off() {
+        assert!(crate::settings::FloatingBarSettings::default().launch_animation);
+    }
+
+    /// Reset writes the defaults back, so "survives Reset" is this assertion
+    /// plus the one above: the reveal reads the setting at the reveal itself
+    /// and caches nothing, so there is no stale copy for a reset to miss.
+    #[test]
+    fn a_store_from_before_the_switch_keeps_the_reveal() {
+        let mut value = serde_json::to_value(crate::settings::FloatingBarSettings::default())
+            .expect("default FloatingBarSettings serializes");
+        value
+            .as_object_mut()
+            .expect("FloatingBarSettings is an object")
+            .remove("launch_animation");
+        let back: crate::settings::FloatingBarSettings =
+            serde_json::from_value(value).expect("an old store parses");
+        assert!(back.launch_animation);
+    }
+
+    #[test]
+    fn an_explicit_off_survives_a_round_trip() {
+        let off = crate::settings::FloatingBarSettings {
+            launch_animation: false,
+            ..crate::settings::FloatingBarSettings::default()
+        };
+        let json = serde_json::to_value(&off).expect("serializes");
+        let back: crate::settings::FloatingBarSettings =
+            serde_json::from_value(json).expect("parses");
+        assert!(!back.launch_animation);
+    }
+
+    /// The switch and `enable_animations` are separate fields: turning the
+    /// reveal off must not read as "no animations anywhere", which is what
+    /// reusing that older, inert field would have meant.
+    #[test]
+    fn the_switch_is_not_the_older_enable_animations_field() {
+        let off = crate::settings::FloatingBarSettings {
+            launch_animation: false,
+            ..crate::settings::FloatingBarSettings::default()
+        };
+        assert!(!off.launch_animation);
+        assert!(off.enable_animations);
     }
 }

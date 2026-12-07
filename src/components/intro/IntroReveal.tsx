@@ -51,8 +51,13 @@ export const IntroReveal = () => {
       } catch {
         return;
       }
-      // The backend's clock is running either way; with Reduce Motion the
-      // bar simply arrives on time with nothing drawn around it.
+      // Rust reads Reduce Motion too and normally skips the reveal outright,
+      // so the bar appears at once rather than waiting out a clock with
+      // nothing drawn around it (`platform::reduce_motion`). This stays as the
+      // backstop for the case Rust cannot catch: its answer is resolved on the
+      // main thread at launch, so Reduce Motion switched on mid-session is
+      // seen here first. Then the old behaviour applies and the bar arrives on
+      // time with an empty window.
       if (cancelled || prefersReducedMotion()) return;
 
       try {

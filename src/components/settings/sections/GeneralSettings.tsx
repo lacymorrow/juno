@@ -25,6 +25,8 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
   const [cursorColorSaving, setCursorColorSaving] = useState(false);
   const [launchGreeting, setLaunchGreeting] = useState(true);
   const [launchGreetingSaving, setLaunchGreetingSaving] = useState(false);
+  const [launchAnimation, setLaunchAnimation] = useState(true);
+  const [launchAnimationSaving, setLaunchAnimationSaving] = useState(false);
 
   // Load auto-launch status on component mount
   useEffect(() => {
@@ -38,9 +40,13 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         const barSettings = await invoke<{
           follow_cursor_display?: boolean;
           agent_cursor_color?: string;
+          launch_animation?: boolean;
         }>(COMMANDS.SETTINGS_GET_FLOATING_BAR_SETTINGS);
         if (typeof barSettings?.follow_cursor_display === "boolean") {
           setFollowCursorDisplay(barSettings.follow_cursor_display);
+        }
+        if (typeof barSettings?.launch_animation === "boolean") {
+          setLaunchAnimation(barSettings.launch_animation);
         }
         if (typeof barSettings?.agent_cursor_color === "string") {
           setCursorColor(barSettings.agent_cursor_color);
@@ -160,6 +166,24 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
     }
   };
 
+  const handleLaunchAnimationChange = async (enabled: boolean) => {
+    if (launchAnimationSaving) return;
+    const previous = launchAnimation;
+    setLaunchAnimation(enabled);
+    setLaunchAnimationSaving(true);
+    try {
+      await invoke(COMMANDS.INTRO_SET_LAUNCH_ANIMATION, { enabled });
+    } catch (error) {
+      console.error("Failed to update launch animation:", error);
+      setLaunchAnimation(previous);
+      toast.error("Failed to update setting", {
+        description: error as string,
+      });
+    } finally {
+      setLaunchAnimationSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <SettingsGroup
@@ -225,6 +249,18 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             checked={launchGreeting}
             onCheckedChange={handleLaunchGreetingChange}
             disabled={launchGreetingSaving}
+          />
+        </SettingsRow>
+        <SettingsRow
+          htmlFor="launch-animation"
+          label="Launch animation"
+          description="Smoke gathers and clears as the bar arrives. Off, she appears at once."
+        >
+          <Switch
+            id="launch-animation"
+            checked={launchAnimation}
+            onCheckedChange={handleLaunchAnimationChange}
+            disabled={launchAnimationSaving}
           />
         </SettingsRow>
       </SettingsGroup>

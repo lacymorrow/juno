@@ -545,6 +545,11 @@ pub mod greeting {
     pub const SET_LAUNCH_GREETING: &str = "set_launch_greeting";
 }
 
+/// The launch reveal (the smoke that clears as the bar arrives)
+pub mod intro {
+    pub const SET_LAUNCH_ANIMATION: &str = "set_launch_animation";
+}
+
 /// Sound effects
 pub mod sound {
     pub const GET_SOUND_ENABLED: &str = "get_sound_enabled";

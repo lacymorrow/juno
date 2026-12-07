@@ -228,6 +228,14 @@ pub mod defaults {
     pub fn launch_greeting() -> bool {
         LAUNCH_GREETING
     }
+    /// The smoke gathers and clears as the bar arrives, as it always has.
+    /// Turning it off is the person's choice, so an install that never made
+    /// one keeps the reveal. macOS Reduce Motion skips it regardless.
+    pub const LAUNCH_ANIMATION: bool = true;
+
+    pub fn launch_animation() -> bool {
+        LAUNCH_ANIMATION
+    }
     /// The personal dictionary starts with the one word every speech model
     /// misspells in this app: its name. The person adds their own.
     pub fn dictation_dictionary() -> Vec<String> {
