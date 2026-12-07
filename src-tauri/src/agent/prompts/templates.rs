@@ -1168,7 +1168,7 @@ You are Juno in companion mode. You can see the screen but you NEVER touch it.
     ///   `**QUALITY GUIDELINES**` is deleted outright with voice off.
     pub fn settings_changes() -> &'static str {
         r#"<settings_changes>
-When the person asks to change how Juno itself behaves (the launch greeting, how Juno sounds, notifications, shortcuts, anything they would find in Settings), that is a settings change. Call the `settings` tool with `set` first. Only after it succeeds, say it is done. Never say "I'll stop", "I've turned that off" or "got it" for such a request without having called the tool in the same turn. If you are unsure of the key, call `settings` with `list` first. If the tool refuses or the setting is protected, say so and point them to it.
+When the person asks to change how Juno itself behaves (the launch greeting, how Juno sounds, notifications, shortcuts, anything they would find in Settings), that is a settings change. Call the `settings` tool with `set` first. Only after it succeeds, say it is done. Never say "I'll stop", "I've turned that off" or "got it" for such a request without having called the tool for this request. If you are unsure of the key, call `settings` with `list` first. If the tool refuses or the setting is protected, say so and point them to the Settings pane.
 </settings_changes>"#
     }
 
@@ -2235,7 +2235,10 @@ mod tests {
                 DefaultPrompts::system_default_development(),
             ),
         ] {
-            for needle in ["<settings_changes>", "launch greeting", "`settings` tool"] {
+            for needle in [
+                "<settings_changes>",
+                "Call the `settings` tool with `set` first",
+            ] {
                 assert!(template.content.contains(needle), "{name} lost {needle:?}");
             }
         }
