@@ -108,8 +108,9 @@ pub fn claim_step(tool_use_id: &str) -> Option<StepOwner> {
 /// The one exported route to a scoped session, and `juno_mcp::owning_session`
 /// is meant to be its only caller. That is not a compile error, so it is held
 /// by `only_the_mcp_path_reaches_a_scoped_session` instead: adding a caller
-/// outside the MCP path, or a public wrapper in this file that returns what
-/// this returns, fails that test rather than this one.
+/// outside the MCP path, or a public function in this file that names a route
+/// and returns a value, whatever it returns, fails that test rather than this
+/// one.
 pub fn step_owner(tool_use_id: &str) -> Option<Arc<crate::agents::AgentSession>> {
     STEP_OWNERS.lock().ok()?.get(tool_use_id).cloned()
 }
@@ -2466,16 +2467,23 @@ mod tests {
                     // declaration. Nothing before either can hold a brace.
                     let mut sig = String::new();
                     let mut end = idx;
+                    // Tracked rather than inferred from `end`: a signature
+                    // that ends on the last line of the region leaves `end`
+                    // in bounds, and testing `end >= len` would have called
+                    // that a runaway. Only reachable in a file with no test
+                    // module, since the region stops above one.
+                    let mut found_end = false;
                     while end < production.len() {
                         let part = production[end].trim_start();
                         sig.push_str(part);
                         sig.push(' ');
                         if part.contains('{') || part.ends_with(';') || sig.len() > 4096 {
+                            found_end = true;
                             break;
                         }
                         end += 1;
                     }
-                    if end >= production.len() || sig.len() > 4096 {
+                    if !found_end || sig.len() > 4096 {
                         // Say so rather than pass because the runaway
                         // swallowed the match.
                         offenders.push(format!(
@@ -2487,6 +2495,15 @@ mod tests {
                         continue;
                     }
 
+                    // Any `->` ahead of the body. An argument type can hold
+                    // one (`pub fn f(cb: impl Fn() -> u8)` returns nothing),
+                    // so this over-reads, which costs a false red and never a
+                    // false green. Closing the parameter list by paren depth
+                    // instead would still misread `fn f<T: Fn() -> u8>(x: T)`,
+                    // where the parens sit in a generic bound, and a real fix
+                    // is a `syn` parse rather than a longer heuristic. The
+                    // failure message names the rule so a false red reads as
+                    // one.
                     let returns_value = sig
                         .split('{')
                         .next()
@@ -2564,10 +2581,13 @@ mod tests {
         assert_eq!(
             found,
             want,
-            "the public session surface of the allowlisted files changed (LAC-10064). One too \
-             many re-exports a route under a name this scan does not look for; one too few \
-             means a route went away and its entry above should go with it. Found: \
-             {:?}",
+            "the public session surface of the allowlisted files changed (LAC-10064). The rule \
+             is that a public fn in one of these files may not both name a route and return a \
+             value unless it is listed above: one too many hands the owner out under a name no \
+             marker catches, and one too few means a route went away and its entry should go \
+             with it. A fn whose *argument* type holds a `->` reads as returning a value here, \
+             so if the extra one does not in fact return anything, that is this test \
+             over-reading and the entry is the fix. Found: {:?}",
             public_session_fns
                 .iter()
                 .map(|(where_, _)| where_.as_str())
