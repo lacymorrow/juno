@@ -2492,17 +2492,34 @@ mod tests {
                         .next()
                         .is_some_and(|before_body| before_body.contains("->"));
 
-                    // A column-zero function's closing brace is at column zero
-                    // too, the tree being rustfmt'd, so the body needs no
-                    // brace counting -- which string literals holding a brace
-                    // would otherwise defeat.
-                    let body_names_a_route = line.starts_with("pub") && {
-                        let mut close = end + 1;
-                        while close < production.len() && production[close] != "}" {
-                            close += 1;
-                        }
-                        names_a_marker(&production[(end + 1).min(close)..close], &MARKERS)
-                    };
+                    // The body, read without brace counting -- which a string
+                    // literal holding a brace would defeat. A column-zero
+                    // function's closing brace is at column zero too, the tree
+                    // being rustfmt'd, so the span is unambiguous.
+                    //
+                    // The signature line can hold the whole body, and that is
+                    // the shape that slipped through: a one-line
+                    // `pub fn f(i) -> Option<String> { step_owner(i) }` keeps
+                    // its only marker on the line this used to skip, and the
+                    // forward scan then ran on into the *next* function. So
+                    // read what follows the `{`, and stop there when the line
+                    // closes the body itself.
+                    let body_names_a_route =
+                        line.starts_with("pub") && production[end].contains('{') && {
+                            let opens = production[end];
+                            let inline = opens.split_once('{').map_or("", |(_, body)| body);
+                            let rest: &[&str] = if inline.trim_end().ends_with('}') {
+                                &[]
+                            } else {
+                                let mut close = end + 1;
+                                while close < production.len() && production[close] != "}" {
+                                    close += 1;
+                                }
+                                &production[(end + 1).min(close)..close]
+                            };
+                            names_a_marker(std::slice::from_ref(&inline), &MARKERS)
+                                || names_a_marker(rest, &MARKERS)
+                        };
 
                     if sig.contains("AgentSession") || (returns_value && body_names_a_route) {
                         public_session_fns
