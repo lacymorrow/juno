@@ -45,10 +45,16 @@ pub fn prime() {
     }
 }
 
-/// Has the person asked for less movement? Reads the system preference
-/// directly when it happens to be on the main thread, so a change during the
-/// session is picked up there, and the cache otherwise. False when nothing has
-/// resolved it, which is the behaviour Juno always had.
+/// Has the person asked for less movement?
+///
+/// **In practice this is the value read at launch.** The only caller today is
+/// the launch reveal, which runs on a spawned task, so it takes the cached
+/// branch every time; a change made mid-session is not seen here. The
+/// main-thread branch below refreshes the cache for a caller that does run
+/// there, which is the shape LAC-10068 needs and the pattern the backend
+/// guide prescribes — it is not a claim that this function is live-updating.
+///
+/// False when nothing has resolved it, which is the behaviour Juno always had.
 pub fn reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     {

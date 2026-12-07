@@ -353,10 +353,16 @@ fn start_reveal(app: &AppHandle, preferences: Preferences) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(reason) = reveal(&app, preferences).await {
-            // Why the smoke did not happen explains a difference the person
-            // can see, so it is not a `debug!` line they would have to go
-            // looking for. Once per reveal.
-            info!("[Intro] No reveal ({}); showing the bar plainly", reason);
+            // A skip the person chose explains a difference they can see, so
+            // it is worth an `info!` they do not have to go looking for. The
+            // other reasons are failures to arrange the reveal (no display,
+            // no window) and were `debug!` before the switch existed; raising
+            // those too would make every plain-show noisier for nothing.
+            if is_a_choice(&reason) {
+                info!("[Intro] No reveal ({}); showing the bar plainly", reason);
+            } else {
+                debug!("[Intro] No reveal ({}); showing the bar plainly", reason);
+            }
             show_bar_plainly(&app);
             give_greeting_beat();
             // A reveal that gave up early may hold a window it never used
@@ -510,12 +516,24 @@ fn skip_reason(
         return None;
     }
     if reduce_motion {
-        Some("macOS Reduce Motion is on")
+        Some(SKIP_REDUCE_MOTION)
     } else if !switch_on {
-        Some("the launch animation is off")
+        Some(SKIP_SWITCH_OFF)
     } else {
         None
     }
+}
+
+/// The person asked macOS for less movement.
+const SKIP_REDUCE_MOTION: &str = "macOS Reduce Motion is on";
+/// The person turned "Animate her arrival" off.
+const SKIP_SWITCH_OFF: &str = "the launch animation is off";
+
+/// Did the person ask for this skip, or did the reveal simply fail to happen?
+/// Only the first is worth an `info!`: the rest are the pre-existing
+/// cannot-arrange-it paths, which logged at `debug!` before this switch.
+fn is_a_choice(reason: &str) -> bool {
+    reason == SKIP_REDUCE_MOTION || reason == SKIP_SWITCH_OFF
 }
 
 /// Is the launch reveal switched on? An unreadable store counts as on, the
@@ -950,6 +968,25 @@ mod tests {
     /// person's standing preference is its answer. Every input that skips
     /// under `Honour` must go ahead under `Override`, or the one control
     /// whose purpose is to show the sequence shows nothing.
+    /// The log level is chosen from the reason string, so the classifier has
+    /// to recognise everything [`skip_reason`] can return. A new reason added
+    /// as a bare literal rather than a `SKIP_*` const would log at `debug!`
+    /// and go unexplained; this reddens instead.
+    #[test]
+    fn every_reason_the_decision_gives_is_a_choice_the_log_explains() {
+        for (reduce, switch_on) in [(true, true), (true, false), (false, false)] {
+            let reason = skip_reason(Honour, reduce, switch_on)
+                .expect("a skip is expected for this combination");
+            assert!(
+                is_a_choice(reason),
+                "{reason:?} is a preference skip but would log at debug!"
+            );
+        }
+        // A failure to arrange the reveal is not a choice, so it stays at
+        // `debug!` the way it did before the switch existed.
+        assert!(!is_a_choice("no display to put it on"));
+    }
+
     #[test]
     fn replay_overrides_reduce_motion_and_the_switch() {
         for (reduce, switch_on) in [(true, true), (true, false), (false, false), (false, true)] {
