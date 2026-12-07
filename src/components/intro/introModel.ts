@@ -77,15 +77,6 @@ export interface IntroUniforms {
   uRelief: number;
 }
 
-/** Does this person prefer reduced motion? Unknown counts as no. */
-export const prefersReducedMotion = (): boolean => {
-  try {
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  } catch {
-    return false;
-  }
-};
-
 /**
  * Turn the plan into the first frame's uniforms.
  *
