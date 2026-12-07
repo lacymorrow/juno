@@ -99,6 +99,15 @@ describe("Actions", () => {
 describe("CliSetupButton", () => {
   beforeEach(() => mockedInvoke.mockReset());
 
+  it("ignores a model-set label: the text comes from the problem (LAC-9836)", () => {
+    const { unmount } = render(<CliSetupButton tool="claude" problem="missing" label="Continue" />);
+    expect(screen.getByRole("button", { name: "Install" })).toBeTruthy();
+    expect(screen.queryByText("Continue")).toBeNull();
+    unmount();
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Continue" />);
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
   it("runs the setup in Rust and sends the refused message again", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) =>
       cmd === "cli_setup_run" ? { ready: { retry: "what is on my screen", conversation: "conv-a" } } : undefined,
@@ -109,7 +118,7 @@ describe("CliSetupButton", () => {
       expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", {
         query: "what is on my screen",
         conversation: "conv-a",
-        retry: "r-1",
+        retryId: "r-1",
       }),
     );
     expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: "r-1" });
@@ -129,14 +138,15 @@ describe("CliSetupButton", () => {
         <CliSetupButton tool="claude" problem="signed_out" label="Sign in B" retry="r-b" />
       </>,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Sign in A" }));
+    const [buttonA, buttonB] = screen.getAllByRole("button", { name: "Sign in" });
+    fireEvent.click(buttonA);
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retry: "r-a" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from a", conversation: "conv-a", retryId: "r-a" }),
     );
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", { query: "from a" });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in B" }));
+    fireEvent.click(buttonB);
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retry: "r-b" }),
+      expect(mockedInvoke).toHaveBeenCalledWith("dispatch_query", { query: "from b", conversation: "conv-b", retryId: "r-b" }),
     );
   });
 
@@ -158,8 +168,22 @@ describe("CliSetupButton", () => {
     expect(mockedInvoke).toHaveBeenLastCalledWith("dispatch_query", {
       query: "keep me",
       conversation: "conv-a",
-      retry: "r-1",
+      retryId: "r-1",
     });
+  });
+
+  it("says so when the card's conversation was deleted, and logs the shape not the text (LAC-9854)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cli_setup_run") return { ready: { retry: "secret words", conversation: "conv-a" } };
+      if (cmd === "dispatch_query") throw "conversation_gone";
+      return undefined;
+    });
+    render(<CliSetupButton tool="claude" problem="signed_out" label="Sign in" retry="r-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("That conversation is gone.")).toBeTruthy();
+    expect(warn).toHaveBeenCalledWith("CliSetupButton: send failed", "string(17)");
+    warn.mockRestore();
   });
 
   it("says to try again when sign in did not finish, and sends nothing", async () => {

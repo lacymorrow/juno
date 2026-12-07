@@ -415,37 +415,33 @@ impl MistralAttention {
         self.kv_cache = Some((k.clone(), v.clone()));
 
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let attn_output = if let Some(cpu_attn_output) =
-            cpu_flash_attention(&q, &k, &v, mask, scale)?
-        {
-            cpu_attn_output
-        } else if seq_len == 1
-            && mask.is_none()
-            && matches!(x.device(), Device::Metal(_))
-        {
-            candle_nn::ops::sdpa(
-                &q.contiguous()?,
-                &k.contiguous()?,
-                &v.contiguous()?,
-                None,
-                false,
-                scale,
-                1.0,
-            )?
-        } else {
-            let k = repeat_kv_heads(&k, self.num_heads / self.num_kv_heads)?;
-            let v = repeat_kv_heads(&v, self.num_heads / self.num_kv_heads)?;
-
-            let k_t = k.transpose(2, 3)?.contiguous()?;
-            let attn_scores = q.matmul(&k_t)?.affine(scale as f64, 0.0)?;
-            let attn_scores = if let Some(mask) = mask {
-                attn_scores.broadcast_add(mask)?
+        let attn_output =
+            if let Some(cpu_attn_output) = cpu_flash_attention(&q, &k, &v, mask, scale)? {
+                cpu_attn_output
+            } else if seq_len == 1 && mask.is_none() && matches!(x.device(), Device::Metal(_)) {
+                candle_nn::ops::sdpa(
+                    &q.contiguous()?,
+                    &k.contiguous()?,
+                    &v.contiguous()?,
+                    None,
+                    false,
+                    scale,
+                    1.0,
+                )?
             } else {
-                attn_scores
+                let k = repeat_kv_heads(&k, self.num_heads / self.num_kv_heads)?;
+                let v = repeat_kv_heads(&v, self.num_heads / self.num_kv_heads)?;
+
+                let k_t = k.transpose(2, 3)?.contiguous()?;
+                let attn_scores = q.matmul(&k_t)?.affine(scale as f64, 0.0)?;
+                let attn_scores = if let Some(mask) = mask {
+                    attn_scores.broadcast_add(mask)?
+                } else {
+                    attn_scores
+                };
+                let attn_probs = candle_nn::ops::softmax_last_dim(&attn_scores)?;
+                attn_probs.matmul(&v)?
             };
-            let attn_probs = candle_nn::ops::softmax_last_dim(&attn_scores)?;
-            attn_probs.matmul(&v)?
-        };
         let attn_output = attn_output.transpose(1, 2)?.reshape((
             batch_size,
             seq_len,
@@ -1569,10 +1565,19 @@ fn load_voice_tensor(
             ))
         })?;
 
-    let data_pkl = archive
-        .file_names()
+    // JUNO PATCH (LAC-9911): zip 9 file_names() yields Result; a bad entry
+    // name fails the load instead of being skipped.
+    let entry_names =
+        crate::zip_names::collect_entry_names(archive.file_names()).map_err(|err| {
+            TtsError::WeightLoadError(format!(
+                "Invalid entry name in Voxtral voice embedding '{}': {}",
+                asset.display_name(),
+                err
+            ))
+        })?;
+    let data_pkl = entry_names
+        .into_iter()
         .find(|name| name.ends_with("data.pkl"))
-        .map(str::to_string)
         .ok_or_else(|| {
             TtsError::WeightLoadError(format!(
                 "Voice embedding file '{}' is missing data.pkl",
