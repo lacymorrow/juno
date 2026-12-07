@@ -2618,11 +2618,14 @@ impl PendingTools {
     /// Juno's MCP server runs on a task of its own (LAC-9971). A no-op when no
     /// session is in scope.
     ///
-    /// Idempotent, and that is load-bearing rather than tidy: a second claim
-    /// would insert a second guard under the same key, and dropping the one it
-    /// displaced would take the live entry with it. `begin_tool_step` is
-    /// documented as a no-op the second time for one id, and the whole-message
-    /// fallback does call it after the streamed path.
+    /// Idempotent because the second claim would be pure churn: a new
+    /// generation in the map and a guard that replaces an equivalent one.
+    /// `begin_tool_step` is documented as a no-op the second time for one id,
+    /// and the whole-message fallback does call it after the streamed path.
+    /// This is no longer the thing that keeps a displaced guard from evicting
+    /// the live entry. `StepOwner::drop` checks its own generation and will
+    /// not (LAC-10026). Correctness does not rest on this call site being the
+    /// only claimer, so a second one is allowed to exist.
     fn claim_out_of_band(&mut self, tool_use_id: &str) {
         if self.claimed.contains_key(tool_use_id) {
             return;
