@@ -172,12 +172,6 @@ pub struct AgentSession {
 struct CurrentAction {
     /// The newest step to begin, shown until the last in-flight step ends.
     title: Option<String>,
-    /// Steps that have begun and not yet ended.
-    ///
-    /// One assistant message can batch two `computer` calls. On the Claude CLI
-    /// path each is a separate `tools/call`, served on its own axum task, so
-    /// they genuinely overlap — and the first to finish must not blank a roster
-    /// the second is still using while the pointer moves.
     /// Scopes with a step open, so the roster blanks only when none has one.
     ///
     /// One assistant message can batch two `computer` calls. On the Claude CLI
@@ -191,10 +185,17 @@ struct CurrentAction {
     /// paths in between (a blocked app, a refused action), and every one of
     /// those emits a request with no result. Counting steps, a single such
     /// return would leave the count above zero for the rest of the run, and no
-    /// later step's result could ever blank the roster again. One scope can
-    /// have at most one step open (nothing in Juno begins two steps at once on
-    /// one task), so [`CurrentAction::scopes`] is a true ceiling, and clamping
-    /// to it makes the next step's result absorb the leak.
+    /// later step's result could ever blank the roster again. Clamping to
+    /// [`CurrentAction::scopes`] makes the next step's result absorb the leak.
+    ///
+    /// The clamp assumes one scope has at most one step open. That holds on
+    /// the API path (`agent_runner` runs a batch in sequence) and for
+    /// `computer` calls (each its own scope), but not on the Claude CLI turn
+    /// scope: the stream parser emits a request per `tool_use` block, so a
+    /// batch of two Reads opens two steps in one scope, the count stays at 1,
+    /// and the first result blanks the roster while the second still runs.
+    /// That is the old last-writer-wins behaviour, not a regression. Keying
+    /// steps by `tool_use_id` fixes it (LAC-10052).
     in_flight: usize,
     /// Live [`AgentSession::enter_action_scope`] guards.
     ///
