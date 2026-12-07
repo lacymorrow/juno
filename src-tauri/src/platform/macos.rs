@@ -61,6 +61,9 @@ pub fn apply_macos_setup(app_handle: &AppHandle) {
         // launch reveal (which runs on a spawned task) can ask without
         // touching NSWorkspace from the wrong queue.
         crate::platform::reduce_motion::prime();
+        // And keep it current: a change in System Settings mid-session
+        // reaches the next reveal without a relaunch (LAC-10068).
+        crate::platform::reduce_motion::watch();
 
         // The bar's level is set above as part of building it. Deriving it once
         // more from the situation means even the resting state comes from the

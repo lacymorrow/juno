@@ -17,14 +17,35 @@
 //! Unresolved degrades to "not reduced", which keeps the behaviour every
 //! install had before there was a check. The switch still works in that case;
 //! only the system preference's override is lost.
+//!
+//! A change made in System Settings while Juno runs reaches the cache through
+//! [`watch`]: AppKit posts `NSWorkspaceAccessibilityDisplayOptionsDidChange`
+//! on the workspace's notification center, the observer is told to run on the
+//! main queue, and it re-reads there. Nothing off the main thread ever touches
+//! `NSWorkspace`, and nothing waits on the main thread to make a read safe
+//! (a `dispatch_sync` there deadlocks when the main thread is waiting on the
+//! caller). The atomic stays the only state.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const UNRESOLVED: u8 = 0;
 const NOT_REDUCED: u8 = 1;
 const REDUCED: u8 = 2;
 
 static CACHED: AtomicU8 = AtomicU8::new(UNRESOLVED);
+
+/// Set once the change observer is registered. A block observer retains its
+/// block, so a second registration would leak one and run the read twice.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Write a read into the cache. The one place [`CACHED`] is set from a real
+/// answer, shared by the launch read, a main-thread call and the observer.
+fn record(reduced: bool) {
+    CACHED.store(
+        if reduced { REDUCED } else { NOT_REDUCED },
+        Ordering::Relaxed,
+    );
+}
 
 /// Read the system preference and remember it. **Main thread only**; called
 /// from `apply_macos_setup`. Calling it off the main thread does nothing but
@@ -37,22 +58,47 @@ pub fn prime() {
             return;
         }
         let reduced = native::read();
-        CACHED.store(
-            if reduced { REDUCED } else { NOT_REDUCED },
-            Ordering::Relaxed,
-        );
+        record(reduced);
         tracing::debug!("[ReduceMotion] Reduce motion is {}", reduced);
+    }
+}
+
+/// Keep the cache current for the rest of the session. **Main thread only**;
+/// called once from `apply_macos_setup`, right after [`prime`]. The observer
+/// is delivered on the main queue and calls [`prime`], so a person who turns
+/// Reduce Motion on or off in System Settings changes the next reveal without
+/// relaunching. A second call, or one off the main thread, does nothing.
+pub fn watch() {
+    #[cfg(target_os = "macos")]
+    {
+        if !native::is_main_thread() {
+            tracing::warn!("[ReduceMotion] watch called off the main thread; ignoring");
+            return;
+        }
+        if WATCHING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if !native::observe_changes(|| {
+            prime();
+            tracing::info!(
+                "[ReduceMotion] Reduce motion changed; now {}",
+                CACHED.load(Ordering::Relaxed) == REDUCED
+            );
+        }) {
+            // Let a later call try again; the launch read still stands.
+            WATCHING.store(false, Ordering::Relaxed);
+            tracing::warn!("[ReduceMotion] Could not watch for changes");
+        }
     }
 }
 
 /// Has the person asked for less movement?
 ///
-/// **In practice this is the value read at launch.** The only caller today is
-/// the launch reveal, which runs on a spawned task, so it takes the cached
-/// branch every time; a change made mid-session is not seen here. The
-/// main-thread branch below refreshes the cache for a caller that does run
-/// there, which is the shape LAC-10068 needs and the pattern the backend
-/// guide prescribes — it is not a claim that this function is live-updating.
+/// Off the main thread (the launch reveal and every other reveal run on a
+/// spawned task) this is the cache: read at launch by [`prime`], and kept
+/// current for the rest of the session by the observer [`watch`] registers,
+/// so a change made in System Settings mid-session is seen here. On the main
+/// thread it reads the preference directly and refreshes the cache.
 ///
 /// False when nothing has resolved it, which is the behaviour Juno always had.
 pub fn reduce_motion() -> bool {
@@ -60,10 +106,7 @@ pub fn reduce_motion() -> bool {
     {
         if native::is_main_thread() {
             let reduced = native::read();
-            CACHED.store(
-                if reduced { REDUCED } else { NOT_REDUCED },
-                Ordering::Relaxed,
-            );
+            record(reduced);
             return reduced;
         }
     }
@@ -78,7 +121,7 @@ pub fn reduce_motion() -> bool {
 /// decides whether it is safe to ask.
 #[cfg(target_os = "macos")]
 mod native {
-    use cocoa::base::{id, BOOL, NO};
+    use cocoa::base::{id, nil, BOOL, NO};
     use objc::{class, msg_send, sel, sel_impl};
 
     /// `[NSThread isMainThread]`. `dispatch::Queue::main().is_current()` does
@@ -100,6 +143,55 @@ mod native {
             let reduced: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
             reduced != NO
         }
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        // AppKit's own constant, so the name cannot be misspelt.
+        static NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification: id;
+    }
+
+    /// Run `on_change` on the main queue whenever the accessibility display
+    /// options change. Main thread only. False if AppKit gave nothing back.
+    ///
+    /// The observer token is retained and never released, and the block is
+    /// copied and forgotten: both live for the process, which is the lifetime
+    /// the registration is meant to have.
+    pub fn observe_changes(on_change: fn()) -> bool {
+        use block::ConcreteBlock;
+        use std::ffi::c_void;
+
+        let block = ConcreteBlock::new(move |_note: id| on_change()).copy();
+        // SAFETY: main thread (checked by the caller). `queue: mainQueue`
+        // means AppKit delivers on the main thread whichever thread posts,
+        // which is what makes the `NSWorkspace` read in `on_change` safe.
+        let registered = unsafe {
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return false;
+            }
+            let center: id = msg_send![workspace, notificationCenter];
+            let main_queue: id = msg_send![class!(NSOperationQueue), mainQueue];
+            if center.is_null() || main_queue.is_null() {
+                return false;
+            }
+            let observer: id = msg_send![
+                center,
+                addObserverForName: NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                object: nil
+                queue: main_queue
+                usingBlock: &*block as *const _ as *const c_void
+            ];
+            if observer.is_null() {
+                false
+            } else {
+                // Held for the process lifetime.
+                let _: id = msg_send![observer, retain];
+                true
+            }
+        };
+        std::mem::forget(block);
+        registered
     }
 }
 
@@ -129,6 +221,22 @@ mod tests {
         CACHED.store(REDUCED, Ordering::Relaxed);
         prime();
         assert_eq!(CACHED.load(Ordering::Relaxed), REDUCED);
+
+        // The observer's refresh is `prime`, which reads `NSWorkspace`, so it
+        // cannot run here: this harness is off the main thread, and a read
+        // from here would trap the process. What it writes goes through
+        // `record`, and that is tested in both directions: a change made
+        // mid-session turns the smoke off, and turning it back off restores it.
+        record(true);
+        assert!(reduce_motion());
+        record(false);
+        assert!(!reduce_motion());
+
+        // Watching off the main thread registers nothing and does not claim
+        // the one registration, so the main-thread call from setup still can.
+        WATCHING.store(false, Ordering::Relaxed);
+        watch();
+        assert!(!WATCHING.load(Ordering::Relaxed));
 
         CACHED.store(UNRESOLVED, Ordering::Relaxed);
     }
