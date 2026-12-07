@@ -64,7 +64,7 @@ const HOOK_ROUTE: &str = "/hook/pretooluse";
 /// The overlay cursor identity for work the Claude CLI drives.
 ///
 /// One identity, because the CLI is one agent however many turns it takes.
-const CLI_CURSOR_ID: &str = "claude-cli";
+pub(crate) const CLI_CURSOR_ID: &str = "claude-cli";
 
 /// The header MCP's streamable HTTP transport uses to name one client
 /// connection. The server mints it on `initialize`; the client echoes it on
@@ -83,6 +83,11 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
 /// The cursor identity for the CLI connection that sent `headers`: one id per
 /// connection, `claude-cli` when the client sent none (or a malformed one).
+///
+/// The id is a label only. The server keeps no per-connection state, so any
+/// well-formed value is accepted; the bearer token (`authorized`) is what
+/// gates the route. Only the first 8 characters are used, so two ids that
+/// differ only after character 8 share a cursor, by design.
 fn cursor_id_for(headers: &HeaderMap) -> String {
     let presented = headers
         .get(MCP_SESSION_HEADER)
@@ -169,6 +174,20 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
     // both callers get the same one.
     Ok(ENDPOINT.get_or_init(|| endpoint).clone())
 }
+
+/// Juno's own `computer` tool as the Claude CLI names it.
+///
+/// The CLI prefixes an MCP tool with the server it came from, so Juno's tool
+/// arrives as `mcp__<server>__computer`, where `<server>` is the key
+/// [`mcp_config`] writes. A test below fails if the two drift apart.
+///
+/// This is the name to match on, never the friendly one: [`friendly_tool_name`]
+/// strips the prefix, and `computer` with the prefix off is a name anybody's
+/// MCP server may use. Account connectors load by default (LAC-4056), so one
+/// is reachable in an ordinary turn, and Juno does not run it (LAC-10031).
+///
+/// [`friendly_tool_name`]: crate::agent::tool_title::friendly_tool_name
+pub const CLI_COMPUTER_TOOL: &str = "mcp__juno__computer";
 
 /// The `--mcp-config` contents pointing the CLI at this server.
 pub fn mcp_config(endpoint: &Endpoint) -> Value {
@@ -321,7 +340,12 @@ async fn handle_rpc(
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
     };
-    // `initialize` opens a connection: hand it an id the client will echo back.
+    (StatusCode::OK, response_headers(method), Json(body)).into_response()
+}
+
+/// `initialize` opens a connection: hand it an id the client will echo back.
+/// Every other method answers with no extra headers.
+fn response_headers(method: &str) -> HeaderMap {
     let mut extra = HeaderMap::new();
     if method == "initialize" {
         if let Ok(value) = axum::http::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
@@ -331,7 +355,7 @@ async fn handle_rpc(
             );
         }
     }
-    (StatusCode::OK, extra, Json(body)).into_response()
+    extra
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
@@ -1077,6 +1101,63 @@ mod tests {
             axum::http::HeaderValue::from_static("has space"),
         );
         assert_eq!(cursor_id_for(&bad), CLI_CURSOR_ID);
+
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            if let Ok(value) = axum::http::HeaderValue::from_str(v) {
+                h.insert(MCP_SESSION_HEADER, value);
+            }
+            h
+        };
+        // Empty header.
+        assert_eq!(cursor_id_for(&with("")), CLI_CURSOR_ID);
+        // Longer than 64 characters, though every character is valid.
+        assert_eq!(cursor_id_for(&with(&"a".repeat(65))), CLI_CURSOR_ID);
+        assert_eq!(cursor_id_for(&with(&"a".repeat(64))), "claude-cli:aaaaaaaa");
+        // Non-ASCII: `to_str` refuses it outright, so build the header from bytes.
+        let mut non_ascii = HeaderMap::new();
+        let bytes = axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
+            .expect("header values accept obs-text bytes");
+        non_ascii.insert(MCP_SESSION_HEADER, bytes);
+        // Guard the premise: the header is present and non-empty, so it is the
+        // ASCII filter, not a missing header, that sends this to the default.
+        assert!(non_ascii
+            .get(MCP_SESSION_HEADER)
+            .is_some_and(|v| !v.is_empty()));
+        assert_eq!(cursor_id_for(&non_ascii), CLI_CURSOR_ID);
+    }
+
+    #[test]
+    fn two_ids_differing_only_after_char_8_share_a_cursor() {
+        let with = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(MCP_SESSION_HEADER, axum::http::HeaderValue::from_static(v));
+            h
+        };
+        assert_eq!(
+            cursor_id_for(&with("aaaaaaaa-1111")),
+            cursor_id_for(&with("aaaaaaaa-2222"))
+        );
+    }
+
+    #[test]
+    fn initialize_returns_a_fresh_session_id_and_nothing_else_does() {
+        let first = response_headers("initialize");
+        let second = response_headers("initialize");
+        let a = first
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let b = second
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert!(a.is_some(), "initialize must mint mcp-session-id");
+        assert_ne!(a, b, "each connection gets its own id");
+        // What it mints must be an id cursor_id_for accepts.
+        assert_ne!(cursor_id_for(&first), CLI_CURSOR_ID);
+        assert!(response_headers("tools/call").is_empty());
+        assert!(response_headers("ping").is_empty());
     }
 
     /// The key is spelled out here rather than taken from the constant: it is
@@ -1226,6 +1307,25 @@ mod tests {
         assert_eq!(server["type"], "http");
         assert_eq!(server["url"], "http://127.0.0.1:51234/mcp");
         assert_eq!(server["headers"]["Authorization"], "Bearer secret");
+    }
+
+    /// `CLI_COMPUTER_TOOL` spells out a prefix this config decides. Renaming
+    /// the server key here would silently stop every match on that constant
+    /// from recognising Juno's own tool, which is the LAC-10031 bug again
+    /// with the blame moved one file over.
+    #[test]
+    fn the_cli_tool_name_follows_the_server_key_in_the_config() {
+        let config = mcp_config(&test_endpoint());
+        let servers = config["mcpServers"]
+            .as_object()
+            .expect("mcpServers is an object");
+        let keys: Vec<&String> = servers.keys().collect();
+        assert_eq!(keys.len(), 1, "one server, so one prefix: {keys:?}");
+        assert_eq!(
+            CLI_COMPUTER_TOOL,
+            format!("mcp__{}__computer", keys[0]).as_str(),
+            "rename the server and CLI_COMPUTER_TOOL has to move with it"
+        );
     }
 
     #[test]
