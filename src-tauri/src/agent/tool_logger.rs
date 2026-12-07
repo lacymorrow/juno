@@ -31,7 +31,14 @@ fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
 }
 
 /// The id of the session this task is running for, if any.
-pub fn current_session_id() -> Option<String> {
+///
+/// Private on purpose (LAC-10043). The scoped session names who a step is
+/// *for*; it never says what a step may *do*. Keeping this module-private
+/// leaves [`step_owner`] as the one exported route to it, so a gate
+/// (`risk_classifier`, `permission_policy`, `cli_approval`, `path_gate`)
+/// that reached for the scoped session would be an E0603 rather than a
+/// review comment that may or may not get written.
+fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())
 }
 
