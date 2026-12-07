@@ -145,9 +145,36 @@ fn scroll_delta(frame: Frame, viewport: Frame) -> f64 {
     }
 }
 
+/// The scrollable range in points: the content's height less the height of the
+/// visible content, which is the scroll **area's** height and *not* the
+/// viewport the element has to land inside.
+///
+/// That distinction is the whole of this function.
+/// [`viewport_below_header`] shortens the viewport by a sticky header's band so
+/// a row comes to rest below the header, and that shortened rect is the right
+/// one for [`scroll_delta`] and [`clickable_rect`]. It is the wrong one here:
+/// AppKit scrolls the document *under* the header, so the bar's value maps over
+/// the content less the full area.
+///
+/// Measured against Finder's `/usr/bin` list on 2026-12-07 (LAC-9304) by
+/// writing the bar and reading the document's origin back: content 18525, area
+/// 348, header band 28. Writing `1.0` moved the document **18175** points,
+/// which is the content less the area (18177, a 2 point inset) and not the
+/// content less the header-corrected viewport (18205). Writing `0.5` moved it
+/// 9087.5, exactly half, so the mapping is linear over that range.
+///
+/// Using the viewport here overstates the range by the header's height, and
+/// every write then undershoots by `delta * header / range`. That is invisible
+/// on a short scroll (0.5 points over 324) and reaches the full header height
+/// on a long one, which leaves a row wholly outside the viewport and gets the
+/// click refused as off-screen: the bug this file exists to fix.
+pub fn scroll_range(content: f64, area: Frame) -> f64 {
+    content - area.3
+}
+
 /// The value to write on a scroll area's vertical scroll bar to bring `frame`
 /// into `viewport`, given the bar's `current` value (0 to 1) and the scrollable
-/// `range` in points (the content's height less the viewport's).
+/// `range` in points, which is [`scroll_range`] and not the viewport's height.
 ///
 /// `None` when the element already fits vertically, when there is nothing to
 /// scroll, or when the write would not move the bar — each a case where writing
@@ -566,7 +593,15 @@ mod macos_impl {
         let Some(content) = content_height(area) else {
             return false;
         };
-        let Some(next) = scroll_bar_value(frame, viewport, current, content - viewport.3) else {
+        // The area's own height, not `viewport`: the bar's value maps over the
+        // content less the whole area, because the document scrolls under the
+        // sticky header. See [`scroll_range`], which has the measurement.
+        let Some(area_frame) = frame_of(area) else {
+            return false;
+        };
+        let Some(next) =
+            scroll_bar_value(frame, viewport, current, scroll_range(content, area_frame))
+        else {
             return false;
         };
         let value = CFNumber::from(next);
@@ -1309,6 +1344,88 @@ mod tests {
 
     fn finder_header() -> Option<Frame> {
         header_band(Some(FINDER_HEADER_GROUP), &FINDER_HEADER_COLUMNS)
+    }
+
+    // ── The bar's range is the area, not the header-corrected viewport ───────
+    //
+    // Measured on the same window on 2026-12-07 by writing the bar and reading
+    // the document's origin back, because reasoning about which rect AppKit
+    // scrolls under the header got it the wrong way round (LAC-9304).
+
+    /// The `AXOutline`'s height: the only non-scrollbar child of the area, so
+    /// the one `content_height` returns.
+    const FINDER_CONTENT: f64 = 18525.0;
+    /// Points the document actually moved for a full-throw write of `1.0`.
+    /// `0.5` moved it exactly half of this, so the mapping is linear.
+    const FINDER_TRUE_RANGE: f64 = 18175.0;
+
+    /// Where `frame` comes to rest once the bar moves to `next`, moved by the
+    /// range the **app** uses rather than the one the caller passed in. That
+    /// gap is the bug these three tests exist for.
+    fn rested(frame: Frame, current: f64, next: f64) -> Frame {
+        (
+            frame.0,
+            frame.1 - (next - current) * FINDER_TRUE_RANGE,
+            frame.2,
+            frame.3,
+        )
+    }
+
+    #[test]
+    fn the_scroll_range_is_the_content_less_the_whole_area() {
+        // 18525 - 348 = 18177 against 18175 measured, a 2 point inset that
+        // SCROLL_MARGIN absorbs. The header-corrected viewport gives 18205,
+        // out by the header's 28 and far outside the margin.
+        let range = scroll_range(FINDER_CONTENT, FINDER_LIST);
+        assert!(
+            (range - FINDER_TRUE_RANGE).abs() <= SCROLL_MARGIN,
+            "{range} is not the measured {FINDER_TRUE_RANGE}"
+        );
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        let from_viewport = FINDER_CONTENT - viewport.3;
+        assert!(
+            (from_viewport - FINDER_TRUE_RANGE).abs() > SCROLL_MARGIN,
+            "{from_viewport} would be indistinguishable from the area's range"
+        );
+    }
+
+    #[test]
+    fn a_row_far_down_a_long_list_comes_to_rest_inside_the_viewport() {
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        // A row 17,000 points into the document, with the view at the top: the
+        // case the ticket is about, and the one where the error is largest.
+        let row = (430.0, FINDER_LIST.1 + 17_000.0, 300.0, 18.5);
+        assert!(needs_scroll(row, viewport));
+        let next = scroll_bar_value(
+            row,
+            viewport,
+            0.0,
+            scroll_range(FINDER_CONTENT, FINDER_LIST),
+        )
+        .expect("a bar value");
+        let landed = rested(row, 0.0, next);
+        assert!(
+            fully_inside(landed, viewport),
+            "{landed:?} is not inside {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn ranging_the_bar_on_the_viewport_leaves_a_far_row_off_screen() {
+        // The defect the measurement found, and why it is not a rounding nit:
+        // the undershoot grows with the distance scrolled and reaches the
+        // header's height, which is wider than a row. So the row lands wholly
+        // outside the viewport, `clickable_rect` answers `OffScreen`, and the
+        // click is refused - the exact failure this file exists to prevent.
+        let viewport = viewport_below_header(FINDER_LIST, finder_header());
+        let row = (430.0, FINDER_LIST.1 + 17_000.0, 300.0, 18.5);
+        let next =
+            scroll_bar_value(row, viewport, 0.0, FINDER_CONTENT - viewport.3).expect("a bar value");
+        let landed = rested(row, 0.0, next);
+        assert!(
+            visible_part(landed, viewport).is_none(),
+            "{landed:?} should be off-screen, but part of it shows"
+        );
     }
 
     #[test]
