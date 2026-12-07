@@ -20,9 +20,13 @@ tokio::task_local! {
 /// Scopes on one session nest and overlap: the Claude CLI's turn runs inside
 /// one, and each `computer` step it asks Juno's MCP server for opens another on
 /// its own axum task. So the sweep that ends a run belongs to the *last* scope
-/// out, not to every exit — the guard counts them (LAC-10028). Before that, two
+/// out, not to every exit: the guard counts them (LAC-10028). Before that, two
 /// batched `computer` calls blanked the roster as soon as the first finished,
 /// while the second was still moving the pointer.
+///
+/// The scope count is also the ceiling on how many steps can be in flight, one
+/// per scope, which is what keeps a step that never reports its end from
+/// pinning the roster. See `CurrentAction::in_flight`.
 pub async fn scope_session<F: std::future::Future>(
     session: Arc<crate::agents::AgentSession>,
     fut: F,

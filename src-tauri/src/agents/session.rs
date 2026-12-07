@@ -178,11 +178,28 @@ struct CurrentAction {
     /// path each is a separate `tools/call`, served on its own axum task, so
     /// they genuinely overlap — and the first to finish must not blank a roster
     /// the second is still using while the pointer moves.
+    /// Scopes with a step open, so the roster blanks only when none has one.
+    ///
+    /// One assistant message can batch two `computer` calls. On the Claude CLI
+    /// path each is a separate `tools/call` with its own `scope_session`, served
+    /// on its own axum task, so they genuinely overlap: the first to finish must
+    /// not blank a roster the second is still using while the pointer moves.
+    ///
+    /// Scopes with a step, and not steps, because a step is not guaranteed to
+    /// report its end. `execute_computer_tool` emits one request near the top
+    /// and one result at the bottom with a dozen `return Ok(error_response)`
+    /// paths in between (a blocked app, a refused action), and every one of
+    /// those emits a request with no result. Counting steps, a single such
+    /// return would leave the count above zero for the rest of the run, and no
+    /// later step's result could ever blank the roster again. One scope can
+    /// have at most one step open (nothing in Juno begins two steps at once on
+    /// one task), so [`CurrentAction::scopes`] is a true ceiling, and clamping
+    /// to it makes the next step's result absorb the leak.
     in_flight: usize,
     /// Live [`AgentSession::enter_action_scope`] guards.
     ///
-    /// The last one out sweeps: however a run ended — returned, errored,
-    /// cancelled, or its future dropped — no step is still current. Counted
+    /// The last one out sweeps: however a run ended, returned, errored,
+    /// cancelled, or its future dropped, no step is still current. Counted
     /// separately from `in_flight` rather than folded into it because a scope
     /// is not a step. On the CLI path the turn's scope stays open across every
     /// step in the turn, so one shared count would hold a finished step's
@@ -295,11 +312,16 @@ impl AgentSession {
         self.touch_action();
     }
 
-    /// A step has begun: show it, and count it among those in flight.
+    /// A step has begun: show it, and count its scope as having one open.
+    ///
+    /// Clamped to the number of live scopes, which is what absorbs a step that
+    /// never reported its end: see [`CurrentAction::in_flight`]. With no scope
+    /// open at all (headless, tests) the count stays zero and a result clears
+    /// the title, exactly as before any of this.
     pub fn begin_action(&self, title: String) {
         let mut guard = self.lock_action();
         guard.title = Some(title);
-        guard.in_flight = guard.in_flight.saturating_add(1);
+        guard.in_flight = guard.in_flight.saturating_add(1).min(guard.scopes);
         self.touch_action();
     }
 
@@ -334,6 +356,9 @@ impl AgentSession {
             // However the run ended, no step is still "current".
             guard.title = None;
             guard.in_flight = 0;
+        } else {
+            // A scope leaving lowers the ceiling with it.
+            guard.in_flight = guard.in_flight.min(guard.scopes);
         }
         self.touch_action();
     }
@@ -759,6 +784,7 @@ mod tests {
     async fn a_sync_action_write_counts_as_activity_and_clears() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
         s.begin_action("Reading a.rs".to_string());
         let snap = s.snapshot(false).await;
         assert_eq!(snap.current_action.as_deref(), Some("Reading a.rs"));
@@ -768,13 +794,17 @@ mod tests {
     }
 
     /// The LAC-10028 defect, at the session. One assistant message batches two
-    /// `computer` calls; the first to finish must leave the second's title up.
+    /// `computer` calls, each with its own scope; the first to finish must
+    /// leave the second's title up.
     #[tokio::test]
     async fn the_first_of_two_batched_steps_to_end_does_not_blank_the_roster() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        let _turn = s.enter_action_scope();
 
+        let call_a = s.enter_action_scope();
         s.begin_action("Clicking Submit".to_string());
+        let _call_b = s.enter_action_scope();
         s.begin_action("Typing a reply".to_string());
         assert_eq!(s.in_flight_actions(), 2);
 
@@ -783,6 +813,12 @@ mod tests {
             s.current_action().as_deref(),
             Some("Typing a reply"),
             "one step of a batch ending must not blank a roster the other is still using"
+        );
+        drop(call_a);
+        assert_eq!(
+            s.current_action().as_deref(),
+            Some("Typing a reply"),
+            "nor does its scope exiting, while another scope is still open"
         );
 
         s.end_action();
@@ -793,13 +829,77 @@ mod tests {
         );
     }
 
-    /// A result with no matching request — a step wound down twice, a stop
-    /// path that reports a step Juno never announced — must not drive the
-    /// count below zero, where the next real step's end would be swallowed.
+    /// A step that never reports its end must not pin the roster for the rest
+    /// of the run. `execute_computer_tool` emits a request near the top and has
+    /// a dozen `return Ok(error_response)` paths before the result at the
+    /// bottom, so this is the ordinary error path, not an exotic one. Counting
+    /// steps rather than scopes-with-a-step, the next step's result could never
+    /// blank the roster again.
+    #[tokio::test]
+    async fn a_step_that_never_ends_is_absorbed_by_the_next_one() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        // One scope for the whole run, as the in-process path has.
+        let _run = s.enter_action_scope();
+
+        // A blocked action: request emitted, early return, no result.
+        s.begin_action("Clicking Submit".to_string());
+        assert_eq!(s.in_flight_actions(), 1);
+
+        // The next step runs to completion. Its result has to clear the roster.
+        s.begin_action("Typing a reply".to_string());
+        assert_eq!(
+            s.in_flight_actions(),
+            1,
+            "one scope can have only one step open, so the leak is absorbed"
+        );
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "a leaked step must not pin the roster for the rest of the run"
+        );
+    }
+
+    /// A scope leaving lowers the ceiling with it, so a step that ends *after*
+    /// it can still blank the roster. Without the clamp on exit the count would
+    /// sit above the number of live scopes with no begin left to absorb it, and
+    /// only the sweep at the end of the run could clear the roster.
+    #[tokio::test]
+    async fn a_scope_leaving_lowers_the_ceiling_for_a_later_result() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        let _turn = s.enter_action_scope();
+
+        // An MCP `computer` call that errors out early: request, no result.
+        let call = s.enter_action_scope();
+        s.begin_action("Clicking Submit".to_string());
+        // A step of the turn's own, overlapping it, which does report its end.
+        s.begin_action("Running git status".to_string());
+        assert_eq!(s.in_flight_actions(), 2);
+
+        drop(call);
+        assert_eq!(
+            s.in_flight_actions(),
+            1,
+            "the leaked step's scope is gone, so it cannot still hold the roster"
+        );
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the surviving step's result blanks the roster"
+        );
+    }
+
+    /// A result with no matching request (a step wound down twice, a stop path
+    /// reporting a step Juno never announced) must not drive the count below
+    /// zero, where the next real step's end would be swallowed.
     #[tokio::test]
     async fn an_unmatched_end_cannot_push_the_count_negative() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
 
         s.end_action();
         s.end_action();
@@ -867,6 +967,7 @@ mod tests {
     async fn a_repaint_does_not_count_as_a_step_in_flight() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
 
         s.show_current_action("Clicking Submit".to_string()).await;
         assert_eq!(s.in_flight_actions(), 0);
