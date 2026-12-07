@@ -30,6 +30,24 @@ pub fn friendly_tool_name(raw: &str) -> &str {
     raw.rsplit("__").next().unwrap_or(raw)
 }
 
+/// Is this Juno's own desktop tool, the one Juno *runs* rather than watches?
+///
+/// It arrives under two names and no others: bare `computer` from the API
+/// provider, and [`CLI_COMPUTER_TOOL`] through Juno's MCP server on the Claude
+/// CLI path. Ask this question here, in one place, and never by comparing
+/// [`friendly_tool_name`] against `"computer"`: the prefix is what separates
+/// Juno's tool from a `computer` tool on somebody else's MCP server, and the
+/// CLI loads account connectors by default (LAC-4056), so such a tool reaches
+/// an ordinary turn. Claiming one was wrong three ways — its title came out of
+/// Juno's own action vocabulary, its durable row was left to a server that
+/// writes none, and its step was booked to a session Juno never ran it in
+/// (LAC-10031).
+///
+/// [`CLI_COMPUTER_TOOL`]: crate::agent::providers::juno_mcp::CLI_COMPUTER_TOOL
+pub fn is_juno_computer_tool(raw: &str) -> bool {
+    raw == "computer" || raw == crate::agent::providers::juno_mcp::CLI_COMPUTER_TOOL
+}
+
 /// Shorten text for a one-line indicator without ever byte-slicing it.
 pub fn truncate_for_display(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -504,7 +522,7 @@ fn code_span(text: &str) -> String {
 pub fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
     let label = friendly_tool_name(tool_name);
 
-    if label == "computer" {
+    if is_juno_computer_tool(tool_name) {
         return describe_computer_action(input);
     }
 
@@ -551,11 +569,12 @@ pub fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
     Some(described.unwrap_or_else(|| format!("Using {}", label.replace('_', " "))))
 }
 
-/// The final title for a durable `tool_call_request` row. Empty for `computer`
-/// on this pass: its AX title still comes from the frontend, because the `ax_*`
-/// fields sit on the row it writes itself.
+/// The final title for a durable `tool_call_request` row. Empty for Juno's own
+/// `computer` tool on this pass: its AX title still comes from the frontend,
+/// because the `ax_*` fields sit on the row it writes itself. Somebody else's
+/// `computer` tool has no such row, so it gets an ordinary title.
 pub fn step_title(tool_name: &str, input: &Value) -> String {
-    if friendly_tool_name(tool_name) == "computer" {
+    if is_juno_computer_tool(tool_name) {
         return String::new();
     }
     describe_tool_call(tool_name, input).unwrap_or_default()
@@ -700,11 +719,39 @@ mod tests {
     #[test]
     fn computer_rows_leave_the_title_empty_but_pending_text_still_reads() {
         let click = json!({"action": "left_click", "coordinate": [640, 60]});
+        // Both names Juno's own tool arrives under: bare from the API
+        // provider, prefixed through Juno's MCP server on the CLI path.
+        assert_eq!(title("computer", click.clone()), "");
         assert_eq!(title("mcp__juno__computer", click.clone()), "");
         assert_eq!(
             describe_tool_call("mcp__juno__computer", &click).as_deref(),
             Some("Clicking (640, 60)")
         );
+        assert_eq!(
+            describe_tool_call("computer", &click).as_deref(),
+            Some("Clicking (640, 60)")
+        );
+    }
+
+    /// A `computer` tool from any other MCP server is not Juno's, and the
+    /// friendly name cannot tell them apart. Juno writes no richer row for it,
+    /// so an empty title would leave the row blank, and Juno's own action
+    /// vocabulary would describe an action it is not running (LAC-10031).
+    #[test]
+    fn another_servers_computer_tool_is_titled_like_any_other_tool() {
+        let click = json!({"action": "left_click", "coordinate": [640, 60]});
+        assert_eq!(
+            title("mcp__other__computer", click.clone()),
+            "Using computer"
+        );
+        assert_eq!(
+            describe_tool_call("mcp__other__computer", &click).as_deref(),
+            Some("Using computer"),
+            "its arguments are not Juno's to read"
+        );
+        assert!(!is_juno_computer_tool("mcp__other__computer"));
+        assert!(is_juno_computer_tool("computer"));
+        assert!(is_juno_computer_tool("mcp__juno__computer"));
     }
 
     #[test]
