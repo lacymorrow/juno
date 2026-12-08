@@ -218,9 +218,30 @@ impl TranscriptionSession for WhisperSession {
             params.set_initial_prompt(context.trim());
         }
 
+        let was_padded = audio.len() < MIN_FINAL_SAMPLES;
         let audio = padded_to_decoder_floor(audio);
         let text = Self::run_params(&self.ctx, params, &audio, true)?;
-        Ok(filter_transcription_text(&text))
+        Ok(kept_after_padding(
+            filter_transcription_text(&text),
+            was_padded,
+        ))
+    }
+}
+
+/// `text`, unless the audio was only decoded because it was padded and the
+/// whole of `text` is a captioned-video sign-off.
+///
+/// Before LAC-10093 audio this short was never decoded at all, so dropping a
+/// stock phrase here can only ever return what Juno typed before. It stops
+/// large-v3 writing "you" for a 0.4 s noise burst (the `noise-tap` clip),
+/// which `caption_boilerplate` keeps because its span is under
+/// [`caption_boilerplate::MIN_DROP_SECONDS`]. Any other short word, the point
+/// of the padding, is kept.
+fn kept_after_padding(text: String, was_padded: bool) -> String {
+    if was_padded && caption_boilerplate::is_stock_phrase(&text) {
+        String::new()
+    } else {
+        text
     }
 }
 
@@ -248,6 +269,19 @@ mod tests {
         assert_eq!(padded.len(), MIN_FINAL_SAMPLES);
         assert_eq!(&padded[..9_000], &audio[..]);
         assert!(padded[9_000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn a_stock_phrase_from_padded_audio_is_dropped_and_a_short_word_is_kept() {
+        for invented in ["you", "You.", "Thank you.", "Thanks for watching!"] {
+            assert_eq!(kept_after_padding(invented.to_string(), true), "");
+            // Audio long enough to decode unpadded was always decoded, and
+            // `caption_boilerplate` judges it there.
+            assert_eq!(kept_after_padding(invented.to_string(), false), invented);
+        }
+        for said in ["Mode", "Yes.", "Thank you, Sam."] {
+            assert_eq!(kept_after_padding(said.to_string(), true), said);
+        }
     }
 
     #[test]
