@@ -10,6 +10,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { ChatContainerV2 } from "../chat/ChatContainerV2";
+import { ChatMessageComponent } from "../ChatMessageV2";
+import { waitFor } from "@testing-library/react";
 import { MixedContentRenderer } from "@/components/ui/mixed-content-renderer";
 import { ReplyContext } from "@/components/ui/reply-context";
 import type { ChatMessage } from "@/types/chat";
@@ -150,5 +152,29 @@ describe("outside the transcript", () => {
       </ReplyContext.Provider>,
     );
     expect(screen.getByRole("button", { name: "Say hi" })).toBeDisabled();
+  });
+});
+
+describe("a late answer to Stop or continue?", () => {
+  it("settles the row to Stopped when the backend says the question has ended", async () => {
+    mockedInvoke.mockRejectedValueOnce("That question has ended; the run is no longer waiting.");
+    const onContinuationUpdate = vi.fn();
+    render(
+      <ChatMessageComponent
+        msg={reply("Agent has reached the maximum iteration limit.", 1, {
+          isJsx: false,
+          continuation_request_id: "req-late",
+          continuation_state: "pending",
+        })}
+        index={0}
+        copiedMessageId={null}
+        onCopyResponse={vi.fn()}
+        onShareResponse={vi.fn()}
+        onContinuationUpdate={onContinuationUpdate}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() => expect(onContinuationUpdate).toHaveBeenCalledWith("req-late", "stopped"));
+    expect(onContinuationUpdate).not.toHaveBeenCalledWith("req-late", "continued");
   });
 });

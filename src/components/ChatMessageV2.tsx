@@ -300,7 +300,11 @@ function ContinuationActions({
       });
       onUpdate?.(requestId, "stopped");
     } catch (error) {
+      // The backend refuses an answer only when the question has already
+      // ended, so nothing continued. Settle the row here as well as on the
+      // `expired` event, so a missed event cannot leave it pending.
       console.error("Failed to stop agent:", error);
+      onUpdate?.(requestId, "stopped");
     }
   }, [requestId, onUpdate]);
 
@@ -313,7 +317,11 @@ function ContinuationActions({
       });
       onUpdate?.(requestId, "continued");
     } catch (error) {
+      // The backend refuses an answer only when the question has already
+      // ended, so nothing continued. Settle the row here as well as on the
+      // `expired` event, so a missed event cannot leave it pending.
       console.error("Failed to continue agent:", error);
+      onUpdate?.(requestId, "stopped");
     }
   }, [requestId, onUpdate]);
 
