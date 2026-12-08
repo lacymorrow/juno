@@ -486,6 +486,26 @@ mod tests {
     }
 
     #[test]
+    fn a_single_color_image_is_one_swatch_covering_the_frame() {
+        let bytes = png(40, 40, |_, _| [0x7A, 0x9E, 0x7E]);
+        let colors = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(colors.len(), 1, "{colors:?}");
+        assert_eq!(colors[0].hex, "#7A9E7E");
+        assert_eq!(colors[0].share, 100);
+        assert_eq!(colors[0].region, "center");
+    }
+
+    #[test]
+    fn a_fully_transparent_image_is_an_error() {
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 0]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("encode png: {e}"));
+        assert!(dominant_colors(&bytes, 4).is_err());
+    }
+
+    #[test]
     fn transparent_pixels_are_not_part_of_the_palette() {
         // Left half opaque red, right half fully transparent green.
         let img = image::RgbaImage::from_fn(96, 96, |x, _| {

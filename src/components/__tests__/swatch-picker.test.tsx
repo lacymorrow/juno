@@ -40,6 +40,18 @@ describe("SwatchPicker", () => {
     });
   });
 
+  it("a double press sends one repaint, not two", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    render(<SwatchPicker swatches={greens} />);
+    const sage = screen.getByRole("button", { name: "See it in Sage" });
+
+    fireEvent.click(sage);
+    await waitFor(() => expect(sage).toBeDisabled());
+    fireEvent.click(sage);
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledTimes(1));
+    expect(mockedInvoke).toHaveBeenCalledTimes(1);
+  });
+
   it("a swatch with no role repaints the walls", () => {
     expect(repaintQuery({ hex: "#4f6b52", name: "Fern" })).toBe("Repaint the walls in Fern #4F6B52");
   });
