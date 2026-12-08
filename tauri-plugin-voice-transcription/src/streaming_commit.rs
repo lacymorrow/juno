@@ -102,7 +102,7 @@ pub fn trim_quiet_edges(audio: &[f32], sample_rate: u32) -> &[f32] {
     let Some(first) = loud.next() else {
         return audio;
     };
-    let last = loud.last().unwrap_or(first);
+    let last = loud.next_back().unwrap_or(first);
     let pad = (sample_rate as u64 * EDGE_PAD_MS as u64 / 1000) as usize;
     let start = (first * frame).saturating_sub(pad);
     let end = ((last + 1) * frame).saturating_add(pad).min(audio.len());
