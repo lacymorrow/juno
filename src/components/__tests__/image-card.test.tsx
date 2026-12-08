@@ -11,6 +11,7 @@
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { homeDir } from "@tauri-apps/api/path";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ImageCard } from "@/components/ui/agent-cards";
 
@@ -30,6 +31,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 
 const mockedConvert = vi.mocked(convertFileSrc);
 const mockedReveal = vi.mocked(revealItemInDir);
+const mockedHome = vi.mocked(homeDir);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -122,5 +124,47 @@ describe("ImageCard", () => {
     // The actions survive, so there is still a way to go look.
     expect(screen.getByText("Show in Finder")).toBeTruthy();
     expect(screen.getByText("Open")).toBeTruthy();
+  });
+
+  // LAC-8891: a homeDir() rejection used to leave a grey box with no words and
+  // no Show in Finder, the one card state with no explanation and no way out.
+  it("explains a path it cannot resolve and keeps both actions", async () => {
+    mockedHome.mockRejectedValueOnce(new Error("no home"));
+    render(<ImageCard path="~/Pictures/Juno/unresolvable.png" caption="Lost" />);
+
+    expect(await screen.findByText(/unresolvable\.png/)).toBeTruthy();
+    expect(screen.queryByAltText("Lost")).toBeNull();
+    expect(screen.getByText("Show in Finder")).toBeTruthy();
+    expect(screen.getByText("Open")).toBeTruthy();
+  });
+
+  it("Show in Finder after a failed resolve tries the home folder again", async () => {
+    mockedHome.mockRejectedValueOnce(new Error("no home"));
+    render(<ImageCard path="~/Pictures/Juno/retry.png" caption="Retry" />);
+
+    fireEvent.click(await screen.findByText("Show in Finder"));
+    await waitFor(() => {
+      expect(mockedReveal).toHaveBeenCalledWith("/Users/test/Pictures/Juno/retry.png");
+    });
+  });
+
+  // LAC-8891: while a new path resolved, the card kept the previous picture,
+  // so for a render it showed the old image under the new caption.
+  it("never shows the previous picture under a new path's caption", async () => {
+    const { rerender } = render(<ImageCard path="/Users/test/Pictures/Juno/old.png" caption="Old" />);
+    await screen.findByAltText("Old");
+
+    let finish: (home: string) => void = () => {};
+    mockedHome.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { finish = resolve; }),
+    );
+    rerender(<ImageCard path="~/Pictures/Juno/new.png" caption="New" />);
+
+    expect(screen.queryByAltText("New")).toBeNull();
+    expect(document.querySelector('img[src*="old.png"]')).toBeNull();
+
+    finish("/Users/test/");
+    const img = await screen.findByAltText("New");
+    expect(img.getAttribute("src")).toContain("new.png");
   });
 });
