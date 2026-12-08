@@ -166,6 +166,10 @@ export function QueryButton({ query, label, primary, className }: QueryButtonPro
  * answer that leaned on it keeps its words and its shape, but it is disabled,
  * and it never takes a click. The working buttons are QueryButton, OpenButton
  * and CopyButton.
+ *
+ * It takes only `children` and `className`. A `variant`, `size` or `onClick`
+ * the model wrote is dropped on purpose: a disabled control has one look, and
+ * a handler from markup was never real.
  */
 export function InertButton({
   children,

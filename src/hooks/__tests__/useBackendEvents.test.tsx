@@ -261,6 +261,63 @@ describe("useBackendEvents: a continuation question always settles", () => {
 });
 
 /**
+ * A bubble left open outlives its run (LAC-9617, review point).
+ *
+ * `isStreaming` normally clears on the bubble's own `agent-stream-end`. A run
+ * aborted mid-sentence may never send one, and an open bubble keeps its
+ * follow-up buttons inert for good (`isCurrentReply` is false while streaming)
+ * and keeps later rows filing in front of it. So every announcement that the
+ * run is over closes whatever is still open.
+ */
+describe("useBackendEvents: a run ending closes a stream the run never closed", () => {
+  beforeEach(() => {
+    handlers.clear();
+  });
+
+  const open = { role: "assistant", content: "Pick a col", messageId: "m1", isStreaming: true };
+  const closed = { role: "assistant", content: "Done.", messageId: "m0", isStreaming: false };
+  const other = { role: "user", content: "hi" };
+
+  const endings: [string, unknown][] = [
+    ["agent-active", false],
+    ["agent-error", { agent_state: "Failed", error_message: "cancelled", original_query: "x" }],
+    ["agent-stop-all", undefined],
+  ];
+
+  for (const [event, payload] of endings) {
+    it(`settles the open bubble on ${event}`, () => {
+      const { setConversationWithPruning } = renderBackendEvents();
+      handlers.get(event)?.(payload);
+      const updater = setConversationWithPruning.mock.calls.at(-1)?.[0] as
+        | ((prev: unknown[]) => unknown[])
+        | undefined;
+      expect(updater, `${event} must update the conversation`).toBeDefined();
+      expect(updater?.([closed, other, open])).toEqual([
+        closed,
+        other,
+        { ...open, isStreaming: false },
+      ]);
+    });
+  }
+
+  // The control: a run starting is not a run ending, and a stream can be
+  // open while the run is active.
+  it("leaves an open bubble alone when the run starts", () => {
+    const { setConversationWithPruning } = renderBackendEvents();
+    handlers.get("agent-active")?.(true);
+    expect(setConversationWithPruning).not.toHaveBeenCalled();
+  });
+
+  it("returns the same array when nothing was open, so nothing re-renders", () => {
+    const { setConversationWithPruning } = renderBackendEvents();
+    handlers.get("agent-active")?.(false);
+    const updater = setConversationWithPruning.mock.calls.at(-1)?.[0] as (prev: unknown[]) => unknown[];
+    const prev = [closed, other];
+    expect(updater(prev)).toBe(prev);
+  });
+});
+
+/**
  * The staleness this fixes.
  *
  * `ax-grounding-audit` and the `tool_call_result` it belongs to are joined by

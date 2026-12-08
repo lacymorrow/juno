@@ -157,13 +157,15 @@ impl ContinuationManager {
                     "Timeout waiting for continuation response for execution {}",
                     execution_id
                 );
-                // Don't clean up immediately on timeout - allow a grace period for late responses
-                // The request will be cleaned up when a response comes or when the manager is reset
+                // The entry is left in place on purpose: a late answer finds no
+                // notifier, is reported as `expired` rather than delivered, and
+                // `respond_to_continuation` removes the entry then. There is no
+                // grace period; a late answer is never honoured.
                 emit_resolution(app_handle, &request_id, false, None, "timeout");
             }
         }
 
-        // For timeout case, return None but don't clean up yet (allow grace period)
+        // Timed out: no answer, entry removed by the late answer that reports `expired`.
         Ok(None)
     }
 
