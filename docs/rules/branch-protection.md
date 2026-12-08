@@ -38,30 +38,17 @@ That is the board's decision of 2026-10-25, and it is the check that would have
 stopped the incident. On `#825` this job failed and the other two passed, so
 requiring it alone is enough to have blocked `cb8542b5`.
 
-The other two jobs in `ci.yml` stay optional on purpose. `Frontend (typecheck +
+The frontend job in `ci.yml` stays optional on purpose. `Frontend (lint + test +
 build)` runs the vitest suite, and the board ruled frontend tests a candidate
-rather than a defect: nothing has merged red through them. `Rust (x86_64 check)`
-is a `cargo check` that proves the Intel target still compiles; it has not been
-the thing that broke. Each is one line in `.github/rulesets/main.json` plus one
-apply, whenever one of them does become a defect.
+rather than a defect: nothing has merged red through them. It is one line in
+`.github/rulesets/main.json` plus one apply, whenever it does become a defect.
 
-`Rust (x86_64 check)` no longer runs from `ci.yml` on pushes to `main`. Since
-LAC-9450 it runs there from `rust-x86_64-main.yml`, whose name is not `CI` and
-which `release-every-merge.yml` therefore cannot see, so it no longer sits
-between a merge and its version. `ci.yml` still runs it on pull requests, and
-both callers share the steps in `rust-x86_64.yml`. So the merged tree is still
-checked, but if you are looking for the check on a `main` commit it is in its
-own run and not in that commit's `CI` run.
-
-Making it required would need care, and the guard below would not catch the
-mistake. Because `ci.yml` now reaches it through a reusable workflow, the
-context it reports on a pull request is no longer the job name but the pair,
-`Rust (x86_64 check) / cargo check (x86_64-apple-darwin)`. `assert_contexts` in
-the apply script greps `ci.yml` for `name: <context>`, so a ruleset requiring
-the bare `Rust (x86_64 check)` passes that assertion on the job name and then
-waits forever for a context nobody reports, which blocks every merge. Either
-require the pair exactly, or move the steps back inline into `ci.yml` first so
-the job name and the reported context are the same string again.
+The x86_64 `cargo check` is not a separate check any more. Since LAC-10095 it is
+a step inside `rust-macos`, so the required `Rust (fmt + clippy + test)` covers
+it on pull requests and on `main` alike. It used to be its own job
+(`Rust (x86_64 check)`), which the required aggregator did not `need`, so a run
+that GitHub dropped from the macOS queue before it started went unnoticed
+(PR #1225). An Intel break now blocks the merge and, on `main`, the release.
 
 Keeping the required set small is not only deference. Every required check gates
 pushes as well as merges (see below), so each one widens what the release

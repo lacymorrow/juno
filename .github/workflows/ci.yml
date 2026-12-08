@@ -96,7 +96,7 @@ jobs:
   # `cargo metadata` resolves and compiles nothing, so this fits on Linux. Do
   # not add `--no-deps`: that skips resolution and the gate passes anything.
   #
-  # The macOS jobs wait for it, so a stale lock does not take their runners,
+  # The macOS job waits for it, so a stale lock does not take its runner,
   # and the required check below reports its failure.
   lockfile:
     name: Cargo.lock in sync
@@ -198,6 +198,18 @@ jobs:
   # (This job was impossible until the `playwright` crate was dropped — its
   # build script downloaded a 2021 driver from a decommissioned Microsoft CDN
   # and panicked on any clean checkout. See docs/ci-rust-blocker.md.)
+  #
+  # It is also the ONLY macOS job in this file, and that is deliberate
+  # (LAC-10095). The account is on GitHub Free, which runs at most 5 macOS jobs
+  # at once across every repo it owns. Measured 2026-12-07 16:00Z-00:40Z: 2 to 5
+  # juno macOS jobs running while 13 to 37 sat queued, and no other repo on a
+  # macOS runner. The x86_64 check and the BSD leg of the Homebrew test used to
+  # be two more jobs per push, each a separate queue draw: a PR push asked for
+  # three macOS slots and could lose any of them on its own, which is how the
+  # Intel check went missing on #1225 with nothing saying so. They are steps
+  # below now. Do not split them back out into jobs: a new macOS job is a new
+  # draw on every push from a 5-slot pool, and the required check below cannot
+  # see a job it does not `need`.
   rust-macos:
     name: Rust (macOS fmt + clippy + test)
     needs: [changes, lockfile]
@@ -206,8 +218,10 @@ jobs:
     # A cold build (any change to Cargo.lock) takes about 50 minutes here. At
     # 45 the job was cancelled before it could save a cache, so the next run
     # was cold too: `main` went red on every push and no release was cut. The
-    # limit has to clear a cold build with room to spare.
-    timeout-minutes: 90
+    # limit has to clear a cold build with room to spare, and since LAC-10095
+    # that build includes a cold x86_64 `cargo check` too (it had a 45-minute
+    # limit of its own as a separate job), so 90 became 120.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
 
@@ -240,10 +254,49 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
+      # The Homebrew formula rewrite, under the release's own toolchain.
+      # `release-report` runs this same suite on ubuntu, but release-cua.yml's
+      # homebrew job is `runs-on: macos-latest`, and the bug class it exists for
+      # is "a pattern matched nothing", exactly where BSD and GNU diverge (BRE
+      # escaping, `grep -c` output, `mktemp` with no template, awk's ENVIRON).
+      # LAC-7401: the only exercise the rewrite ever got was a real release.
+      # ~20 seconds, no compile. It was its own pull-request-only job until
+      # LAC-10095; as a step it runs on `main` again too, which closes the
+      # BSD-leg gap LAC-9450 accepted to save a queue draw.
+      - name: Homebrew formula rewrite (BSD tools)
+        run: scripts/__tests__/update-homebrew-formula.test.sh
+
       # `--all-targets` covers tests and examples, not just the lib — that is
       # where most of the original findings were.
       - name: Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      # The Intel half of the universal build. Everything else in this job
+      # compiles the runner's own architecture (arm64), and the release is the
+      # only other build that does x86_64, which makes a release a bad place to
+      # find out. Parakeet is feature-gated to Apple Silicon (`parakeet-rs` ->
+      # `ort-sys` has no prebuilt ONNX Runtime for `x86_64-apple-darwin`); the
+      # gate is a pile of `#[cfg(target_arch)]`, and a missed one is invisible
+      # on an arm64 runner.
+      #
+      # `cargo check`, not clippy or test: lints are architecture-independent
+      # and the suite runs below. `--all-targets` so the arch-gated
+      # `#[cfg(test)]` code is compiled; the release is a `tauri build`, which
+      # compiles no tests, so a break confined to test code is caught here or
+      # nowhere.
+      #
+      # Placed before the test suite so an Intel break reports in ~12 minutes
+      # rather than ~40. It writes to target/x86_64-apple-darwin, which the
+      # cache step above saves with everything else.
+      #
+      # `rustup target add` from the repo root acts on the toolchain pinned in
+      # rust-toolchain.toml, which is the one cargo runs. Adding the target to
+      # @stable instead fails with `can't find crate for core`.
+      - name: Check (x86_64)
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-apple-darwin
+          cargo check --manifest-path tauri-plugin-voice-transcription/Cargo.toml --all-targets --target x86_64-apple-darwin
 
       # Excludes the `#[ignore]`d suites that need a live Chrome on :9222
       # (tests/browser_cdp_live.rs) — those are run by hand during QA.
@@ -321,6 +374,11 @@ jobs:
   # Passes when Rust was not needed and `rust-macos` was skipped, or when it
   # was needed and `rust-macos` succeeded. Every other combination fails,
   # including `changes` or `lockfile` failing.
+  #
+  # Test `!= success`, never a list of failure values. A macOS job that GitHub
+  # drops from the queue before it starts reports `abandoned` here, which is
+  # not one of the four documented `needs.<job>.result` values; a check that
+  # enumerated `failure`/`cancelled` would pass it (LAC-10095, PR #1225).
   rust:
     name: Rust (fmt + clippy + test)
     needs: [changes, lockfile, rust-macos]
@@ -344,46 +402,6 @@ jobs:
             [ "$MACOS" = "skipped" ] || { echo "::error::Rust was not needed but rust-macos was '$MACOS'"; exit 1; }
             echo "No Rust-relevant change; macOS job skipped."
           fi
-
-  # The Intel half of the universal build, on pull requests.
-  #
-  # The `rust-macos` job above compiles the runner's own architecture (arm64), so
-  # nothing here ever checked x86_64, and the release is the only other build
-  # that does, which makes a release a bad place to find out. Parakeet is
-  # feature-gated to Apple Silicon (`parakeet-rs` -> `ort-sys` has no prebuilt
-  # ONNX Runtime for `x86_64-apple-darwin`); the gate is a pile of
-  # `#[cfg(target_arch)]`, and a missed one is invisible on an arm64 runner.
-  #
-  # `cargo check`, not `clippy` or `test`: this job exists to prove the Intel
-  # half *compiles*. Lints are architecture-independent and the suite ran above,
-  # so repeating either would only double the slowest job in CI. It does compile
-  # the arch-gated `#[cfg(test)]` code (`--all-targets`) without running it, and
-  # that is the part nothing else in the pipeline covers. The release build is a
-  # `tauri build`, which compiles the binary and no tests at all, so
-  # `release-tauri`'s universal build backstops an x86_64 break in lib or bin
-  # code only: a break confined to test code passes the release and is caught
-  # here or nowhere.
-  #
-  # Pull requests only, so a merge to `main` draws one macOS runner for the
-  # release path instead of three (LAC-9450). The release gate reads the whole
-  # `CI` run, so every macOS job in this file sits between a merge and its
-  # version. `main` still runs this same check on the merged tree, from
-  # `rust-x86_64-main.yml`, a workflow whose name is not `CI` and which that
-  # gate therefore cannot see.
-  #
-  # Keeping it on `main` is not only about the verdict. That run is the only
-  # writer of the `ci-x86_64` cache scope this job restores from, because a
-  # cache written on the default branch is readable by every branch while one
-  # written on a pull-request branch is readable only by that branch. Both
-  # callers share one definition for the same reason: changing the cache key,
-  # the pinned toolchain or the frontend build on one path only would silently
-  # turn every pull request cold, so the steps live in the reusable workflow
-  # rather than here.
-  rust-intel:
-    name: Rust (x86_64 check)
-    needs: [changes, lockfile]
-    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
-    uses: ./.github/workflows/rust-x86_64.yml
 
   # The release-failure report. It is the only thing that speaks when a release
   # build dies, it is pure text generation from three API reads, and every bug
@@ -462,60 +480,3 @@ jobs:
         run: |
           scripts/__tests__/ci-rust-relevant.test.sh
           scripts/check-rust-skip-reads.sh
-
-  # The same suite again, on the platform the RELEASE runs on. `release-report`
-  # above runs it on ubuntu-latest, but release-cua.yml's homebrew job is
-  # `runs-on: macos-latest`, and the bug class this suite exists for is "a
-  # pattern matched nothing" - which is exactly where BSD and GNU diverge: BRE
-  # escaping, `grep -c` output, `mktemp` with no template, awk's ENVIRON. An
-  # ubuntu-only test would leave the release's own toolchain the one thing never
-  # exercised, which is the shape of the original bug (LAC-7401): the only
-  # exercise the rewrite ever got was a real release. PR #976 review, round 3.
-  #
-  # Verified locally before this job existed: 18/18 under /bin/bash 3.2 and BSD
-  # sed/awk/grep on macOS 15 (arm64), and 20/20 again on the same toolchain when
-  # the checksum keying moved off occurrence order (LAC-7748). The job is what
-  # keeps that true.
-  #
-  # Behaviour only, no shellcheck leg: shellcheck is preinstalled on
-  # ubuntu-latest and not on macos-latest, `release-report` already holds these
-  # scripts to exactly that standard, and installing a second copy here would
-  # make the gate stricter by accident while costing a brew install per run.
-  homebrew-formula-macos:
-    name: Homebrew formula rewrite (macOS, release toolchain)
-    # Not a required check, so it can be skipped outright. It tests scripts/,
-    # which the change filter above never treats as skippable.
-    #
-    # Pull requests only, for the queue-draw reason on `rust-intel` above
-    # (LAC-9450). The ratio is what makes it worth doing: ~20 seconds of compute
-    # (measured 13s, 13s, 17s, 27s on 2026-12-01) for a full macOS queue draw on
-    # `main`'s release path, and on a push to main it re-runs a BSD-vs-GNU script
-    # test for a merge that may not have touched scripts/ at all. The detector
-    # cannot tell, because it short-circuits to rust=true on any non-PR event.
-    #
-    # Unlike `rust-intel`, this one is given up on `main` rather than moved. It
-    # is a smaller thing to give up than it looks, and worth being exact about:
-    # `release-report` above runs this same test file, has no `if:` and no
-    # `needs:`, and so still runs it on every push to `main`. What `main` loses
-    # is not the test but its BSD leg, which is the only reason this job exists
-    # separately at all. So the gap is precisely a scripts/ change that is
-    # correct under GNU tools and broken under BSD ones, merged without its
-    # pull-request run having caught it.
-    #
-    # Left as a gap rather than fixed because the next thing to run that script
-    # for real is `release-cua.yml`'s `homebrew` job, which is itself
-    # `macos-latest`, so such a break fails a release loudly rather than
-    # shipping. If one ever does slip through, the fix is a path-filtered `push`
-    # trigger of its own, not deleting the gate.
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request'
-    runs-on: macos-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-
-      # Named so a red check says which platform: the ubuntu leg of the same
-      # suite lives in `release-report`, and "both green" vs "ubuntu green,
-      # macOS red" is the whole reason this job is separate.
-      - name: Rewrite the Homebrew formula against fixture formulas (BSD tools)
-        run: scripts/__tests__/update-homebrew-formula.test.sh
