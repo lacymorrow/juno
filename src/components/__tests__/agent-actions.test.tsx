@@ -178,12 +178,50 @@ describe("CliSetupButton", () => {
       const waiting = await screen.findByRole("button", { name: "Setting up…" });
       expect(waiting).toBeDisabled();
       expect(screen.queryByText("Install")).toBeNull();
+      const reads = () => mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cli_setup_status").length;
+      // A re-read that answers `busy` again does not re-render; the poll must
+      // still go on (LAC-10166).
+      for (let tick = 1; tick <= 3; tick++) {
+        await act(async () => {
+          vi.advanceTimersByTime(2000);
+        });
+        expect(reads()).toBe(1 + tick);
+        expect(screen.getByRole("button", { name: "Setting up…" })).toBeDisabled();
+      }
       state = "missing";
       await act(async () => {
         vi.advanceTimersByTime(2000);
       });
       const install = await screen.findByRole("button", { name: "Install" });
       expect(install).not.toBeDisabled();
+      const settled = reads();
+      await act(async () => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(reads()).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a stalled check reads neutral and pressable, and does not poll (LAC-10166)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mockCli("unknown", (cmd) => (cmd === "cli_setup_run" ? "still_signed_out" : undefined));
+      render(<CliSetupButton tool="claude" />);
+      await waitFor(() => expect(mockedInvoke).toHaveBeenCalledTimes(1));
+      const button = screen.getByRole("button", { name: "Set up" });
+      expect(button).not.toBeDisabled();
+      expect(screen.queryByText("Sign in")).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(mockedInvoke).toHaveBeenCalledTimes(1);
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: null }),
+      );
     } finally {
       vi.useRealTimers();
     }

@@ -69,6 +69,9 @@ impl BusyGuard {
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         // A setup just changed the tool: no status read before now still holds.
+        // Bump the epoch before clearing the flag: a card that sees the flag
+        // clear must also see the new epoch, or it could be served a cached
+        // read taken before or during the setup.
         SETUP_EPOCH.fetch_add(1, Ordering::SeqCst);
         self.0.store(false, Ordering::Release);
     }
@@ -285,6 +288,10 @@ pub enum CliStatus {
     /// A setup for this tool is running. The button waits instead of offering
     /// a press that could only answer "Already working on it."
     Busy,
+    /// The sign-in check did not answer in time. The button stays pressable
+    /// with its neutral label and does not poll: a press signs in and
+    /// re-verifies (LAC-10166).
+    Unknown,
 }
 
 /// How long a status read answers for a card that just mounted. A
@@ -319,11 +326,11 @@ static CODEX_STATUS: StatusSlot = tokio::sync::Mutex::const_new(None);
 /// `fresh` asks for a probe that began after this call did: the post-press
 /// read, which must see what the press changed.
 ///
-/// A probe that runs past [`STATUS_PROBE_TIMEOUT`] answers `Busy` and is not
-/// kept, and neither is a `Busy` the probe itself returns: a stalled check
-/// releases the slot so the next read tries again, and never reads as a
-/// confident `SignedOut` shared with every card (LAC-10076). The button waits
-/// on `Busy` and re-reads.
+/// A probe that runs past [`STATUS_PROBE_TIMEOUT`] answers `Unknown` and is
+/// not kept, and neither is an `Unknown` the probe itself returns: a stalled
+/// check releases the slot so the next read tries again, and never reads as a
+/// confident `SignedOut` shared with every card (LAC-10076). `Busy` is only a
+/// running setup, added by [`status_while`] (LAC-10166).
 async fn read_through<F, Fut>(
     slot: &StatusSlot,
     setups: &AtomicU64,
@@ -336,6 +343,9 @@ where
 {
     let asked = Instant::now();
     let mut cached = slot.lock().await;
+    // Load the epoch only once the lock is held: a setup can end while this
+    // caller waits behind another probe, and an epoch read before the wait
+    // would match a read taken before that setup ended.
     let epoch = setups.load(Ordering::SeqCst);
     if let Some(read) = *cached {
         let good = read.epoch == epoch
@@ -355,9 +365,9 @@ where
             STATUS_PROBE_TIMEOUT.as_secs()
         );
         *cached = None;
-        return CliStatus::Busy;
+        return CliStatus::Unknown;
     };
-    if status == CliStatus::Busy {
+    if matches!(status, CliStatus::Unknown | CliStatus::Busy) {
         *cached = None;
         return status;
     }
@@ -415,9 +425,9 @@ where
 
 /// Reads the tool's state: installed first, then signed in. This is the only
 /// place that order lives; `run_setup` branches on it, so the button's label
-/// and the press's action cannot drift apart (LAC-10071). Returns `Busy` only
-/// when the sign-in check did not answer in time (LAC-10076); a running setup's
-/// `Busy` is added by [`button_status`].
+/// and the press's action cannot drift apart (LAC-10071). Returns `Unknown`
+/// when the sign-in check did not answer in time (LAC-10076, LAC-10166); a
+/// running setup's `Busy` is added by [`button_status`].
 pub async fn probe_status(tool: CliTool) -> CliStatus {
     read_status(&ToolSteps(tool)).await
 }
@@ -458,7 +468,7 @@ async fn read_status(steps: &impl SetupSteps) -> CliStatus {
     match steps.signed_in().await {
         Some(true) => CliStatus::Ready,
         Some(false) => CliStatus::SignedOut,
-        None => CliStatus::Busy,
+        None => CliStatus::Unknown,
     }
 }
 
@@ -475,10 +485,12 @@ enum StepsEnd {
 /// install is normally signed out. Each action is re-verified from the tool.
 async fn run_steps(steps: &impl SetupSteps) -> StepsEnd {
     // Branch on the same read the button's label came from (LAC-10071).
-    // A check that stalled (`Busy`) is not "ready": sign in as if signed out.
-    // The re-verify after it decides how the press ends.
+    // A first read that stalled (`Unknown`) deliberately goes to sign-in: it
+    // is not "ready", and the tool is installed (the install check answered).
+    // A browser sign-in on a Mac that was already signed in is harmless, and
+    // the re-verify after it decides how the press ends (LAC-10166).
     let mut status = match read_status(steps).await {
-        CliStatus::Busy => CliStatus::SignedOut,
+        CliStatus::Unknown => CliStatus::SignedOut,
         read => read,
     };
     if status == CliStatus::Missing {
@@ -704,6 +716,10 @@ mod tests {
             serde_json::to_string(&CliStatus::Busy).as_deref().ok(),
             Some("\"busy\"")
         );
+        assert_eq!(
+            serde_json::to_string(&CliStatus::Unknown).as_deref().ok(),
+            Some("\"unknown\"")
+        );
     }
 
     /// A probe that counts its calls and takes a moment, like a CLI spawn.
@@ -876,7 +892,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_probe_answers_busy_and_frees_the_slot() {
+    async fn a_stalled_probe_answers_unknown_and_frees_the_slot() {
         // `claude auth status` waiting on a keychain prompt must not hold every
         // card's read behind it (LAC-10076).
         let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
@@ -885,7 +901,9 @@ mod tests {
             std::future::pending::<CliStatus>()
         })
         .await;
-        assert_eq!(stalled, CliStatus::Busy);
+        // `Unknown`, not `Busy`: nothing is running, so the button must stay
+        // pressable instead of polling (LAC-10166).
+        assert_eq!(stalled, CliStatus::Unknown);
         assert!(slot.try_lock().map(|read| read.is_none()).unwrap_or(false));
         // The next card probes again instead of being served the stall.
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -897,17 +915,20 @@ mod tests {
     async fn a_check_with_no_answer_is_never_cached_as_signed_out() {
         let mac = FakeMac::new(true, false);
         mac.check_stalls.set(true);
-        assert_eq!(read_status(&mac).await, CliStatus::Busy);
+        assert_eq!(read_status(&mac).await, CliStatus::Unknown);
 
         let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
         let setups = AtomicU64::new(0);
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first = read_through(&slot, &setups, false, || counted(&calls, CliStatus::Busy)).await;
+        let first = read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Unknown)
+        })
+        .await;
         let second = read_through(&slot, &setups, false, || {
             counted(&calls, CliStatus::SignedOut)
         })
         .await;
-        assert_eq!((first, second), (CliStatus::Busy, CliStatus::SignedOut));
+        assert_eq!((first, second), (CliStatus::Unknown, CliStatus::SignedOut));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -916,6 +937,33 @@ mod tests {
         let mac = FakeMac::new(true, true);
         mac.check_stalls.set(true);
         assert_eq!(run_steps(&mac).await, StepsEnd::StillSignedOut);
+        // A stalled first read goes to sign-in, then the re-verify decides.
+        assert_eq!(mac.actions(), vec!["sign_in"]);
+    }
+
+    // Real time, not a paused clock: `read_through` stamps reads with
+    // `std::time::Instant`, which a paused tokio clock does not move.
+    #[tokio::test]
+    async fn a_fresh_read_skips_a_probe_already_in_flight() {
+        // The post-press read must not take the answer of a probe that began
+        // before it asked: that probe may predate what the press changed.
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let older = read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Missing)
+        });
+        let fresh = async {
+            // Ask once the older probe holds the slot and is mid-spawn.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            read_through(&slot, &setups, true, || counted(&calls, CliStatus::Ready)).await
+        };
+        let (older, fresh) = tokio::join!(older, fresh);
+        assert_eq!((older, fresh), (CliStatus::Missing, CliStatus::Ready));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let kept = slot.try_lock().ok().and_then(|read| *read);
+        assert_eq!(kept.map(|read| read.status), Some(CliStatus::Ready));
     }
 
     #[tokio::test]

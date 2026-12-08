@@ -238,10 +238,15 @@ type CliSetupOutcome =
   | "install_failed"
   | "busy";
 
-/** What `cli_setup_status` reads from the tool itself. */
-type CliStatus = "missing" | "signed_out" | "ready" | "busy";
+/**
+ * What `cli_setup_status` reads from the tool itself. `busy`: another card is
+ * setting the tool up. `unknown`: the sign-in check stalled, so the card says
+ * the neutral "Set up" and stays pressable; a press signs in and re-verifies
+ * (LAC-10166).
+ */
+type CliStatus = "missing" | "signed_out" | "ready" | "busy" | "unknown";
 
-const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready", "busy"];
+const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready", "busy", "unknown"];
 
 /** How often a card waiting on another card's setup asks again. */
 const BUSY_RECHECK_MS = 2000;
@@ -303,10 +308,13 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   // press that could only answer "Already working on it."
   const busy = cliStatus === "busy";
 
+  // An interval, not a timeout: a re-read that answers `busy` again sets the
+  // same value, which does not re-render, so a timeout would never re-arm
+  // (LAC-10166). Only `busy` polls; `unknown` waits for a press.
   useEffect(() => {
     if (!busy) return;
-    const timer = setTimeout(() => void probe(false), BUSY_RECHECK_MS);
-    return () => clearTimeout(timer);
+    const timer = setInterval(() => void probe(false), BUSY_RECHECK_MS);
+    return () => clearInterval(timer);
   }, [busy, probe]);
 
   const handleClick = useCallback(async () => {

@@ -822,13 +822,6 @@ For music, directions, the person's own shortcuts and Do Not Disturb use music_p
 maps_directions, shortcuts_run and focus_set from the same server. For a mood or genre pick a well-known \
 song or artist yourself and pass that to music_play. A tool's `observed` read-back is the truth: never narrate what you could not see on screen, and never tell the person a result is unconfirmed when the tool observed it. A tool's limits are never the end of the request: when a typed tool cannot do part of it, finish that part with AppleScript or computer use in the app itself, and never tell the person you can't.";
 
-/// Check if Claude CLI is both installed and authenticated.
-/// Runs `claude auth status --json` and returns Ok(()) if logged in.
-pub async fn check_cli_auth_status() -> Result<(), AgentError> {
-    let binary_path = detect_claude_cli()?;
-    check_auth_status(&binary_path).await
-}
-
 /// Ask the CLI afresh whether it is signed in, ignoring the session cache.
 /// Used after the sign-in button has run (LAC-9324).
 ///
@@ -836,50 +829,64 @@ pub async fn check_cli_auth_status() -> Result<(), AgentError> {
 /// stalled check is no answer, and must never read as signed out (LAC-10076).
 pub(crate) async fn refresh_sign_in() -> Option<bool> {
     AUTH_VERIFIED.store(false, Ordering::Relaxed);
-    match check_cli_auth_status().await {
+    let checked = match detect_claude_cli() {
+        Ok(binary_path) => check_auth_status_within(&binary_path, Some(AUTH_CHECK_TIMEOUT)).await,
+        Err(e) => Err(e),
+    };
+    match checked {
         Ok(()) => Some(true),
         Err(AgentError::Timeout(_)) => None,
         Err(_) => Some(false),
     }
 }
 
-/// How long `claude auth status` may take. It is a local read, so a check
-/// still running after this is stalled (a keychain prompt, a network hang in
-/// the CLI), and waiting longer would hold the setup button's status read and
-/// the setup slot with it (LAC-10076).
+/// How long `claude auth status` may take on the setup path. It is a local
+/// read, so a check still running after this is stalled (a keychain prompt, a
+/// network hang in the CLI), and waiting longer would hold the setup button's
+/// status read and the setup slot with it (LAC-10076). The chat-turn path has
+/// no bound: a cold first turn may sit behind a keychain prompt the person is
+/// answering, and failing it there would be worse than waiting (LAC-10166).
 const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Check Claude CLI authentication status by running `claude auth status`.
-/// Caches the result for the session — only runs the subprocess once.
-/// Returns Ok(()) if authenticated, or an error with details.
+/// Caches the result for the session: only runs the subprocess once.
+/// Returns Ok(()) if authenticated, or an error with details. No time limit;
+/// this is the chat-turn path (see [`AUTH_CHECK_TIMEOUT`]).
 async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
+    check_auth_status_within(binary_path, None).await
+}
+
+/// [`check_auth_status`] with an optional limit. Past `limit` the check
+/// answers `AgentError::Timeout` and the CLI is killed.
+async fn check_auth_status_within(
+    binary_path: &std::path::Path,
+    limit: Option<Duration>,
+) -> Result<(), AgentError> {
     // Fast path: already verified this session
     if AUTH_VERIFIED.load(Ordering::Relaxed) {
         return Ok(());
     }
 
-    // `kill_on_drop`: when the timeout drops the spawn, the stalled CLI dies
-    // with it instead of lingering.
-    let output = tokio::time::timeout(
-        AUTH_CHECK_TIMEOUT,
-        claude_command(binary_path)
-            .args(["auth", "status", "--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        warn!(
-            "[ClaudeCLI] auth check gave up after {}s",
-            AUTH_CHECK_TIMEOUT.as_secs()
-        );
-        AgentError::Timeout(format!(
-            "claude auth status did not answer within {}s",
-            AUTH_CHECK_TIMEOUT.as_secs()
-        ))
-    })?
+    // `kill_on_drop`: when the timeout (or a cancelled turn) drops the spawn,
+    // the CLI dies with it instead of lingering.
+    let mut command = claude_command(binary_path);
+    command
+        .args(["auth", "status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match limit {
+        None => command.output().await,
+        Some(limit) => tokio::time::timeout(limit, command.output())
+            .await
+            .map_err(|_| {
+                warn!("[ClaudeCLI] auth check gave up after {}s", limit.as_secs());
+                AgentError::Timeout(format!(
+                    "claude auth status did not answer within {}s",
+                    limit.as_secs()
+                ))
+            })?,
+    }
     .map_err(|e| {
         AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
     })?;
