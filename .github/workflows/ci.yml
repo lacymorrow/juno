@@ -5,6 +5,11 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Checks any branch head on demand: `gh workflow run ci.yml --ref <branch>`.
+  # A stacked PR (base is another feature branch) gets no `pull_request` run
+  # above, so without this its Rust only compiled once it reached main
+  # (LAC-9856). A dispatch always runs the full Rust suite; see `changes`.
+  workflow_dispatch:
 
 # Supersede a PR's own earlier runs. Never supersede a commit on `main`.
 #
@@ -15,8 +20,15 @@ on:
 # cancels its own stale runs; keyed by SHA, each commit on main gets a group
 # of one and so always reaches a verdict. `release-every-merge.yml` is that
 # verdict's only reader, and a cancelled run would silently stop releases.
+#
+# A PR and a dispatch both key on the branch name, so a dispatch and the PR
+# run for the same branch supersede each other instead of each drawing three
+# macOS jobs, and re-dispatching after a push replaces the stale run (LAC-9856).
+# Do not fold `push` into that: `github.ref` for every push is
+# refs/heads/main, which is the LAC-4625 bug above. A dispatch of `main` keys
+# on `ci-main`, never on a SHA, so it cannot cancel a merge's run either.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event_name == 'push' && github.sha || github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -43,7 +55,10 @@ jobs:
   #       include_str!s ten files under src/components/settings/ and asserts on
   #       their contents, so editing one can fail `cargo test`.
   # A push to main always runs Rust: release-every-merge reads that run as its
-  # verdict and a release must not be cut from a tree Rust never saw.
+  # verdict and a release must not be cut from a tree Rust never saw. A
+  # `workflow_dispatch` always runs Rust too: it has no PR to diff, and asking
+  # for a Rust verdict is why anyone dispatches. So on a dispatch the `rust`
+  # check below goes green only if `rust-macos` passed on that exact commit.
   changes:
     name: Detect Rust-relevant changes
     runs-on: ubuntu-latest
@@ -73,7 +88,7 @@ jobs:
             exit 0
           }
 
-          [ "$EVENT" = "pull_request" ] || run_rust "Not a pull request ($EVENT): main is always fully checked."
+          [ "$EVENT" = "pull_request" ] || run_rust "Not a pull request ($EVENT): a push to main or a dispatch is always fully checked."
 
           # Renames list both names, so moving a Rust file out of a skipped
           # directory is still seen.
@@ -370,6 +385,11 @@ jobs:
   # version. `main` still runs this same check on the merged tree, from
   # `rust-x86_64-main.yml`, a workflow whose name is not `CI` and which that
   # gate therefore cannot see.
+  #
+  # Not on `workflow_dispatch` either (LAC-9856). A dispatch exists to give a
+  # stacked branch its macOS fmt + clippy + test verdict for one runner. The
+  # Intel check still runs before that code reaches main, on the PR that
+  # finally targets main.
   #
   # Keeping it on `main` is not only about the verdict. That run is the only
   # writer of the `ci-x86_64` cache scope this job restores from, because a
