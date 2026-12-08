@@ -283,9 +283,13 @@ pub fn relabel(
             session.current_action.clone(),
             session.status,
         );
-        if cursor.label.as_ref() == Some(&label) {
+        // The session's color is live (a Settings change recolors session 1),
+        // so a parked cursor takes it here too, not only on its next move.
+        let recolored = !cursor.color.eq_ignore_ascii_case(&session.display_color);
+        if cursor.label.as_ref() == Some(&label) && !recolored {
             continue;
         }
+        cursor.color = session.display_color.clone();
         // The glow rides the real cursor and fades 1.2 s after Juno's last
         // move, so re-sending it for a new step would flash it back at a stale
         // point. Only the needs-you flip is worth showing it again for.
@@ -302,8 +306,8 @@ pub fn relabel(
     changed
 }
 
-/// Re-send the cursors whose session changed status or step. Called with
-/// every session-list broadcast, which already fires on both.
+/// Re-send the cursors whose session changed status, step or color. Called
+/// with every session-list broadcast, which fires on all three.
 pub fn relabel_session_cursors(app: &AppHandle, sessions: &[AgentSessionInfo]) {
     let Some(state) = app.try_state::<AppState>() else {
         return;

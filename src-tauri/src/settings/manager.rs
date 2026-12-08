@@ -168,7 +168,10 @@ impl SettingsManager {
         // Every section goes to the store and to disk as one write, so no
         // other save can land between two of its sections.
         self.write_entries(Self::entries_of(settings)?).await?;
-        crate::agents::set_first_session_color(&settings.floating_bar.agent_cursor_color);
+        crate::agents::apply_first_session_color(
+            &self.app_handle,
+            &settings.floating_bar.agent_cursor_color,
+        );
 
         // A whole-settings write changes every section, so it says so about
         // every section. See `emit_every_section_changed`.
@@ -389,7 +392,7 @@ impl SettingsManager {
             to_json("floating bar settings", settings)?,
         )])
         .await?;
-        crate::agents::set_first_session_color(&settings.agent_cursor_color);
+        crate::agents::apply_first_session_color(&self.app_handle, &settings.agent_cursor_color);
 
         self.app_handle
             .emit(events::FLOATING_BAR_SETTINGS_CHANGED, settings)
@@ -718,7 +721,7 @@ impl SettingsManager {
                 },
             )
             .await?;
-        crate::agents::set_first_session_color(&saved.agent_cursor_color);
+        crate::agents::apply_first_session_color(&self.app_handle, &saved.agent_cursor_color);
 
         self.app_handle
             .emit(events::FLOATING_BAR_SETTINGS_CHANGED, &saved)

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{watch, Mutex as TokioMutex};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -33,6 +33,23 @@ static FIRST_SESSION_COLOR: AtomicUsize = AtomicUsize::new(0);
 /// Record the color chosen in Settings (an `agent_cursor_colors` id).
 pub fn set_first_session_color(chosen_id: &str) {
     FIRST_SESSION_COLOR.store(palette_index(chosen_id), Ordering::Relaxed);
+}
+
+/// Record a color just saved in Settings, and re-send the session list so
+/// every island dot and parked cursor wears it at once (LAC-9904). Reads use
+/// [`set_first_session_color`]; only a write announces itself. It always
+/// broadcasts: settings writes are rare, and an unchanged list is a no-op for
+/// the cursors (`cursor_overlay::relabel`).
+pub fn apply_first_session_color(app: &AppHandle, chosen_id: &str) {
+    set_first_session_color(chosen_id);
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let registry = state.agent_sessions();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        broadcast_sessions_updated(&app, &registry).await;
+    });
 }
 
 /// Where a Settings color id sits in [`SESSION_COLOR_SLOTS`]. Unknown ids are
@@ -1103,6 +1120,57 @@ mod tests {
         assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
         assert!(registry.end_needs_input(session.id()).await);
         assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+    }
+
+    /// A Settings color change reaches a parked cursor without it moving: a
+    /// ghost is re-sent in the new color, a glow keeps it quietly (LAC-9904).
+    #[tokio::test]
+    async fn a_parked_cursor_takes_its_sessions_new_color() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+        use std::collections::HashMap;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        let id = session.id().as_str().to_string();
+        let parked = |foreground: bool| AgentCursorState {
+            agent_id: id.clone(),
+            x: 10.0,
+            y: 20.0,
+            state: "clicking".into(),
+            color: session.display_color().to_string(),
+            foreground,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            label: None,
+        };
+        // The color the cursor was drawn in before Settings changed. The
+        // process-wide Settings color is never written from a test, so the
+        // change is modelled on the cursor's side.
+        let stale = "#123456";
+
+        for foreground in [false, true] {
+            let mut cursors = HashMap::new();
+            cursors.insert(id.clone(), parked(foreground));
+            relabel(&mut cursors, &registry.list().await);
+            cursors.get_mut(&id).expect("cursor").color = stale.to_string();
+
+            let sent = relabel(&mut cursors, &registry.list().await);
+            assert_eq!(
+                cursors[&id].color,
+                session.display_color(),
+                "fg={foreground}"
+            );
+            if foreground {
+                assert!(sent.is_empty(), "a faded glow is not flashed back");
+            } else {
+                assert_eq!(sent.len(), 1, "the ghost is re-sent");
+                assert_eq!(sent[0].color, session.display_color());
+                assert_eq!(sent[0].state, "idle");
+            }
+            assert!(relabel(&mut cursors, &registry.list().await).is_empty());
+        }
     }
 
     /// A session that has not acted yet has no cursor, and a relabel must not
