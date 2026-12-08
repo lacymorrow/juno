@@ -1137,6 +1137,37 @@ mod tests {
         assert_ne!(cursor_id_for(&a), cursor_id_for(&b));
     }
 
+    /// The overlay spares and sweeps CLI cursors by `is_cli_cursor`; every id
+    /// this server mints has to pass it, or that cursor is treated as a
+    /// sessionless API run's and dropped when any query ends.
+    #[test]
+    fn every_cli_cursor_id_is_one_the_overlay_treats_as_cli() {
+        let mut cases = vec![HeaderMap::new()];
+        let long = "a".repeat(65);
+        for value in [
+            "aaaaaaaa-1111",
+            "b",
+            "0123456789abcdef",
+            "not valid!",
+            "",
+            long.as_str(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                MCP_SESSION_HEADER,
+                axum::http::HeaderValue::from_str(value).expect("a valid header value"),
+            );
+            cases.push(headers);
+        }
+        for headers in &cases {
+            let id = cursor_id_for(headers);
+            assert!(
+                crate::cursor_overlay::is_cli_cursor(&id),
+                "{id} is minted for the CLI but the overlay would not treat it as one"
+            );
+        }
+    }
+
     #[test]
     fn a_missing_or_malformed_session_header_keeps_the_shared_cursor() {
         assert_eq!(cursor_id_for(&HeaderMap::new()), CLI_CURSOR_ID);
