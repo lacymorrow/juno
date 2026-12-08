@@ -90,18 +90,7 @@ impl ContinuationManager {
                 .as_secs(),
         };
 
-        // Create a oneshot channel for this specific request
-        let (tx, rx) = oneshot::channel();
-
-        // Store the request and the notifier
-        {
-            let mut pending = self.pending_requests.lock().await;
-            pending.insert(request_id.clone(), request.clone());
-        }
-        {
-            let mut notifiers = self.continuation_notifiers.lock().await;
-            notifiers.insert(request_id.clone(), tx);
-        }
+        let rx = self.register(request).await;
 
         // Emit event to frontend
         let event_data = serde_json::json!({
@@ -114,6 +103,8 @@ impl ContinuationManager {
 
         if let Err(e) = app_handle.emit(events::continuation::AGENT_REQUEST, event_data) {
             error!("Failed to emit agent-continuation-request event: {}", e);
+            // Nobody saw the question, so nobody will answer it.
+            self.cleanup_request(&request_id).await;
             return Err(AgentError::Unknown(format!(
                 "Failed to request continuation: {}",
                 e
@@ -129,44 +120,81 @@ impl ContinuationManager {
         // Escape used to leave this waiting out the full timeout, so the
         // stopped run held the bar and the next query for five minutes.
         let timeout_duration = std::time::Duration::from_secs(CONTINUATION_REQUEST_TIMEOUT_SECONDS);
-        let Some(answer) = wait_for_answer(rx, timeout_duration, cancel_rx).await else {
-            info!(
-                "Run stopped while asking to continue execution {}",
-                execution_id
-            );
-            self.cleanup_request(&request_id).await;
-            // The question is over, so the row that asked it must settle. Only
-            // an answer used to be reported; a stop left Stop and Continue on
-            // screen with nothing behind them.
-            emit_resolution(app_handle, &request_id, false, None, "cancelled");
-            return Err(AgentError::Terminated);
-        };
-        match answer {
-            Ok(Ok(response)) => {
-                // Clean up the request. The answer was reported by the command
-                // that delivered it.
-                self.cleanup_request(&request_id).await;
-                return Ok(response);
+        let reason = match self
+            .await_answer(&request_id, rx, timeout_duration, cancel_rx)
+            .await
+        {
+            // The answer was reported by the command that delivered it.
+            Ended::Answered(response) => return Ok(response),
+            Ended::Cancelled => {
+                info!(
+                    "Run stopped while asking to continue execution {}",
+                    execution_id
+                );
+                // The question is over, so the row that asked it must settle.
+                // Only an answer used to be reported; a stop left Stop and
+                // Continue on screen with nothing behind them.
+                emit_resolution(app_handle, &request_id, false, None, "cancelled");
+                return Err(AgentError::Terminated);
             }
-            Ok(Err(_)) => {
+            Ended::Dropped => {
                 error!("Oneshot channel error while waiting for continuation");
-                emit_resolution(app_handle, &request_id, false, None, "dropped");
+                "dropped"
             }
-            Err(_) => {
+            Ended::TimedOut => {
                 warn!(
                     "Timeout waiting for continuation response for execution {}",
                     execution_id
                 );
-                // The entry is left in place on purpose: a late answer finds no
-                // notifier, is reported as `expired` rather than delivered, and
-                // `respond_to_continuation` removes the entry then. There is no
-                // grace period; a late answer is never honoured.
-                emit_resolution(app_handle, &request_id, false, None, "timeout");
+                "timeout"
             }
-        }
-
-        // Timed out: no answer, entry removed by the late answer that reports `expired`.
+        };
+        // The entry is already gone (`await_answer` removes it on every path),
+        // so a late answer finds no notifier and is reported as `expired`.
+        // There is no grace period; a late answer is never honoured.
+        emit_resolution(app_handle, &request_id, false, None, reason);
         Ok(None)
+    }
+
+    /// Store a question and the channel its answer will arrive on.
+    async fn register(
+        &self,
+        request: ContinuationRequest,
+    ) -> oneshot::Receiver<Option<ContinuationResponse>> {
+        let (tx, rx) = oneshot::channel();
+        let request_id = request.request_id.clone();
+        {
+            let mut pending = self.pending_requests.lock().await;
+            pending.insert(request_id.clone(), request);
+        }
+        {
+            let mut notifiers = self.continuation_notifiers.lock().await;
+            notifiers.insert(request_id, tx);
+        }
+        rx
+    }
+
+    /// Wait for the question to end, then forget it, whichever way it ended.
+    ///
+    /// The forgetting is the point. A timed-out or dropped question used to
+    /// stay in all three maps for good: the UI settles its row on `timeout`,
+    /// so no late answer ever came to clean it up, and
+    /// `has_pending_continuation_requests` read true from then on.
+    async fn await_answer(
+        &self,
+        request_id: &str,
+        rx: oneshot::Receiver<Option<ContinuationResponse>>,
+        timeout: std::time::Duration,
+        cancel_rx: crate::state::CancelReceiver,
+    ) -> Ended {
+        let ended = match wait_for_answer(rx, timeout, cancel_rx).await {
+            None => Ended::Cancelled,
+            Some(Ok(Ok(response))) => Ended::Answered(response),
+            Some(Ok(Err(_))) => Ended::Dropped,
+            Some(Err(_)) => Ended::TimedOut,
+        };
+        self.cleanup_request(request_id).await;
+        ended
     }
 
     /// Respond to a continuation request.
@@ -207,9 +235,9 @@ impl ContinuationManager {
         let delivered = match waiting {
             Some(tx) => {
                 if tx.send(Some(response.clone())).is_err() {
-                    warn!("Failed to send continuation response: receiver dropped (agent may have timed out)");
-                    // Not an error: expected when the agent timed out. Clean
-                    // up the orphaned request.
+                    warn!("Failed to send continuation response: receiver dropped (the wait ended as this answer arrived)");
+                    // Not an error: the wait ended between this lookup and the
+                    // send, and its own cleanup may not have run yet.
                     self.cleanup_request(&request_id).await;
                     false
                 } else {
@@ -295,6 +323,19 @@ fn emit_resolution(
             reason, request_id, e
         );
     }
+}
+
+/// How the wait on a continuation question ended.
+#[derive(Debug)]
+enum Ended {
+    /// The person answered (the run continues or stops on `Some`).
+    Answered(Option<ContinuationResponse>),
+    /// The run was stopped while the question was waiting.
+    Cancelled,
+    /// The answering side went away without an answer.
+    Dropped,
+    /// Nobody answered in time.
+    TimedOut,
 }
 
 /// How a continuation question ended: answered, channel dropped, or timed out.
@@ -510,5 +551,97 @@ mod tests {
         assert!(delivered);
         let answer = rx.await.expect("the waiting side gets the answer");
         assert!(matches!(answer, Some(ref r) if !r.approved));
+    }
+
+    fn question(id: &str) -> ContinuationRequest {
+        ContinuationRequest {
+            request_id: id.to_string(),
+            execution_id: "exec".to_string(),
+            current_step: 25,
+            max_steps: 25,
+            message: "Continue?".to_string(),
+            created_at: 0,
+        }
+    }
+
+    async fn is_forgotten(manager: &ContinuationManager, id: &str) -> bool {
+        manager.get_pending_requests().await.is_empty()
+            && !manager.responses.lock().await.contains_key(id)
+            && !manager.continuation_notifiers.lock().await.contains_key(id)
+    }
+
+    /// A question nobody answered is forgotten when its wait times out. It
+    /// used to stay in all three maps, so `has_pending_continuation_requests`
+    /// read true for the rest of the session. A late answer then finds
+    /// nothing and is reported as expired.
+    #[tokio::test]
+    async fn a_timed_out_question_is_forgotten() {
+        let manager = ContinuationManager::new();
+        let rx = manager.register(question("slow")).await;
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ended = manager
+            .await_answer("slow", rx, Duration::from_millis(30), cancel_rx)
+            .await;
+        assert!(matches!(ended, Ended::TimedOut), "got {ended:?}");
+        assert!(is_forgotten(&manager, "slow").await);
+
+        let delivered = manager
+            .respond_to_continuation("slow".to_string(), true, Some(20))
+            .await
+            .expect("responding never errors");
+        assert!(!delivered, "a late answer is never honoured");
+        assert!(is_forgotten(&manager, "slow").await);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_question_is_forgotten() {
+        let manager = ContinuationManager::new();
+        let rx = manager.register(question("dropped")).await;
+        // Drop the answering side, as a lost sender would.
+        drop(
+            manager
+                .continuation_notifiers
+                .lock()
+                .await
+                .remove("dropped"),
+        );
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ended = manager
+            .await_answer("dropped", rx, Duration::from_secs(5), cancel_rx)
+            .await;
+        assert!(matches!(ended, Ended::Dropped), "got {ended:?}");
+        assert!(is_forgotten(&manager, "dropped").await);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_question_is_forgotten() {
+        let manager = ContinuationManager::new();
+        let rx = manager.register(question("stopped")).await;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let _ = cancel_tx.send(true);
+        let ended = manager
+            .await_answer("stopped", rx, Duration::from_secs(300), cancel_rx)
+            .await;
+        assert!(matches!(ended, Ended::Cancelled), "got {ended:?}");
+        assert!(is_forgotten(&manager, "stopped").await);
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_is_forgotten() {
+        let manager = ContinuationManager::new();
+        let rx = manager.register(question("answered")).await;
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        assert!(manager
+            .respond_to_continuation("answered".to_string(), true, Some(10))
+            .await
+            .expect("responding never errors"));
+        let ended = manager
+            .await_answer("answered", rx, Duration::from_secs(5), cancel_rx)
+            .await;
+        assert!(
+            matches!(ended, Ended::Answered(Some(ref r)) if r.approved && r.additional_steps == Some(10)),
+            "got {ended:?}"
+        );
+        assert!(is_forgotten(&manager, "answered").await);
     }
 }
