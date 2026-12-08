@@ -245,8 +245,10 @@ impl ContinuationManager {
                 }
             }
             None => {
-                warn!(
-                    "No waiting agent found for continuation request: {} (may have timed out)",
+                // Expected: the question ended (timed out or stopped) before
+                // this answer arrived.
+                info!(
+                    "No waiting agent found for continuation request: {} (the question had ended)",
                     request_id
                 );
                 // Clean up orphaned request
@@ -385,6 +387,18 @@ pub async fn request_agent_continuation(
         .await
 }
 
+/// What became of an answer to a continuation question.
+///
+/// `delivered: false` means the question had already ended (timed out, or the
+/// run was stopped) and the answer went nowhere. That is an expected outcome,
+/// not a failure, so it is a field rather than an `Err`: the row settles on
+/// it, while a real failure (IPC, serialization) leaves the row alone, since
+/// the run may still be waiting.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContinuationAnswer {
+    pub delivered: bool,
+}
+
 /// Tauri command: Respond to a continuation request
 #[tauri::command]
 pub async fn respond_to_agent_continuation(
@@ -393,7 +407,7 @@ pub async fn respond_to_agent_continuation(
     additional_steps: Option<u32>,
     app_handle: AppHandle,
     _state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<ContinuationAnswer, String> {
     info!(
         "Received continuation response: request_id={}, approved={}, additional_steps={:?}",
         request_id, approved, additional_steps
@@ -406,10 +420,10 @@ pub async fn respond_to_agent_continuation(
 
     if !delivered {
         // The question had already ended (timed out, or the run was stopped),
-        // so nothing continued. Settle the row as stopped in every window and
-        // say so, rather than reporting a continuation that never happened.
+        // so nothing continued. Settle the row as stopped in every window,
+        // rather than reporting a continuation that never happened.
         emit_resolution(&app_handle, &request_id, false, None, "expired");
-        return Err("That question has ended; the run is no longer waiting.".to_string());
+        return Ok(ContinuationAnswer { delivered: false });
     }
 
     // Tell every window the question was answered, and how.
@@ -420,14 +434,7 @@ pub async fn respond_to_agent_continuation(
         additional_steps,
         "answered",
     );
-
-    let message = if approved {
-        "Agent continuation approved".to_string()
-    } else {
-        "Agent continuation denied".to_string()
-    };
-
-    Ok(message)
+    Ok(ContinuationAnswer { delivered: true })
 }
 
 /// Tauri command: Get pending continuation requests

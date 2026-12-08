@@ -292,38 +292,27 @@ function ContinuationActions({
   state: "pending" | "stopped" | "continued";
   onUpdate?: (requestId: string, state: "stopped" | "continued") => void;
 }) {
-  const handleStop = useCallback(async () => {
-    try {
-      await invoke(COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION, {
-        requestId,
-        approved: false,
-      });
-      onUpdate?.(requestId, "stopped");
-    } catch (error) {
-      // The backend refuses an answer only when the question has already
-      // ended, so nothing continued. Settle the row here as well as on the
-      // `expired` event, so a missed event cannot leave it pending.
-      console.error("Failed to stop agent:", error);
-      onUpdate?.(requestId, "stopped");
-    }
-  }, [requestId, onUpdate]);
-
-  const handleContinue = useCallback(async () => {
-    try {
-      await invoke(COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION, {
-        requestId,
-        approved: true,
-        additionalSteps: 20,
-      });
-      onUpdate?.(requestId, "continued");
-    } catch (error) {
-      // The backend refuses an answer only when the question has already
-      // ended, so nothing continued. Settle the row here as well as on the
-      // `expired` event, so a missed event cannot leave it pending.
-      console.error("Failed to continue agent:", error);
-      onUpdate?.(requestId, "stopped");
-    }
-  }, [requestId, onUpdate]);
+  // `delivered: false` means the question had already ended, so nothing
+  // continued: the row settles to Stopped. A failed invoke (IPC, not the
+  // backend's answer) leaves the row as it is, because the run may still be
+  // waiting; the backend settles it on its own when the question ends.
+  const answer = useCallback(
+    async (approved: boolean) => {
+      try {
+        const result = await invoke<{ delivered: boolean } | undefined>(
+          COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION,
+          approved ? { requestId, approved, additionalSteps: 20 } : { requestId, approved },
+        );
+        const continued = approved && result?.delivered !== false;
+        onUpdate?.(requestId, continued ? "continued" : "stopped");
+      } catch (error) {
+        console.error(`Failed to ${approved ? "continue" : "stop"} agent:`, error);
+      }
+    },
+    [requestId, onUpdate],
+  );
+  const handleStop = useCallback(() => answer(false), [answer]);
+  const handleContinue = useCallback(() => answer(true), [answer]);
 
   if (state === "stopped") {
     return (

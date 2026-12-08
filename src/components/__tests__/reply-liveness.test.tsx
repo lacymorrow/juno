@@ -156,9 +156,7 @@ describe("outside the transcript", () => {
 });
 
 describe("a late answer to Stop or continue?", () => {
-  it("settles the row to Stopped when the backend says the question has ended", async () => {
-    mockedInvoke.mockRejectedValueOnce("That question has ended; the run is no longer waiting.");
-    const onContinuationUpdate = vi.fn();
+  const renderRow = (onContinuationUpdate: (id: string, state: "stopped" | "continued") => void) =>
     render(
       <ChatMessageComponent
         msg={reply("Agent has reached the maximum iteration limit.", 1, {
@@ -173,8 +171,32 @@ describe("a late answer to Stop or continue?", () => {
         onContinuationUpdate={onContinuationUpdate}
       />,
     );
+
+  it("settles the row to Stopped when the backend says the question has ended", async () => {
+    mockedInvoke.mockResolvedValueOnce({ delivered: false });
+    const onContinuationUpdate = vi.fn();
+    renderRow(onContinuationUpdate);
     fireEvent.click(screen.getByRole("button", { name: /continue/i }));
     await waitFor(() => expect(onContinuationUpdate).toHaveBeenCalledWith("req-late", "stopped"));
     expect(onContinuationUpdate).not.toHaveBeenCalledWith("req-late", "continued");
+  });
+
+  it("reads Continued when the answer was delivered", async () => {
+    mockedInvoke.mockResolvedValueOnce({ delivered: true });
+    const onContinuationUpdate = vi.fn();
+    renderRow(onContinuationUpdate);
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() => expect(onContinuationUpdate).toHaveBeenCalledWith("req-late", "continued"));
+  });
+
+  it("leaves the row alone when the call itself fails: the run may still be waiting", async () => {
+    mockedInvoke.mockRejectedValueOnce(new Error("ipc down"));
+    const onContinuationUpdate = vi.fn();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    renderRow(onContinuationUpdate);
+    fireEvent.click(screen.getByRole("button", { name: /continue/i }));
+    await waitFor(() => expect(consoleError).toHaveBeenCalled());
+    expect(onContinuationUpdate).not.toHaveBeenCalled();
+    consoleError.mockRestore();
   });
 });

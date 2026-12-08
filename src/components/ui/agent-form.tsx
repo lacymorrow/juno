@@ -190,7 +190,7 @@ export function Form({ title, submit = "Send", intro, children, className }: For
         ref={setContainer}
         onSubmit={onSubmit}
         data-slot="agent-form"
-        data-state={current ? status : "superseded"}
+        data-state={current || status === "sent" ? status : "superseded"}
         className={className}
       >
         <Card>
