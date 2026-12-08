@@ -626,7 +626,6 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
     });
 }
 
-/// One submission, from the checks before a run to the end of the run.
 /// Whether a query served as a local intent may announce that the run is over.
 /// Only when no agent run is executing: a Replace submission lands beside a
 /// live run, and closing the announcement then ends that run's reply.
@@ -634,6 +633,7 @@ fn local_intent_may_close_announcement(state: &AppState) -> bool {
     !state.is_agent_executing()
 }
 
+/// One submission, from the checks before a run to the end of the run.
 async fn run_turn(
     message: Message,
     state: State<'_, AppState>,
