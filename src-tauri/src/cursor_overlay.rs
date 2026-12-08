@@ -440,6 +440,7 @@ fn sweep_has_work(cursors: &HashMap<String, Instant>) -> bool {
     cursors.keys().any(|id| is_cli_cursor(id))
 }
 
+/// [`sweep_has_work`] on the live map; false if it is unset or the lock is poisoned.
 fn sweep_has_work_now() -> bool {
     TRANSIENT_CURSORS
         .lock()
@@ -689,6 +690,8 @@ mod tests {
         let body = &source[source
             .find("pub fn release_transient(")
             .expect("release_transient exists")..];
+        // Assumes `release_transient` is a top-level fn, so its closing brace
+        // is the first `}` at column 0 after its signature.
         let body = &body[..body.find("\n}\n").expect("release_transient ends")];
         let code: String = body
             .lines()
