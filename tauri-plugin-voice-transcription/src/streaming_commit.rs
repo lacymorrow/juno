@@ -58,6 +58,10 @@ pub const NEAR_SILENT_RMS: f32 = 0.003;
 pub const PROMPT_TAIL_CHARS: usize = 200;
 /// Re-evaluate for a cut at most once per this many new frames (100 ms).
 const EVAL_EVERY_FRAMES: usize = 5;
+/// Speech is a run of at least this many frames at or above
+/// [`NEAR_SILENT_RMS`] (100 ms). A click, tap or cough is one or two frames
+/// and loud, so a level test alone cannot tell it from a word (LAC-10169).
+const SPEECH_RUN_FRAMES: usize = 5;
 
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -159,11 +163,17 @@ impl CommitPlanner {
 
         let threshold = pause_threshold(frames);
         let mut run_start: Option<usize> = None;
+        let mut loud_start: Option<usize> = None;
         let mut first_speech: Option<usize> = None;
         let mut cut = None;
         for (i, &level) in frames.iter().enumerate() {
-            if first_speech.is_none() && level >= NEAR_SILENT_RMS {
-                first_speech = Some(i);
+            if level >= NEAR_SILENT_RMS {
+                let s = *loud_start.get_or_insert(i);
+                if first_speech.is_none() && i + 1 - s >= SPEECH_RUN_FRAMES {
+                    first_speech = Some(s);
+                }
+            } else {
+                loud_start = None;
             }
             if level >= threshold {
                 run_start = None;
@@ -796,6 +806,42 @@ mod tests {
     fn quiet_before_the_first_word_is_never_committed_alone() {
         let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
         let audio = cat(&[quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// One tap or click in the lead-in is a single loud frame, not a word.
+    /// Taking it for speech brought the lead-in cut back: 3 s of room noise
+    /// committed as a segment, the soft word left in a 1 s tail (LAC-10169).
+    #[test]
+    fn a_tap_in_the_lead_in_is_not_speech() {
+        let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
+        let audio = cat(&[speech(20, RATE), quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// Speech that starts at the cut point is not speech before it. A breath
+    /// (above [`NEAR_SILENT_RMS`], under the pause threshold the loud words
+    /// later set) starts exactly at the earliest cut, frame 150. A segment
+    /// ending there holds nothing to decode, so no cut. Pins `s < candidate`
+    /// against `s <= candidate`, `s < i` and plain `is_some()`.
+    #[test]
+    fn a_breath_at_the_cut_point_does_not_make_the_lead_in_speech() {
+        let breath: Vec<f32> = speech(100, RATE).iter().map(|s| s * 0.057).collect();
+        assert!((rms(&breath) - 0.004).abs() < 0.0002, "{}", rms(&breath));
+        let audio = cat(&[
+            quiet(MIN_SEGMENT_MS, RATE),
+            breath,
+            quiet(300, RATE),
+            speech(2_000, RATE),
+        ]);
         for chunk in [1, 160, 480, 4_801] {
             let mut p = CommitPlanner::new(RATE);
             assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
