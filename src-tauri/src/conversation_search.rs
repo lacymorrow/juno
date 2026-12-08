@@ -382,6 +382,7 @@ mod tests {
     fn unaccented_query_finds_accented_title() {
         let docs = [doc("a", "Résumé d'un café à Paris", 1, &["hello"])];
         assert_eq!(search_docs(&docs, "resume").len(), 1);
+        // Folding is not fuzzy: an unrelated word still misses.
         assert_eq!(search_docs(&docs, "senor").len(), 0);
         let docs = [doc("b", "Señor Ñandú", 1, &["hello"])];
         assert_eq!(search_docs(&docs, "senor nandu").len(), 1);
@@ -389,14 +390,34 @@ mod tests {
 
     #[test]
     fn accent_folding_keeps_one_char_per_char() {
-        for c in ['é', 'İ', 'ß', 'ø', 'ǅ', '한', 'ﬁ', '\u{301}'] {
-            let _ = strip_accents(c); // never panics, always one char
+        // The invariant the snippet highlight depends on: the folded text is
+        // exactly as long as the original, whatever is in it.
+        for s in [
+            "é",
+            "İ",
+            "ß",
+            "ø",
+            "ǅ",
+            "한국",
+            "ﬁ",
+            "e\u{301}",
+            "\u{301}",
+            "Ångström",
+        ] {
+            assert_eq!(fold_chars(s).len(), s.chars().count(), "{s:?}");
         }
         assert_eq!(strip_accents('é'), 'e');
-        assert_eq!(strip_accents('İ'), 'I');
         assert_eq!(strip_accents('ø'), 'ø');
         assert_eq!(strip_accents('한'), '한');
-        assert_eq!(fold_chars("Ångström").len(), "Ångström".chars().count());
+    }
+
+    #[test]
+    fn plain_i_finds_dotted_capital_i() {
+        // `İ` used to stay `İ` (its lowercase is two chars); it now folds to
+        // `i`, so `istanbul` finds `İstanbul`.
+        assert_eq!(strip_accents('İ'), 'I');
+        let docs = [doc("a", "t", 1, &["trip to İstanbul"])];
+        assert_eq!(shown(&search_docs(&docs, "istanbul")[0]), "İstanbul");
     }
 
     #[test]
