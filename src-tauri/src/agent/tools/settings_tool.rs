@@ -551,6 +551,12 @@ async fn read(app: &AppHandle, key: SettingKey) -> Result<(Value, Option<Value>)
         }
         K::PlaySounds => json!(manager(app)?.get_audio_settings().await?.sound_enabled),
         K::LaunchGreeting => json!(manager(app)?.get_audio_settings().await?.launch_greeting),
+        K::LaunchAnimation => json!(
+            manager(app)?
+                .get_floating_bar_settings()
+                .await?
+                .launch_animation
+        ),
         K::OpenAtLogin => {
             json!(crate::commands::autostart::is_autostart_enabled(app.clone()).await?)
         }
@@ -768,6 +774,9 @@ async fn apply(app: &AppHandle, change: &AuthorizedChange) -> Result<(), String>
         }
         K::LaunchGreeting => {
             crate::greeting::set_launch_greeting(app.clone(), want_bool(change)?).await?;
+        }
+        K::LaunchAnimation => {
+            crate::intro::set_launch_animation(app.clone(), want_bool(change)?).await?;
         }
         K::BetaFeatures => {
             // Saves, and announces `beta-features-changed` so an open window follows.

@@ -24,6 +24,7 @@ import {
   VERT,
   prefersReducedMotion,
   progressAt,
+  shouldDraw,
   uniformsFor,
   type IntroPlan,
   type IntroUniforms,
@@ -51,9 +52,11 @@ export const IntroReveal = () => {
       } catch {
         return;
       }
-      // The backend's clock is running either way; with Reduce Motion the
-      // bar simply arrives on time with nothing drawn around it.
-      if (cancelled || prefersReducedMotion()) return;
+      if (cancelled) return;
+      // Reduce Motion, as the backstop for the mid-session change Rust cannot
+      // see, and off for a reveal that was asked for outright. The rule and
+      // why it is shaped this way are on `shouldDraw`.
+      if (!shouldDraw(plan, prefersReducedMotion())) return;
 
       try {
         renderer = new Renderer({ alpha: true, premultipliedAlpha: true });
