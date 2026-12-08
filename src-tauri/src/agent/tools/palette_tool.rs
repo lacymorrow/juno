@@ -382,20 +382,18 @@ async fn exec(input: Value) -> Result<Value, String> {
     // Same deny list every file tool uses: a prompt-injected path must not
     // be able to probe ~/.ssh and friends, even though only colors come back.
     if let Some(reason) = sensitive_path_reason(&path) {
-        return Err(format!("refusing to read {path:?}: {reason}"));
+        return Err(format!("refusing to read that image: {reason}"));
     }
     let meta = tokio::fs::metadata(&path)
         .await
-        .map_err(|e| format!("read image {path:?}: {e}"))?;
+        .map_err(|e| format!("read image: {e}"))?;
     // A device or FIFO reports length 0 and then reads forever.
     if !meta.is_file() {
-        return Err(format!("{path:?} is not a regular file"));
+        return Err("the image path is not a regular file".to_string());
     }
     let size = meta.len();
     if size > MAX_FILE_BYTES {
-        return Err(format!(
-            "image {path:?} is {size} bytes, over the {MAX_FILE_BYTES} byte limit"
-        ));
+        return Err(format!("image is {size} bytes, over the {MAX_FILE_BYTES} byte limit"));
     }
     // `take` also bounds a file that grew between the check and the read.
     let mut bytes = Vec::new();
@@ -403,14 +401,14 @@ async fn exec(input: Value) -> Result<Value, String> {
         use tokio::io::AsyncReadExt as _;
         tokio::fs::File::open(&path)
             .await
-            .map_err(|e| format!("read image {path:?}: {e}"))?
+            .map_err(|e| format!("read image: {e}"))?
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .await
-            .map_err(|e| format!("read image {path:?}: {e}"))?;
+            .map_err(|e| format!("read image: {e}"))?;
     }
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("image {path:?} is over the {MAX_FILE_BYTES} byte limit"));
+        return Err(format!("image is over the {MAX_FILE_BYTES} byte limit"));
     }
     // Decoding a 12 MP photo is CPU work; keep it off the async workers.
     let colors = tokio::task::spawn_blocking(move || dominant_colors(&bytes, n))
