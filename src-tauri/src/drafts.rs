@@ -342,16 +342,27 @@ pub(crate) fn show_carrying(
     carried: Option<crate::message_queue::Draft>,
 ) {
     let carried = carried.filter(|d| !d.text.is_empty() || !d.images.is_empty());
+    let mut unsaved = None;
     if let Some(carried) = carried {
         let current = load(app, id);
         let text = join_carried(&carried.text, &current.text);
-        let mut images = carried.images;
+        let mut images = carried.images.clone();
         images.extend(current.images.unwrap_or_default());
         if let Err(e) = store_draft(app, id, &text, Some(images.as_slice())) {
             log::warn!("[Drafts] could not carry queued messages into the chat: {e}");
+            unsaved = Some(carried);
         }
     }
     show(app, id);
+    // The queue is already empty, so a failed write must not be the end of
+    // the text: hand it to the box the way a stop does. After `show`, so the
+    // box is already on this chat when it takes the text and saves it.
+    if let Some(carried) = unsaved {
+        crate::message_queue::return_message(
+            app,
+            crate::message_queue::Message::new(carried.text, Some(carried.images)),
+        );
+    }
 }
 
 /// The draft for the conversation on screen.
