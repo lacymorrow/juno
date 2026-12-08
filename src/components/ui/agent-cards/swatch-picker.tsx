@@ -14,7 +14,7 @@
  * plain #RRGGBB is dropped rather than drawn wrong.
  */
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { CopyButton, dispatchQuery } from "@/components/ui/agent-actions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -46,14 +46,22 @@ export function repaintQuery({ hex, name, role }: Swatch): string {
 }
 
 function SwatchRow({ swatch }: { swatch: Swatch }) {
-  const [status, setStatus] = useState<"idle" | "sending" | "error">("idle");
+  const [status, setStatus] = useState<"idle" | "sending" | "sent" | "error">("idle");
+
+  // A press is one-shot: stay disabled briefly after sending so a double
+  // press does not ask for two repaints. Same 1.5 s as QueryButton.
+  useEffect(() => {
+    if (status !== "sent") return;
+    const t = setTimeout(() => setStatus("idle"), 1500);
+    return () => clearTimeout(t);
+  }, [status]);
   const hex = swatch.hex.toUpperCase();
 
   const repaint = useCallback(async () => {
     setStatus("sending");
     try {
       await dispatchQuery(repaintQuery(swatch));
-      setStatus("idle");
+      setStatus("sent");
     } catch (err) {
       console.error("SwatchPicker: failed to send repaint:", err);
       setStatus("error");
@@ -65,7 +73,7 @@ function SwatchRow({ swatch }: { swatch: Swatch }) {
       <button
         type="button"
         onClick={repaint}
-        disabled={status === "sending"}
+        disabled={status === "sending" || status === "sent"}
         aria-label={`See it in ${swatch.name}`}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
@@ -77,7 +85,7 @@ function SwatchRow({ swatch }: { swatch: Swatch }) {
         <span className="min-w-0">
           <span className="block truncate text-[13px] font-semibold">{swatch.name}</span>
           <span className="block text-[11px] tabular-nums text-muted-foreground">
-            {status === "sending" ? "Repainting…" : status === "error" ? "Could not send that. Try again." : hex}
+            {status === "sending" || status === "sent" ? "Repainting…" : status === "error" ? "Could not send that. Try again." : hex}
           </span>
         </span>
       </button>
