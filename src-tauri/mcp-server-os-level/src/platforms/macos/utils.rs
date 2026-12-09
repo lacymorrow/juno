@@ -590,9 +590,123 @@ pub fn encode_imagebuffer_to_base64_jpeg(
     Ok(base64_string)
 }
 
+/// How long one ScreenCaptureKit capture may take before the caller gives up
+/// on it and uses CoreGraphics instead. A healthy capture takes well under a
+/// second, content enumeration included.
+#[cfg(feature = "screencapturekit-backend")]
+const SCREENCAPTUREKIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// ScreenCaptureKit captures that timed out and have still not returned.
+#[cfg(feature = "screencapturekit-backend")]
+static STALLED_SCREENCAPTUREKIT_CAPTURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs one ScreenCaptureKit capture with a deadline.
+///
+/// The crate's synchronous calls (`SCShareableContent::get`,
+/// `SCScreenshotManager::capture_image`) wait on a completion handler with no
+/// timeout, and ScreenCaptureKit does not promise to call it: on macOS 26 a
+/// capture has been seen to never return while `screencapture` and
+/// CoreGraphics worked, which left `juno-cua screenshot` and the MCP
+/// `captureScreenshot` tool hanging for good. So the capture runs on its own
+/// thread and the caller waits at most `timeout`, then gets an error, which
+/// every caller already degrades to CoreGraphics.
+///
+/// A timed-out capture cannot be cancelled; its thread stays parked until
+/// ScreenCaptureKit answers. While one is parked, `stalled` is non-zero and
+/// further captures are refused at once rather than each parking another
+/// thread and costing another `timeout`. When it does finish, ScreenCaptureKit
+/// is used again.
+#[cfg(feature = "screencapturekit-backend")]
+fn run_screencapturekit_bounded<T, F>(
+    what: &str,
+    timeout: std::time::Duration,
+    stalled: &'static std::sync::atomic::AtomicUsize,
+    capture: F,
+) -> Result<T, AutomationError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AutomationError> + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    use std::sync::{mpsc, Arc, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct Progress {
+        finished: bool,
+        abandoned: bool,
+    }
+
+    let parked = stalled.load(Ordering::SeqCst);
+    if parked > 0 {
+        return Err(AutomationError::PlatformError(format!(
+            "{what}: an earlier ScreenCaptureKit capture has not returned ({parked} parked)"
+        )));
+    }
+
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let worker_progress = Arc::clone(&progress);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("screencapturekit-capture".to_string())
+        .spawn(move || {
+            let result = capture();
+            let mut state = worker_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.abandoned {
+                stalled.fetch_sub(1, Ordering::SeqCst);
+            }
+            state.finished = true;
+            drop(state);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| {
+            AutomationError::PlatformError(format!("{what}: could not start capture thread: {e}"))
+        })?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut state = progress.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.finished {
+                // It finished between the timeout and the lock; the result is
+                // already on its way.
+                drop(state);
+                return rx.recv().map_err(|_| {
+                    AutomationError::PlatformError(format!("{what}: capture thread vanished"))
+                })?;
+            }
+            state.abandoned = true;
+            stalled.fetch_add(1, Ordering::SeqCst);
+            Err(AutomationError::PlatformError(format!(
+                "{what}: ScreenCaptureKit did not answer within {timeout:?}"
+            )))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(AutomationError::PlatformError(format!(
+            "{what}: capture thread ended without a result"
+        ))),
+    }
+}
+
+/// Captures a screenshot of the specified display using ScreenCaptureKit (macOS 14.0+),
+/// giving up after `SCREENCAPTUREKIT_TIMEOUT` (see `run_screencapturekit_bounded`).
+#[cfg(feature = "screencapturekit-backend")]
+fn capture_via_screencapturekit(
+    display_id: Option<CGDirectDisplayID>,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
+    run_screencapturekit_bounded(
+        "Display capture",
+        SCREENCAPTUREKIT_TIMEOUT,
+        &STALLED_SCREENCAPTUREKIT_CAPTURES,
+        move || capture_via_screencapturekit_unbounded(display_id),
+    )
+}
+
 /// Captures a screenshot of the specified display using ScreenCaptureKit (macOS 14.0+).
 /// Returns raw RGBA pixel data as an ImageBuffer, which is faster and more efficient
-/// than the legacy CGDisplay::screenshot() path.
+/// than the legacy CGDisplay::screenshot() path. Blocks until ScreenCaptureKit
+/// answers, which may be never: call it through `capture_via_screencapturekit`.
 ///
 /// # Self-exclusion
 /// All windows belonging to the current process are excluded from the capture so the AI
@@ -600,7 +714,7 @@ pub fn encode_imagebuffer_to_base64_jpeg(
 /// confused by its own interface elements (main window, floating panel, floating bar,
 /// desktop cursor overlay, onboarding, and settings windows).
 #[cfg(feature = "screencapturekit-backend")]
-fn capture_via_screencapturekit(
+fn capture_via_screencapturekit_unbounded(
     display_id: Option<CGDirectDisplayID>,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
@@ -743,6 +857,19 @@ pub fn capture_window_buffer(window_id: u32) -> Result<WindowCapture, Automation
 /// function so that forgetting the first is an error rather than a hang.
 #[cfg(feature = "screencapturekit-backend")]
 fn capture_window_via_screencapturekit(window_id: u32) -> Result<WindowCapture, AutomationError> {
+    run_screencapturekit_bounded(
+        "Window capture",
+        SCREENCAPTUREKIT_TIMEOUT,
+        &STALLED_SCREENCAPTUREKIT_CAPTURES,
+        move || capture_window_via_screencapturekit_unbounded(window_id),
+    )
+}
+
+/// The body of `capture_window_via_screencapturekit`, without its deadline.
+#[cfg(feature = "screencapturekit-backend")]
+fn capture_window_via_screencapturekit_unbounded(
+    window_id: u32,
+) -> Result<WindowCapture, AutomationError> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
     use screencapturekit::shareable_content::SCShareableContent;
     use screencapturekit::stream::configuration::SCStreamConfiguration;
@@ -1130,6 +1257,43 @@ mod tests {
         assert_eq!(macos_role_to_generic_role("AXGroup"), expected);
         assert_eq!(macos_role_to_generic_role("AXGenericElement"), expected);
         assert_eq!(macos_role_to_generic_role("AXWebArea"), expected);
+    }
+
+    /// A ScreenCaptureKit capture that never answers must not hang the caller:
+    /// it times out, later captures are refused at once while it is parked,
+    /// and ScreenCaptureKit is used again once it finally returns.
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn test_screencapturekit_capture_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        static STALLED: AtomicUsize = AtomicUsize::new(0);
+        let timeout = Duration::from_millis(50);
+        let (release, parked) = mpsc::channel::<()>();
+
+        let started = Instant::now();
+        let stuck = run_screencapturekit_bounded("test", timeout, &STALLED, move || {
+            let _ = parked.recv();
+            Ok(1)
+        });
+        assert!(stuck.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(STALLED.load(Ordering::SeqCst), 1);
+
+        let refused = run_screencapturekit_bounded("test", timeout, &STALLED, || Ok(2));
+        assert!(refused.is_err(), "a parked capture must refuse new ones");
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while STALLED.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(STALLED.load(Ordering::SeqCst), 0);
+
+        let recovered = run_screencapturekit_bounded("test", timeout, &STALLED, || Ok(3));
+        assert_eq!(recovered.unwrap(), 3);
     }
 
     /// Verifies that the current-process PID is a valid positive integer.
