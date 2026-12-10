@@ -38,6 +38,7 @@ pub mod enhanced_visual_reasoning_commands;
 pub mod error_recovery;
 pub mod escape_key_coordinator;
 pub mod filesystem;
+pub mod gravity_wells; // Hidden switch: does a dropped bar snap into a well
 pub mod message_queue;
 // floating_bar and floating_panel modules removed - functionality migrated to ui_commands
 pub mod issue_report; // "Report Issue...": the prefilled GitHub issue form (LAC-5069)

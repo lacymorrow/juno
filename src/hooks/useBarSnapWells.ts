@@ -26,7 +26,7 @@
  */
 
 
-import { useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import {
@@ -46,6 +46,12 @@ import {
   type Well,
 } from "@/lib/snapWells";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
+import {
+  gravityWellsEnabled,
+  loadGravityWells,
+  restingWell,
+  setGravityWellsEnabled,
+} from "@/lib/gravityWells";
 import {
   getDockIntent,
   monitorIndexAt,
@@ -388,6 +394,9 @@ export async function armBarSnap(grabOffset: { x: number; y: number }): Promise<
   // Shown again even if the last drag never said it had ended: the overlay
   // may have hidden itself since, and a show is idempotent.
   footprintGrab = grabOffset;
+  // Gravity wells off (hidden setting): nothing to aim at, so no drop
+  // indicator. The settle still runs, to put the steady frame back.
+  if (!gravityWellsEnabled()) return;
   overlayShown = true;
   // One overlay per display. Building a missing one is slow and must not hold
   // up the others; a new one asks for the payload once it is listening.
@@ -563,7 +572,8 @@ export async function settleBarSnap(): Promise<void> {
     const rects = toMonitorRects(monitors);
     const wells = computeWells(rects, { ...logical, includeCenter: true });
     const aim = (await releasedFootprintOrigin(monitors)) ?? origin;
-    const target = nearestWell(aim, wells);
+    const size = { width: logical.windowWidth, height: logical.windowHeight };
+    const target = restingWell(gravityWellsEnabled(), aim, size, wells, rects);
     if (!target) return;
     await animateWindowTo(win, origin, { x: target.x, y: target.y });
     setDockSlot(win.label, { fx: target.fx, fy: target.fy });
@@ -599,10 +609,13 @@ async function settleSteady(win: AppWindow, spec: SteadySpec, layout: SteadyLayo
     y: origin.y + layout.anchor.y,
   };
   const wells = steadyWells(rects, spec);
-  const target =
+  const snap = () =>
     spec.wells === "notch"
       ? nearestNotchWell(anchorNow, layout.anchor, wells)
       : nearestWell(anchorNow, wells);
+  // With gravity wells off the footprint rests where it was dropped, so the
+  // glide below has no distance to cover.
+  const target = restingWell(gravityWellsEnabled(), anchorNow, layout.anchor, wells, rects, snap);
   if (!target) return;
   const next = steadyLayoutFor(target, rects, spec);
   if (!next) return;
@@ -685,6 +698,15 @@ export function barSnapBusy(): boolean {
 export function useBarDisplayFollow(paused = false): void {
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+
+  // The hidden gravity wells switch: read once, then kept current, so a
+  // toggle applies on the next drop without a restart.
+  useEffect(() => {
+    void loadGravityWells();
+  }, []);
+  useEventListener<boolean>(EVENTS.BAR_GRAVITY_WELLS_CHANGED, (payload) => {
+    setGravityWellsEnabled(payload);
+  });
 
   // `useEventListener` keeps the latest handler in a ref, so the listeners are
   // registered once and still see the current `paused`.
@@ -804,6 +826,10 @@ async function rehomeBar(request: RehomeRequest): Promise<void> {
   );
   const targetIdx = rehomeDisplay(rects, request, current);
   if (targetIdx < 0) return;
+  // Gravity wells off: a bar the person put down somewhere stays there while
+  // its display is still here. Moving it to another display (following the
+  // cursor, or its own display gone) still needs a well to land in.
+  if (!gravityWellsEnabled() && targetIdx === current) return;
 
   const wells = steady
     ? steadyWells(rects, steady.spec)

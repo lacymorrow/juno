@@ -414,6 +414,9 @@ pub mod bar {
     pub const UI_SET_BAR_CONFIG: &str = "ui_set_bar_config";
     pub const UI_HANDLE_INTERACTION: &str = "ui_handle_interaction";
     pub const SHOW_CONTEXT_MENU: &str = "show_bar_context_menu";
+    /// Hidden setting: whether a dropped bar snaps into a gravity well.
+    pub const GET_GRAVITY_WELLS_ENABLED: &str = "get_gravity_wells_enabled";
+    pub const SET_GRAVITY_WELLS_ENABLED: &str = "set_gravity_wells_enabled";
 }
 
 /// Conversation history, import and export

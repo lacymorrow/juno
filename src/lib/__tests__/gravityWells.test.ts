@@ -1,0 +1,104 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
+
+import {
+  freeWell,
+  gravityWellsEnabled,
+  loadGravityWells,
+  resetGravityWells,
+  restingWell,
+  setGravityWellsEnabled,
+} from "@/lib/gravityWells";
+import { computeWells, nearestWell, type MonitorRect } from "@/lib/snapWells";
+import { COMMANDS } from "@/lib/constants.generated";
+
+// Two side-by-side displays, global points.
+const rects: MonitorRect[] = [
+  { position: { x: 0, y: 0 }, size: { width: 1440, height: 900 } },
+  { position: { x: 1440, y: 0 }, size: { width: 1920, height: 1080 } },
+];
+const size = { width: 200, height: 40 };
+const wells = computeWells(rects, { windowWidth: size.width, windowHeight: size.height, includeCenter: true });
+
+describe("the gravity wells switch", () => {
+  beforeEach(() => {
+    resetGravityWells();
+    invokeMock.mockReset();
+  });
+
+  it("is on by default, which is today's behaviour", () => {
+    expect(gravityWellsEnabled()).toBe(true);
+  });
+
+  it("takes what Rust announces, and ignores anything that is not a bool", () => {
+    setGravityWellsEnabled(false);
+    expect(gravityWellsEnabled()).toBe(false);
+    setGravityWellsEnabled("true");
+    setGravityWellsEnabled(undefined);
+    expect(gravityWellsEnabled()).toBe(false);
+    setGravityWellsEnabled(true);
+    expect(gravityWellsEnabled()).toBe(true);
+  });
+
+  it("loads the stored value once from the backend", async () => {
+    invokeMock.mockResolvedValue(false);
+    expect(await loadGravityWells()).toBe(false);
+    expect(await loadGravityWells()).toBe(false);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED);
+  });
+
+  it("keeps the default when the backend cannot answer", async () => {
+    invokeMock.mockRejectedValue(new Error("unknown command"));
+    expect(await loadGravityWells()).toBe(true);
+    expect(gravityWellsEnabled()).toBe(true);
+  });
+});
+
+describe("where a dropped bar rests", () => {
+  const dropped = { x: 523, y: 311 };
+
+  it("on: the nearest well, exactly as before", () => {
+    expect(restingWell(true, dropped, size, wells, rects)).toEqual(nearestWell(dropped, wells));
+  });
+
+  it("on: uses the look's own picker when it has one", () => {
+    const own = wells[0];
+    expect(restingWell(true, dropped, size, wells, rects, () => own)).toBe(own);
+  });
+
+  it("off: stays exactly where it was dropped, with the nearest well's slot", () => {
+    const near = nearestWell(dropped, wells.filter((w) => w.monitorIndex === 0));
+    const rest = restingWell(false, dropped, size, wells, rects);
+    expect(rest).toMatchObject({
+      x: dropped.x,
+      y: dropped.y,
+      width: size.width,
+      height: size.height,
+      monitorIndex: 0,
+      fx: near?.fx,
+      fy: near?.fy,
+    });
+  });
+
+  it("off: borrows its slot from the display under the drop, not a closer well across the seam", () => {
+    // Just right of the seam: the closest well overall may be on display 0.
+    const atSeam = { x: 1450, y: 500 };
+    const rest = freeWell(atSeam, size, wells, rects);
+    expect(rest?.monitorIndex).toBe(1);
+    expect(rest).toMatchObject({ x: 1450, y: 500 });
+  });
+
+  it("off: a drop off every display still lands in a well", () => {
+    const lost = { x: -5000, y: -5000 };
+    expect(freeWell(lost, size, wells, rects)).toBeNull();
+    expect(restingWell(false, lost, size, wells, rects)).toEqual(nearestWell(lost, wells));
+  });
+
+  it("off: rounds a fractional drop to whole points", () => {
+    const rest = restingWell(false, { x: 100.6, y: 200.4 }, size, wells, rects);
+    expect(rest).toMatchObject({ x: 101, y: 200 });
+  });
+});

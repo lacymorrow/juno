@@ -888,6 +888,8 @@ pub fn run() {
             commands::cost_log::get_cost_logging_enabled,
             commands::cost_log::set_cost_logging_enabled,
             commands::cost_log::export_cost_log_csv,
+            commands::gravity_wells::get_gravity_wells_enabled,
+            commands::gravity_wells::set_gravity_wells_enabled,
             commands::bar_position::get_bar_position,
             commands::bar_position::set_bar_position,
             commands::bar_position::set_bar_frame,
