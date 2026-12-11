@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.344] - 2026-12-11
+
+### Fixed
+
+- **agents:** count in-flight steps so a batch cannot blank the roster (LAC-10028) (#1224) (e4339a75)
+- **chat:** controls in the transcript go inert once they stop meaning anything (LAC-9617) (#1147) (22eb5b61)
+- **history:** search ignores accents, so resume finds Résumé (LAC-10164) (#1253) (0fb5c79c)
+- **dictation:** tune the caption-boilerplate burst check on real recordings (LAC-10034) (#1226) (b1880978)
+- **capture:** CoreGraphics screenshot fallback leaves out Juno's own windows (LAC-10124) (#1241) (0b4a74f0)
+- **queue:** New Chat carries queued messages into the new chat's box (LAC-10151) (#1246) (22b0a1f0)
+- **memory:** the model is told plainly it cannot save, and never to say Remembered (LAC-10111) (#1237) (f2e998c5)
+- **screenshot:** bound ScreenCaptureKit captures so they cannot hang (#1255) (18f56539)
+
 ## [0.8.343] - 2026-12-08
 
 ### Added
@@ -2254,7 +2267,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.343...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.344...HEAD
+[0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
 [0.8.343]: https://github.com/lacymorrow/juno/compare/cua-v0.8.342...v0.8.343
 [0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
 [0.8.341]: https://github.com/lacymorrow/juno/compare/cua-v0.8.340...v0.8.341
