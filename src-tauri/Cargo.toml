@@ -110,6 +110,9 @@ url = "2.4"
 gethostname = "0.4"
 tauri-plugin-websocket = "2"
 regex = "1.0"
+# History search folds accents (`resume` finds `Résumé`). Already in the lock
+# through url/idna, so this adds no new crate.
+unicode-normalization = "0.1"
 tauri-plugin-autostart = "2"
 which = "6.0"
 # Additional dependencies for UI Token Selection
