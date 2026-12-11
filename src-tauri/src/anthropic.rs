@@ -227,6 +227,42 @@ fn cli_setup_card(
     }
 }
 
+/// The status and notification text a finished run ends with. One function so
+/// the terminal-state block's wiring is testable.
+fn terminal_outcome(
+    result: &Result<String, AgentError>,
+    headless: bool,
+) -> (crate::agents::AgentSessionStatus, String) {
+    use crate::agents::AgentSessionStatus;
+    let status = match result {
+        Ok(_) => AgentSessionStatus::Finished,
+        Err(AgentError::Terminated) => AgentSessionStatus::Cancelled,
+        Err(_) => AgentSessionStatus::Failed,
+    };
+    (status, run_outcome_text(result, headless))
+}
+
+/// The text the unfocused-session notification carries for a finished run.
+/// A `CliSetup` refusal says what the card says, never the "install it from
+/// <URL>" error text; every other outcome is unchanged. A card-less refusal
+/// (an id this build does not know) gets the plain failure line, the same text
+/// the run-time arm returns; a headless caller reads the error itself. Built
+/// without `cli_setup_card`: no button reads this text, so it must not leave a
+/// pending retry behind.
+fn run_outcome_text(result: &Result<String, AgentError>, headless: bool) -> String {
+    match result {
+        Ok(message) => message.clone(),
+        Err(e @ AgentError::CliSetup { tool, problem, .. }) => {
+            if headless {
+                return e.to_string();
+            }
+            crate::agent::providers::cli_setup::refusal_text(tool, problem)
+                .unwrap_or_else(|| FAILED_REPLY.to_string())
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
 // --- Helper Functions ---
 
 /// Does this text contain a component-style tag the frontend should render?
@@ -626,6 +662,13 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
     });
 }
 
+/// Whether a query served as a local intent may announce that the run is over.
+/// Only when no agent run is executing: a Replace submission lands beside a
+/// live run, and closing the announcement then ends that run's reply.
+fn local_intent_may_close_announcement(state: &AppState) -> bool {
+    !state.is_agent_executing()
+}
+
 /// One submission, from the checks before a run to the end of the run.
 async fn run_turn(
     message: Message,
@@ -702,24 +745,32 @@ async fn run_turn(
                 "Query handled locally as a local intent ({} chars)",
                 trimmed_query.chars().count()
             );
-            // No agent run will start, so nothing further will ever say this
-            // ended, and every surface that switched to a working state when
-            // the query was accepted would sit there. The flag is already
-            // false here, so this only closes the announcement. Capture closes
-            // itself when the microphone shuts, which has already happened by
-            // the time a spoken command reaches this line.
-            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-                &app_handle,
-                false,
-                None,
-                None,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to announce that a locally handled query is done: {}",
-                    e
-                );
+            // No agent run will start for this query, so nothing further will
+            // ever say it ended, and every surface that switched to a working
+            // state when it was accepted would sit there. Close that here, but
+            // only when no run is executing: a Replace submission (automation,
+            // timer, cloud, CLI) arrives without stopping the live run, and
+            // announcing `false` then would clear that run's flag and end its
+            // reply mid-stream (LAC-10163). The live run's own end closes the
+            // announcement instead. Capture closes itself when the microphone
+            // shuts, which has already happened by the time a spoken command
+            // reaches this line.
+            if local_intent_may_close_announcement(&state) {
+                if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
+                    &app_handle,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to announce that a locally handled query is done: {}",
+                        e
+                    );
+                }
+            } else {
+                info!("Local intent served during a live run; leaving the run's state alone");
             }
             return Ok(QueryOutcome::Completed);
         }
@@ -1822,16 +1873,8 @@ async fn execute_agent_internal(
     // BACKGROUND session ends. Setup-failure early returns above call the
     // same helper, so every exit path emits a terminal event.
     {
-        use crate::agents::AgentSessionStatus;
-        let terminal_status = match &agent_result {
-            Ok(_) => AgentSessionStatus::Finished,
-            Err(AgentError::Terminated) => AgentSessionStatus::Cancelled,
-            Err(_) => AgentSessionStatus::Failed,
-        };
-        let outcome_message = match &agent_result {
-            Ok(message) => message.clone(),
-            Err(e) => e.to_string(),
-        };
+        let (terminal_status, outcome_message) =
+            terminal_outcome(&agent_result, crate::cli::headless::is_headless_mode());
         finish_session_terminal_state(
             session_handle.as_ref(),
             &app_handle,
@@ -2008,6 +2051,9 @@ async fn execute_agent_internal(
                                 spoken,
                             )
                         }
+                        // Headless never reaches this arm (the arm above returns
+                        // the raw error), so no card means an id this build
+                        // does not know.
                         None => ("Failed".to_string(), FAILED_REPLY.to_string()),
                     }
                 }
@@ -2816,7 +2862,9 @@ mod approval_answer_tests {
 
 #[cfg(test)]
 mod cli_setup_card_tests {
-    use super::{cli_setup_card, AgentError};
+    use super::{cli_setup_card, run_outcome_text, terminal_outcome, AgentError, FAILED_REPLY};
+    use crate::agent::providers::cli_setup::retries_registered_here;
+    use crate::agents::AgentSessionStatus;
 
     fn setup(tool: &str, problem: &str) -> AgentError {
         AgentError::CliSetup {
@@ -2856,10 +2904,90 @@ mod cli_setup_card_tests {
         assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
     }
 
+    /// LAC-9866: the notification says what the card says, not the install URL.
+    #[test]
+    fn notification_text_is_the_spoken_card_text() {
+        let e: Result<String, AgentError> = Err(setup("claude", "missing"));
+        let text = run_outcome_text(&e, false);
+        assert!(!text.contains("https://"), "{text}");
+        assert!(!text.is_empty());
+        let other: Result<String, AgentError> = Err(AgentError::ConfigurationError("x".into()));
+        assert_eq!(
+            run_outcome_text(&other, false),
+            AgentError::ConfigurationError("x".into()).to_string()
+        );
+        // No card: a person gets the plain line, a script the error itself.
+        let unknown: Result<String, AgentError> = Err(setup("nope", "missing"));
+        assert_eq!(run_outcome_text(&unknown, false), FAILED_REPLY);
+        assert!(run_outcome_text(&unknown, true).contains("Install it from"));
+    }
+
+    /// LAC-9981: no button reads the notification, so building it must not
+    /// register a retry that would evict a real card's.
+    #[test]
+    fn notification_text_leaves_no_pending_retry() {
+        let before = retries_registered_here();
+        let _ = run_outcome_text(&Err(setup("claude", "missing")), false);
+        let _ = run_outcome_text(&Err(setup("codex", "signed_out")), false);
+        assert_eq!(retries_registered_here(), before);
+        // The card sites still register one each.
+        let _ = cli_setup_card(&setup("claude", "missing"), "q", None, false);
+        assert_eq!(retries_registered_here(), before + 1);
+    }
+
+    /// The `Ok` arm carries the run's message, not an empty string.
+    #[test]
+    fn a_finished_run_notifies_with_its_message() {
+        assert_eq!(
+            run_outcome_text(&Ok("It is four.".to_string()), false),
+            "It is four."
+        );
+    }
+
+    /// The terminal-state block uses `terminal_outcome`: status and text.
+    #[test]
+    fn terminal_outcome_pairs_status_with_text() {
+        let (s, t) = terminal_outcome(&Ok("done".to_string()), false);
+        assert_eq!((s, t.as_str()), (AgentSessionStatus::Finished, "done"));
+        let (s, t) = terminal_outcome(&Err(setup("claude", "missing")), false);
+        assert_eq!(s, AgentSessionStatus::Failed);
+        assert!(!t.contains("https://") && !t.is_empty());
+        let (s, _) = terminal_outcome(&Err(AgentError::Terminated), false);
+        assert_eq!(s, AgentSessionStatus::Cancelled);
+    }
+
     /// Scripts read the error, never a button.
     #[test]
     fn headless_gets_no_card() {
         assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
         assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod local_intent_announcement_tests {
+    use super::local_intent_may_close_announcement;
+    use crate::state::AppState;
+
+    /// LAC-10163: an automation saying "pause Spotify" while a reply is
+    /// streaming must not announce the run is over. That cleared the live
+    /// run's flag and settled its bubble, dropping the rest of the reply.
+    #[test]
+    fn a_local_intent_during_a_live_run_leaves_the_run_alone() {
+        let state = AppState::new(None);
+        state
+            .mark_agent_execution_started("live-run".to_string())
+            .unwrap();
+
+        assert!(!local_intent_may_close_announcement(&state));
+        assert!(state.is_agent_executing());
+    }
+
+    /// With nothing running, the local intent is the whole turn, and only it
+    /// can close the working state its submission opened.
+    #[test]
+    fn a_local_intent_with_nothing_running_closes_the_announcement() {
+        let state = AppState::new(None);
+        assert!(local_intent_may_close_announcement(&state));
     }
 }

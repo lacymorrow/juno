@@ -19,6 +19,8 @@
 //!    with the tail of the text already committed.
 //! 3. No pause, no cut. Someone who talks straight through gets exactly the
 //!    old whole-utterance decode. A failed segment decode does the same.
+//! 4. A segment holds speech. Quiet before the first word is never committed
+//!    on its own; it stays with the words that follow it.
 //!
 //! Everything here except [`SegmentCommitter`] is pure, so the cut and join
 //! rules are tested without a microphone or a model.
@@ -157,8 +159,12 @@ impl CommitPlanner {
 
         let threshold = pause_threshold(frames);
         let mut run_start: Option<usize> = None;
+        let mut first_speech: Option<usize> = None;
         let mut cut = None;
         for (i, &level) in frames.iter().enumerate() {
+            if first_speech.is_none() && level >= NEAR_SILENT_RMS {
+                first_speech = Some(i);
+            }
             if level >= threshold {
                 run_start = None;
                 continue;
@@ -168,7 +174,14 @@ impl CommitPlanner {
             // and makes the segment long enough; it also needs half a pause
             // of already-heard quiet on its right.
             let candidate = (start + half).max(self.min_segment_frames);
-            if candidate + half <= i + 1 {
+            // The segment must hold speech: one the decode gate would skip as
+            // near-silent buys nothing, and it leaves the decoder a tail of
+            // only what followed it. Quiet held before the first word is not a
+            // pause in what was said; it belongs with that word. Cut there and
+            // a short quiet word after a long lead-in is all the tail holds,
+            // under the 1 s whisper.cpp decodes nothing for (LAC-10091).
+            let has_speech = first_speech.is_some_and(|s| s < candidate);
+            if has_speech && candidate + half <= i + 1 {
                 cut = Some(candidate);
                 break;
             }
@@ -773,6 +786,40 @@ mod tests {
             let cut = commits[0].end;
             assert!(cut >= ms_to_samples(4_200, rate) && cut <= ms_to_samples(4_400, rate));
         }
+    }
+
+    /// `quiet-2` in the accuracy fixtures: 3.2 s of quiet, then one short
+    /// quiet "thank you". Cutting at 3.0 s committed a segment of room noise
+    /// and left Whisper about a second of tail, so all three Whisper models
+    /// returned nothing on the cut path (LAC-10091).
+    #[test]
+    fn quiet_before_the_first_word_is_never_committed_alone() {
+        let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
+        let audio = cat(&[quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// The lead-in is not lost to the rule above: it goes out with the first
+    /// words, and the cut still lands in the first real pause after them.
+    #[test]
+    fn a_long_lead_in_rides_with_the_first_words_to_the_first_pause() {
+        let audio = cat(&[
+            quiet(5_000, RATE),
+            speech(2_000, RATE),
+            quiet(600, RATE),
+            speech(2_000, RATE),
+        ]);
+        let commits = feed(&mut CommitPlanner::new(RATE), &audio, 160);
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].start, 0);
+        let cut = commits[0].end;
+        let half = ms_to_samples(MIN_PAUSE_MS / 2, RATE);
+        assert!(cut >= ms_to_samples(7_000, RATE) + half, "cut {cut}");
+        assert!(cut + half <= ms_to_samples(7_600, RATE), "cut {cut}");
     }
 
     #[test]

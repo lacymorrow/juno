@@ -213,6 +213,22 @@ pub fn window_at_point(
         .find(|w| w.pid != own_pid && w.is_user_layer() && w.contains(x, y))
 }
 
+/// The ids of the windows a screenshot should contain: every listed window
+/// except the ones `own_pid` owns, in the order given.
+///
+/// This is the CoreGraphics counterpart of the ScreenCaptureKit filter that
+/// excludes Juno's own windows. Without it the fallback screenshot showed the
+/// cursor overlay (with its session tag), the floating bar and the panel, and
+/// the model read its own UI back (LAC-10124). Order is kept because
+/// `CGWindowListCreateImageFromArray` composites in list order, front to back.
+pub fn window_ids_excluding_pid(records: &[WindowRecord], own_pid: i32) -> Vec<u32> {
+    records
+        .iter()
+        .filter(|w| w.pid != own_pid)
+        .map(|w| w.id)
+        .collect()
+}
+
 /// The window an action has been pinned to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedWindow {
@@ -297,6 +313,25 @@ mod tests {
     }
 
     const JUNO: i32 = 1;
+
+    #[test]
+    fn screenshot_ids_drop_every_own_window_and_keep_order() {
+        let records = vec![
+            win(900, JUNO, "overlay", (0.0, 0.0, 2560.0, 1600.0)),
+            win(10, 42, "Safari", (0.0, 0.0, 800.0, 600.0)),
+            win(901, JUNO, "bar", (0.0, 0.0, 300.0, 40.0)),
+            win(11, 43, "Ghostty", (0.0, 0.0, 800.0, 600.0)),
+            win(1, 0, "Desktop", (0.0, 0.0, 2560.0, 1600.0)),
+        ];
+        assert_eq!(window_ids_excluding_pid(&records, JUNO), vec![10, 11, 1]);
+    }
+
+    #[test]
+    fn screenshot_ids_keep_everything_when_juno_has_no_windows() {
+        let records = vec![win(10, 42, "Safari", (0.0, 0.0, 1.0, 1.0))];
+        assert_eq!(window_ids_excluding_pid(&records, JUNO), vec![10]);
+        assert!(window_ids_excluding_pid(&[], JUNO).is_empty());
+    }
 
     fn stacked() -> Vec<WindowRecord> {
         vec![

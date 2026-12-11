@@ -354,5 +354,94 @@
     "file": "3752-4943-0002.flac"
    }
   ]
+ },
+ {
+  "id": "quiet-1",
+  "kind": "quiet_after_pause",
+  "text": "THANK YOU VERY MUCH",
+  "parts": [
+   {
+    "silence_ms": 2500
+   },
+   {
+    "file": "speech-flame-thank-you-very-much.wav",
+    "peak_dbfs": -40
+   }
+  ]
+ },
+ {
+  "id": "quiet-2",
+  "kind": "quiet_after_pause",
+  "text": "THANK YOU",
+  "parts": [
+   {
+    "silence_ms": 3000
+   },
+   {
+    "file": "speech-sapaa-im-fine-thank-you.wav",
+    "from_ms": 630,
+    "peak_dbfs": -40
+   }
+  ]
+ },
+ {
+  "id": "no-speech-cough",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-cough.wav"
+   }
+  ]
+ },
+ {
+  "id": "no-speech-sigh",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-sigh.wav"
+   }
+  ]
+ },
+ {
+  "id": "no-speech-breath",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-breath.wav"
+   }
+  ]
+ },
+ {
+  "id": "no-speech-typing",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-typing.wav"
+   }
+  ]
+ },
+ {
+  "id": "no-speech-heavy-breathing",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-heavy-breathing.wav"
+   }
+  ]
+ },
+ {
+  "id": "no-speech-laptop-keyboard",
+  "kind": "no_speech",
+  "text": "",
+  "parts": [
+   {
+    "file": "noise-laptop-keyboard.wav"
+   }
+  ]
  }
 ]

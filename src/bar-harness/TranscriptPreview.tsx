@@ -1,0 +1,128 @@
+/**
+ * The chat transcript with a scripted conversation (route `/__transcript-preview`).
+ *
+ * A dev-only bench for the controls a reply carries and what happens to them
+ * as the conversation moves on (LAC-9617). It runs the REAL `ChatContainerV2`
+ * on a fixed list of messages, so what you see is what the main window and
+ * the bar pane draw, with the same Tauri stand-in the component gallery uses:
+ * nothing here can send a query or reach a real app.
+ *
+ * Query:
+ *   scene=superseded    a reply with follow-up buttons and a form, before and
+ *                       after the person has moved on (default)
+ *   scene=continuation  the "Stop or continue?" row pending, stopped, continued
+ *   theme=light|dark    (default light)
+ *
+ * Unlinked, never reachable through normal UI. Only this route imports it.
+ */
+
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { useEffect, useMemo } from "react";
+import { ChatContainerV2 } from "@/components/chat/ChatContainerV2";
+import type { ChatMessage } from "@/types/chat";
+
+let installed = false;
+function installPreviewTauri(): void {
+  if (installed || typeof window === "undefined") return;
+  installed = true;
+  mockWindows("main");
+  mockIPC(
+    async (cmd) => {
+      if (cmd === "plugin:path|resolve_directory") return "/Users/demo/";
+      if (cmd === "plugin:window|theme") return null;
+      // dispatch_query, respond_to_agent_continuation, open_url: accepted and dropped.
+      return null;
+    },
+    { shouldMockEvents: true },
+  );
+}
+
+const T0 = Date.UTC(2026, 11, 2, 15, 4, 0);
+const at = (seconds: number) => T0 + seconds * 1000;
+
+const COLOURS = `Three that work with the oak floor.
+
+<Actions>
+  <QueryButton query="Repaint the walls in Clay #C9A47E" label="Clay" primary />
+  <QueryButton query="Repaint the walls in Slate #4A5D6C" label="Slate" />
+  <QueryButton query="Repaint the walls in Moss #6B7A5A" label="Moss" />
+</Actions>`;
+
+const REMINDER = `<Form title="New reminder" submit="Create reminder" intro="Create this reminder:">
+  <Field label="What"><Input name="what" placeholder="Call Maya" /></Field>
+  <Field label="When"><Input name="when" placeholder="Tomorrow 9 AM" /></Field>
+  <Field label="Alert me"><Switch name="alert" defaultChecked /></Field>
+</Form>`;
+
+const user = (content: string, t: number): ChatMessage => ({ role: "user", content, timestamp: at(t) });
+const reply = (content: string, t: number): ChatMessage => ({
+  role: "assistant",
+  content,
+  timestamp: at(t),
+  isJsx: true,
+  messageId: `reply-${t}`,
+});
+
+const SCENES: Record<string, ChatMessage[]> = {
+  // The first reply has moved on twice: the person answered in words, then
+  // asked for something else and got a form. The buttons and the form from
+  // the first exchange stay on the page and read as past; the newest form is
+  // the one that is live.
+  superseded: [
+    user("What colour should I paint the living room?", 0),
+    reply(COLOURS, 4),
+    user("Slate. Set a reminder to buy the paint.", 30),
+    reply(REMINDER, 34),
+    user("Actually, make it a note instead.", 80),
+    reply(REMINDER.replace("New reminder", "New note").replace("Create reminder", "Create note"), 84),
+  ],
+  continuation: [
+    user("Rename every screenshot on the Desktop by date.", 0),
+    {
+      role: "system",
+      content: "Agent reached step 20/20. Stop or continue?",
+      continuation_request_id: "req-a",
+      continuation_state: "stopped",
+      timestamp: at(40),
+    },
+    user("Try again, and keep going this time.", 100),
+    {
+      role: "system",
+      content: "Agent reached step 20/20. Stop or continue?",
+      continuation_request_id: "req-b",
+      continuation_state: "continued",
+      timestamp: at(140),
+    },
+    {
+      role: "system",
+      content: "Agent reached step 40/40. Stop or continue?",
+      continuation_request_id: "req-c",
+      continuation_state: "pending",
+      timestamp: at(190),
+    },
+  ],
+};
+
+export default function TranscriptPreview() {
+  installPreviewTauri();
+  const params = useMemo(() => new URLSearchParams(window.location.search), []);
+  const scene = SCENES[params.get("scene") ?? "superseded"] ?? SCENES.superseded;
+  const dark = params.get("theme") === "dark";
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark);
+    document.documentElement.style.background = dark ? "#1e1e1e" : "#ffffff";
+  }, [dark]);
+
+  return (
+    <div className="flex h-screen flex-col bg-background text-foreground">
+      <ChatContainerV2
+        conversation={scene}
+        copiedMessageId={null}
+        onCopyResponse={() => {}}
+        onShareResponse={() => {}}
+        onExamplePromptSelect={() => {}}
+      />
+    </div>
+  );
+}

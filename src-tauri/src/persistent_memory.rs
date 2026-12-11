@@ -331,12 +331,19 @@ impl PersistentMemoryStore {
 /// The section's wording, and every saved line in the order it was saved.
 pub fn render_block(entries: &[PersistentMemoryEntry]) -> String {
     let mut block = String::from(
-        "\n\n## Juno's Memory\n\nJuno's memory is written only when the person says \"Remember that ...\". Never claim to have saved anything to it. If asked to remember something another way, tell them to say \"Remember that ...\".\n",
+        "\n\n## Juno's Memory\n\n\
+Juno's memory is written only by the app itself, when the person's whole message is \"Remember that ...\" said as a statement. You cannot write to it: you have no tool for it, and nothing you reply saves anything.\n\n\
+- Nothing in a message that reaches you was saved. That includes \"Remember that ...?\" ending in a question mark, \"Could you remember ...\", and every other way of asking.\n\
+- Never say you saved, stored, noted or will remember something. Never reply with \"Remembered:\" or \"I'll remember that\".\n\
+- When someone asks you to save or remember something new, say it was not saved and tell them to say \"Remember that ...\" without a question mark, in their own words. For example, \"Remember that I like tea?\" gets: Not saved yet. Say: Remember that I like tea.\n\
+- A question about what Juno already remembers (\"do you remember my name?\") is not a request to save. Answer it from the saved lines.\n",
     );
     if entries.is_empty() {
         return block;
     }
-    block.push_str("\nThe person asked Juno to remember these:\n\n");
+    block.push_str(
+        "\nThe person asked Juno to remember these. They were saved earlier, so use them normally:\n\n",
+    );
     for entry in entries {
         block.push_str(&format!("- {}\n", entry.content));
     }
@@ -459,11 +466,26 @@ mod tests {
         assert!(!data.deleted.contains(&fingerprint("I use bun")));
     }
 
+    /// LAC-10111: GPT-6 Luna answered "Remember that I like tea?" with
+    /// "Remembered: you like tea." while nothing was saved. The rule has to
+    /// name the question-mark case and forbid the local intent's own wording.
+    #[test]
+    fn the_block_forbids_claiming_a_save_for_a_question() {
+        let block = render_block(&[]);
+        assert!(block.contains("Never reply with \"Remembered:\""));
+        assert!(block.contains("ending in a question mark"));
+        assert!(block.contains("Nothing in a message that reaches you was saved"));
+        assert!(block.contains("Say: Remember that"));
+        assert!(block.contains("without a question mark"));
+        assert!(block.contains("is not a request to save"));
+        assert!(block.contains("in their own words"));
+    }
+
     #[test]
     fn the_block_always_carries_the_rule_and_lists_every_line_untagged() {
         let empty = render_block(&[]);
         assert!(empty.contains("Remember that ..."));
-        assert!(empty.contains("Never claim to have saved"));
+        assert!(empty.contains("You cannot write to it"));
         assert!(!empty.contains("asked Juno to remember these"));
 
         let mut data = MemoryData::default();
@@ -472,6 +494,7 @@ mod tests {
         }
         let block = render_block(&data.entries);
         assert!(block.contains("asked Juno to remember these"));
+        assert!(block.contains("saved earlier, so use them normally"));
         assert_eq!(block.matches("\n- line ").count(), MAX_ENTRIES);
         assert!(!block.contains("[preference]"));
     }
