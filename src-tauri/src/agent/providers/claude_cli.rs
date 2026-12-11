@@ -852,7 +852,7 @@ const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Caches the result for the session: only runs the subprocess once.
 /// Returns Ok(()) if authenticated, or an error with details. No time limit;
 /// this is the chat-turn path (see [`AUTH_CHECK_TIMEOUT`]).
-async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
+async fn check_auth_status(binary_path: &std::path::Path) -> Result<(), AgentError> {
     check_auth_status_within(binary_path, None).await
 }
 
