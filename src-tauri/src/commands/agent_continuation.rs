@@ -32,8 +32,6 @@ pub struct ContinuationResponse {
 pub struct ContinuationManager {
     /// Pending continuation requests
     pending_requests: Arc<Mutex<HashMap<String, ContinuationRequest>>>,
-    /// Continuation responses (approved/denied)
-    responses: Arc<Mutex<HashMap<String, ContinuationResponse>>>,
     /// Notify agents waiting for continuation decisions (using oneshot channels)
     continuation_notifiers:
         Arc<Mutex<HashMap<String, oneshot::Sender<Option<ContinuationResponse>>>>>,
@@ -44,7 +42,6 @@ impl ContinuationManager {
     pub fn new() -> Self {
         Self {
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
-            responses: Arc::new(Mutex::new(HashMap::new())),
             continuation_notifiers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -103,7 +100,8 @@ impl ContinuationManager {
 
         if let Err(e) = app_handle.emit(events::continuation::AGENT_REQUEST, event_data) {
             error!("Failed to emit agent-continuation-request event: {}", e);
-            // Nobody saw the question, so nobody will answer it.
+            // Nobody saw the question, so nobody will answer it. No resolution
+            // event is emitted here: the row was never shown, so none needs settling.
             self.cleanup_request(&request_id).await;
             return Err(AgentError::Unknown(format!(
                 "Failed to request continuation: {}",
@@ -215,12 +213,6 @@ impl ContinuationManager {
             additional_steps,
         };
 
-        // Store the response
-        {
-            let mut responses = self.responses.lock().await;
-            responses.insert(request_id.clone(), response.clone());
-        }
-
         // Take the waiting side out under the lock, then release it before
         // anything else: `cleanup_request` locks `continuation_notifiers`
         // too, and a tokio mutex is not reentrant. Holding it across that
@@ -234,7 +226,7 @@ impl ContinuationManager {
         // Notify waiting agent
         let delivered = match waiting {
             Some(tx) => {
-                if tx.send(Some(response.clone())).is_err() {
+                if tx.send(Some(response)).is_err() {
                     warn!("Failed to send continuation response: receiver dropped (the wait ended as this answer arrived)");
                     // Not an error: the wait ended between this lookup and the
                     // send, and its own cleanup may not have run yet.
@@ -275,10 +267,6 @@ impl ContinuationManager {
         {
             let mut pending = self.pending_requests.lock().await;
             pending.remove(request_id);
-        }
-        {
-            let mut responses = self.responses.lock().await;
-            responses.remove(request_id);
         }
         {
             let mut notifiers = self.continuation_notifiers.lock().await;
@@ -573,7 +561,6 @@ mod tests {
 
     async fn is_forgotten(manager: &ContinuationManager, id: &str) -> bool {
         manager.get_pending_requests().await.is_empty()
-            && !manager.responses.lock().await.contains_key(id)
             && !manager.continuation_notifiers.lock().await.contains_key(id)
     }
 
