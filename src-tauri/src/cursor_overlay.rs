@@ -164,7 +164,14 @@ fn note_transient(agent_id: &str) {
 /// connection's cursor is only let go once it has been idle, so one CLI query
 /// ending does not drop another live CLI session's cursor.
 fn releasable_at_query_end(agent_id: &str, idle: Duration) -> bool {
-    !agent_id.starts_with(CLI_CURSOR_PREFIX) || idle >= CLI_CURSOR_IDLE_RELEASE
+    !is_cli_cursor(agent_id) || idle >= CLI_CURSOR_IDLE_RELEASE
+}
+
+/// Whether this cursor belongs to a Claude CLI connection. The overlay's one
+/// test for it: every rule that treats CLI cursors differently asks here, and
+/// `juno_mcp` checks that every id it mints passes.
+pub(crate) fn is_cli_cursor(agent_id: &str) -> bool {
+    agent_id.starts_with(CLI_CURSOR_PREFIX)
 }
 
 /// What a computer action did, as far as the overlay is concerned.
@@ -395,34 +402,53 @@ pub fn release_transient(app: &AppHandle) {
 /// Release every transient cursor `releasable` accepts (given its id and how
 /// long it has been idle). Returns whether any cursor was left standing.
 fn release_where(app: &AppHandle, releasable: fn(&str, Duration) -> bool) -> bool {
-    let (ids, spared) = match TRANSIENT_CURSORS.lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(m) => {
-                let ids: Vec<String> = m
-                    .iter()
-                    .filter(|(id, at)| releasable(id, at.elapsed()))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                let spared = m.len() > ids.len();
-                (ids, spared)
-            }
-            None => (Vec::new(), false),
-        },
-        Err(_) => (Vec::new(), false),
-    };
+    let (ids, spared) = TRANSIENT_CURSORS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|m| split_releasable(m, releasable)))
+        .unwrap_or_default();
     for id in ids {
         release(app, &id);
     }
     spared
 }
 
+/// Which of `cursors` to release now, and whether any is left standing.
+fn split_releasable(
+    cursors: &HashMap<String, Instant>,
+    releasable: fn(&str, Duration) -> bool,
+) -> (Vec<String>, bool) {
+    let ids: Vec<String> = cursors
+        .iter()
+        .filter(|(id, at)| releasable(id, at.elapsed()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let spared = cursors.len() > ids.len();
+    (ids, spared)
+}
+
 /// What the sweep may release: only a CLI cursor gone idle. A sessionless API
 /// run's cursor belongs to its query, which is still running or already ended.
 fn releasable_by_sweep(agent_id: &str, idle: Duration) -> bool {
-    agent_id.starts_with(CLI_CURSOR_PREFIX) && idle >= CLI_CURSOR_IDLE_RELEASE
+    is_cli_cursor(agent_id) && idle >= CLI_CURSOR_IDLE_RELEASE
 }
 
-/// Keep looking at the spared cursors until none is left. One task at a time.
+/// Whether the sweep still has work: a CLI cursor, the only kind it releases.
+/// Any other transient cursor goes when its own query ends, since
+/// [`releasable_at_query_end`] lets go of every non-CLI cursor unconditionally.
+fn sweep_has_work(cursors: &HashMap<String, Instant>) -> bool {
+    cursors.keys().any(|id| is_cli_cursor(id))
+}
+
+/// [`sweep_has_work`] on the live map; false if it is unset or the lock is poisoned.
+fn sweep_has_work_now() -> bool {
+    TRANSIENT_CURSORS
+        .lock()
+        .map(|g| g.as_ref().is_some_and(sweep_has_work))
+        .unwrap_or(false)
+}
+
+/// Keep looking at the spared CLI cursors until none is left. One task at a time.
 fn arm_transient_sweep(app: &AppHandle) {
     use std::sync::atomic::Ordering;
     if TRANSIENT_SWEEP_ARMED.swap(true, Ordering::AcqRel) {
@@ -433,18 +459,11 @@ fn arm_transient_sweep(app: &AppHandle) {
         loop {
             tokio::time::sleep(TRANSIENT_SWEEP_EVERY).await;
             release_where(&app, releasable_by_sweep);
-            let any_left = TRANSIENT_CURSORS
-                .lock()
-                .map(|g| g.as_ref().is_some_and(|m| !m.is_empty()))
-                .unwrap_or(false);
-            if !any_left {
+            if !sweep_has_work_now() {
                 TRANSIENT_SWEEP_ARMED.store(false, Ordering::Release);
-                // A cursor noted between the check and the store would have
-                // found the flag still set; look once more.
-                let raced = TRANSIENT_CURSORS
-                    .lock()
-                    .map(|g| g.as_ref().is_some_and(|m| !m.is_empty()))
-                    .unwrap_or(false);
+                // A CLI cursor spared between the check and the store would
+                // have found the flag still set; look once more.
+                let raced = sweep_has_work_now();
                 if raced && !TRANSIENT_SWEEP_ARMED.swap(true, Ordering::AcqRel) {
                     continue;
                 }
@@ -636,6 +655,76 @@ mod tests {
         assert!(!releasable_by_sweep("agent-1", stale));
         assert!(!releasable_by_sweep("claude-cli", fresh));
         assert!(releasable_by_sweep("claude-cli", stale));
+    }
+
+    #[test]
+    fn a_fresh_cli_cursor_is_reported_as_spared() {
+        let now = Instant::now();
+        let both: HashMap<String, Instant> = [
+            ("agent-1".to_string(), now),
+            ("claude-cli:aaaaaaaa".to_string(), now),
+        ]
+        .into();
+        let (ids, spared) = split_releasable(&both, releasable_at_query_end);
+        assert_eq!(ids, vec!["agent-1".to_string()], "only the API cursor goes");
+        assert!(spared, "a fresh CLI cursor left standing must be reported");
+
+        let api_only: HashMap<String, Instant> = [("agent-1".to_string(), now)].into();
+        let (_, spared) = split_releasable(&api_only, releasable_at_query_end);
+        assert!(!spared, "nothing left standing, nothing to report");
+    }
+
+    /// The defect PR #1214 fixed: a spared CLI cursor kept `nobody_driving()`
+    /// false, and `release()` is the only route to the held-button guard, bar
+    /// stacking and the overlay hide. Only the sweep reaches `release()` for
+    /// it later, so a query end that spares a cursor must arm the sweep.
+    ///
+    /// Anchors on the code of `release_transient` with `//` comments cut,
+    /// every whitespace character removed and a trailing argument comma
+    /// dropped (what `cargo fmt` adds if it ever wraps the call), so reflowing
+    /// cannot move it out from under the assertion, and a call that survives
+    /// only in a comment does not count.
+    #[test]
+    fn a_query_end_that_spares_a_cursor_arms_the_sweep() {
+        let source = include_str!("cursor_overlay.rs");
+        let body = &source[source
+            .find("pub fn release_transient(")
+            .expect("release_transient exists")..];
+        // Assumes `release_transient` is a top-level fn, so its closing brace
+        // is the first `}` at column 0 after its signature.
+        let body = &body[..body.find("\n}\n").expect("release_transient ends")];
+        let code: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")");
+        assert!(
+            code.contains(
+                "ifrelease_where(app,releasable_at_query_end){arm_transient_sweep(app);}"
+            ),
+            "release_transient must arm the sweep whenever it spares a cursor: {code}"
+        );
+    }
+
+    #[test]
+    fn the_sweep_stops_once_no_cli_cursor_is_left() {
+        let now = Instant::now();
+        let api_only: HashMap<String, Instant> = [("agent-1".to_string(), now)].into();
+        assert!(
+            !sweep_has_work(&api_only),
+            "a sessionless API cursor goes with its own query, not the sweep"
+        );
+        let with_cli: HashMap<String, Instant> = [
+            ("agent-1".to_string(), now),
+            ("claude-cli:aaaaaaaa".to_string(), now),
+        ]
+        .into();
+        assert!(
+            sweep_has_work(&with_cli),
+            "a spared CLI cursor keeps it going"
+        );
     }
 
     /// Root cause of the never-seen ring: a window no capability names cannot
