@@ -17,7 +17,9 @@ export type AgentSessionStatus =
 export interface AgentSessionInfo {
 	id: string;
 	agent_name: string;
-	/** 0-7 index into the fixed identity palette (LAC-2830 spec section 2). */
+	/** The session's name, from its task ("Figma export"); null until known (LAC-9902). */
+	title?: string | null;
+	/** 0-4 index into the session palette; slot 0 is the color chosen in Settings (LAC-9902). */
 	color_slot: number;
 	display_color: string;
 	status: AgentSessionStatus;

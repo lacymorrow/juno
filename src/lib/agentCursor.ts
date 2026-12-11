@@ -25,6 +25,18 @@ export interface AgentCursorUpdate {
   /** Top left of the display the overlay window covers, same space as x/y. */
   origin_x?: number;
   origin_y?: number;
+  /** The name tag beside the cursor; absent for a cursor no session owns. */
+  label?: CursorLabel | null;
+}
+
+/** What a cursor's name tag says. Field names match `CursorLabel` in Rust. */
+export interface CursorLabel {
+  /** The session's name, from its task: "Figma export". */
+  name: string;
+  /** The current step: "Clicking Export". */
+  step?: string | null;
+  /** The session is waiting on the person: the tag turns solid. */
+  needs_you?: boolean;
 }
 
 /** Payload of `agent-cursor-shape`. Field names match `CursorShape` in Rust. */
@@ -60,6 +72,7 @@ export interface DrawnCursor {
   pulse: number;
   /** Place without a glide: the first frame, or a jump the eye should not follow. */
   instant: boolean;
+  label: CursorLabel | null;
 }
 
 export interface OverlayState {
@@ -88,11 +101,17 @@ export const PULSE_MS = 280;
 export const GLIDE_MS = 180;
 
 /**
- * The ghost arrow: the shape of the macOS arrow, black with a white keyline,
- * tip at the hotspot.
+ * The ghost arrow: the shape of the macOS arrow, tip at the hotspot. Its
+ * outline is the glow's mask; the arrow drawn on top wears the session color
+ * with a white 1 px keyline (`arrowImage`).
  */
 const ARROW_PATH = "M3 2 L3 18.5 L7 14.8 L9.8 21.2 L12.6 20 L9.9 13.7 L15.2 13.7 Z";
-export const ARROW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="24" viewBox="0 0 18 24"><path d="${ARROW_PATH}" fill="black" stroke="white" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
+
+function arrowSvg(fill: string, strokeWidth: number): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="24" viewBox="0 0 18 24"><path d="${ARROW_PATH}" fill="${fill}" stroke="white" stroke-width="${strokeWidth}" stroke-linejoin="round"/></svg>`;
+}
+
+export const ARROW_SVG = arrowSvg("black", 1.5);
 export const ARROW_SHAPE: CursorShape = {
   image: `data:image/svg+xml;utf8,${encodeURIComponent(ARROW_SVG)}`,
   hotspot_x: 3,
@@ -100,6 +119,13 @@ export const ARROW_SHAPE: CursorShape = {
   width: 18,
   height: 24,
 };
+
+/** The ghost arrow in a session's color, with a white 1 px keyline. */
+export function arrowImage(color: string): string {
+  // Only a hex color goes into the markup; anything else draws black.
+  const fill = /^#[0-9a-f]{3,8}$/i.test(color) ? color : "black";
+  return `data:image/svg+xml;utf8,${encodeURIComponent(arrowSvg(fill, 1))}`;
+}
 
 /** Which look an update asks for. */
 export function lookFor(update: Pick<AgentCursorUpdate, "foreground">): CursorLook {
@@ -158,6 +184,7 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
         look,
         visible: true,
         pulse: (existing?.pulse ?? 0) + (clicked ? 1 : 0),
+        label: u.label ?? null,
         // The glow rides the real cursor, which jumps, so it never glides. A
         // ghost glides only from a point the person could already see.
         instant:

@@ -41,6 +41,11 @@ fn event_session() -> Option<Arc<crate::agents::AgentSession>> {
     EVENT_SESSION.try_with(Arc::clone).ok()
 }
 
+/// The session this task is running for, if any.
+pub fn current_session() -> Option<Arc<crate::agents::AgentSession>> {
+    event_session()
+}
+
 /// The id of the session this task is running for, if any.
 ///
 /// Private on purpose (LAC-10043). The scoped session names who a step is

@@ -4387,17 +4387,14 @@ pub async fn register_anthropic_computer_use_tools_with_version(
 
     // Cursor identity: prefer the parallel-session identity (session id +
     // palette color) so overlay cursors match the roster UI. Callers without
-    // a session get a process-unique `agent-N` id and the primary slot, which
-    // `cursor_overlay::cursor_color` draws in the color chosen in Settings.
+    // a session get a process-unique `agent-N` id and no color of their own,
+    // which `cursor_overlay::cursor_color` draws in the first session's color
+    // (the one chosen in Settings).
     let (agent_cursor_id, agent_cursor_color, session_id) = match session {
         Some(ctx) => (ctx.session_id.clone(), ctx.color, Some(ctx.session_id)),
         None => {
             let cursor_slot = NEXT_AGENT_CURSOR_ID.fetch_add(1, Ordering::Relaxed);
-            (
-                format!("agent-{}", cursor_slot),
-                crate::constants::ui::agent_session_colors::SLOT_0.to_string(),
-                None,
-            )
+            (format!("agent-{}", cursor_slot), String::new(), None)
         }
     };
 
