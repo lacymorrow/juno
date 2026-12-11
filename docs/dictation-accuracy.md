@@ -67,23 +67,28 @@ When a change makes a row better, or changes the clips, record a new baseline in
 the same pull request: copy the `rows` from the run's `report.json` into
 `baseline.json`. A worse baseline needs a reason in the pull request.
 
-## First measurements, 2026-11-30
+## Measurements, 2026-12-08
 
-GitHub `macos-latest` (Apple Silicon), Whisper on the CPU.
+GitHub `macos-latest` (Apple Silicon), Whisper on the CPU, on the 29 clips and
+633 words above. The first set, from 2026-11-30, had 621 words and none of the
+short-word clips added in LAC-10093, so its numbers are not comparable.
 
 | Model | WER, cut at pauses | WER, whole utterance | Extra sentence breaks |
 |---|---|---|---|
-| Whisper tiny.en (bundled) | 7.25% | 5.80% | 8 |
-| Whisper small.en | 5.15% | 3.22% | 11 |
-| Whisper large-v3-turbo | 2.90% | 2.58% | 14 |
-| Whisper large-v3 | 3.22% | 2.42% | 15 |
-| Parakeet TDT 0.6B | 3.06% | 2.74% | 9 |
-| Parakeet CTC 0.6B | 3.22% | 2.42% | 0 |
+| Whisper tiny.en (bundled) | 7.27% | 5.85% | 9 |
+| Whisper small.en | 5.06% | 3.32% | 11 |
+| Whisper large-v3-turbo | 2.37% | 2.69% | 11 |
+| Whisper large-v3 | 3.16% | 2.53% | 16 |
+| Parakeet TDT 0.6B | 2.21% | 2.84% | 4 |
+| Parakeet CTC 0.6B | 3.00% | 2.53% | 0 |
 
-**Cutting at pauses costs accuracy on every model measured here.** It is worst
-for small.en (1.9 points) and tiny.en (1.5 points). large-v3 was measured in a
-separate run; it is not in the default rows. Parakeet CTC writes no
-punctuation, so it cannot add sentence breaks.
+**Cutting at pauses costs accuracy on the Whisper models that are not
+turbo.** It is worst for small.en (1.7 points) and tiny.en (1.4 points), then
+large-v3 (0.6) and Parakeet CTC (0.5). large-v3-turbo and Parakeet TDT score
+0.3 and 0.6 points better cut than whole, which is inside what this set can
+tell apart (see below). large-v3 was measured in a separate run; it is not in
+the default rows. Parakeet CTC writes no punctuation, so it cannot add
+sentence breaks.
 
 ## The accuracy pips
 
