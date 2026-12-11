@@ -36,6 +36,22 @@ function insertBeforeOpenAssistant(
 	return [...prev.slice(0, openBubble), message, ...prev.slice(openBubble)];
 }
 
+/**
+ * Close every bubble still marked as streaming.
+ *
+ * Called when the backend says the run is over (`agent-active` false,
+ * `agent-error`, `agent-stop-all`). A stream normally closes on its own
+ * `agent-stream-end`, but a run that is aborted mid-sentence may never send
+ * one, and a bubble left open has consequences: `insertBeforeOpenAssistant`
+ * keeps filing later rows in front of it, and `isCurrentReply` keeps its
+ * buttons inert for good (LAC-9617). The run has ended, so no more chunks can
+ * arrive for it; settling is display catching up with what Rust said.
+ */
+function settleOpenStreams(prev: ChatMessage[]): ChatMessage[] {
+	if (!prev.some((msg) => msg.isStreaming)) return prev;
+	return prev.map((msg) => (msg.isStreaming ? { ...msg, isStreaming: false } : msg));
+}
+
 // AX grounding audit payload emitted before each computer use click
 type AxGroundingAuditEvent = {
 	action: string;
@@ -682,6 +698,7 @@ export function useBackendEvents({
 			const { agent_state, error_message } = payload;
 
 			lastAxAudit.current = null; // see lastAxAudit
+			setConversationWithPruning(settleOpenStreams);
 			setIsProcessing(false);
 			addSystemMessage(`Agent ${agent_state.toLowerCase()}: ${error_message}`);
 		}
@@ -715,27 +732,36 @@ export function useBackendEvents({
 		}
 	);
 
-	// Listen for agent continuation responses
+	// Settle the Stop / Continue row however the question ended.
+	//
+	// Rust emits this for every outcome: an answer from this window or the
+	// other one, Escape while the question was waiting, the timeout, and a
+	// press on a question that had already ended. Before that it fired only
+	// for an answer, so a row the person never answered kept its two live
+	// buttons for the rest of the conversation and a press on them went
+	// nowhere. The row itself is the feedback (Stopped, Continued); the
+	// system lines this used to append said the same thing a second time.
 	useEventListener<{
 		request_id: string;
 		approved: boolean;
-		additional_steps?: number;
+		additional_steps?: number | null;
+		reason?: string;
 	}>(
 		EVENTS.CONTINUATION_AGENT_RESPONSE,
 		(payload) => {
 			console.log(
-				`Agent continuation response received: ${payload.request_id}, approved=${payload.approved}, additional_steps=${payload.additional_steps ?? "default"}`,
+				`Agent continuation resolved: ${payload.request_id}, approved=${payload.approved}, reason=${payload.reason ?? "answered"}`,
 			);
-			const { approved, additional_steps } = payload;
-
-			if (approved) {
-				const steps = additional_steps || 20;
-				addSystemMessage(
-					`✅ Agent continuation approved (+${steps} steps). Resuming execution...`
-				);
-			} else {
-				addSystemMessage("❌ Agent continuation denied. Execution stopped.");
-			}
+			const { request_id, approved } = payload;
+			if (!request_id) return;
+			setConversationWithPruning((prev) =>
+				prev.map((msg) =>
+					msg.continuation_request_id === request_id &&
+					(msg.continuation_state ?? "pending") === "pending"
+						? { ...msg, continuation_state: approved ? "continued" : "stopped" }
+						: msg,
+				),
+			);
 		}
 	);
 
@@ -745,6 +771,7 @@ export function useBackendEvents({
 		async () => {
 			console.log("Agent stop all event received - performing comprehensive UI cleanup");
 			lastAxAudit.current = null; // see lastAxAudit
+			setConversationWithPruning(settleOpenStreams);
 			try {
 				await stopTTS((msg, level) =>
 					console.log(`[Agent Stop All TTS-${level || "info"}] ${msg}`)
@@ -808,6 +835,9 @@ export function useBackendEvents({
 	// and its `false` lands after the new query switched processing on; the
 	// new run's `true` is what puts the chat back to working.
 	useEventListener<boolean>(EVENTS.AGENT_ACTIVE, (active) => {
+		// Every run end is announced here, so this is where a stream the run
+		// never closed gets closed (see settleOpenStreams).
+		if (!active) setConversationWithPruning(settleOpenStreams);
 		setIsProcessing(active);
 	});
 }
