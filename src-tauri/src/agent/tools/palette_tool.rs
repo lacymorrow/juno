@@ -393,7 +393,9 @@ async fn exec(input: Value) -> Result<Value, String> {
     }
     let size = meta.len();
     if size > MAX_FILE_BYTES {
-        return Err(format!("image is {size} bytes, over the {MAX_FILE_BYTES} byte limit"));
+        return Err(format!(
+            "image is {size} bytes, over the {MAX_FILE_BYTES} byte limit"
+        ));
     }
     // `take` also bounds a file that grew between the check and the read.
     let mut bytes = Vec::new();
@@ -466,7 +468,9 @@ mod tests {
 
     #[test]
     fn the_same_photo_always_gives_the_same_palette() {
-        let bytes = png(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, ((x + y) % 255) as u8]);
+        let bytes = png(120, 80, |x, y| {
+            [(x * 2) as u8, (y * 3) as u8, ((x + y) % 255) as u8]
+        });
         let a = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
         let b = dominant_colors(&bytes, 6).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(a, b);
@@ -498,7 +502,10 @@ mod tests {
         let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 0]));
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
             .unwrap_or_else(|e| panic!("encode png: {e}"));
         assert!(dominant_colors(&bytes, 4).is_err());
     }
@@ -515,7 +522,10 @@ mod tests {
         });
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
             .unwrap_or_else(|e| panic!("encode png: {e}"));
         let colors = dominant_colors(&bytes, 4).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(colors.len(), 1, "{colors:?}");
