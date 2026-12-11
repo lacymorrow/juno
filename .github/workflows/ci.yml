@@ -306,6 +306,8 @@ jobs:
           cargo test -p computer-use-ai-sdk --lib element_snapshots
           cargo test -p computer-use-ai-sdk --lib ax_elements
           cargo test -p computer-use-ai-sdk --lib ten_step_task -- --nocapture
+          # Window selection and the screenshot window filter (LAC-10124): pure.
+          cargo test -p computer-use-ai-sdk --lib window_target
       # juno-cua is clippy-checked by the step above (no `-D warnings`: debt).
       - name: Test juno-cua
         run: cargo test -p juno-cua
