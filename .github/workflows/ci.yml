@@ -270,10 +270,14 @@ jobs:
         run: WORK_DIR="$RUNNER_TEMP" scripts/test-vendored-any-tts.sh
 
       # A member crate too, so the step above never ran its tests. Filtered to
-      # the element listing: the crate's other tests include ones that drive a
-      # live desktop.
+      # the element listing and whether the pointer can reach an element
+      # (`ax_reach`, LAC-9304): the crate's other tests include ones that drive
+      # a live desktop. Each filter is a module name; a module with no step
+      # here is never run.
       - name: Test the element listing
-        run: cargo test -p computer-use-ai-sdk --lib ax_elements
+        run: |
+          cargo test -p computer-use-ai-sdk --lib ax_elements
+          cargo test -p computer-use-ai-sdk --lib ax_reach
 
       # Same gap as the voice plugin, one step earlier in its life: a member
       # crate is not reached by `--manifest-path src-tauri`, which selects the
