@@ -2397,13 +2397,16 @@ pub async fn execute_computer_tool(
     info!("🖥️ Computer Use: {} → {}", descriptive_tool_name, action);
 
     // Record this session's current action so the roster/switcher UI can
-    // show what each parallel agent is doing right now.
+    // show what each parallel agent is doing right now. A repaint of the step
+    // event emitted just below, not a claim on it: this has no matching end,
+    // so counting it in flight would hold the title up after the step ends
+    // (LAC-10028).
     if let Some(session_id) = session_id {
         let registry = state_manager.agent_sessions();
         let id = crate::agents::AgentSessionId::from(session_id.to_string());
         if let Some(session) = registry.get(&id).await {
             session
-                .set_current_action(Some(descriptive_tool_name.clone()))
+                .show_current_action(descriptive_tool_name.clone())
                 .await;
             crate::agents::broadcast_sessions_updated(app_handle, &registry).await;
         }

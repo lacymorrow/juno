@@ -251,6 +251,23 @@ impl MessageQueue {
         true
     }
 
+    /// Everything waiting, and any text not yet taken back by a box, as one
+    /// draft for the chat the person is moving to (LAC-10151). Taken here, so
+    /// no box can save it into the chat being left first.
+    pub fn take_all(&self) -> Option<Draft> {
+        let mut inner = self.lock();
+        if inner.waiting.is_empty() && inner.returned.is_none() {
+            return None;
+        }
+        let all: Vec<Message> = inner.waiting.drain(..).collect();
+        let mut draft = inner.returned.take().map(|(_, d)| d).unwrap_or_default();
+        for message in all {
+            draft.add(message);
+        }
+        inner.revision += 1;
+        Some(draft)
+    }
+
     /// A message that cannot be sent or queued goes back to a text box, so
     /// its words and pictures are not lost.
     pub fn give_back(&self, to: Composer, message: Message) {
@@ -361,6 +378,16 @@ pub fn return_to_composer(app_handle: &AppHandle) {
     if state.message_queue.return_all(visible_composer(app_handle)) {
         publish(app_handle);
     }
+}
+
+/// Take everything queued, for the chat the person is moving to.
+pub fn take_all(app_handle: &AppHandle) -> Option<Draft> {
+    let state = app_handle.try_state::<AppState>()?;
+    let carried = state.message_queue.take_all();
+    if carried.is_some() {
+        publish(app_handle);
+    }
+    carried
 }
 
 /// Hand one refused message back to the text box the person can see. The
@@ -510,6 +537,38 @@ mod tests {
         assert_eq!(draft.map(|d| d.images.len()), Some(1));
         assert_eq!(queue.take_returned(Composer::Bar), None, "taken once");
         assert!(!queue.return_all(Composer::Bar), "nothing left");
+    }
+
+    /// New Chat carries the queue into the new chat (LAC-10151): text a box
+    /// has not taken yet comes first, then every waiting card, and no box can
+    /// take any of it afterwards into the chat being left.
+    #[test]
+    fn new_chat_takes_everything_so_no_box_keeps_it_in_the_old_chat() {
+        let queue = queue();
+        let running = run(&queue, "one");
+        assert!(run(&queue, "two").is_none());
+        assert!(queue.edit(&id_of(&queue, "two"), Composer::Bar));
+        assert!(run(&queue, "Lima: name one tree.").is_none());
+        queue.admit(Message::new(
+            "Mike: name one bird.".to_string(),
+            Some(vec!["data:image/png;base64,AA==".to_string()]),
+        ));
+        let before = queue.snapshot().revision;
+
+        let draft = queue.take_all();
+        assert_eq!(
+            draft.as_ref().map(|d| d.text.as_str()),
+            Some("two\nLima: name one tree.\nMike: name one bird.")
+        );
+        assert_eq!(draft.map(|d| d.images.len()), Some(1));
+        assert!(queue.snapshot().revision > before);
+        assert_eq!(queue.take_returned(Composer::Bar), None);
+        assert!(
+            !queue.return_all(Composer::Bar),
+            "a stop after finds nothing"
+        );
+        assert!(running.and_then(|(turn, _)| turn.finish()).is_none());
+        assert_eq!(queue.take_all(), None, "nothing twice");
     }
 
     #[test]

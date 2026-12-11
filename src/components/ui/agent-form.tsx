@@ -16,6 +16,7 @@
 import * as React from "react";
 import { dispatchQuery } from "@/components/ui/agent-actions";
 import { Button } from "@/components/ui/button";
+import { useReplyIsCurrent } from "@/components/ui/reply-context";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -156,11 +157,15 @@ export interface FormProps {
 export function Form({ title, submit = "Send", intro, children, className }: FormProps) {
   const [container, setContainer] = React.useState<HTMLFormElement | null>(null);
   const [status, setStatus] = React.useState<"idle" | "sending" | "sent" | "error">("idle");
+  // Answers belong to the question that asked for them. Once the conversation
+  // has moved past this reply the form locks, controls and all, the same way
+  // it locks after a send: the answers would land under a different question.
+  const current = useReplyIsCurrent();
 
   const onSubmit = React.useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      if (status === "sending" || status === "sent") return;
+      if (!current || status === "sending" || status === "sent") return;
       const lines = readFormLines(event.currentTarget);
       const lead = intro || (title ? `${title}:` : "Here are my answers:");
       setStatus("sending");
@@ -173,15 +178,21 @@ export function Form({ title, submit = "Send", intro, children, className }: For
         setStatus("error");
       }
     },
-    [intro, status, title],
+    [current, intro, status, title],
   );
 
   if (React.Children.count(children) === 0) return null;
-  const locked = status === "sending" || status === "sent";
+  const locked = !current || status === "sending" || status === "sent";
 
   return (
     <FormContext.Provider value={{ container }}>
-      <form ref={setContainer} onSubmit={onSubmit} data-slot="agent-form" data-state={status} className={className}>
+      <form
+        ref={setContainer}
+        onSubmit={onSubmit}
+        data-slot="agent-form"
+        data-state={current || status === "sent" ? status : "superseded"}
+        className={className}
+      >
         <Card>
           {title && (
             <CardHeader>

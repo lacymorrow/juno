@@ -154,12 +154,57 @@ pub struct AgentSession {
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     started_at_ms: u64,
-    /// What this session is doing right now. A std mutex, never held across an
-    /// await, so the synchronous event emitter can set and clear it (LAC-9898).
-    action: std::sync::Mutex<Option<String>>,
+    /// What this session is doing right now, and how much is still running. A
+    /// std mutex, never held across an await, so the synchronous event emitter
+    /// can set and clear it (LAC-9898).
+    action: std::sync::Mutex<CurrentAction>,
     /// When `action` last changed, so a step event still counts as activity.
     action_touched_ms: std::sync::atomic::AtomicU64,
     inner: TokioMutex<AgentSessionInner>,
+}
+
+/// The roster's view of one session, and the two counts that decide when it
+/// goes blank (LAC-10028).
+///
+/// Both counts live under the one lock that owns `title`, so a reader never
+/// sees a count that disagrees with what is on screen.
+#[derive(Default)]
+struct CurrentAction {
+    /// The newest step to begin, shown until the last in-flight step ends.
+    title: Option<String>,
+    /// Steps that have begun and not yet ended.
+    ///
+    /// One assistant message can batch two `computer` calls. On the Claude CLI
+    /// path each is a separate `tools/call`, served on its own axum task, so
+    /// they genuinely overlap — and the first to finish must not blank a roster
+    /// the second is still using while the pointer moves.
+    /// Scopes with a step open, so the roster blanks only when none has one.
+    ///
+    /// One assistant message can batch two `computer` calls. On the Claude CLI
+    /// path each is a separate `tools/call` with its own `scope_session`, served
+    /// on its own axum task, so they genuinely overlap: the first to finish must
+    /// not blank a roster the second is still using while the pointer moves.
+    ///
+    /// Scopes with a step, and not steps, because a step is not guaranteed to
+    /// report its end. `execute_computer_tool` emits one request near the top
+    /// and one result at the bottom with a dozen `return Ok(error_response)`
+    /// paths in between (a blocked app, a refused action), and every one of
+    /// those emits a request with no result. Counting steps, a single such
+    /// return would leave the count above zero for the rest of the run, and no
+    /// later step's result could ever blank the roster again. One scope can
+    /// have at most one step open (nothing in Juno begins two steps at once on
+    /// one task), so [`CurrentAction::scopes`] is a true ceiling, and clamping
+    /// to it makes the next step's result absorb the leak.
+    in_flight: usize,
+    /// Live [`AgentSession::enter_action_scope`] guards.
+    ///
+    /// The last one out sweeps: however a run ended, returned, errored,
+    /// cancelled, or its future dropped, no step is still current. Counted
+    /// separately from `in_flight` rather than folded into it because a scope
+    /// is not a step. On the CLI path the turn's scope stays open across every
+    /// step in the turn, so one shared count would hold a finished step's
+    /// title on screen until the turn ended.
+    scopes: usize,
 }
 
 struct AgentSessionInner {
@@ -178,7 +223,7 @@ impl AgentSession {
             cancel_tx,
             cancel_rx,
             started_at_ms,
-            action: std::sync::Mutex::new(None),
+            action: std::sync::Mutex::new(CurrentAction::default()),
             action_touched_ms: std::sync::atomic::AtomicU64::new(0),
             inner: TokioMutex::new(AgentSessionInner {
                 status: AgentSessionStatus::Starting,
@@ -247,26 +292,97 @@ impl AgentSession {
         true
     }
 
-    pub async fn set_current_action(&self, action: Option<String>) {
-        self.set_current_action_sync(action);
+    /// Show `title` without claiming a step, and count it as activity.
+    ///
+    /// For a caller that has no matching end: the computer-use path repaints
+    /// the title of the step event it is about to emit. It must not count as
+    /// in flight, or the step's own result would leave the count above zero
+    /// and hold the title on screen (LAC-10028).
+    pub async fn show_current_action(&self, title: String) {
+        self.repaint_action(title);
         let mut guard = self.inner.lock().await;
         guard.last_activity_ms = now_ms();
     }
 
-    /// Same write without awaiting, for the synchronous event emitter. A
-    /// poisoned lock is recovered: the value is a display string.
-    pub fn set_current_action_sync(&self, action: Option<String>) {
-        let mut guard = self.action.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = action;
+    /// The `action` lock is taken and released here, so the caller above can
+    /// await afterwards without holding a std mutex across it.
+    fn repaint_action(&self, title: String) {
+        let mut guard = self.lock_action();
+        guard.title = Some(title);
+        self.touch_action();
+    }
+
+    /// A step has begun: show it, and count its scope as having one open.
+    ///
+    /// Clamped to the number of live scopes, which is what absorbs a step that
+    /// never reported its end: see [`CurrentAction::in_flight`]. With no scope
+    /// open at all (headless, tests) the count stays zero and a result clears
+    /// the title, exactly as before any of this.
+    pub fn begin_action(&self, title: String) {
+        let mut guard = self.lock_action();
+        guard.title = Some(title);
+        guard.in_flight = guard.in_flight.saturating_add(1).min(guard.scopes);
+        self.touch_action();
+    }
+
+    /// A step has ended. The roster goes blank only once nothing is left in
+    /// flight, so the first of two batched `computer` calls to finish leaves
+    /// the second one's title up (LAC-10028).
+    pub fn end_action(&self) {
+        let mut guard = self.lock_action();
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        if guard.in_flight == 0 {
+            guard.title = None;
+        }
+        self.touch_action();
+    }
+
+    /// Mark this session as the owner of a run that is starting.
+    ///
+    /// Dropping the returned guard ends the scope, and the last scope out
+    /// clears whatever is left showing. A guard rather than a pair of calls so
+    /// a run whose future is dropped mid-await still sweeps: the clear used to
+    /// sit after the `.await` in `scope_session`, where a dropped future never
+    /// reaches it.
+    pub fn enter_action_scope(&self) -> ActionScope<'_> {
+        self.lock_action().scopes += 1;
+        ActionScope(self)
+    }
+
+    fn exit_action_scope(&self) {
+        let mut guard = self.lock_action();
+        guard.scopes = guard.scopes.saturating_sub(1);
+        if guard.scopes == 0 {
+            // However the run ended, no step is still "current".
+            guard.title = None;
+            guard.in_flight = 0;
+        } else {
+            // A scope leaving lowers the ceiling with it.
+            guard.in_flight = guard.in_flight.min(guard.scopes);
+        }
+        self.touch_action();
+    }
+
+    /// A poisoned lock is recovered: the value is a display string and two
+    /// counts, and refusing to render the roster is worse than a stale count.
+    fn lock_action(&self) -> std::sync::MutexGuard<'_, CurrentAction> {
+        self.action.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn touch_action(&self) {
         self.action_touched_ms
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn current_action(&self) -> Option<String> {
-        self.action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.lock_action().title.clone()
+    }
+
+    /// How many steps this session has in flight. Test-only: the roster reads
+    /// `current_action`, which is what the count decides.
+    #[cfg(test)]
+    pub fn in_flight_actions(&self) -> usize {
+        self.lock_action().in_flight
     }
 
     pub async fn snapshot(&self, focused: bool) -> AgentSessionInfo {
@@ -285,6 +401,18 @@ impl AgentSession {
             ),
             focused,
         }
+    }
+}
+
+/// One live run scope on a session, released when dropped.
+///
+/// Borrows rather than holding an `Arc`: `scope_session` keeps the guard beside
+/// the `Arc` it clones into the task-local, so there is nothing to keep alive.
+pub struct ActionScope<'a>(&'a AgentSession);
+
+impl Drop for ActionScope<'_> {
+    fn drop(&mut self) {
+        self.0.exit_action_scope();
     }
 }
 
@@ -656,15 +784,206 @@ mod tests {
     async fn a_sync_action_write_counts_as_activity_and_clears() {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
         // Activity starts equal to the start time; wait so a write that
         // never touched the clock cannot pass.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        s.set_current_action_sync(Some("Reading a.rs".to_string()));
+        s.begin_action("Reading a.rs".to_string());
         let snap = s.snapshot(false).await;
         assert_eq!(snap.current_action.as_deref(), Some("Reading a.rs"));
         assert!(snap.last_activity_ms > snap.started_at_ms);
-        s.set_current_action_sync(None);
+        s.end_action();
         assert_eq!(s.snapshot(false).await.current_action, None);
+    }
+
+    /// The LAC-10028 defect, at the session. One assistant message batches two
+    /// `computer` calls, each with its own scope; the first to finish must
+    /// leave the second's title up.
+    #[tokio::test]
+    async fn the_first_of_two_batched_steps_to_end_does_not_blank_the_roster() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        let _turn = s.enter_action_scope();
+
+        let call_a = s.enter_action_scope();
+        s.begin_action("Clicking Submit".to_string());
+        let _call_b = s.enter_action_scope();
+        s.begin_action("Typing a reply".to_string());
+        assert_eq!(s.in_flight_actions(), 2);
+
+        s.end_action();
+        assert_eq!(
+            s.current_action().as_deref(),
+            Some("Typing a reply"),
+            "one step of a batch ending must not blank a roster the other is still using"
+        );
+        drop(call_a);
+        assert_eq!(
+            s.current_action().as_deref(),
+            Some("Typing a reply"),
+            "nor does its scope exiting, while another scope is still open"
+        );
+
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the last step out clears the roster"
+        );
+    }
+
+    /// A step that never reports its end must not pin the roster for the rest
+    /// of the run. `execute_computer_tool` emits a request near the top and has
+    /// a dozen `return Ok(error_response)` paths before the result at the
+    /// bottom, so this is the ordinary error path, not an exotic one. Counting
+    /// steps rather than scopes-with-a-step, the next step's result could never
+    /// blank the roster again.
+    #[tokio::test]
+    async fn a_step_that_never_ends_is_absorbed_by_the_next_one() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        // One scope for the whole run, as the in-process path has.
+        let _run = s.enter_action_scope();
+
+        // A blocked action: request emitted, early return, no result.
+        s.begin_action("Clicking Submit".to_string());
+        assert_eq!(s.in_flight_actions(), 1);
+
+        // The next step runs to completion. Its result has to clear the roster.
+        s.begin_action("Typing a reply".to_string());
+        assert_eq!(
+            s.in_flight_actions(),
+            1,
+            "one scope can have only one step open, so the leak is absorbed"
+        );
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "a leaked step must not pin the roster for the rest of the run"
+        );
+    }
+
+    /// A scope leaving lowers the ceiling with it, so a step that ends *after*
+    /// it can still blank the roster. Without the clamp on exit the count would
+    /// sit above the number of live scopes with no begin left to absorb it, and
+    /// only the sweep at the end of the run could clear the roster.
+    #[tokio::test]
+    async fn a_scope_leaving_lowers_the_ceiling_for_a_later_result() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        let _turn = s.enter_action_scope();
+
+        // An MCP `computer` call that errors out early: request, no result.
+        let call = s.enter_action_scope();
+        s.begin_action("Clicking Submit".to_string());
+        // A step of the turn's own, overlapping it, which does report its end.
+        s.begin_action("Running git status".to_string());
+        assert_eq!(s.in_flight_actions(), 2);
+
+        drop(call);
+        assert_eq!(
+            s.in_flight_actions(),
+            1,
+            "the leaked step's scope is gone, so it cannot still hold the roster"
+        );
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the surviving step's result blanks the roster"
+        );
+    }
+
+    /// A result with no matching request (a step wound down twice, a stop path
+    /// reporting a step Juno never announced) must not drive the count below
+    /// zero, where the next real step's end would be swallowed.
+    #[tokio::test]
+    async fn an_unmatched_end_cannot_push_the_count_negative() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
+
+        s.end_action();
+        s.end_action();
+        assert_eq!(s.in_flight_actions(), 0);
+
+        s.begin_action("Clicking Submit".to_string());
+        s.end_action();
+        assert_eq!(s.current_action(), None);
+    }
+
+    /// Nested and overlapping scopes: only the last one out sweeps. Before
+    /// LAC-10028 every exit swept, so an inner scope ending blanked a roster
+    /// the outer run was still using.
+    #[tokio::test]
+    async fn only_the_last_scope_out_sweeps() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+
+        let outer = s.enter_action_scope();
+        let inner = s.enter_action_scope();
+        s.begin_action("Clicking Submit".to_string());
+
+        drop(inner);
+        assert_eq!(
+            s.current_action().as_deref(),
+            Some("Clicking Submit"),
+            "an inner scope ending must leave the outer run's step showing"
+        );
+
+        drop(outer);
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the last scope out clears whatever is still showing"
+        );
+    }
+
+    /// The sweep is what a step that never reported a result relies on: a
+    /// dropped future, a dead CLI, Escape. Its title must not outlive the run.
+    #[tokio::test]
+    async fn the_sweep_clears_a_step_that_never_ended() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+
+        {
+            let _scope = s.enter_action_scope();
+            s.begin_action("Clicking Submit".to_string());
+        }
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the run ended, so no step is current"
+        );
+        assert_eq!(
+            s.in_flight_actions(),
+            0,
+            "a leaked step must not count against the next run"
+        );
+    }
+
+    /// A repaint has no matching end, so it must not count in flight — the
+    /// computer-use path repaints the title of the step event it is about to
+    /// emit, and that step's own result has to be able to clear the roster.
+    #[tokio::test]
+    async fn a_repaint_does_not_count_as_a_step_in_flight() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let s = registry.create("a".to_string()).await.unwrap();
+        let _run = s.enter_action_scope();
+
+        s.show_current_action("Clicking Submit".to_string()).await;
+        assert_eq!(s.in_flight_actions(), 0);
+        assert_eq!(s.current_action().as_deref(), Some("Clicking Submit"));
+
+        // The step event for the same action, then its result.
+        s.begin_action("Clicking Submit".to_string());
+        s.end_action();
+        assert_eq!(
+            s.current_action(),
+            None,
+            "the repaint must not hold the title up after the step ends"
+        );
     }
 
     #[tokio::test]

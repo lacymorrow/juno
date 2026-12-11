@@ -662,6 +662,13 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
     });
 }
 
+/// Whether a query served as a local intent may announce that the run is over.
+/// Only when no agent run is executing: a Replace submission lands beside a
+/// live run, and closing the announcement then ends that run's reply.
+fn local_intent_may_close_announcement(state: &AppState) -> bool {
+    !state.is_agent_executing()
+}
+
 /// One submission, from the checks before a run to the end of the run.
 async fn run_turn(
     message: Message,
@@ -738,24 +745,32 @@ async fn run_turn(
                 "Query handled locally as a local intent ({} chars)",
                 trimmed_query.chars().count()
             );
-            // No agent run will start, so nothing further will ever say this
-            // ended, and every surface that switched to a working state when
-            // the query was accepted would sit there. The flag is already
-            // false here, so this only closes the announcement. Capture closes
-            // itself when the microphone shuts, which has already happened by
-            // the time a spoken command reaches this line.
-            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-                &app_handle,
-                false,
-                None,
-                None,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to announce that a locally handled query is done: {}",
-                    e
-                );
+            // No agent run will start for this query, so nothing further will
+            // ever say it ended, and every surface that switched to a working
+            // state when it was accepted would sit there. Close that here, but
+            // only when no run is executing: a Replace submission (automation,
+            // timer, cloud, CLI) arrives without stopping the live run, and
+            // announcing `false` then would clear that run's flag and end its
+            // reply mid-stream (LAC-10163). The live run's own end closes the
+            // announcement instead. Capture closes itself when the microphone
+            // shuts, which has already happened by the time a spoken command
+            // reaches this line.
+            if local_intent_may_close_announcement(&state) {
+                if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
+                    &app_handle,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to announce that a locally handled query is done: {}",
+                        e
+                    );
+                }
+            } else {
+                info!("Local intent served during a live run; leaving the run's state alone");
             }
             return Ok(QueryOutcome::Completed);
         }
@@ -2946,5 +2961,33 @@ mod cli_setup_card_tests {
     fn headless_gets_no_card() {
         assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
         assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod local_intent_announcement_tests {
+    use super::local_intent_may_close_announcement;
+    use crate::state::AppState;
+
+    /// LAC-10163: an automation saying "pause Spotify" while a reply is
+    /// streaming must not announce the run is over. That cleared the live
+    /// run's flag and settled its bubble, dropping the rest of the reply.
+    #[test]
+    fn a_local_intent_during_a_live_run_leaves_the_run_alone() {
+        let state = AppState::new(None);
+        state
+            .mark_agent_execution_started("live-run".to_string())
+            .unwrap();
+
+        assert!(!local_intent_may_close_announcement(&state));
+        assert!(state.is_agent_executing());
+    }
+
+    /// With nothing running, the local intent is the whole turn, and only it
+    /// can close the working state its submission opened.
+    #[test]
+    fn a_local_intent_with_nothing_running_closes_the_announcement() {
+        let state = AppState::new(None);
+        assert!(local_intent_may_close_announcement(&state));
     }
 }
