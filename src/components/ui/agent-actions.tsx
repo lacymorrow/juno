@@ -238,10 +238,18 @@ type CliSetupOutcome =
   | "install_failed"
   | "busy";
 
-/** What `cli_setup_status` reads from the tool itself. */
-type CliStatus = "missing" | "signed_out" | "ready";
+/**
+ * What `cli_setup_status` reads from the tool itself. `busy`: another card is
+ * setting the tool up. `unknown`: the sign-in check stalled, so the card says
+ * the neutral "Set up" and stays pressable; a press signs in and re-verifies
+ * (LAC-10166).
+ */
+type CliStatus = "missing" | "signed_out" | "ready" | "busy" | "unknown";
 
-const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready"];
+const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready", "busy", "unknown"];
+
+/** How often a card waiting on another card's setup asks again. */
+const BUSY_RECHECK_MS = 2000;
 
 /**
  * Display only: Rust installs the tool or runs its sign-in, waits for the
@@ -262,21 +270,33 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
   // Only the newest probe may set the state: a slow mount probe must not
   // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
   const probeSeq = useRef(0);
+  // A press can end after the card unmounts; its follow-up probe and state
+  // updates must not run then (LAC-10076).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  const probe = useCallback(async () => {
+  // `fresh` skips the shared read cards take on mount (LAC-10071): after a
+  // press the label must reflect what the press changed.
+  const probe = useCallback(async (fresh: boolean) => {
+    if (!mounted.current) return;
     const seq = ++probeSeq.current;
     let next: CliStatus | null = null;
     try {
-      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool });
+      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool, fresh });
       next = typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null;
     } catch {
       next = null;
     }
-    if (seq === probeSeq.current) setCliStatus(next);
+    if (mounted.current && seq === probeSeq.current) setCliStatus(next);
   }, [tool]);
 
   useEffect(() => {
-    void probe();
+    void probe(false);
     return () => {
       probeSeq.current++;
     };
@@ -284,6 +304,18 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
 
   const missing = cliStatus === "missing";
   const signedOut = cliStatus === "signed_out";
+  // Another card is setting this tool up. Wait for it instead of offering a
+  // press that could only answer "Already working on it."
+  const busy = cliStatus === "busy";
+
+  // An interval, not a timeout: a re-read that answers `busy` again sets the
+  // same value, which does not re-render, so a timeout would never re-arm
+  // (LAC-10166). Only `busy` polls; `unknown` waits for a press.
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => void probe(false), BUSY_RECHECK_MS);
+    return () => clearInterval(timer);
+  }, [busy, probe]);
 
   const handleClick = useCallback(async () => {
     setStatus("working");
@@ -292,12 +324,14 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
         tool,
         retry: retry ?? null,
       });
+      if (!mounted.current) return;
       if (typeof outcome === "object" && "ready" in outcome) {
         setStatus("idle");
         if (outcome.ready.retry) {
           try {
             await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
           } catch (err) {
+            if (!mounted.current) return;
             // The backend kept the message; the same card can send it again.
             // Length only: the error text can quote the message.
             console.warn("CliSetupButton: send failed", shapeOf(err));
@@ -322,11 +356,12 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
       setStatus("retry");
     } catch (err) {
       console.warn("CliSetupButton: setup failed", shapeOf(err));
+      if (!mounted.current) return;
       setHint("That didn't finish. Try again.");
       setStatus("retry");
     } finally {
       // The press may have installed without signing in: say what is left.
-      void probe();
+      void probe(true);
     }
   }, [tool, retry, probe]);
 
@@ -337,10 +372,10 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
         size="card"
         variant={primary ? "default" : "secondary"}
         onClick={handleClick}
-        disabled={status === "working"}
+        disabled={status === "working" || busy}
         className={className}
       >
-        {status === "working"
+        {status === "working" || busy
           ? missing ? "Installing…" : signedOut ? "Waiting for sign in…" : "Setting up…"
           : missing ? "Install" : signedOut ? "Sign in" : "Set up"}
       </Button>
