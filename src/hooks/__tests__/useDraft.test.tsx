@@ -97,6 +97,13 @@ describe("useDraft", () => {
     ]);
   });
 
+  it("without the copy, the saved draft is what the box shows", async () => {
+    const { result } = box();
+    await give(draft({ text: "saved draft" }));
+    expect(result.current.text).toBe("saved draft");
+    expect(saves()).toEqual([]);
+  });
+
   it("keeps what was typed before Rust answered", async () => {
     const { result } = box();
     act(() => result.current.setText("quick"));

@@ -1185,11 +1185,10 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setComposerGrowth((prev) => (prev === grown ? prev : grown));
   }, [composer.height]);
 
-  // Rust emptying its copy as the bar shrinks is not the person clearing the
-  // box, so only text it holds is shown.
-  useEffect(() => {
-    if (barState.inputValue) setLocalInputValue(barState.inputValue);
-  }, [barState.inputValue]);
+  // Rust's `inputValue` is deliberately not copied into the box. Only the other
+  // looks write it (the Pill never sends INPUT_CHANGE) and Rust keeps it after a
+  // submit, so on mount it was stale text that `useDraft` read as typing and let
+  // beat the saved draft. The draft already carries text across a look switch.
 
   /** The type button: open the input and make sure typing lands in it. */
   const openInput = useCallback(() => {
