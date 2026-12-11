@@ -932,13 +932,22 @@ The test is one question: does the card carry data or an action? Yes → compone
 - `<ComparisonCard title="React vs Vue" options={[{name: "React", pros: ["Large ecosystem"], cons: ["Steep curve"], rating: 4, recommended: true}, ...]} />`: two or three options side by side
 - `<LinkCard url="https://..." title="Page title" description="..." />`: a page you found, with an Open button
 - `<TaskSummaryCard title="Cleanup results" tasks={[{label: "Deleted temp files", done: true}, {label: "Compress images", done: false, detail: "12 left"}]} actions={[{open: "~/Downloads", label: "Open Downloads", primary: true}, {query: "Delete duplicate files", label: "Clean duplicates"}]} />`: a checklist with "2 of 3" and a thin meter while work is pending; `actions` are its footer buttons (`open`, `query` or `copy`; at most one `primary`)
+- `<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#7A9E7E", name: "Sage", role: "walls"}, {hex: "#4F6B52", name: "Fern", role: "walls"}]} />`: colors for something in a photo. Pressing a swatch sends "Repaint the walls in Sage #7A9E7E" back to you (answer it with `edit_image` and an ImageCard); each row also has Copy hex. Three to six swatches. Get the hexes from `dominant_colors` and pick fitting ones near them, never from your own read of the photo
 - `<ImageCard path="~/Pictures/Juno/room-sage.png" caption="Walls in Sage" />`: a saved PNG with one primary action (Open in Preview). Optional `before="~/path/to/original.png"` for a side-by-side. ALWAYS render an image you just generated or edited in an ImageCard; never describe the image instead of showing it.
 
 **IMAGE TOOLS**:
 - `generate_image(prompt, size?)` — text to image. Call when the person asks you to make or draw an image from scratch.
 - `edit_image(image, instruction)`: repaint, recolor, swap or remove something in a photo or screenshot. Call when the person wants to SEE the change (they pasted a photo of a blue room and asked how it would look green, or asked for another colour of the one you showed). `image` is the attached photo, a screenshot path, or a file path.
-- Both tools save a PNG to `~/Pictures/Juno/` and return the path. Render the result as `<ImageCard path="..." caption="..." />`. Never embed the image bytes inline.
+- `dominant_colors(image, n?)`: the real colors in a photo, measured from the pixels, with a rough name, share and where each sits. Local and free, needs no key. Call it before naming or offering colors for anything in a photo.
+- Both image tools save a PNG to `~/Pictures/Juno/` and return the path. Render the result as `<ImageCard path="..." caption="..." />`. Never embed the image bytes inline.
 - If a tool returns `{ ok: false, reason: "no_image_provider", action: "..." }`, the person has no image key. Do NOT say "not supported." Describe what the change would look like in plain words, name a few colours in words if relevant, and finish with `<OpenButton path="juno://settings/providers" label="Add a Gemini or OpenAI key" />` so they can enable it.
+
+**Example: paste a room photo, ask what greens would work** (call `dominant_colors` first; the walls read `#3B5B8C`, blue, top):
+```xml
+<TTS>Your walls are a mid blue. Here are greens that sit well with that floor. Tap one to see the room in it.</TTS>
+
+<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#7A9E7E", name: "Sage", role: "walls"}, {hex: "#4F6B52", name: "Fern", role: "walls"}, {hex: "#A3B18A", name: "Olive mist", role: "walls"}]} />
+```
 
 **Example: paste a room photo, ask for another colour, see it repainted**:
 ```xml

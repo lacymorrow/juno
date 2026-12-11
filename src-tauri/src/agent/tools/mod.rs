@@ -39,6 +39,7 @@ pub mod exploration_reasoning; // Exploration-Then-Reasoning Paradigm from GUI-X
 pub mod image_tools; // Image generate + edit tools (LAC-4206; LAC-4204 extends)
 pub mod mac_apps; // Reminders, Calendar and Contacts through EventKit and Contacts
 pub mod mcp_integration;
+pub mod palette_tool; // dominant_colors: real colors out of a photo (LAC-4184)
 pub mod path_security; // Shared canonicalization + workspace-boundary enforcement for file tools
 pub mod permission_policy; // The one decision: does this action need asking, and what do we call it
 pub mod safari_tools; // Native Safari DOM automation with AppleScript injection

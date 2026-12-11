@@ -47,6 +47,7 @@ import {
   MessageCard,
   PermissionAskCard,
   ImageCard,
+  SwatchPicker,
 } from "@/components/ui/agent-cards";
 import { WhyBlock } from "@/components/ui/why-block";
 import {
@@ -227,6 +228,8 @@ const registry = {
   LinkCard,
   TaskSummaryCard,
   ImageCard,
+  // Colors read from a photo; a press repaints it (LAC-4184)
+  SwatchPicker,
   // Live components — bound to real player state, never fake
   NowPlayingCard,
   // Events and reminders from the Mac's own apps, one shape
