@@ -16,14 +16,23 @@ tokio::task_local! {
 }
 
 /// Run `fut` with `session` as the owner of every step event it emits.
+///
+/// Scopes on one session nest and overlap: the Claude CLI's turn runs inside
+/// one, and each `computer` step it asks Juno's MCP server for opens another on
+/// its own axum task. So the sweep that ends a run belongs to the *last* scope
+/// out, not to every exit: the guard counts them (LAC-10028). Before that, two
+/// batched `computer` calls blanked the roster as soon as the first finished,
+/// while the second was still moving the pointer.
+///
+/// The scope count is also the ceiling on how many steps can be in flight, one
+/// per scope, which is what keeps a step that never reports its end from
+/// pinning the roster. See `CurrentAction::in_flight`.
 pub async fn scope_session<F: std::future::Future>(
     session: Arc<crate::agents::AgentSession>,
     fut: F,
 ) -> F::Output {
-    let out = EVENT_SESSION.scope(session.clone(), fut).await;
-    // However the run ended, no step is still "current".
-    session.set_current_action_sync(None);
-    out
+    let _scope = session.enter_action_scope();
+    EVENT_SESSION.scope(session.clone(), fut).await
 }
 
 /// Set while a roster broadcast is queued but has not started reading yet.
@@ -185,9 +194,18 @@ impl Drop for StepOwner {
     }
 }
 
-/// What the roster shows while a step runs: the step's title, or its tool name
-/// when the title is empty. `None` when the step ends, however it ends.
-fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
+/// What an event says about the roster: a step started, or one ended.
+///
+/// `None` for every other event, which leaves the roster alone.
+enum StepBoundary {
+    /// A step began, showing its title — or its tool name when the title is
+    /// empty.
+    Began(String),
+    /// A step ended, however it ended.
+    Ended,
+}
+
+fn step_boundary(payload: &AgentEventPayload) -> Option<StepBoundary> {
     match payload {
         AgentEventPayload::ToolCallRequest(p) => {
             let text = if p.title.trim().is_empty() {
@@ -195,9 +213,9 @@ fn action_for(payload: &AgentEventPayload) -> Option<Option<String>> {
             } else {
                 p.title.clone()
             };
-            Some(Some(text))
+            Some(StepBoundary::Began(text))
         }
-        AgentEventPayload::ToolCallResult(_) => Some(None),
+        AgentEventPayload::ToolCallResult(_) => Some(StepBoundary::Ended),
         _ => None,
     }
 }
@@ -736,8 +754,13 @@ struct StreamEndPayload {
 fn emit_agent_event(app_handle: &AppHandle, event: AgentEvent) {
     let session = event_session();
     let session_id = session.as_ref().map(|s| s.id().to_string());
-    if let (Some(session), Some(action)) = (session, action_for(&event.payload)) {
-        session.set_current_action_sync(action);
+    if let (Some(session), Some(boundary)) = (session, step_boundary(&event.payload)) {
+        // A result clears the roster only when it was the last step in flight:
+        // one assistant message can batch two `computer` calls (LAC-10028).
+        match boundary {
+            StepBoundary::Began(title) => session.begin_action(title),
+            StepBoundary::Ended => session.end_action(),
+        }
         if let Some(state) = app_handle.try_state::<crate::state::AppState>() {
             // Coalesce: a broadcast already queued will read this write too
             // (it snapshots after clearing the flag), so only the first
@@ -2050,26 +2073,27 @@ mod tests {
     }
 
     #[test]
-    fn a_request_sets_the_action_and_every_result_clears_it() {
-        assert_eq!(
-            action_for(&request("Reading a.rs", "Read")),
-            Some(Some("Reading a.rs".to_string()))
-        );
+    fn a_request_begins_a_step_and_every_result_ends_one() {
+        assert!(matches!(
+            step_boundary(&request("Reading a.rs", "Read")),
+            Some(StepBoundary::Began(title)) if title == "Reading a.rs"
+        ));
         // An empty title falls back to the tool name.
-        assert_eq!(
-            action_for(&request("", "Bash")),
-            Some(Some("Bash".to_string()))
-        );
+        assert!(matches!(
+            step_boundary(&request("", "Bash")),
+            Some(StepBoundary::Began(title)) if title == "Bash"
+        ));
         // Completion, failure and stop are all results.
         for (success, stopped) in [(true, false), (false, false), (false, true)] {
-            assert_eq!(action_for(&result(success, stopped)), Some(None));
+            assert!(matches!(
+                step_boundary(&result(success, stopped)),
+                Some(StepBoundary::Ended)
+            ));
         }
-        assert_eq!(
-            action_for(&AgentEventPayload::Thinking(ThinkingPayload {
-                content: "x".to_string()
-            })),
-            None
-        );
+        assert!(step_boundary(&AgentEventPayload::Thinking(ThinkingPayload {
+            content: "x".to_string()
+        }))
+        .is_none());
     }
 
     #[tokio::test]
@@ -2086,6 +2110,97 @@ mod tests {
         let seen = scope_session(session, async { current_session_id() }).await;
         assert_eq!(seen, Some(id));
         assert_eq!(current_session_id(), None);
+    }
+
+    /// Two batched `computer` calls, each in its own scope on the same session,
+    /// the way the Claude CLI's MCP calls arrive: separate axum tasks, so they
+    /// genuinely overlap. The first to finish must not blank the roster
+    /// (LAC-10028).
+    ///
+    /// Driven through `scope_session` and the two writes `emit_agent_event`
+    /// makes, rather than through the emitter itself, because emitting needs an
+    /// `AppHandle` and these tests have none.
+    #[tokio::test]
+    async fn one_of_two_overlapping_scopes_ending_leaves_the_other_showing() {
+        let session = a_session().await;
+        // The turn's own scope, open across every step, as on the CLI path.
+        let turn = session.enter_action_scope();
+
+        // Two oneshots pin the interleaving, so the overlap is the test's and
+        // not the scheduler's: B begins before A ends, and B reads the roster
+        // after A's scope has exited.
+        let (b_began_tx, b_began_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_gone_tx, a_gone_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let call_a = {
+            let session = Arc::clone(&session);
+            async move {
+                scope_session(Arc::clone(&session), async {
+                    session.begin_action("Clicking Submit".to_string());
+                    b_began_rx.await.ok();
+                    // A's result lands while B is still moving the pointer.
+                    session.end_action();
+                })
+                .await;
+                // A's scope has now exited too. Before LAC-10028 this is where
+                // the roster went blank.
+                a_gone_tx.send(()).ok();
+            }
+        };
+
+        let call_b = {
+            let session = Arc::clone(&session);
+            async move {
+                scope_session(Arc::clone(&session), async {
+                    session.begin_action("Typing a reply".to_string());
+                    b_began_tx.send(()).ok();
+                    a_gone_rx.await.ok();
+                    let seen = session.current_action();
+                    session.end_action();
+                    seen
+                })
+                .await
+            }
+        };
+
+        let (_, seen) = tokio::join!(call_a, call_b);
+        assert_eq!(
+            seen.as_deref(),
+            Some("Typing a reply"),
+            "A finishing, and its scope exiting, must leave B's step on the roster"
+        );
+        assert_eq!(
+            session.current_action(),
+            None,
+            "both steps ended, so the roster is blank"
+        );
+        drop(turn);
+    }
+
+    /// The sweep still happens, at the right boundary: the outermost scope. A
+    /// step whose result never arrives — Escape, a dead CLI, a dropped future —
+    /// must not leave its title on the roster after the turn.
+    #[tokio::test]
+    async fn the_outermost_scope_still_sweeps_a_step_that_never_ended() {
+        let session = a_session().await;
+        scope_session(Arc::clone(&session), async {
+            // An inner scope, like one MCP call inside the turn.
+            scope_session(Arc::clone(&session), async {
+                session.begin_action("Clicking Submit".to_string());
+            })
+            .await;
+            assert_eq!(
+                session.current_action().as_deref(),
+                Some("Clicking Submit"),
+                "the inner scope exiting must not sweep the turn"
+            );
+        })
+        .await;
+        assert_eq!(
+            session.current_action(),
+            None,
+            "the outermost scope exiting sweeps whatever is left"
+        );
     }
 
     /// A session to claim steps for. The ids are per-test strings because
