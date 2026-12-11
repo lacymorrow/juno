@@ -78,6 +78,26 @@ pub fn is_near_silent(audio: &[f32], sample_rate: u32) -> bool {
         .all(|frame| rms(frame) < NEAR_SILENT_RMS)
 }
 
+/// True when every [`FRAME_MS`] frame of `audio` is below `pause_threshold`:
+/// the audio after a cut is nothing but the rest of the pause that cut was
+/// made in. Empty audio is.
+///
+/// This is what stops a release from decoding the breath and room tone after
+/// the last word. The cut lands 200 ms into the pause, so what is left is
+/// pause-level audio, often loud enough to pass [`is_near_silent`] and short
+/// enough that whisper.cpp used to refuse it as under one second. Since
+/// LAC-10093 pads short Whisper decodes past that floor, Whisper would
+/// decode it, and it writes "Thank you." or a made-up continuation of the
+/// committed text for audio like that. A word said after the pause is at
+/// speech level, ten times the threshold or more, and is decoded as before.
+/// The release path applies this only to a tail under that floor; a longer
+/// one was always decoded and still is.
+pub fn is_rest_of_pause(audio: &[f32], sample_rate: u32, pause_threshold: f32) -> bool {
+    audio
+        .chunks(frame_len(sample_rate))
+        .all(|frame| rms(frame) < pause_threshold)
+}
+
 /// Finds safe cut points in a growing recording.
 ///
 /// Fed the raw capture as it arrives (any chunk size, any rate). Keeps one
@@ -91,6 +111,7 @@ pub struct CommitPlanner {
     evaluated_at: usize,
     min_segment_frames: usize,
     half_pause_frames: usize,
+    last_cut_threshold: Option<f32>,
 }
 
 impl CommitPlanner {
@@ -103,6 +124,7 @@ impl CommitPlanner {
             evaluated_at: 0,
             min_segment_frames: (MIN_SEGMENT_MS / FRAME_MS) as usize,
             half_pause_frames: (MIN_PAUSE_MS / FRAME_MS / 2) as usize,
+            last_cut_threshold: None,
         }
     }
 
@@ -140,6 +162,12 @@ impl CommitPlanner {
     /// Sample offset everything before which has been committed.
     pub fn committed_samples(&self) -> usize {
         self.committed_frame * self.frame_len
+    }
+
+    /// The pause threshold the latest cut was found with, in the raw capture's
+    /// RMS, or `None` before the first cut. See [`is_rest_of_pause`].
+    pub fn last_cut_threshold(&self) -> Option<f32> {
+        self.last_cut_threshold
     }
 
     /// The next segment to commit, as a sample range of the recording, or
@@ -188,6 +216,7 @@ impl CommitPlanner {
         }
 
         let cut = cut?;
+        self.last_cut_threshold = Some(threshold);
         let from = self.committed_samples();
         self.committed_frame += cut;
         Some(from..self.committed_samples())
@@ -521,11 +550,24 @@ pub fn decode_segment(
     if is_near_silent(audio_16k, 16_000) {
         return Ok(String::new());
     }
-    if committed_so_far.iter().all(|t| t.trim().is_empty()) {
-        return session.transcribe_final(audio_16k);
-    }
-    let context = prompt_tail(&join_segments(committed_so_far));
-    session.transcribe_final_segment(audio_16k, &context)
+    let text = if committed_so_far.iter().all(|t| t.trim().is_empty()) {
+        session.transcribe_final(audio_16k)?
+    } else {
+        let context = prompt_tail(&join_segments(committed_so_far));
+        session.transcribe_final_segment(audio_16k, &context)?
+    };
+    Ok(if has_words(&text) {
+        text
+    } else {
+        String::new()
+    })
+}
+
+/// False for text with no letter or digit in it. Whisper answers a burst of
+/// noise with a lone "." (large-v3-turbo on the `noise-tap` clip, once
+/// LAC-10093 padded short decodes), and that is nothing anyone said.
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
 /// Converts captured audio to the 16 kHz the engines take.
@@ -645,13 +687,13 @@ impl Drop for SegmentCommitter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    const RATE: u32 = 16_000;
+    pub(crate) const RATE: u32 = 16_000;
 
-    fn speech(ms: u32, rate: u32) -> Vec<f32> {
+    pub(crate) fn speech(ms: u32, rate: u32) -> Vec<f32> {
         let n = (rate as u64 * ms as u64 / 1000) as usize;
         (0..n)
             .map(|i| 0.1 * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / rate as f32).sin())
@@ -666,8 +708,56 @@ mod tests {
             .collect()
     }
 
-    fn cat(parts: &[Vec<f32>]) -> Vec<f32> {
+    pub(crate) fn cat(parts: &[Vec<f32>]) -> Vec<f32> {
         parts.concat()
+    }
+
+    /// Breath and room tone after the last word: louder than the
+    /// near-silence gate, well under a pause threshold set by speech.
+    pub(crate) fn breath(ms: u32, rate: u32) -> Vec<f32> {
+        let n = (rate as u64 * ms as u64 / 1000) as usize;
+        (0..n)
+            .map(|i| 0.005 * (i as f32 * 2.0 * std::f32::consts::PI * 90.0 / rate as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn the_breath_after_the_last_cut_is_the_rest_of_the_pause() {
+        let audio = cat(&[speech(4_000, RATE), breath(800, RATE)]);
+        let mut p = CommitPlanner::new(RATE);
+        assert_eq!(p.last_cut_threshold(), None);
+        let commits = feed(&mut p, &audio, 160);
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        let threshold = p.last_cut_threshold().expect("a cut sets its threshold");
+        let tail = &audio[p.committed_samples()..];
+        // The shape of LAC-10093: too loud to be gated as silence, so only
+        // this check keeps it from being decoded.
+        assert!(!is_near_silent(tail, RATE));
+        assert!(is_rest_of_pause(tail, RATE, threshold));
+    }
+
+    #[test]
+    fn a_short_word_after_the_pause_is_not_the_rest_of_it() {
+        let audio = cat(&[
+            speech(4_000, RATE),
+            breath(500, RATE),
+            speech(300, RATE),
+            breath(250, RATE),
+        ]);
+        let mut p = CommitPlanner::new(RATE);
+        feed(&mut p, &audio, 160);
+        let threshold = p.last_cut_threshold().expect("the pause was cut");
+        let tail = &audio[p.committed_samples()..];
+        assert!(
+            tail.len() < ms_to_samples(1_000, RATE),
+            "the tail is under whisper.cpp's floor"
+        );
+        assert!(!is_rest_of_pause(tail, RATE, threshold));
+    }
+
+    #[test]
+    fn empty_audio_is_the_rest_of_a_pause() {
+        assert!(is_rest_of_pause(&[], RATE, 0.01));
     }
 
     #[test]
@@ -680,7 +770,11 @@ mod tests {
     }
 
     /// Feeds `audio` in `chunk`-sized pieces, collecting every commit.
-    fn feed(planner: &mut CommitPlanner, audio: &[f32], chunk: usize) -> Vec<Range<usize>> {
+    pub(crate) fn feed(
+        planner: &mut CommitPlanner,
+        audio: &[f32],
+        chunk: usize,
+    ) -> Vec<Range<usize>> {
         let mut commits = Vec::new();
         for piece in audio.chunks(chunk) {
             planner.push(piece);
@@ -1229,13 +1323,13 @@ mod tests {
     // ── The worker ──
 
     #[derive(Default)]
-    struct Log {
-        calls: Mutex<Vec<(usize, Option<String>)>>,
+    pub(crate) struct Log {
+        pub(crate) calls: Mutex<Vec<(usize, Option<String>)>>,
         fail_on: Option<usize>,
     }
 
-    struct FakeEngine(Arc<Log>);
-    struct FakeSession(Arc<Log>);
+    pub(crate) struct FakeEngine(pub(crate) Arc<Log>);
+    pub(crate) struct FakeSession(pub(crate) Arc<Log>);
 
     impl FakeSession {
         fn record(&self, audio: &[f32], ctx: Option<&str>) -> Result<String, String> {
@@ -1280,7 +1374,7 @@ mod tests {
         }
     }
 
-    fn identity(audio: &[f32], _rate: u32) -> Result<Vec<f32>, String> {
+    pub(crate) fn identity(audio: &[f32], _rate: u32) -> Result<Vec<f32>, String> {
         Ok(audio.to_vec())
     }
 
@@ -1337,6 +1431,40 @@ mod tests {
         thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(log.calls.lock().unwrap().len(), n);
         assert!(n <= 5);
+    }
+
+    struct Says(&'static str);
+
+    impl TranscriptionSession for Says {
+        fn transcribe_partial(&mut self, _audio: &[f32]) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn transcribe_final(&mut self, _audio: &[f32]) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+        fn transcribe_final_segment(
+            &mut self,
+            _audio: &[f32],
+            _context: &str,
+        ) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    #[test]
+    fn a_decode_with_no_words_in_it_is_no_text() {
+        let audio = speech(1_000, RATE);
+        for said in [".", " . ", "...", "?!", "\u{2026}"] {
+            assert_eq!(decode_segment(&mut Says(said), &audio, &[]).unwrap(), "");
+            let committed = ["One.".to_string()];
+            assert_eq!(
+                decode_segment(&mut Says(said), &audio, &committed).unwrap(),
+                ""
+            );
+        }
+        for said in ["Mode.", "4.", "\u{e9}t\u{e9}"] {
+            assert_eq!(decode_segment(&mut Says(said), &audio, &[]).unwrap(), said);
+        }
     }
 
     #[test]

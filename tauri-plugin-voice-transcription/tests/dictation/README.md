@@ -38,9 +38,10 @@ sigh is 3.4 s, the end of its recording), starting at the offset given.
 ## `clips.json`
 
 One entry per scored clip: an `id`, the reference `text`, and `parts` played in
-order. A part is a file (optionally a `from_ms`..`to_ms` slice of it) or
-`silence_ms` of faint room noise. A file part may set `peak_dbfs`, which
-scales it so its loudest 100 ms is at that level. Five kinds:
+order. A part is a file (optionally a `from_ms`..`to_ms` slice of it),
+`silence_ms` of faint room noise, or `tap_ms` of louder broadband noise that is
+not speech. A file part may set `peak_dbfs`, which scales it so its loudest
+100 ms is at that level. The kinds:
 
 - `single`: one utterance as recorded.
 - `pause_between_sentences`: utterances by one reader with a pause between.
@@ -51,6 +52,13 @@ scales it so its loudest 100 ms is at that level. Five kinds:
   it.
 - `no_speech`: a hold with only a non-speech sound in it, and an empty
   reference, so anything typed is an error.
+- `short_word_after_cut`: a sentence, a short pause, then one short word, so
+  the pause cut leaves a tail under one second (LAC-10093).
+- `short_word_alone`: one short word with nothing else, a whole recording under
+  one second.
+- `noise_tap`: a `tap_ms` of synthetic noise and nothing else, under one
+  second, with an empty reference. The `no_speech` clips are real recordings;
+  this one is the same idea made repeatable.
 
 Changing the set changes the word count, and the check then refuses the old
 baseline. Record a new one in the same change.

@@ -112,6 +112,14 @@ fn resample_for_partial(audio: &[f32], from_rate: u32) -> Vec<f32> {
     out
 }
 
+/// True when `samples` at `rate` is shorter than whisper.cpp's decode floor
+/// ([`crate::engine_whisper::MIN_FINAL_SAMPLES`] at 16 kHz), so it reaches
+/// the decoder only because LAC-10093 pads it.
+fn is_under_decoder_floor(samples: usize, rate: u32) -> bool {
+    (samples as u64) * u64::from(WHISPER_SAMPLE_RATE)
+        < (crate::engine_whisper::MIN_FINAL_SAMPLES as u64) * u64::from(rate)
+}
+
 /// Bring captured audio to 16 kHz for a **final-quality** decode: the whole
 /// utterance, a committed segment, or the tail after the last segment. One
 /// sinc resampler sized to exactly this buffer (see `resample_for_partial`
@@ -1106,6 +1114,7 @@ impl VoiceController {
                         &last_buffer_arc,
                         Some(committer),
                         committed,
+                        planner.last_cut_threshold(),
                         &last_commit,
                     );
 
@@ -1321,6 +1330,7 @@ impl VoiceController {
         last_buffer_arc: &Arc<Mutex<Option<Vec<f32>>>>,
         committer: Option<SegmentCommitter>,
         committed_samples: usize,
+        tail_pause_threshold: Option<f32>,
         last_commit: &Mutex<Option<CommitOutcome>>,
     ) {
         let released = Instant::now();
@@ -1368,6 +1378,7 @@ impl VoiceController {
             actual_rate,
             committer,
             committed_samples,
+            tail_pause_threshold,
             last_commit,
         );
         info!(
@@ -1408,13 +1419,17 @@ impl VoiceController {
     /// every outstanding segment decode, then decodes only the audio after
     /// the last cut, with the committed text as context, and joins. Without
     /// them, or if any segment failed, decodes the whole recording exactly
-    /// as before. Either way near-silent audio is not decoded at all.
+    /// as before. Either way near-silent audio is not decoded at all, and
+    /// neither is a tail under the decoder floor that is only the rest of the
+    /// pause the last cut was made in (`tail_pause_threshold`, see
+    /// [`streaming_commit::is_rest_of_pause`]).
     fn final_transcript(
         session: &mut dyn TranscriptionSession,
         raw: &[f32],
         actual_rate: u32,
         committer: Option<SegmentCommitter>,
         committed_samples: usize,
+        tail_pause_threshold: Option<f32>,
         last_commit: &Mutex<Option<CommitOutcome>>,
     ) -> std::result::Result<String, String> {
         let tail_raw = raw
@@ -1439,6 +1454,24 @@ impl VoiceController {
 
         match committed {
             Some((texts, tail_raw)) => {
+                // Judged on the raw capture, where the planner measured the
+                // threshold, before any resampling. Only a tail under the
+                // decoder floor is skipped: the padding that made it
+                // decodable is what made skipping it necessary, and a longer
+                // tail was always decoded, so a quietly said last word there
+                // still is.
+                if is_under_decoder_floor(tail_raw.len(), actual_rate)
+                    && tail_pause_threshold.is_some_and(|threshold| {
+                        streaming_commit::is_rest_of_pause(tail_raw, actual_rate, threshold)
+                    })
+                {
+                    info!(
+                        "[AudioThread] Streaming commit: {} segment(s) ready, the {:.2}s tail is the rest of a pause, not decoded",
+                        texts.len(),
+                        tail_raw.len() as f32 / actual_rate.max(1) as f32
+                    );
+                    return Ok(streaming_commit::join_segments(&texts));
+                }
                 let tail = resample_for_final(tail_raw, actual_rate)?;
                 info!(
                     "[AudioThread] Streaming commit: {} segment(s) ready, decoding a {:.2}s tail",
@@ -2905,6 +2938,92 @@ mod tests {
             holder.join().unwrap();
             let c = shared.lock().unwrap();
             device.assert_closed(&c, &format!("busy controller, discard={discard}"));
+        }
+    }
+
+    /// The release path's wiring of the tail skip (LAC-10093): a real
+    /// planner finds the cut, a real committer decodes the segment, and
+    /// `final_transcript` decides about the tail. The skip is what makes
+    /// padding short decodes safe, so if it comes unwired the invented
+    /// "Thank you." comes back.
+    mod final_transcript_tail {
+        use crate::controller::VoiceController;
+        use crate::streaming_commit::tests::{
+            breath, cat, feed, identity, speech, FakeEngine, FakeSession, Log, RATE,
+        };
+        use crate::streaming_commit::{
+            is_near_silent, join_segments, CommitPlanner, SegmentCommitter,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Released {
+            text: String,
+            decodes: usize,
+            tail_samples: usize,
+        }
+
+        fn release(audio: &[f32]) -> Released {
+            let log = Arc::new(Log::default());
+            let committer =
+                SegmentCommitter::spawn(Arc::new(FakeEngine(Arc::clone(&log))), RATE, identity);
+            let mut planner = CommitPlanner::new(RATE);
+            for range in feed(&mut planner, audio, 160) {
+                committer.submit(audio[range].to_vec());
+            }
+            let committed = planner.committed_samples();
+            assert!(committed > 0, "the pause was cut");
+            let mut session = FakeSession(Arc::clone(&log));
+            let text = VoiceController::final_transcript(
+                &mut session,
+                audio,
+                RATE,
+                Some(committer),
+                committed,
+                planner.last_cut_threshold(),
+                &Mutex::new(None),
+            )
+            .expect("transcribed");
+            let decodes = log.calls.lock().unwrap().len();
+            Released {
+                text,
+                decodes,
+                tail_samples: audio.len() - committed,
+            }
+        }
+
+        #[test]
+        fn a_pause_level_tail_is_never_decoded_and_the_segments_come_back() {
+            let audio = cat(&[speech(4_000, RATE), breath(800, RATE)]);
+            let r = release(&audio);
+            assert!(
+                !is_near_silent(&audio[audio.len() - r.tail_samples..], RATE),
+                "the silence gate alone would have decoded this tail"
+            );
+            assert_eq!(r.decodes, 1, "only the committed segment was decoded");
+            assert_eq!(r.text, "seg0.");
+        }
+
+        #[test]
+        fn a_speech_level_tail_is_decoded() {
+            let audio = cat(&[
+                speech(4_000, RATE),
+                breath(500, RATE),
+                speech(300, RATE),
+                breath(250, RATE),
+            ]);
+            let r = release(&audio);
+            assert_eq!(r.decodes, 2, "the segment, then the tail");
+            assert_eq!(r.text, join_segments(&["seg0.", "seg1."]));
+        }
+
+        #[test]
+        fn a_pause_level_tail_past_the_decoder_floor_is_still_decoded() {
+            // A tail this long was decoded before LAC-10093, so a quiet last
+            // word in it must still be.
+            let audio = cat(&[speech(4_000, RATE), breath(1_500, RATE)]);
+            let r = release(&audio);
+            assert!(r.tail_samples >= crate::engine_whisper::MIN_FINAL_SAMPLES);
+            assert_eq!(r.decodes, 2, "the segment, then the tail");
         }
     }
 }
