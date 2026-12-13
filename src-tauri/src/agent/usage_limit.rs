@@ -90,8 +90,12 @@ static WEEKLY: LazyLock<Pat> =
     LazyLock::new(|| regex(r"(?i)(weekly|7[- ]day|seven_day|this week\b|week(?:ly)? limit)"));
 /// A per-minute or per-second quota clears on its own in moments: never a plan
 /// that ran out, even when the body says "quota exceeded" (Gemini's 429).
+///
+/// The spaced prose "rate limit" vetoes, the identifier `rate_limit_error`
+/// does not: Anthropic types EVERY 429 that way, plan limits included, so the
+/// type name says nothing about how long the wait is (LAC-9774).
 static TRANSIENT: LazyLock<Pat> = LazyLock::new(|| {
-    regex(r"(?i)(per[ -]?(?:minute|second)|requests? per|tokens? per|rate[ _-]?limit)")
+    regex(r"(?i)(per[ -]?(?:minute|second)|requests? per|tokens? per|rate[ -]limit)")
 });
 static CREDIT: LazyLock<Pat> = LazyLock::new(|| {
     regex(
@@ -343,12 +347,49 @@ impl UsageLimit {
         };
         let limit = Self::from_reply(&text)?;
         let info = frame.get("rate_limit_info").unwrap_or(frame);
-        Some(limit.with_structured(info))
+        Some(limit.with_structured(info, Utc::now()))
+    }
+
+    /// The CLI's separate `rate_limit_event` frame. It only counts when its
+    /// `status` is `rejected`: `allowed` and `allowed_warning` frames arrive on
+    /// healthy turns. It never starts a limit by itself (the turn's error does);
+    /// it enriches one with [`UsageLimit::with_event`].
+    pub fn from_rate_limit_event(frame: &Value) -> Option<Self> {
+        if frame.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
+            return None;
+        }
+        let info = frame.get("rate_limit_info")?;
+        if info.get("status").and_then(Value::as_str) != Some("rejected") {
+            return None;
+        }
+        Some(
+            Self {
+                kind: LimitKind::Unspecified,
+                resets_at: None,
+            }
+            .with_structured(info, Utc::now()),
+        )
+    }
+
+    /// Fold in a `rate_limit_event` read earlier in the same turn: its fields
+    /// beat prose, the way a result frame's own `rate_limit_info` does.
+    pub fn with_event(mut self, event: Option<&UsageLimit>) -> Self {
+        if let Some(event) = event {
+            if event.resets_at.is_some() {
+                self.resets_at = event.resets_at;
+            }
+            if event.kind != LimitKind::Unspecified {
+                self.kind = event.kind;
+            }
+        }
+        self
     }
 
     /// Prefer what the CLI says in fields (`resetsAt`, `rateLimitType`) over
-    /// what we read from its prose. Absent fields change nothing.
-    fn with_structured(mut self, info: &Value) -> Self {
+    /// what we read from its prose. Absent fields change nothing, and a
+    /// `resetsAt` that is already past is ignored so the prose reading (or no
+    /// time) stands instead of a reset that "already happened".
+    fn with_structured(mut self, info: &Value, now: DateTime<Utc>) -> Self {
         if let Some(at) = info.get("resetsAt").and_then(Value::as_i64) {
             // Seconds, or milliseconds from a build that sends them.
             let secs = if at > 1_000_000_000_000 {
@@ -356,7 +397,7 @@ impl UsageLimit {
             } else {
                 at
             };
-            if secs > 0 {
+            if secs > now.timestamp() {
                 self.resets_at = Some(secs);
             }
         }
@@ -773,6 +814,82 @@ mod tests {
         let got = UsageLimit::from_cli_frame(&frame).expect("limit");
         assert_eq!(got.resets_at, Some(at));
         assert_eq!(got.kind, LimitKind::Weekly);
+    }
+
+    #[test]
+    fn a_structured_reset_already_past_falls_back_to_prose() {
+        let past = Utc::now().timestamp() - 3600;
+        let frame = serde_json::json!({
+            "type": "result", "is_error": true,
+            "result": "You've hit your limit · resets 3pm",
+            "rate_limit_info": { "resetsAt": past, "rateLimitType": "five_hour" }
+        });
+        let got = UsageLimit::from_cli_frame(&frame).expect("limit");
+        // The stale field is dropped; the prose reading (a clock time, which
+        // is always in the future) stands, and the kind still applies.
+        assert_ne!(got.resets_at, Some(past));
+        assert!(got.resets_at.is_some_and(|t| t > Utc::now().timestamp()));
+        assert_eq!(got.kind, LimitKind::Session);
+
+        // And with no prose time at all, no time rather than a past one.
+        let bare = serde_json::json!({
+            "type": "result", "is_error": true,
+            "result": "You've hit your limit",
+            "rate_limit_info": { "resetsAt": past }
+        });
+        assert_eq!(
+            UsageLimit::from_cli_frame(&bare).expect("limit").resets_at,
+            None
+        );
+    }
+
+    #[test]
+    fn a_plan_429_typed_rate_limit_error_is_still_a_limit() {
+        // Anthropic types every 429 `rate_limit_error`, plan limits included.
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You've hit your limit. Usage limit reached for your 5-hour window."}}"#;
+        let got = UsageLimit::from_http(429, body, Some(3600)).expect("limit");
+        assert_eq!(got.kind, LimitKind::Session);
+        assert!(got.resets_at.is_some());
+        // The spaced prose still vetoes, so a per-minute 429 stays an error.
+        assert_eq!(
+            UsageLimit::from_http(
+                429,
+                "Rate limit exceeded: usage limit reached, slow down",
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_rate_limit_event_frame_enriches_a_limit() {
+        let at = Utc::now().timestamp() + 2 * 3600;
+        let rejected = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "status": "rejected", "resetsAt": at, "rateLimitType": "seven_day" }
+        });
+        let event = UsageLimit::from_rate_limit_event(&rejected).expect("event");
+        assert_eq!(event.kind, LimitKind::Weekly);
+        assert_eq!(event.resets_at, Some(at));
+
+        // Healthy frames and other frame types are never limits.
+        let allowed = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "status": "allowed", "resetsAt": at }
+        });
+        assert_eq!(UsageLimit::from_rate_limit_event(&allowed), None);
+        let other =
+            serde_json::json!({ "type": "result", "rate_limit_info": { "status": "rejected" } });
+        assert_eq!(UsageLimit::from_rate_limit_event(&other), None);
+
+        let prose = UsageLimit {
+            kind: LimitKind::Unspecified,
+            resets_at: None,
+        };
+        let merged = prose.clone().with_event(Some(&event));
+        assert_eq!(merged.kind, LimitKind::Weekly);
+        assert_eq!(merged.resets_at, Some(at));
+        assert_eq!(prose.clone().with_event(None), prose);
     }
 
     #[test]
