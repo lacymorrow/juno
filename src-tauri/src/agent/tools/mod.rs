@@ -25,6 +25,7 @@
 
 pub mod accessibility_tools; // Native macOS accessibility tools for element-level interaction
 pub mod anthropic_computer_use; // Add the new Anthropic Computer Use tools
+pub mod attached_image; // The pasted photo, for tools that take an image (LAC-4184)
 pub mod ax_targeting; // Accessibility-first targeting: element listing, working window, window pictures
 pub mod basic_tools; // Ensure basic_tools is declared
 pub mod browser_controller;
