@@ -2643,7 +2643,16 @@ mod tests {
         let mut seen_allowed = Vec::new();
         let mut public_session_fns = Vec::new();
 
-        for entry in walkdir::WalkDir::new(&src).into_iter().flatten() {
+        // A file or directory the scan cannot open is an offender, not a
+        // skip: a gate inside it would pass unread (LAC-10064).
+        for entry in walkdir::WalkDir::new(&src) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    offenders.push(format!("unwalkable: {e}"));
+                    continue;
+                }
+            };
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
@@ -2653,8 +2662,12 @@ mod tests {
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) => {
+                    offenders.push(format!("{rel}: unreadable: {e}"));
+                    continue;
+                }
             };
             let lines: Vec<&str> = text.lines().collect();
             let exempt = ALLOWED.iter().find(|(p, _)| *p == rel).map(|(_, e)| e);
@@ -2860,8 +2873,8 @@ mod tests {
 
         assert!(
             offenders.is_empty(),
-            "a file outside the MCP path reaches the scoped session, which turns a vendor \
-             `_meta` field Juno does not control into a capability (LAC-10043): {offenders:?}"
+            "a file outside the MCP path reaches the scoped session, or one the scan could \
+             not read may. Either turns a vendor `_meta` field Juno does not control into a capability (LAC-10043): {offenders:?}"
         );
 
         // A stale entry is a standing exemption, so the allowlist has to
