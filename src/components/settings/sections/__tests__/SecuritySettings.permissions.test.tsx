@@ -67,7 +67,9 @@ describe("Security and Privacy: when Juno needs permission", () => {
     // The floor. It applies in every mode, including the most permissive, so
     // the screen has to say so rather than let someone infer "Don't ask" means
     // "never asks".
-    expect(footer).toHaveTextContent(/always asks before something it cannot undo/);
+    expect(footer).toHaveTextContent(/asks before using sudo or rm -rf/);
+    // Screen actions are not gated, and the floor must not read as if they are.
+    expect(footer).toHaveTextContent(/on your screen does not always ask/);
   });
 
   it("shows the stored mode as selected", async () => {
