@@ -299,7 +299,14 @@ fn sample_image(bytes: &[u8]) -> Result<Vec<Sample>, String> {
         image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode image: {e}"))?;
     decoded.apply_orientation(orientation);
 
-    let small = decoded.thumbnail(SAMPLE_EDGE, SAMPLE_EDGE).to_rgba8();
+    // Shrink only: `thumbnail` also enlarges, and interpolating a small image
+    // invents colors between its pixels.
+    let small = if decoded.width().max(decoded.height()) > SAMPLE_EDGE {
+        decoded.thumbnail(SAMPLE_EDGE, SAMPLE_EDGE)
+    } else {
+        decoded
+    }
+    .to_rgba8();
     let (w, h) = (small.width().max(1) as f32, small.height().max(1) as f32);
     Ok(small
         .enumerate_pixels()
@@ -405,9 +412,10 @@ mod tests {
     #[test]
     fn a_blue_room_with_a_wood_floor_reads_both_colors_and_where_they_are() {
         // 288 px shrinks to 96 px exactly, so no row blends the two.
-        // Top two thirds wall blue, bottom third floor brown.
+        // Wall blue above, floor brown below. The split is off the exact two
+        // thirds line, where the wall's center sits on the region boundary.
         let bytes = png(288, 288, |_, y| {
-            if y < 192 {
+            if y < 171 {
                 [0x3B, 0x5B, 0x8C]
             } else {
                 [0x7A, 0x52, 0x30]
@@ -417,7 +425,7 @@ mod tests {
         assert_eq!(colors.len(), 2, "two flat colors, two swatches: {colors:?}");
         assert_eq!(colors[0].hex, "#3B5B8C");
         assert_eq!(colors[0].name, "blue");
-        assert_eq!(colors[0].share, 67);
+        assert_eq!(colors[0].share, 59);
         assert_eq!(colors[0].region, "top");
         assert_eq!(colors[1].hex, "#7A5230");
         assert_eq!(colors[1].name, "brown");
