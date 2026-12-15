@@ -36,9 +36,10 @@ import {
   Image as ImageIcon,
   ImageOff,
 } from "lucide-react";
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { UI, COMMANDS } from "@/lib/constants.generated";
+import { ReplyContext } from "@/components/ui/reply-context";
 
 export type { ChatMessage } from "@/types/chat";
 import type { ChatMessage, ResponseExportInput } from "@/types/chat";
@@ -64,6 +65,14 @@ interface ChatMessageProps {
    * only it can see the turn; this component only draws it.
    */
   screenshots?: TurnScreenshot[];
+  /**
+   * Whether this reply is still the latest word in the conversation (see
+   * `isCurrentReply`). The container decides, because only it can see what
+   * came after. Agent-rendered controls that continue the conversation go
+   * inert in a reply that is not. Defaults to current, so a bubble drawn on
+   * its own (a test, a gallery) keeps its buttons live.
+   */
+  isCurrent?: boolean;
 }
 
 // Compact accordion for TTS spoken content
@@ -283,30 +292,27 @@ function ContinuationActions({
   state: "pending" | "stopped" | "continued";
   onUpdate?: (requestId: string, state: "stopped" | "continued") => void;
 }) {
-  const handleStop = useCallback(async () => {
-    try {
-      await invoke(COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION, {
-        requestId,
-        approved: false,
-      });
-      onUpdate?.(requestId, "stopped");
-    } catch (error) {
-      console.error("Failed to stop agent:", error);
-    }
-  }, [requestId, onUpdate]);
-
-  const handleContinue = useCallback(async () => {
-    try {
-      await invoke(COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION, {
-        requestId,
-        approved: true,
-        additionalSteps: 20,
-      });
-      onUpdate?.(requestId, "continued");
-    } catch (error) {
-      console.error("Failed to continue agent:", error);
-    }
-  }, [requestId, onUpdate]);
+  // `delivered: false` means the question had already ended, so nothing
+  // continued: the row settles to Stopped. A failed invoke (IPC, not the
+  // backend's answer) leaves the row as it is, because the run may still be
+  // waiting; the backend settles it on its own when the question ends.
+  const answer = useCallback(
+    async (approved: boolean) => {
+      try {
+        const result = await invoke<{ delivered: boolean } | undefined>(
+          COMMANDS.AGENT_RESPOND_TO_AGENT_CONTINUATION,
+          approved ? { requestId, approved, additionalSteps: 20 } : { requestId, approved },
+        );
+        const continued = approved && result?.delivered !== false;
+        onUpdate?.(requestId, continued ? "continued" : "stopped");
+      } catch (error) {
+        console.error(`Failed to ${approved ? "continue" : "stop"} agent:`, error);
+      }
+    },
+    [requestId, onUpdate],
+  );
+  const handleStop = useCallback(() => answer(false), [answer]);
+  const handleContinue = useCallback(() => answer(true), [answer]);
 
   if (state === "stopped") {
     return (
@@ -326,9 +332,13 @@ function ContinuationActions({
     );
   }
 
+  // Pending. Rust settles this row on every way the question can end (an
+  // answer from either window, Escape, the timeout), so these two buttons are
+  // only ever on screen while a run is actually waiting on them.
   return (
     <div className="flex items-center gap-2 mt-1.5">
       <button
+        type="button"
         onClick={handleStop}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-destructive/10 text-destructive hover:bg-destructive/20 transition-colors"
       >
@@ -336,6 +346,7 @@ function ContinuationActions({
         Stop
       </button>
       <button
+        type="button"
         onClick={handleContinue}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-muted hover:bg-muted/80 text-muted-foreground transition-colors"
       >
@@ -645,6 +656,7 @@ export function ChatMessageComponent({
   onApprovalUpdate,
   onContinuationUpdate,
   screenshots,
+  isCurrent = true,
 }: ChatMessageProps) {
   const copied = copiedMessageId === `copy-${index}`;
   const exportInput = (): ResponseExportInput => ({
@@ -656,6 +668,11 @@ export function ChatMessageComponent({
 
   /** Which standing yes this row was answered with, if it was. Display only. */
   const [grantedLabel, setGrantedLabel] = useState<string | null>(null);
+
+  // One object per change, not per render: the stream re-renders this bubble
+  // on every chunk, and a fresh value each time would re-render every parsed
+  // component under it for nothing.
+  const replyContext = useMemo(() => ({ current: isCurrent }), [isCurrent]);
 
   // Inline tool approval handlers — visual feedback via Confirmation component
   const handleApprove = useCallback(async (toolId: string) => {
@@ -769,7 +786,11 @@ export function ChatMessageComponent({
           // Only the live stream sets `isJsx`; a reply reopened from History
           // arrives without it, so the content has to be asked too.
           (msg.isJsx || hasMixedContent(msg.content)) ? (
-          <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
+          // The components inside read whether this reply is still current;
+          // QueryButton and Form go inert once the conversation has moved on.
+          <ReplyContext.Provider value={replyContext}>
+            <MixedContentRenderer content={msg.content} isStreaming={msg.isStreaming} />
+          </ReplyContext.Provider>
         ) : msg.role === "assistant" && msg.content ? (
           <MessageResponse>{msg.content}</MessageResponse>
         ) : msg.role === "user" ? (

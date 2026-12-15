@@ -89,10 +89,16 @@ for row in "${rows[@]}"; do
   row_args+=(--row "$row=$path")
 done
 
-# hound reads WAV; the clips are kept as LibriSpeech ships them, in FLAC.
+# hound reads WAV; the clips are kept as LibriSpeech ships them, in FLAC. The
+# few that are WAV already (the quiet-speaker and noise clips, which the unit
+# tests read too) are copied as they are.
 audio="$work/audio"
 rm -rf "$audio"
 mkdir -p "$audio"
+for wav in "$data"/clips/*.wav; do
+  [ -e "$wav" ] || continue
+  cp "$wav" "$audio"/
+done
 for flac in "$data"/clips/*.flac; do
   wav="$audio/$(basename "$flac" .flac).wav"
   if command -v afconvert >/dev/null; then

@@ -12,6 +12,7 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::AppHandle;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::conversation_history::{self, ConversationMeta};
 
@@ -20,7 +21,7 @@ const SNIPPET_CONTEXT: usize = 40;
 /// A hit list longer than this is noise; the person types more instead.
 const MAX_HITS: usize = 50;
 
-/// One visible message line, with a case-folded copy for matching.
+/// One visible message line, with a folded (case and accent) copy for matching.
 #[derive(Debug, Clone)]
 pub struct SearchLine {
     /// Ordinal among user and assistant messages. An ordinal, not a row index:
@@ -73,13 +74,28 @@ fn cache() -> &'static Mutex<HashMap<String, Arc<SearchDoc>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Case-fold one char without changing the char count: a lowercase form that
-/// is more than one char (`İ` lowercases to `i` plus a combining dot) is left
-/// as it is, so indices into the folded text are indices into the original.
+/// Fold one char for matching without changing the char count, so indices
+/// into the folded text are indices into the original: accents come off
+/// (`é` to `e`, so `resume` finds `Résumé`), then case folds. A lowercase
+/// form longer than one char is left as it is.
 fn fold(c: char) -> char {
-    let mut lower = c.to_lowercase();
+    let mut lower = strip_accents(c).to_lowercase();
     match (lower.next(), lower.next()) {
         (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+/// The base letter of a precomposed char (`é` to `e`, `İ` to `I`), or `c`
+/// itself when its canonical decomposition is not one char followed only by
+/// combining marks (Hangul syllables, `ø`, `ß`). One char in, one char out.
+fn strip_accents(c: char) -> char {
+    if c.is_ascii() {
+        return c;
+    }
+    let mut parts = std::iter::once(c).nfd();
+    match parts.next() {
+        Some(base) if parts.all(is_combining_mark) => base,
         _ => c,
     }
 }
@@ -345,6 +361,63 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(shown(&hits[0]), "Lisbon");
         assert_eq!(search_docs(&docs, "straße").len(), 1);
+    }
+
+    #[test]
+    fn unaccented_query_finds_accented_text() {
+        // LAC-10164: people type `resume`, not `résumé`.
+        let docs = [doc("a", "t", 1, &["Notes: Résumé d'un café à Paris"])];
+        let hits = search_docs(&docs, "resume");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(shown(&hits[0]), "Résumé");
+        assert_eq!(
+            shown(&search_docs(&docs, "cafe a paris")[0]),
+            "café à Paris"
+        );
+        // And the reverse: an accented query still finds it.
+        assert_eq!(shown(&search_docs(&docs, "RÉSUMÉ")[0]), "Résumé");
+    }
+
+    #[test]
+    fn unaccented_query_finds_accented_title() {
+        let docs = [doc("a", "Résumé d'un café à Paris", 1, &["hello"])];
+        assert_eq!(search_docs(&docs, "resume").len(), 1);
+        // Folding is not fuzzy: an unrelated word still misses.
+        assert_eq!(search_docs(&docs, "senor").len(), 0);
+        let docs = [doc("b", "Señor Ñandú", 1, &["hello"])];
+        assert_eq!(search_docs(&docs, "senor nandu").len(), 1);
+    }
+
+    #[test]
+    fn accent_folding_keeps_one_char_per_char() {
+        // The invariant the snippet highlight depends on: the folded text is
+        // exactly as long as the original, whatever is in it.
+        for s in [
+            "é",
+            "İ",
+            "ß",
+            "ø",
+            "ǅ",
+            "한국",
+            "ﬁ",
+            "e\u{301}",
+            "\u{301}",
+            "Ångström",
+        ] {
+            assert_eq!(fold_chars(s).len(), s.chars().count(), "{s:?}");
+        }
+        assert_eq!(strip_accents('é'), 'e');
+        assert_eq!(strip_accents('ø'), 'ø');
+        assert_eq!(strip_accents('한'), '한');
+    }
+
+    #[test]
+    fn plain_i_finds_dotted_capital_i() {
+        // `İ` used to stay `İ` (its lowercase is two chars); it now folds to
+        // `i`, so `istanbul` finds `İstanbul`.
+        assert_eq!(strip_accents('İ'), 'I');
+        let docs = [doc("a", "t", 1, &["trip to İstanbul"])];
+        assert_eq!(shown(&search_docs(&docs, "istanbul")[0]), "İstanbul");
     }
 
     #[test]

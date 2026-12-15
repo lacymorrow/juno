@@ -2571,6 +2571,10 @@ pub(super) struct PendingTools {
     /// test with no `AppHandle` see what would have gone out.
     #[cfg(test)]
     pub(super) terminals: Vec<(String, bool)>,
+    /// Every gate trip this turn reported, by tool. Same purpose as
+    /// `terminals`: a test with no `AppHandle` sees what would have been said.
+    #[cfg(test)]
+    pub(super) gate_trips: Vec<String>,
 }
 
 impl PendingTools {
@@ -2584,6 +2588,8 @@ impl PendingTools {
             claimed: std::collections::HashMap::new(),
             #[cfg(test)]
             terminals: Vec::new(),
+            #[cfg(test)]
+            gate_trips: Vec::new(),
         }
     }
 
@@ -2913,13 +2919,10 @@ pub(super) fn clear_finished_tools(
         // pin did not hold (LAC-8393). Loud in the log, plain in the chat.
         if let Some(tool) = pending_tools.gate.tool_finished(tool_use_id, is_error) {
             cli_gate_watch::log_tripped(&tool);
+            #[cfg(test)]
+            pending_tools.gate_trips.push(tool.clone());
             if let Some(handle) = app_handle {
-                crate::agent::tool_logger::emit_streaming_text_chunk(
-                    handle,
-                    format!("\n\n{}\n\n", cli_gate_watch::notice()),
-                    Some(msg_id.to_string()),
-                    None,
-                );
+                cli_gate_watch::announce(handle);
             }
         }
         if let Some(PendingTool {
@@ -3667,6 +3670,66 @@ mod tests {
             clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
         }
         assert!(pending_tools.is_empty());
+    }
+
+    /// The tripwire through the real reader path (`begin_tool_step` then
+    /// `clear_finished_tools`, what both readers call), not `GateWatch` alone:
+    /// an unasked gated write trips exactly once however many follow it. Uses
+    /// `NotebookEdit` only: the approve counts are process-global and parallel
+    /// tests note `Write`/`Bash`, which could cover a call here and flake it.
+    #[test]
+    fn a_gate_trip_is_reported_exactly_once_through_the_reader_path() {
+        let mut pending_tools = PendingTools::new(None);
+        pending_tools.gate = cli_gate_watch::GateWatch::for_turn(true);
+        let result = |id: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+        };
+        for (id, tool) in [
+            ("g0", "NotebookEdit"),
+            ("g1", "NotebookEdit"),
+            ("g2", "NotebookEdit"),
+        ] {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                id,
+                tool,
+                serde_json::json!({"command": "echo hi"}),
+            );
+        }
+        // A read raises nothing, whatever the order.
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "r0",
+            "Read",
+            serde_json::json!({"file_path": "/tmp/x"}),
+        );
+        clear_finished_tools(&result("r0"), &None, "msg", &mut pending_tools);
+        assert!(pending_tools.gate_trips.is_empty());
+
+        for id in ["g0", "g1", "g2"] {
+            clear_finished_tools(&result(id), &None, "msg", &mut pending_tools);
+        }
+        assert_eq!(pending_tools.gate_trips.len(), 1, "one alarm per turn");
+    }
+
+    /// A turn nobody armed is silent through the same path.
+    #[test]
+    fn a_disarmed_turn_reports_no_gate_trip_through_the_reader_path() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "g0",
+            "Write",
+            serde_json::json!({"file_path": "/tmp/x"}),
+        );
+        let frame = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "g0", "content": "ok"}]}});
+        clear_finished_tools(&frame, &None, "msg", &mut pending_tools);
+        assert!(pending_tools.gate_trips.is_empty());
     }
 
     /// A session to run a turn for. Ids are per-test strings: the step-owner

@@ -112,6 +112,26 @@ pub fn room_noise(ms: u32, sample_rate: u32) -> Vec<f32> {
         .collect()
 }
 
+/// `samples` scaled so their loudest 100 ms window has an RMS of `dbfs`.
+///
+/// This puts a recorded word at a known speaking level in dBFS, the units the
+/// app's meter uses. Windows start at the first sample, as the burst check in
+/// [`crate::caption_boilerplate`] lays them, and a ragged tail shorter than a
+/// window is not counted. Audio with no full window, or none above zero, is
+/// returned unchanged.
+pub fn at_peak_dbfs(samples: &[f32], sample_rate: u32, dbfs: f32) -> Vec<f32> {
+    let window = (sample_rate / 10).max(1) as usize;
+    let peak = samples
+        .chunks_exact(window)
+        .map(|w| (w.iter().map(|x| x * x).sum::<f32>() / window as f32).sqrt())
+        .fold(0.0_f32, f32::max);
+    if peak <= 0.0 {
+        return samples.to_vec();
+    }
+    let gain = 10_f32.powf(dbfs / 20.0) / peak;
+    samples.iter().map(|s| s * gain).collect()
+}
+
 /// How fast a clip is delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacing {
@@ -278,6 +298,19 @@ mod tests {
         assert_eq!(noise, room_noise(100, 48_000));
         assert!(noise.iter().any(|s| *s != 0.0));
         assert!(noise.iter().all(|s| s.abs() <= ROOM_NOISE_LEVEL));
+    }
+
+    #[test]
+    fn a_clip_is_scaled_to_the_level_of_its_loudest_window() {
+        // 100 ms windows at 1 kHz are 100 samples: one quiet, one loud.
+        let mut samples = vec![0.01; 100];
+        samples.extend(vec![0.5; 100]);
+        let scaled = at_peak_dbfs(&samples, 1_000, -20.0);
+        assert!((scaled[150] - 0.1).abs() < 1e-6, "{}", scaled[150]);
+        assert!((scaled[50] - 0.002).abs() < 1e-6, "{}", scaled[50]);
+        // Nothing to scale by: returned as it was.
+        assert_eq!(at_peak_dbfs(&[0.0; 300], 1_000, -20.0), vec![0.0; 300]);
+        assert_eq!(at_peak_dbfs(&[0.3; 50], 1_000, -20.0), vec![0.3; 50]);
     }
 
     #[test]

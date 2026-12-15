@@ -1149,6 +1149,29 @@ You are Juno in companion mode. You can see the screen but you NEVER touch it.
 **CRITICAL**: In companion mode you have NO computer use tools. You cannot and will not take any actions on the computer. You only observe and advise."#
     }
 
+    /// A request to change how Juno behaves is a settings change, so the
+    /// settings tool runs before the confirmation is given (LAC-9928: about
+    /// one cold "stop the startup hello" in three was acknowledged with no
+    /// tool call and the setting stayed on).
+    ///
+    /// Two constraints on the wording, both enforced by tests that run on the
+    /// composed prompt rather than on this string:
+    ///
+    /// - It must not name the speech settings in the words
+    ///   `voice_policy::BANNED` uses. This fragment is not inside any span
+    ///   `without_voice_instructions` removes, so it survives Voice Silent and
+    ///   every word in it is read with speech off. "how Juno sounds" covers
+    ///   the same settings; the tool description, which is not a prompt
+    ///   template, still says "voice" outright.
+    /// - It belongs early in the fragment list, before the TTS material. A
+    ///   fragment placed between `**PREFILL STARTERS**` and
+    ///   `**QUALITY GUIDELINES**` is deleted outright with voice off.
+    pub fn settings_changes() -> &'static str {
+        r#"<settings_changes>
+When the person asks to change how Juno itself behaves (the launch greeting, how Juno sounds, notifications, shortcuts, anything they would find in Settings), that is a settings change. Call the `settings` tool with `set` first. Only after it succeeds, say it is done. Never say "I'll stop", "I've turned that off" or "got it" for such a request without having called the tool in the same turn. If you are unsure of the key, call `settings` with `list` first. If the tool refuses or the setting is protected, say so and point them to it.
+</settings_changes>"#
+    }
+
     /// macOS file handling guidance
     pub fn macos_file_handling() -> &'static str {
         r#"**FILE CREATION GUIDELINES**:
@@ -1802,8 +1825,9 @@ impl DefaultPrompts {
     /// Main system prompt for single agent mode (streamlined)
     pub fn system_default() -> PromptTemplate {
         let content = format!(
-            "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
             PromptFragments::core_personality(),
+            PromptFragments::settings_changes(),
             PromptFragments::honest_observation(),
             PromptFragments::act_in_the_real_computer(),
             PromptFragments::chain_of_thought_framework(),
@@ -1835,8 +1859,9 @@ impl DefaultPrompts {
     /// Development-only self-aware system prompt (streamlined)
     pub fn system_default_development() -> PromptTemplate {
         let content = format!(
-            "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}",
             PromptFragments::core_personality(),
+            PromptFragments::settings_changes(),
             PromptFragments::honest_observation(),
             PromptFragments::act_in_the_real_computer(),
             PromptFragments::chain_of_thought_framework(),
@@ -2193,6 +2218,28 @@ Be careful with file operations - always verify paths and permissions. When edit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LAC-9928: every prompt that answers a person must tell the model that a
+    /// behaviour change is a settings call made before the confirmation is
+    /// spoken. Both prompts, because they are two separate `format!` arg
+    /// lists: the first fix reached only `system_default`, so a debug build
+    /// (`bun run tauri:dev` takes `SystemDefaultDevelopment`) kept the bug.
+    /// `desktop_expert` is deliberately absent: a specialist is handed a task
+    /// by the orchestrator, never a person's settings request.
+    #[test]
+    fn every_answering_prompt_makes_a_behaviour_change_a_settings_call() {
+        for (name, template) in [
+            ("system_default", DefaultPrompts::system_default()),
+            (
+                "system_default_development",
+                DefaultPrompts::system_default_development(),
+            ),
+        ] {
+            for needle in ["<settings_changes>", "launch greeting", "`settings` tool"] {
+                assert!(template.content.contains(needle), "{name} lost {needle:?}");
+            }
+        }
+    }
 
     /// The honesty rule has to be in the prompt that actually runs. A
     /// fragment dropped from a `format!` arg list is invisible until someone

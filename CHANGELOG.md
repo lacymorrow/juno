@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.345] - 2026-12-15
+
+### Changed
+
+- **continuation:** drop the unread responses map, comment the emit-failure path (LAC-10197) (#1259) (228105a4)
+
+### Fixed
+
+- **image:** ImageCard explains an unresolvable path and never shows the old picture; test the decode limit and EXIF orientation (LAC-8891) (#1247) (77fdbd6f)
+
+## [0.8.344] - 2026-12-11
+
+### Fixed
+
+- **agents:** count in-flight steps so a batch cannot blank the roster (LAC-10028) (#1224) (e4339a75)
+- **chat:** controls in the transcript go inert once they stop meaning anything (LAC-9617) (#1147) (22eb5b61)
+- **history:** search ignores accents, so resume finds Résumé (LAC-10164) (#1253) (0fb5c79c)
+- **dictation:** tune the caption-boilerplate burst check on real recordings (LAC-10034) (#1226) (b1880978)
+- **capture:** CoreGraphics screenshot fallback leaves out Juno's own windows (LAC-10124) (#1241) (0b4a74f0)
+- **queue:** New Chat carries queued messages into the new chat's box (LAC-10151) (#1246) (22b0a1f0)
+- **memory:** the model is told plainly it cannot save, and never to say Remembered (LAC-10111) (#1237) (f2e998c5)
+- **screenshot:** bound ScreenCaptureKit captures so they cannot hang (#1255) (18f56539)
+
+## [0.8.343] - 2026-12-08
+
+### Added
+
+- **agents:** say so when a CLI computer call names no session (LAC-10027) (#1223) (b9d6c60f)
+
+### Changed
+
+- **agents:** current_session_id is private, so the attribution boundary is compile-enforced (LAC-10043) (#1225) (78ad3732)
+
+### Fixed
+
+- **agents:** a local intent beside a live run leaves the run's state alone (LAC-10163) (#1249) (8d0ff7e3)
+- **dictation:** never commit the quiet before the first word as a segment (LAC-10091) (#1233) (6c2e0619)
+- **cli:** gate watch nits from #1208 (LAC-9951) (#1216) (2aba8d38)
+- **providers:** CliSetup follow-ups, headless message and notification text (LAC-9866) (#1194) (57c1845e)
+- **agents:** show only the person-facing sentence when no AI is set up (LAC-10112) (#1238) (069268df)
+- **settings:** call the settings tool before confirming a behaviour change (LAC-9928) (#1209) (fb150569)
+- **audio:** a stale device read restores the retry; bound the give-up test (LAC-10038) (#1228) (872a1cfd)
+- **setup:** CliSetupButton label from Rust-probed CLI state, not the model-settable problem prop (LAC-10048) (#1229) (1e1e0c7e)
+- **agents:** identify Juno's computer tool by its full name (LAC-10031) (#1221) (b657064f)
+- **agents:** follow-ups from PR #1200 review (LAC-9967) (#1214) (73348f3f)
+- **agents:** a step claim releases only its own entry (LAC-10026) (#1219) (a18afbac)
+
 ## [0.8.342] - 2026-12-07
 
 ### Added
@@ -2230,7 +2277,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.342...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.345...HEAD
+[0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
+[0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
+[0.8.343]: https://github.com/lacymorrow/juno/compare/cua-v0.8.342...v0.8.343
 [0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
 [0.8.341]: https://github.com/lacymorrow/juno/compare/cua-v0.8.340...v0.8.341
 [0.8.339]: https://github.com/lacymorrow/juno/compare/cua-v0.8.338...v0.8.339

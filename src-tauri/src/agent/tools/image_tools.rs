@@ -840,6 +840,74 @@ mod tests {
         assert_eq!((got.width(), got.height()), (320, 240));
     }
 
+    /// A 66-byte PNG whose IHDR claims 20000x20000 RGB (1.2 GB decoded). It
+    /// carries a real IDAT so the decoder gets past `read_info` and reaches the
+    /// dimension check; without one, it would fail on EOF and this test would
+    /// pass whether or not the limits were applied. Generated with Python's
+    /// `zlib` (CRCs included), LAC-8891.
+    const PNG_CLAIMING_20000_SQUARE: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR, 13 bytes
+        0x00, 0x00, 0x4e, 0x20, 0x00, 0x00, 0x4e, 0x20, // 20000 x 20000
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x6c, 0x12, 0xd1, 0x6e, // 8-bit RGB, crc
+        0x00, 0x00, 0x00, 0x09, 0x49, 0x44, 0x41, 0x54, // IDAT, 9 bytes
+        0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x5e, 0xff, 0x7d, 0xf9, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, // IEND
+    ];
+
+    /// The decompression-bomb guard: `ImageReader::limits()` must reach the
+    /// decoder `into_decoder()` builds, or the guard is a no-op that reads as
+    /// covered. The error text is the discriminator: an EOF or a decode
+    /// failure would also be `Err`, but only a limit names the limit.
+    #[test]
+    fn prepare_refuses_an_image_past_the_decode_limit_before_allocating() {
+        let err = prepare_for_upload(PNG_CLAIMING_20000_SQUARE)
+            .expect_err("a 20000x20000 claim must be refused");
+        assert!(
+            err.contains("Image size exceeds limit"),
+            "expected the dimension limit to fire, got: {err}"
+        );
+        // And the public wrapper falls back to the original bytes.
+        assert_eq!(
+            downscale_for_upload(PNG_CLAIMING_20000_SQUARE),
+            PNG_CLAIMING_20000_SQUARE
+        );
+    }
+
+    /// Splice an EXIF APP1 segment carrying `orientation` straight after the
+    /// JPEG's SOI marker. Big-endian TIFF, one IFD entry: tag 0x0112, SHORT.
+    fn with_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert_eq!(&jpeg[..2], &[0xff, 0xd8], "input starts with SOI");
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01".to_vec();
+        exif.extend_from_slice(&orientation.to_be_bytes());
+        exif.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // value padding, next IFD = 0
+        let seg_len = u16::try_from(exif.len() + 2).expect("segment fits");
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe1];
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    /// A portrait phone photo is stored landscape with orientation 6 ("rotate
+    /// 90 clockwise"). The prepared upload must be upright, so its width and
+    /// height swap. Compare `downscale_reencodes_a_small_jpeg_even_though_it_fits`,
+    /// where the same path without the tag keeps them.
+    #[test]
+    fn prepare_applies_exif_orientation_so_the_upload_is_upright() {
+        let src = with_exif_orientation(&encoded(40, 20, image::ImageFormat::Jpeg), 6);
+        let raw = image::load_from_memory(&src).expect("fixture decodes");
+        assert_eq!(
+            (raw.width(), raw.height()),
+            (40, 20),
+            "fixture is stored landscape"
+        );
+
+        let out = downscale_for_upload(&src);
+        let got = image::load_from_memory(&out).expect("result decodes");
+        assert_eq!((got.width(), got.height()), (20, 40));
+    }
+
     #[test]
     fn downscale_passes_through_bytes_it_cannot_decode() {
         let src = b"this is not an image".to_vec();
