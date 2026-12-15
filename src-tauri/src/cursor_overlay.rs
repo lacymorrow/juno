@@ -23,8 +23,8 @@
 //!      level with no Spaces behaviour, so it sat under full-screen apps. The
 //!      level and collection behaviour are now reapplied on every show.
 
-use crate::constants::ui::{agent_cursor_colors, agent_session_colors};
-use crate::state::{AgentCursorState, AppState};
+use crate::agents::{AgentSessionInfo, AgentSessionStatus};
+use crate::state::{AgentCursorState, AppState, CursorLabel};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -38,18 +38,6 @@ pub const FADE_OUT_MS: u64 = 260;
 /// The real cursor's shape often changes a moment after it arrives (a link
 /// turns it into a hand once hover lands), so the shape is read twice.
 const SHAPE_SETTLE_MS: u64 = 150;
-
-/// Session identity colors that belong to a parallel session after the first.
-/// A cursor wearing one of these keeps it, so it matches its roster dot.
-const PARALLEL_SESSION_COLORS: &[&str] = &[
-    agent_session_colors::SLOT_1,
-    agent_session_colors::SLOT_2,
-    agent_session_colors::SLOT_3,
-    agent_session_colors::SLOT_4,
-    agent_session_colors::SLOT_5,
-    agent_session_colors::SLOT_6,
-    agent_session_colors::SLOT_7,
-];
 
 /// A display, in global logical points with the origin at the top left of the
 /// primary display (the space computer-use coordinates are in).
@@ -98,19 +86,53 @@ pub fn takes_real_cursor(result: &Value, background_mode: bool) -> bool {
         .unwrap_or(!background_mode)
 }
 
-/// The color a cursor is drawn in.
-///
-/// The primary agent (a single run, the Claude CLI, or the first parallel
-/// session) wears the color chosen in Settings. Parallel sessions after the
-/// first keep their identity color so the cursor matches the roster.
-pub fn cursor_color(identity_color: &str, chosen: &str) -> String {
-    if PARALLEL_SESSION_COLORS
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(identity_color))
-    {
-        identity_color.to_string()
+/// The color a cursor is drawn in: its session's, always (LAC-9902), so the
+/// cursor, its tag and the session's island dot agree. The first session's
+/// color is the one chosen in Settings (`agents::session_palette`). A cursor
+/// with no color of its own wears that first color too.
+pub fn cursor_color(identity_color: &str) -> String {
+    if identity_color.is_empty() {
+        crate::agents::color_for_slot(0).to_string()
     } else {
-        agent_cursor_colors::hex(chosen).to_string()
+        identity_color.to_string()
+    }
+}
+
+/// The name used for a session that has no task name yet.
+pub const UNNAMED_SESSION: &str = "Juno";
+
+/// What a session's cursor tag says: its name, its current step, and whether
+/// it is waiting on the person.
+pub fn cursor_label(
+    title: Option<String>,
+    step: Option<String>,
+    status: AgentSessionStatus,
+) -> CursorLabel {
+    let needs_you = status == AgentSessionStatus::NeedsInput;
+    let step = step.filter(|s| !s.trim().is_empty());
+    CursorLabel {
+        name: title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| UNNAMED_SESSION.to_string()),
+        // "Stripe needs you: sign in" reads as one sentence on the solid tag.
+        step: if needs_you {
+            Some(match step {
+                Some(s) => format!("needs you: {}", lowercase_first(&s)),
+                None => "needs you".to_string(),
+            })
+        } else {
+            step
+        },
+        needs_you,
+    }
+}
+
+/// "Sign in" becomes "sign in", to follow "needs you:" mid-sentence.
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -182,8 +204,22 @@ pub struct CursorAction<'a> {
 
 /// Juno acted at a point: put its cursor there.
 pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
-    let chosen = chosen_color(app).await;
-    let color = cursor_color(act.identity_color, &chosen);
+    refresh_chosen_color(app).await;
+    // The session this step runs for names the cursor and colors it. The CLI's
+    // MCP task runs inside its owning session's scope (LAC-9971), so it is
+    // covered here too, whatever color its caller passed.
+    let session = crate::agent::tool_logger::current_session();
+    let (color, label) = match &session {
+        Some(s) => (
+            s.display_color().to_string(),
+            Some(cursor_label(
+                s.title(),
+                s.current_action(),
+                s.status().await,
+            )),
+        ),
+        None => (cursor_color(act.identity_color), None),
+    };
     if act.transient {
         note_transient(act.agent_id);
     }
@@ -198,6 +234,7 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
         foreground: act.foreground,
         origin_x: origin.x,
         origin_y: origin.y,
+        label,
     };
     if let Some(state) = app.try_state::<AppState>() {
         state.update_agent_cursor(cursor.clone());
@@ -226,15 +263,75 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
     }
 }
 
-/// The color id chosen in Settings, Appearance.
-async fn chosen_color(app: &AppHandle) -> String {
-    match crate::settings::manager::SettingsManager::new(app.clone()) {
-        Ok(manager) => manager
-            .get_floating_bar_settings()
-            .await
-            .map(|s| agent_cursor_colors::resolve(&s.agent_cursor_color).to_string())
-            .unwrap_or_else(|_| agent_cursor_colors::DEFAULT.to_string()),
-        Err(_) => agent_cursor_colors::DEFAULT.to_string(),
+/// Bring each session cursor's tag up to date with its session, and return
+/// the cursors whose tag changed (LAC-10122). `take` builds the tag only when
+/// the cursor moves, and a session waiting on approval does not move, so
+/// without this the solid "needs you" tag never appeared. Only cursors that
+/// already exist are touched: a session that has not acted yet has no cursor
+/// to label.
+pub fn relabel(
+    cursors: &mut HashMap<String, AgentCursorState>,
+    sessions: &[AgentSessionInfo],
+) -> Vec<AgentCursorState> {
+    let mut changed = Vec::new();
+    for session in sessions {
+        let Some(cursor) = cursors.get_mut(&session.id) else {
+            continue;
+        };
+        let label = cursor_label(
+            session.title.clone(),
+            session.current_action.clone(),
+            session.status,
+        );
+        // The session's color is live (a Settings change recolors session 1),
+        // so a parked cursor takes it here too, not only on its next move.
+        let recolored = !cursor.color.eq_ignore_ascii_case(&session.display_color);
+        if cursor.label.as_ref() == Some(&label) && !recolored {
+            continue;
+        }
+        cursor.color = session.display_color.clone();
+        // The glow rides the real cursor and fades 1.2 s after Juno's last
+        // move, so re-sending it for a new step would flash it back at a stale
+        // point. Only the needs-you flip is worth showing it again for.
+        let was_waiting = cursor.label.as_ref().is_some_and(|l| l.needs_you);
+        let resend = !cursor.foreground || label.needs_you || was_waiting;
+        cursor.label = Some(label);
+        if !resend {
+            continue;
+        }
+        // A new tag is not a new click: sending "clicking" again would pulse.
+        cursor.state = "idle".to_string();
+        changed.push(cursor.clone());
+    }
+    changed
+}
+
+/// Re-send the cursors whose session changed status, step or color. Called
+/// with every session-list broadcast, which fires on all three.
+pub fn relabel_session_cursors(app: &AppHandle, sessions: &[AgentSessionInfo]) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    // Emitted after the lock is released, so nothing listening can deadlock
+    // on the cursor map.
+    let changed = state
+        .with_agent_cursors(|cursors| relabel(cursors, sessions))
+        .unwrap_or_default();
+    for cursor in changed {
+        if let Err(e) = app.emit(crate::constants::events::ui::AGENT_CURSOR_UPDATE, &cursor) {
+            tracing::debug!("agent cursor relabel emit failed: {}", e);
+        }
+    }
+}
+
+/// Re-read the color chosen in Settings, Appearance. The read itself records
+/// it as the first session's color (`SettingsManager`), so a run that started
+/// before anything else read the section still draws the right color.
+async fn refresh_chosen_color(app: &AppHandle) {
+    if let Ok(manager) = crate::settings::manager::SettingsManager::new(app.clone()) {
+        if let Err(e) = manager.get_floating_bar_settings().await {
+            tracing::debug!("cursor color: could not read the setting: {}", e);
+        }
     }
 }
 
@@ -521,31 +618,47 @@ mod tests {
     }
 
     #[test]
-    fn the_primary_cursor_wears_the_chosen_color() {
-        // The first session slot, the Claude CLI pink and no color at all
-        // become the setting. The old per-query violet is not listed: it is
-        // also parallel slot 4's color, and that slot keeps its own.
-        for identity in [agent_session_colors::SLOT_0, "#FF2D55", ""] {
-            assert_eq!(
-                cursor_color(identity, agent_cursor_colors::GREEN),
-                agent_cursor_colors::GREEN_HEX
-            );
+    fn a_cursor_wears_its_session_color() {
+        // Whatever the slot, the cursor is the session's color: no slot is
+        // swapped for the Settings color any more (that is slot 0's color).
+        for slot in crate::agents::SESSION_COLOR_SLOTS {
+            assert_eq!(cursor_color(slot), slot);
         }
-        assert_eq!(
-            cursor_color(agent_session_colors::SLOT_0, "nonsense"),
-            agent_cursor_colors::BLUE_HEX
-        );
+        assert_eq!(cursor_color("#ff375f"), "#ff375f");
+        // No color of its own: the first session's color.
+        assert_eq!(cursor_color(""), crate::agents::color_for_slot(0));
     }
 
     #[test]
-    fn parallel_sessions_keep_their_roster_color() {
-        for slot in PARALLEL_SESSION_COLORS {
-            assert_eq!(cursor_color(slot, agent_cursor_colors::PINK), *slot);
-        }
-        assert_eq!(
-            cursor_color(&agent_session_colors::SLOT_3.to_lowercase(), "blue"),
-            agent_session_colors::SLOT_3.to_lowercase()
+    fn the_tag_names_the_session_and_its_step() {
+        let label = cursor_label(
+            Some("Figma export".into()),
+            Some("Clicking Export".into()),
+            AgentSessionStatus::Running,
         );
+        assert_eq!(label.name, "Figma export");
+        assert_eq!(label.step.as_deref(), Some("Clicking Export"));
+        assert!(!label.needs_you);
+
+        // A session with no task name yet, and no step, still says whose it is.
+        let bare = cursor_label(
+            Some("  ".into()),
+            Some(String::new()),
+            AgentSessionStatus::Running,
+        );
+        assert_eq!(bare.name, UNNAMED_SESSION);
+        assert_eq!(bare.step, None);
+
+        // Waiting on the person turns the tag solid and says so.
+        let waiting = cursor_label(
+            Some("Stripe".into()),
+            Some("Sign in".into()),
+            AgentSessionStatus::NeedsInput,
+        );
+        assert!(waiting.needs_you);
+        assert_eq!(waiting.step.as_deref(), Some("needs you: sign in"));
+        let bare_wait = cursor_label(None, None, AgentSessionStatus::NeedsInput);
+        assert_eq!(bare_wait.step.as_deref(), Some("needs you"));
     }
 
     #[test]
@@ -571,10 +684,15 @@ mod tests {
             x: -100.0,
             y: 20.0,
             state: "clicking".into(),
-            color: agent_cursor_colors::BLUE_HEX.into(),
+            color: crate::constants::ui::agent_cursor_colors::BLUE_HEX.into(),
             foreground: false,
             origin_x: -2560.0,
             origin_y: -458.0,
+            label: Some(cursor_label(
+                Some("Figma export".into()),
+                Some("Clicking Export".into()),
+                AgentSessionStatus::NeedsInput,
+            )),
         };
         let v = serde_json::to_value(cursor).unwrap();
         for key in [
@@ -586,10 +704,15 @@ mod tests {
             "foreground",
             "origin_x",
             "origin_y",
+            "label",
         ] {
             assert!(v.get(key).is_some(), "update is missing {key}");
         }
         assert_eq!(v["origin_x"], json!(-2560.0));
+        assert_eq!(
+            v["label"],
+            json!({ "name": "Figma export", "step": "needs you: clicking Export", "needs_you": true })
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { UI } from "@/lib/constants.generated";
 import {
   ARROW_SHAPE,
   INITIAL_OVERLAY_STATE,
@@ -104,7 +105,7 @@ describe("overlay state", () => {
     let s = overlayReducer(INITIAL_OVERLAY_STATE, { type: "update", update: update() });
     s = overlayReducer(s, {
       type: "update",
-      update: update({ agent_id: "s2", color: "#10B981" }),
+      update: update({ agent_id: "s2", color: UI.AGENT_SESSION_COLORS_SLOT_1 }),
     });
     s = overlayReducer(s, { type: "fade", id: "s1" });
     expect(s.cursors.find((c) => c.id === "s1")?.visible).toBe(false);
