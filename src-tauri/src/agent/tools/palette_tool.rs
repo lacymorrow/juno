@@ -11,10 +11,12 @@
 
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
+use crate::agent::tools::attached_image::{read_attached, ATTACHED};
 use crate::agent::tools::path_security::{canonicalize_lenient, sensitive_path_reason};
 use crate::constants::agent;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use tauri::AppHandle;
 use tracing::info;
 
 /// Longest edge of the copy we cluster. 96 px is ~9k pixels: enough to find
@@ -342,7 +344,7 @@ fn definition() -> ToolDefinition {
             "properties": {
                 "image": {
                     "type": "string",
-                    "description": "Path of the attached photo, a screenshot, or a file on disk."
+                    "description": "\"attached\" for a photo the person pasted or attached (it has no path), otherwise a file path."
                 },
                 "n": {
                     "type": "integer",
@@ -367,17 +369,8 @@ fn expand_tilde(input: &str) -> PathBuf {
     }
 }
 
-async fn exec(input: Value) -> Result<Value, String> {
-    let image_arg = input
-        .get("image")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing image".to_string())?;
-    let n = input
-        .get("n")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEFAULT_N);
-
+/// Read an image from disk, refusing anything a photo would never be.
+async fn read_file(image_arg: &str) -> Result<Vec<u8>, String> {
     let path = canonicalize_lenient(&expand_tilde(image_arg));
     // Same deny list every file tool uses: a prompt-injected path must not
     // be able to probe ~/.ssh and friends, even though only colors come back.
@@ -412,6 +405,25 @@ async fn exec(input: Value) -> Result<Value, String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(format!("image is over the {MAX_FILE_BYTES} byte limit"));
     }
+    Ok(bytes)
+}
+
+async fn exec(app: AppHandle, input: Value) -> Result<Value, String> {
+    let image_arg = input
+        .get("image")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing image".to_string())?;
+    let n = input
+        .get("n")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_N);
+
+    let bytes = if image_arg == ATTACHED {
+        read_attached(&app).await?
+    } else {
+        read_file(image_arg).await?
+    };
     // Decoding a 12 MP photo is CPU work; keep it off the async workers.
     let colors = tokio::task::spawn_blocking(move || dominant_colors(&bytes, n))
         .await
@@ -425,8 +437,10 @@ async fn exec(input: Value) -> Result<Value, String> {
 }
 
 /// Register `dominant_colors` with the given tool provider.
-pub async fn register_palette_tool(provider: &mut LocalToolProvider) {
-    provider.register_async_tool(definition(), exec).await;
+pub async fn register_palette_tool(provider: &mut LocalToolProvider, app: AppHandle) {
+    provider
+        .register_async_tool(definition(), move |input| exec(app.clone(), input))
+        .await;
     info!("Registered palette tool: dominant_colors");
 }
 
