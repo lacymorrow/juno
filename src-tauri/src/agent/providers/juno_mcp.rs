@@ -45,15 +45,18 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent::core::AgentError;
 use crate::agent::providers::cli_approval;
-use crate::agent::tools::anthropic_computer_use::{create_versioned_tools, run_computer_action};
+use crate::agent::tools::anthropic_computer_use::{
+    self, create_versioned_tools, run_computer_action,
+};
 use crate::agent::tools::mac_apps;
 use crate::agent::tools::permission_policy::{self, PermissionMode};
 use crate::agent::tools::risk_classifier;
 use crate::agent::tools::schedule_tools;
+use crate::agent::tools::screen_risk::ScreenHazard;
 use crate::agent::tools::settings_tool;
 use crate::agent::tools::tool_versioning::{ApiVersion, ToolVersionConfig};
 use crate::constants::agent::tool_names;
-use crate::state::ToolApprovalRequest;
+use crate::state::{RiskLevel, ToolApprovalRequest};
 
 /// The MCP protocol revision this server speaks.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -488,6 +491,20 @@ async fn call_tool(
         return Err(RpcError::method_not_found(name));
     }
 
+    // The CLI runs MCP tools without prompting, so this is the only ask.
+    let hazard = anthropic_computer_use::screen_hazard_for(name, &arguments, None).await;
+    let in_front = anthropic_computer_use::app_in_front();
+    let mode = permission_mode(app).await;
+    let asked = gate_computer(&arguments, hazard, mode, |request| {
+        cli_approval::ask_person(app, request)
+    })
+    .await;
+    match asked {
+        ComputerGate::Run => {}
+        ComputerGate::Allowed => anthropic_computer_use::return_to_app(in_front).await,
+        ComputerGate::Refused(answer) => return Ok(answer),
+    }
+
     // This task is the whole reason the step needs an owner handed to it: it is
     // an axum task serving a subprocess, so it inherits no session from the turn
     // that asked for the work. Inside the scope the step's rows carry their
@@ -646,6 +663,74 @@ pub(crate) async fn permission_mode_known(app: &tauri::AppHandle) -> Option<Perm
 /// because there the default is weaker than a choice the person may have made.
 pub(crate) async fn permission_mode(app: &tauri::AppHandle) -> PermissionMode {
     permission_mode_known(app).await.unwrap_or_default()
+}
+
+/// What the gate decided about one `computer` call.
+#[derive(Debug, PartialEq)]
+enum ComputerGate {
+    /// Nothing to ask.
+    Run,
+    /// The person was asked and said yes.
+    Allowed,
+    /// The answer to hand back instead of running it.
+    Refused(Value),
+}
+
+/// The `computer` tool's ask: what the keys do ([`risk_classifier`]) and what
+/// the action lands on (`hazard`), the same two the in-process runner reads.
+///
+/// `ask` is a parameter so a test can answer without an app.
+async fn gate_computer<Ask, AskFut>(
+    input: &Value,
+    hazard: Option<ScreenHazard>,
+    mode: PermissionMode,
+    ask: Ask,
+) -> ComputerGate
+where
+    Ask: FnOnce(ToolApprovalRequest) -> AskFut,
+    AskFut: std::future::Future<Output = Option<bool>>,
+{
+    let (risk, description, shown_input) = match hazard {
+        // The input stays off the request: it may be the password.
+        Some(hazard) => (RiskLevel::Critical, hazard.description(), json!({})),
+        None => (
+            risk_classifier::classify_risk("computer", input),
+            permission_policy::describe_action("computer", input),
+            input.clone(),
+        ),
+    };
+    if !permission_policy::requires_approval(mode, &risk, false) {
+        return ComputerGate::Run;
+    }
+    let request = ToolApprovalRequest::new(
+        uuid::Uuid::new_v4().to_string(),
+        "computer".to_string(),
+        shown_input,
+        description.clone(),
+    )
+    .with_risk(risk)
+    .with_timeout(cli_approval::APPROVAL_TIMEOUT_SECS);
+
+    match ask(request).await {
+        Some(true) => {
+            info!("[JunoMCP] Approved: {}", description);
+            ComputerGate::Allowed
+        }
+        Some(false) => {
+            info!("[JunoMCP] Declined: {}", description);
+            ComputerGate::Refused(tool_error(
+                "The person declined, so Juno did not do this. Tell them it was not done; \
+                 they can ask again if they change their mind.",
+            ))
+        }
+        None => {
+            info!("[JunoMCP] No answer in time: {}", description);
+            ComputerGate::Refused(tool_error(
+                "No answer within 60 seconds, so Juno did not do this. Tell the person \
+                 their approval was needed and no answer arrived; they can ask again.",
+            ))
+        }
+    }
 }
 
 /// Run one Mac app tool behind Juno's own permission gate.
@@ -1092,6 +1177,48 @@ mod tests {
             let text = result["content"][0]["text"].as_str().unwrap_or("");
             assert!(text.contains("declined"), "{mode:?}: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_computer_call_never_asks() {
+        for input in [
+            json!({"action": "left_click", "coordinate": [1, 2]}),
+            json!({"action": "type", "text": "hello"}),
+            json!({"action": "key", "text": "cmd+c"}),
+        ] {
+            let gate = gate_computer(&input, None, PermissionMode::AskWhenRisky, |_| async {
+                panic!("asked about an ordinary action")
+            })
+            .await;
+            assert_eq!(gate, ComputerGate::Run, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_field_asks_in_every_mode_without_the_password() {
+        let input = json!({"action": "type", "text": "hunter2"});
+        let gate = gate_computer(
+            &input,
+            Some(ScreenHazard::PasswordField),
+            PermissionMode::DontAsk,
+            |request| async move {
+                assert_eq!(request.description, "Type into a password field");
+                assert_eq!(request.tool_input, json!({}));
+                Some(false)
+            },
+        )
+        .await;
+        assert!(matches!(gate, ComputerGate::Refused(_)));
+    }
+
+    #[tokio::test]
+    async fn a_send_shortcut_asks_in_every_mode_and_runs_once_allowed() {
+        let input = json!({"action": "key", "text": "cmd+Return"});
+        let gate = gate_computer(&input, None, PermissionMode::DontAsk, |_| async {
+            Some(true)
+        })
+        .await;
+        assert_eq!(gate, ComputerGate::Allowed);
     }
 
     #[tokio::test]

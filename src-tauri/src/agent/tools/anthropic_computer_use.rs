@@ -3,6 +3,7 @@
 
 use crate::agent::core::{AgentError, ToolDefinition};
 use crate::agent::implementations::tool_provider::LocalToolProvider;
+use crate::agent::tools::screen_risk::{self, ScreenContext, ScreenHazard};
 use crate::state::AppState;
 use crate::utils::coordinates;
 use crate::utils::permission_validator::{validate_permission, RequiredPermission};
@@ -12,6 +13,7 @@ use super::tool_versioning::{ApiVersion, ToolVersionConfig, ToolVersionManager};
 use crate::utils::coordinate_validation::{
     validate_coordinate_pair, validate_coordinate_parameter, CoordinateValidationError,
 };
+use computer_use_ai_sdk::ax_gate;
 use computer_use_ai_sdk::window_target::PinnedWindow;
 use serde_json::{json, Value};
 use std::fs;
@@ -151,6 +153,134 @@ async fn run_scoped_computer_action(
     }
 
     result
+}
+
+// --- the ask-first gate's look at the screen ---
+
+/// The call in the `computer` tool's shape, for the tools that act on screen.
+fn on_screen_input(tool_name: &str, input: &Value) -> Option<Value> {
+    match tool_name {
+        "computer" => Some(input.clone()),
+        APP_CONTROLS_TOOL => app_controls_to_computer_input(input).ok(),
+        "type_text" => Some(json!({ "action": "type", "text": input["text"] })),
+        "click_focused_element" => Some(json!({ "action": "click_focused" })),
+        _ => None,
+    }
+}
+
+/// What on screen makes this call one to ask about, read now.
+///
+/// Call it right before the action runs, never for a whole batch up front: a
+/// click earlier in the same batch is what puts focus in the password field.
+pub(crate) async fn screen_hazard_for(
+    tool_name: &str,
+    input: &Value,
+    session_id: Option<&str>,
+) -> Option<ScreenHazard> {
+    let input = on_screen_input(tool_name, input)?;
+    // Element ids and the screenshot frame belong to one agent.
+    let screen = coordinates::scoped_to_agent(session_id, screen_context(&input)).await;
+    screen_risk::screen_hazard(&input, &screen)
+}
+
+/// Look up what the action would reach. Aims the way the executor aims, and
+/// reads nothing for actions that press nothing.
+async fn screen_context(input: &Value) -> ScreenContext {
+    let action = input["action"].as_str().unwrap_or("");
+    let clicks = matches!(
+        action,
+        "left_click" | "double_click" | "triple_click" | "left_mouse_down"
+    );
+    let keys = matches!(action, "type" | "key" | "hold_key" | "click_focused");
+    if !clicks && !keys {
+        return ScreenContext::default();
+    }
+
+    let named = resolve_named_window(input).ok().flatten();
+    let mut pin = match &named {
+        Some(w) => Some(PinnedWindow {
+            pid: w.pid,
+            window_id: w.id,
+        }),
+        None => super::ax_targeting::working_window(),
+    };
+
+    // A control named from the latest listing needs no aiming.
+    let element = element_param(input).and_then(|id| {
+        super::ax_targeting::resolve_element(&id, named.as_ref().map(|w| w.id)).ok()
+    });
+    if let Some(resolved) = &element {
+        pin = Some(resolved.pin);
+    }
+    let element = element.map(|resolved| resolved.element);
+
+    let point = if !clicks {
+        None
+    } else if let Some((x, y)) = extract_coordinate(input) {
+        if let (None, Some((pid, window_id))) = (&named, coordinates::current_frame().window()) {
+            pin = Some(PinnedWindow { pid, window_id });
+        }
+        Some(coordinates::transform_to_screen_coordinates(x, y))
+    } else {
+        ax_gate::pointer_location()
+    };
+    let click_pid = point.and_then(|(x, y)| click_target(x, y, pin).map(|(pid, _)| pid));
+
+    let key_pid = keys
+        .then(|| {
+            let remembered = {
+                let _pin = computer_use_ai_sdk::window_target::pin(pin);
+                computer_use_ai_sdk::background::input_target()
+            };
+            typing_target(
+                named.as_ref(),
+                computer_use_ai_sdk::background::is_background_mode(),
+                remembered,
+                frontmost_app_pid(),
+                std::process::id() as i32,
+            )
+            .map(|t| t.pid)
+        })
+        .flatten();
+
+    // AX calls block, up to their timeout on a hung app.
+    tokio::task::spawn_blocking(move || {
+        let element = element.as_ref().map(ax_gate::element_chain);
+        let mut screen = ScreenContext::default();
+        if clicks {
+            screen.pointed = element.unwrap_or_else(|| match (click_pid, point) {
+                (Some(pid), Some((x, y))) => ax_gate::chain_at(pid, x, y),
+                _ => Vec::new(),
+            });
+        } else {
+            screen.focused = element
+                .or_else(|| key_pid.map(ax_gate::focused_chain))
+                .unwrap_or_default();
+            screen.default_button = key_pid.map(ax_gate::default_button).unwrap_or_default();
+        }
+        screen
+    })
+    .await
+    .unwrap_or_else(|e| {
+        warn!("Could not look at the screen before an action: {}", e);
+        ScreenContext::default()
+    })
+}
+
+/// The app in front, to hand back to after a question was answered in Juno.
+pub(crate) fn app_in_front() -> Option<i32> {
+    frontmost_app_pid().filter(|pid| *pid != std::process::id() as i32)
+}
+
+/// Put the app that was in front back there, if answering moved it, so the
+/// approved keystroke reaches the field it was approved for.
+pub(crate) async fn return_to_app(pid: Option<i32>) {
+    let Some(pid) = pid else { return };
+    if frontmost_app_pid() == Some(pid) || computer_use_ai_sdk::background::is_background_mode() {
+        return;
+    }
+    activate_app(pid);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 }
 
 /// A zoom region `(x0, y0, x1, y1)` given in a picture's own pixels, clamped

@@ -642,22 +642,9 @@ fn classify_computer_use_risk(input: &Value) -> RiskLevel {
     let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "screenshot" | "cursor_position" => RiskLevel::Low,
-        "key" => {
-            let text = input
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            // Destructive key combos
-            if text.contains("ctrl+alt+delete")
-                || text.contains("cmd+q")
-                || text.contains("super+delete")
-            {
-                RiskLevel::High
-            } else {
-                RiskLevel::Low
-            }
-        }
+        // What the keys do on their own. What a click or a keystroke lands on
+        // needs the screen, and is judged per call in `screen_risk`.
+        "key" | "hold_key" => crate::agent::tools::screen_risk::key_combo_risk(input),
         _ => RiskLevel::Low,
     }
 }
@@ -739,7 +726,9 @@ fn classify_form_fill_risk(input: &Value) -> RiskLevel {
     {
         RiskLevel::Critical
     } else {
-        RiskLevel::Low
+        // Medium, not Low: "Ask me first" promises to ask before typing into a
+        // page, and the default mode still lets it through.
+        RiskLevel::Medium
     }
 }
 
@@ -1071,7 +1060,7 @@ mod tests {
             "safari_type_text",
             &json!({"element_id": 3, "text": "hello world"}),
         );
-        assert_eq!(r, RiskLevel::Low);
+        assert_eq!(r, RiskLevel::Medium);
     }
 
     #[test]
