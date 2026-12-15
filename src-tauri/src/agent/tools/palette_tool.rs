@@ -166,7 +166,7 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
             )
         })
         .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
     out.into_iter().map(|(_, c)| c).collect()
 }
 
