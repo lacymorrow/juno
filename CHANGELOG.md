@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.346] - 2026-12-15
+
+### Fixed
+
+- **agents:** scope the CLI cursor sweep's exit check and pin its contract (LAC-10040) (#1248) (d57c37d3)
+
 ## [0.8.345] - 2026-12-15
 
 ### Changed
@@ -2277,7 +2283,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.345...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.346...HEAD
+[0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346
 [0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
 [0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
 [0.8.343]: https://github.com/lacymorrow/juno/compare/cua-v0.8.342...v0.8.343
