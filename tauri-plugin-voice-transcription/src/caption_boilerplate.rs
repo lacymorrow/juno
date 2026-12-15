@@ -247,7 +247,10 @@ impl TimedSegment {
 /// stops, so slack at the start would let the speech protect it; slack at the
 /// end of the last segment runs off the buffer and changes nothing. Only the
 /// burst check sees it: the span the rate is judged on is whisper's own.
-const VOICED_END_SLACK_MS: i64 = 500;
+///
+/// Ten times the observed jitter and no more: every extra millisecond lets real
+/// speech that follows an invented segment vouch for it.
+const VOICED_END_SLACK_MS: i64 = 200;
 /// Sample rate of the buffer whisper decodes.
 const SAMPLE_RATE: i64 = 16_000;
 /// Analysis window for the burst check: 100 ms.
@@ -525,6 +528,18 @@ mod tests {
         // end only, so the words before cannot vouch for it.
         let clip = runs(&[(1_000, 0.1), (3_000, 0.001)]);
         let s = TimedSegment::from_whisper(" Thank you.", Some(100), Some(400), &clip);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
+    }
+
+    #[test]
+    fn speech_shortly_after_a_stock_phrase_does_not_protect_it() {
+        // Invented over the quiet between two utterances, ending 200 ms before
+        // the second one starts.
+        let clip = runs(&[(1_000, 0.1), (2_400, 0.001), (1_000, 0.1)]);
+        // A 500 ms slack would have reached into the next utterance.
+        assert!(span_has_voiced_burst(&clip, 1_000, 3_700));
+        let s = TimedSegment::from_whisper(" Thank you.", Some(100), Some(320), &clip);
         assert!(!s.voiced);
         assert!(is_invented(&s));
     }

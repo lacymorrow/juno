@@ -369,7 +369,8 @@ impl ParakeetSession {
         // Partials, segments and finals all come through here. Juno's name is
         // the only thing rewritten; Whisper's artifact filters do not apply.
         // The quiet edges go first: a long one hides a quiet word from the
-        // model's per-band scaling (see `trim_quiet_edges`).
+        // model's per-band scaling (see `trim_quiet_edges`). The session's
+        // audio is 16 kHz.
         model
             .transcribe(trim_quiet_edges(audio, 16_000))
             .map(|text| correct_name_mishearings(&text))
