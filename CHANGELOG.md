@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.345] - 2026-12-15
+
+### Changed
+
+- **continuation:** drop the unread responses map, comment the emit-failure path (LAC-10197) (#1259) (228105a4)
+
+### Fixed
+
+- **image:** ImageCard explains an unresolvable path and never shows the old picture; test the decode limit and EXIF orientation (LAC-8891) (#1247) (77fdbd6f)
+
 ## [0.8.344] - 2026-12-11
 
 ### Fixed
@@ -2267,7 +2277,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.344...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.345...HEAD
+[0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
 [0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
 [0.8.343]: https://github.com/lacymorrow/juno/compare/cua-v0.8.342...v0.8.343
 [0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
