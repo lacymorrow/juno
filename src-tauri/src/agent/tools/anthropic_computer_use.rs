@@ -272,6 +272,23 @@ pub(crate) fn app_in_front() -> Option<i32> {
     frontmost_app_pid().filter(|pid| *pid != std::process::id() as i32)
 }
 
+/// After "Allow": hand the front back, then look again. True only if the action
+/// still lands on what was asked about. The wait can be a minute long, and a
+/// password must not follow focus somewhere else.
+pub(crate) async fn still_lands_on(
+    approved: &ScreenHazard,
+    in_front: Option<i32>,
+    tool_name: &str,
+    input: &Value,
+    session_id: Option<&str>,
+) -> bool {
+    return_to_app(in_front).await;
+    screen_hazard_for(tool_name, input, session_id)
+        .await
+        .as_ref()
+        == Some(approved)
+}
+
 /// Put the app that was in front back there, if answering moved it, so the
 /// approved keystroke reaches the field it was approved for.
 pub(crate) async fn return_to_app(pid: Option<i32>) {

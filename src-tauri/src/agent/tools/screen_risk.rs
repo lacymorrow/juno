@@ -159,6 +159,10 @@ const CONTROL_ROLES: &[&str] = &[
 /// mail subject that happens to start with "Send".
 const MAX_LABEL_WORDS: usize = 5;
 
+// Matching the first word over-asks on purpose ("Send feedback" sends
+// something, "Delete filter" deletes something). A needless question costs a
+// click; a missed one can't be taken back.
+
 fn reads_as_hazard(label: &str) -> bool {
     // Web labels carry direction marks and shortcut hints: Gmail's button is
     // "Send ‪(⌘Enter)‬".

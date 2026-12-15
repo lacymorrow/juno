@@ -495,13 +495,27 @@ async fn call_tool(
     let hazard = anthropic_computer_use::screen_hazard_for(name, &arguments, None).await;
     let in_front = anthropic_computer_use::app_in_front();
     let mode = permission_mode(app).await;
-    let asked = gate_computer(&arguments, hazard, mode, |request| {
+    let asked = gate_computer(&arguments, hazard.clone(), mode, |request| {
         cli_approval::ask_person(app, request)
     })
     .await;
     match asked {
         ComputerGate::Run => {}
-        ComputerGate::Allowed => anthropic_computer_use::return_to_app(in_front).await,
+        ComputerGate::Allowed => match &hazard {
+            Some(approved) => {
+                if !anthropic_computer_use::still_lands_on(
+                    approved, in_front, name, &arguments, None,
+                )
+                .await
+                {
+                    return Ok(tool_error(
+                        "The screen changed while Juno was waiting, so it did not do this. \
+                         Take a screenshot and look again.",
+                    ));
+                }
+            }
+            None => anthropic_computer_use::return_to_app(in_front).await,
+        },
         ComputerGate::Refused(answer) => return Ok(answer),
     }
 

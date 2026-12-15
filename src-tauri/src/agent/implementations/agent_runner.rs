@@ -628,8 +628,8 @@ where
 
             // What the action lands on is only knowable now: an earlier call in
             // this batch may be what put focus in a password field.
-            if !self.check_screen(tool_call, cancel_rx).await? {
-                self.record_declined(batch, start_index, i, tool_results_cache)
+            if let Some(why) = self.check_screen(tool_call, cancel_rx).await? {
+                self.record_declined(why, batch, start_index, i, tool_results_cache)
                     .await?;
                 return Ok(true);
             }
@@ -996,14 +996,15 @@ where
     }
 
     /// Ask before one on-screen action that types a password or presses a
-    /// control that sends, deletes or spends (`screen_risk`). True to run it.
+    /// control that sends, deletes or spends (`screen_risk`). `None` to run it,
+    /// otherwise why not, for the model.
     ///
     /// Every mode asks and no standing grant covers it.
     async fn check_screen(
         &self,
         tool_call: &crate::agent::core::ToolCall,
         cancel_rx: &crate::state::CancelReceiver,
-    ) -> Result<bool, AgentError> {
+    ) -> Result<Option<&'static str>, AgentError> {
         use crate::agent::tools::anthropic_computer_use as computer;
 
         let session_id = self.session_id.as_ref().map(|id| id.as_str().to_string());
@@ -1011,7 +1012,7 @@ where
             computer::screen_hazard_for(&tool_call.name, &tool_call.input, session_id.as_deref())
                 .await
         else {
-            return Ok(true);
+            return Ok(None);
         };
 
         let description = hazard.description();
@@ -1023,8 +1024,12 @@ where
             description.clone(),
         )
         .with_risk(crate::state::RiskLevel::Critical)
-        .with_timeout(60)
-        .with_conversation(session_id.unwrap_or_else(crate::state::default_conversation_key));
+        .with_timeout(crate::agent::providers::cli_approval::APPROVAL_TIMEOUT_SECS)
+        .with_conversation(
+            session_id
+                .clone()
+                .unwrap_or_else(crate::state::default_conversation_key),
+        );
         let event = serde_json::json!({
             "tool_name": request.tool_name,
             "tool_id": request.tool_id,
@@ -1041,17 +1046,26 @@ where
 
         log::info!("Waiting for user approval: {}", description);
         let in_front = computer::app_in_front();
-        let allowed =
-            self.await_approval(request, event, cancel_rx).await? == ApprovalOutcome::Allowed;
-        if allowed {
-            computer::return_to_app(in_front).await;
+        if self.await_approval(request, event, cancel_rx).await? != ApprovalOutcome::Allowed {
+            return Ok(Some("Juno did not run this: it was not allowed"));
         }
-        Ok(allowed)
+        let still_there = computer::still_lands_on(
+            &hazard,
+            in_front,
+            &tool_call.name,
+            &tool_call.input,
+            session_id.as_deref(),
+        )
+        .await;
+        Ok((!still_there).then_some(
+            "Juno did not run this: the screen changed while it was waiting. Look again",
+        ))
     }
 
-    /// Record the call the person did not allow, and the ones behind it.
+    /// Record the call the gate stopped, and the ones behind it.
     async fn record_declined(
         &mut self,
+        why: &str,
         batch: &[crate::agent::core::ToolCall],
         start_index: usize,
         declined_index: usize,
@@ -1067,7 +1081,7 @@ where
             call_id: tool_call.id.clone(),
             output: serde_json::json!({
                 "is_error": true,
-                "error": "Juno did not run this: it was not allowed",
+                "error": why,
             }),
         });
         if let Some(slot) = tool_results_cache.get_mut(start_index + declined_index) {

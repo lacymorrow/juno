@@ -36,11 +36,15 @@ mod imp {
     use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
+    /// A hung app must not hang the agent with it. The timeout belongs to one
+    /// element, so each one read gets it.
+    fn bounded(element: AXUIElement) -> AXUIElement {
+        let _ = element.set_messaging_timeout(1.0);
+        element
+    }
+
     fn app(pid: i32) -> AXUIElement {
-        let app = AXUIElement::application(pid);
-        // A hung app must not hang the agent with it.
-        let _ = app.set_messaging_timeout(1.0);
-        app
+        bounded(AXUIElement::application(pid))
     }
 
     fn string(element: &AXUIElement, attr: AXAttribute<CFString>) -> Option<String> {
@@ -56,6 +60,7 @@ mod imp {
             .attribute(&AXAttribute::<CFType>::new(&CFString::new(name)))
             .ok()
             .and_then(|value| value.downcast::<AXUIElement>())
+            .map(bounded)
     }
 
     fn static_value(element: &AXUIElement) -> Option<String> {
@@ -71,6 +76,7 @@ mod imp {
         let children = element.attribute(&AXAttribute::children()).ok()?;
         let mut words = Vec::new();
         for child in children.iter().take(8) {
+            let child = bounded((*child).clone());
             let role = string(&child, AXAttribute::role()).unwrap_or_default();
             let found = if role == "AXStaticText" {
                 static_value(&child).or_else(|| string(&child, AXAttribute::title()))
@@ -102,11 +108,11 @@ mod imp {
 
     pub(crate) fn chain(element: AXUIElement) -> Vec<AxNode> {
         let mut chain = Vec::new();
-        let mut current = element;
+        let mut current = bounded(element);
         for _ in 0..=MAX_ANCESTORS {
             chain.push(node(&current));
             match current.attribute(&AXAttribute::parent()) {
-                Ok(parent) => current = parent,
+                Ok(parent) => current = bounded(parent),
                 Err(_) => break,
             }
         }
