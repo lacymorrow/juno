@@ -1353,9 +1353,7 @@ mod tests {
         let session = registry.create("desktop".into()).await.expect("created");
         session.set_title(Some("Figma export".into()));
         session.set_status(AgentSessionStatus::Running).await;
-        session
-            .set_current_action(Some("Clicking Export".into()))
-            .await;
+        session.begin_action("Clicking Export".into());
 
         let id = session.id().as_str().to_string();
         let mut cursors = HashMap::new();
@@ -1407,9 +1405,7 @@ mod tests {
         let registry = AgentSessionRegistry::new(4, arbiter());
         let session = registry.create("desktop".into()).await.expect("created");
         session.set_status(AgentSessionStatus::Running).await;
-        session
-            .set_current_action(Some("Clicking Export".into()))
-            .await;
+        session.begin_action("Clicking Export".into());
         let id = session.id().as_str().to_string();
         let mut cursors = HashMap::new();
         cursors.insert(
@@ -1429,7 +1425,7 @@ mod tests {
 
         // A new step updates the tag but sends nothing.
         assert!(relabel(&mut cursors, &registry.list().await).is_empty());
-        session.set_current_action(Some("Typing".into())).await;
+        session.begin_action("Typing".into());
         assert!(relabel(&mut cursors, &registry.list().await).is_empty());
         let kept = cursors[&id].label.clone().expect("tag kept current");
         assert_eq!(kept.step.as_deref(), Some("Typing"));
