@@ -1,6 +1,6 @@
 # Dictation accuracy
 
-Juno scores its dictation on 34 fixed English clips (627 words). The score
+Juno scores its dictation on 37 fixed English clips (639 words). The score
 answers one question about a change: did it make dictation better or worse?
 
 Eight of the clips test the filter that drops the "Thank you." Whisper invents
@@ -9,6 +9,9 @@ for a silent hold (`caption_boilerplate.rs`). Two are a quiet speaker saying
 holds with no speech in them (a cough, a sigh, a breath, typing, heavy
 breathing, a laptop keyboard) and an empty reference, so any word typed over
 them counts against the row.
+
+Three more test short input: a word after a pause cut, a word on its own, and
+a tap on the desk with no speech.
 
 ## Run it
 
