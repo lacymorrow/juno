@@ -393,6 +393,8 @@ pub fn release(app: &AppHandle, agent_id: &str) {
 /// A CLI cursor that is spared because it is still fresh is not forgotten: a
 /// sweep re-checks it until it goes idle, and its `release` is what runs the
 /// teardown (held button, bar stacking, overlay hide) once nobody is left.
+///
+/// A query that panics never gets here; the next query end reaps what it left.
 pub fn release_transient(app: &AppHandle) {
     if release_where(app, releasable_at_query_end) {
         arm_transient_sweep(app);
