@@ -1521,6 +1521,7 @@ async fn run_element_action(
     let (mut center_x, mut center_y) = resolved.screen_center();
     ax_targeting::set_working_window(pin);
 
+    use computer_use_ai_sdk::ax_reach::PointerTarget;
     use computer_use_ai_sdk::click_verify::{ClickKind, Verdict};
     let fingerprint_of = Some((pin.pid, pin.window_id));
 
@@ -1593,7 +1594,6 @@ async fn run_element_action(
                     )));
                 }
             };
-            use computer_use_ai_sdk::ax_reach::PointerTarget;
             match reached {
                 PointerTarget::Point { x, y, scrolled } => {
                     (center_x, center_y) = (x, y);
