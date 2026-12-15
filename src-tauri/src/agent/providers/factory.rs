@@ -730,8 +730,7 @@ impl BrainFactory {
 
         // Register image generation + editing tools (LAC-4206). Both declare
         // the `image_edits` entitlement; LAC-4134 wires the hook.
-        crate::agent::tools::image_tools::register_image_tools(provider, app_handle.clone())
-            .await;
+        crate::agent::tools::image_tools::register_image_tools(provider, app_handle.clone()).await;
 
         // Register the local palette tool (LAC-4184): free, no key, no network.
         crate::agent::tools::palette_tool::register_palette_tool(provider, app_handle.clone())

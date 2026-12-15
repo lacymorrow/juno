@@ -93,7 +93,10 @@ mod tests {
     #[test]
     fn no_photo_and_a_non_image_are_errors() {
         assert!(latest_attached(&[message(Role::User, None)]).is_err());
-        let text = [message(Role::User, Some(vec!["data:text/plain;base64,AQID"]))];
+        let text = [message(
+            Role::User,
+            Some(vec!["data:text/plain;base64,AQID"]),
+        )];
         assert!(latest_attached(&text).is_err());
     }
 }
