@@ -11,11 +11,9 @@
 
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
-use crate::agent::tools::attached_image::{read_attached, ATTACHED};
-use crate::agent::tools::path_security::{canonicalize_lenient, sensitive_path_reason};
+use crate::agent::tools::attached_image::read_source;
 use crate::constants::agent;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use tauri::AppHandle;
 use tracing::info;
 
@@ -28,9 +26,6 @@ const MAX_N: usize = 10;
 const ITERATIONS: usize = 12;
 const MAX_DECODE_EDGE: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
-/// Largest file we read at all. A 48 MP HEIC-turned-PNG is ~100 MB; past
-/// this the bytes are not a photo someone pasted.
-const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// A cluster under this share of the frame is noise (a lamp highlight, a
 /// stray pixel), not a color anyone would paint with.
 const MIN_SHARE_PCT: f32 = 1.0;
@@ -361,53 +356,6 @@ fn definition() -> ToolDefinition {
     }
 }
 
-fn expand_tilde(input: &str) -> PathBuf {
-    match (input.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ if input == "~" => dirs::home_dir().unwrap_or_else(|| PathBuf::from(input)),
-        _ => PathBuf::from(input),
-    }
-}
-
-/// Read an image from disk, refusing anything a photo would never be.
-async fn read_file(image_arg: &str) -> Result<Vec<u8>, String> {
-    let path = canonicalize_lenient(&expand_tilde(image_arg));
-    // Same deny list every file tool uses: a prompt-injected path must not
-    // be able to probe ~/.ssh and friends, even though only colors come back.
-    if let Some(reason) = sensitive_path_reason(&path) {
-        return Err(format!("refusing to read that image: {reason}"));
-    }
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("read image: {e}"))?;
-    // A device or FIFO reports length 0 and then reads forever.
-    if !meta.is_file() {
-        return Err("the image path is not a regular file".to_string());
-    }
-    let size = meta.len();
-    if size > MAX_FILE_BYTES {
-        return Err(format!(
-            "image is {size} bytes, over the {MAX_FILE_BYTES} byte limit"
-        ));
-    }
-    // `take` also bounds a file that grew between the check and the read.
-    let mut bytes = Vec::new();
-    {
-        use tokio::io::AsyncReadExt as _;
-        tokio::fs::File::open(&path)
-            .await
-            .map_err(|e| format!("read image: {e}"))?
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| format!("read image: {e}"))?;
-    }
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("image is over the {MAX_FILE_BYTES} byte limit"));
-    }
-    Ok(bytes)
-}
-
 async fn exec(app: AppHandle, input: Value) -> Result<Value, String> {
     let image_arg = input
         .get("image")
@@ -419,11 +367,7 @@ async fn exec(app: AppHandle, input: Value) -> Result<Value, String> {
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_N);
 
-    let bytes = if image_arg == ATTACHED {
-        read_attached(&app).await?
-    } else {
-        read_file(image_arg).await?
-    };
+    let bytes = read_source(&app, image_arg).await?;
     // Decoding a 12 MP photo is CPU work; keep it off the async workers.
     let colors = tokio::task::spawn_blocking(move || dominant_colors(&bytes, n))
         .await
