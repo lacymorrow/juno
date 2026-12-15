@@ -1,8 +1,19 @@
 //! Which screen-capture API is safe to call on the host this build is running on.
 //!
-//! `SCScreenshotManager` arrived in macOS 14.0. Juno's `minimumSystemVersion`
-//! is 12.3, so the app runs on hosts where that class does not exist, and
-//! nothing below this module can discover that at runtime:
+//! `SCScreenshotManager` arrived in macOS 14.0, which is exactly Juno's
+//! `minimumSystemVersion` (LAC-9424 raised it there from 12.3). The margin is
+//! therefore zero rather than negative, and this check still has to happen,
+//! for two reasons that outlive the floor:
+//!
+//! - `LSMinimumSystemVersion` is enforced by LaunchServices, not by the
+//!   binary. Running the executable inside the bundle directly skips it
+//!   entirely, which is what CI and `cargo run` do.
+//! - `host_macos_major()` can answer `None` — a renamed sysctl, a parse that
+//!   stops working, the `10.16` compatibility shim. `None` must pick
+//!   CoreGraphics, and that decision lives here.
+//!
+//! Do not delete this module because the floor now covers it. Nothing below it
+//! can discover the host version at runtime:
 //!
 //! - The `screencapturekit` crate reaches `SCScreenshotManager` through a Swift
 //!   bridge whose entry point is annotated `@available(macOS 14.0, *)` with no
@@ -200,7 +211,9 @@ mod tests {
 
     #[test]
     fn hosts_below_macos_14_get_coregraphics() {
-        // 12.3 is Juno's declared floor; 13 is the other version in range.
+        // Both are below Juno's 14.0 floor, so neither should be reachable
+        // through a normal launch. They stay tested because the floor is a
+        // LaunchServices check, not a property of the binary.
         assert_eq!(capture_backend_for(Some(12)), CaptureBackend::CoreGraphics);
         assert_eq!(capture_backend_for(Some(13)), CaptureBackend::CoreGraphics);
     }
@@ -253,8 +266,8 @@ mod tests {
     fn the_host_reports_its_own_macos_major() {
         let major = host_macos_major().expect("the host must report a macOS major version");
         assert!(
-            major >= 12,
-            "macOS major read as {major}, which is below Juno's own floor of 12.3"
+            major >= 14,
+            "macOS major read as {major}, which is below Juno's own floor of 14.0"
         );
     }
 

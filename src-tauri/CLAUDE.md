@@ -559,7 +559,7 @@ constraint and crashed Juno on the first drag (`EXC_BAD_ACCESS at 0x8` in
 
 ### Escape Key Management
 - Register escape key ONLY during agent execution
-- Register at start of `submit_query`, which is the only agent entry point
+- The run registers it in `execute_agent_internal` (`anthropic.rs`). Every run gets there through `run_turn`, whether it came from `submit_query`, `submit_person_message` or the message queue, so do not register in an entry point
 - Always unregister on **every** exit path — completion, error, cancellation, AND early returns
 
 ### Deadlock Prevention

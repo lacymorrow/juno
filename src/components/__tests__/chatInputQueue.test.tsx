@@ -1,0 +1,56 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { ChatInput } from "@/components/chat/ChatInput";
+import { TooltipProvider } from "@/components/ui/tooltip";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})), emit: vi.fn() }));
+vi.mock("@/contexts/SettingsContext", () => ({
+  useSettingsContext: () => ({
+    providers: [],
+    formData: {},
+    activeProvider: "",
+    agentMode: "single",
+    isLoading: false,
+  }),
+}));
+
+describe("ChatInput while Juno works", () => {
+  const draw = (isProcessing: boolean, onSubmit = vi.fn(), onStop = vi.fn()) => {
+    render(
+      <TooltipProvider>
+      <ChatInput
+        query="and then open Mail"
+        isProcessing={isProcessing}
+        canSubmit
+        onQueryChange={() => {}}
+        onSubmit={onSubmit}
+        onStop={onStop}
+      />
+      </TooltipProvider>,
+    );
+    return { onSubmit, onStop };
+  };
+
+  it("keeps the box enabled and sends on Enter", async () => {
+    const { onSubmit, onStop } = draw(true);
+    const box = screen.getByPlaceholderText("Type your next message...");
+    expect((box as HTMLTextAreaElement).disabled).toBe(false);
+    fireEvent.keyDown(box, { key: "Enter" });
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledWith("and then open Mail", []));
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
+  it("offers Stop beside Send, only while working", () => {
+    const { onStop } = draw(true);
+    expect(screen.getByLabelText("Send when Juno is done")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Stop"));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("has one button at rest", () => {
+    draw(false);
+    expect(screen.queryByLabelText("Stop")).toBeNull();
+    expect(screen.getByLabelText("Submit")).toBeTruthy();
+  });
+});

@@ -29,6 +29,7 @@ pub mod ax_text;
 pub mod background;
 pub mod click_verify;
 pub mod element;
+pub mod element_snapshots;
 mod errors;
 pub mod input_tier;
 mod locator;

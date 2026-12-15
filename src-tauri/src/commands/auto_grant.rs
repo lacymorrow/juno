@@ -58,7 +58,9 @@ fn find_system_settings_window_bounds() -> Option<(f64, f64, f64, f64)> {
         }
     };
 
-    // System Settings is named "System Settings" on macOS Ventura+ and "System Preferences" on Monterey.
+    // "System Settings" since macOS Ventura. The older "System Preferences"
+    // name is below Juno's floor, but a name lookup that cannot match is free
+    // and dropping it buys nothing.
     for name in ["System Settings", "System Preferences"] {
         if let Ok(app) = desktop.application(name) {
             // First child of the application is typically its main window.

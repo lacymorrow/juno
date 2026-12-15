@@ -47,6 +47,21 @@ fn on_became_active(app: &AppHandle) {
     }
 }
 
+/// Make Juno the active app: someone launched her again.
+#[cfg(target_os = "macos")]
+pub fn activate(app: &AppHandle) {
+    use cocoa::base::{id, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    let dispatched = app.run_on_main_thread(|| unsafe {
+        let ns_app: id = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+    });
+    if let Err(e) = dispatched {
+        tracing::warn!("[AppActivation] Could not activate Juno: {e}");
+    }
+}
+
 /// Start watching for Juno becoming the active app. Once, from setup.
 #[cfg(target_os = "macos")]
 pub fn watch(app: &AppHandle) {

@@ -236,6 +236,32 @@ pub async fn climb_chat_ladder(app: &AppHandle, surface: ChatSurface) {
     }
 }
 
+/// Someone opened Juno while it was running. The Dock icon climbs the same
+/// ladder as the tray icon, one rung per click; from hidden, Juno comes back as
+/// the bar's text input.
+pub async fn answer_reopen(app: &AppHandle) {
+    let surface = active_chat_surface(app);
+    climb_chat_ladder(app, surface).await;
+    // In menu-bar-only mode this is usually someone hunting for an app they
+    // cannot see. Count it, and say where Juno went.
+    crate::commands::dock_icon::handle_reopen(app);
+}
+
+/// A second launch: what a Dock click does, plus becoming the active app, which
+/// the Dock does by itself.
+pub fn come_forward(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Still starting: the bar is about to put itself up, and showing it
+        // early would skip its placing and its reveal.
+        if onboarding_is_open(&app) || crate::intro::bar_has_appeared() {
+            answer_reopen(&app).await;
+        }
+        #[cfg(target_os = "macos")]
+        crate::platform::app_activation::activate(&app);
+    });
+}
+
 /// Escape in the big chat: one rung down, to the floating chat.
 ///
 /// Returns whether it stepped. Running work comes off the stack first, and the

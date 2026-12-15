@@ -94,7 +94,14 @@ export function dotLabel(
     driving = false,
     voicePaused = false,
     loading = false,
-  }: { driving?: boolean; voicePaused?: boolean; loading?: boolean } = {},
+    step = null,
+  }: {
+    driving?: boolean;
+    voicePaused?: boolean;
+    loading?: boolean;
+    /** The step Juno is on, from `stepLine`. Beats "Working" when there is one. */
+    step?: string | null;
+  } = {},
 ): string {
   if (driving) return "Juno is using the pointer";
   switch (state) {
@@ -110,7 +117,7 @@ export function dotLabel(
   if (connectivity && isDown(connectivity)) return connectivity.label;
   if (loading && isResting(state)) return "Getting ready";
   if (state === UI.BAR_STATES_TRANSCRIBING) return "Transcribing";
-  if (WORKING_STATES.includes(state)) return "Working";
+  if (WORKING_STATES.includes(state)) return step ?? "Thinking…";
   if (state === UI.BAR_STATES_SPEAKING) return "Speaking";
   const connected = connectivity?.label ?? "Connected";
   return voicePaused ? `${connected}, wake phrase paused` : connected;

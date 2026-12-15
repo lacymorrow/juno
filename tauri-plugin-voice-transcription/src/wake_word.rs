@@ -345,7 +345,7 @@ pub(crate) fn phonetic_key(word: &str) -> String {
 ///
 /// Two rows rather than a full matrix: these are single words, but this runs on
 /// every transcription the always-listening loop produces.
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
 

@@ -210,6 +210,8 @@ pub(crate) fn reply_message(text: &str, interrupted: bool) -> Option<Message> {
         tool_call_id: None,
         name: None,
         images: None,
+        success: None,
+        stopped: None,
     })
 }
 
@@ -420,6 +422,27 @@ pub fn parse_chat_export(json: &str) -> Result<Vec<Message>, String> {
     Ok(messages)
 }
 
+/// `messages` as a chat export file, the shape [`parse_chat_export`] reads.
+/// System messages stay behind: they are Juno's, not the conversation.
+pub fn chat_export_json(messages: &[Message]) -> Result<String, String> {
+    let mut conversation = Vec::new();
+    for message in messages.iter().filter(|m| m.role != Role::System) {
+        for mut shown in to_ui_messages(std::slice::from_ref(message)) {
+            if let (Role::User, Some(images)) = (&message.role, &message.images) {
+                shown["images"] = serde_json::json!(images);
+            }
+            conversation.push(shown);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": "1.0",
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "metadata": { "total_messages": conversation.len(), "export_type": "filtered" },
+        "conversation": conversation,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 /// Save `messages` as a new conversation and return its id.
 pub fn create(app: &AppHandle, messages: &[Message]) -> Result<String, String> {
     let id = new_id();
@@ -499,7 +522,36 @@ pub fn delete(app: &AppHandle, id: &str) -> Result<(), String> {
 /// reloaded conversation drops straight into the UI. The backend keeps only
 /// role/content/tool-calls, so a reload shows text, tool calls and results, but
 /// not thinking blocks or per-tool screenshots (those are frontend-only).
+///
+/// Steps are left as stored: a request with no result stays open. Use
+/// [`to_ui_messages_for`] when the conversation is not running.
 pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    to_ui_messages_for(messages, false)
+}
+
+/// [`to_ui_messages`], optionally closing the steps nobody will ever answer.
+///
+/// Every request gets exactly one terminal result, and Rust guarantees it
+/// (LAC-9644). The one case the live emitters cannot cover is Juno itself
+/// quitting or crashing mid-step. So when the conversation is **not running**
+/// (`close_open_steps`), a stored request with no matching result loads with a
+/// `stopped` result materialized right after it, before the rows reach the
+/// page. A running conversation is left alone: its open step is genuinely open.
+///
+/// **Recomputed on every load, never persisted.** The synthetic `stopped` row
+/// is not written to the store, so a real result that reaches the store later
+/// replaces it on the next load: the store stays the truth, and there is no
+/// window where a "registry says not running" check races a resume that is
+/// still starting. "Running" is the backend turn registry, the flag
+/// `handle_agent_execution_state_transition` writes together with `agent-active`
+/// (`AppState::is_agent_executing`), never a UI flag; it is set when a turn
+/// starts, so a resume that is starting already counts as running.
+pub fn to_ui_messages_for(messages: &[Message], close_open_steps: bool) -> Vec<serde_json::Value> {
+    let answered: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|m| matches!(m.role, Role::Tool))
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
     let mut out = Vec::new();
     for m in messages {
         match m.role {
@@ -519,28 +571,95 @@ pub fn to_ui_messages(messages: &[Message]) -> Vec<serde_json::Value> {
                             "tool_name": call.name,
                             "tool_args": call.input,
                             "tool_id": call.id,
+                            "tool_use_id": call.id,
+                            "title": crate::agent::tool_title::step_title(&call.name, &call.input),
                         }));
+                        if close_open_steps && !answered.contains(call.id.as_str()) {
+                            out.push(serde_json::json!({
+                                "role": "tool_call_result",
+                                "content": "",
+                                "tool_name": call.name,
+                                "tool_output": { "stopped": true },
+                                "tool_id": call.id,
+                                "tool_use_id": call.id,
+                                "success": false,
+                                "stopped": true,
+                            }));
+                        }
                     }
                 }
             }
-            Role::Tool => out.push(serde_json::json!({
-                "role": "tool_call_result",
-                "content": m.content,
-                "tool_name": m.name,
-                "tool_output": m.content,
-                "tool_id": m.tool_call_id,
-                "success": true,
-            })),
+            Role::Tool => {
+                let mut row = serde_json::json!({
+                    "role": "tool_call_result",
+                    "content": m.content,
+                    "tool_name": m.name,
+                    "tool_output": m.content,
+                    "tool_id": m.tool_call_id,
+                    "tool_use_id": m.tool_call_id,
+                });
+                // Carried only when stored. A legacy row has neither field and
+                // loads without them, so the page draws it neutral (LAC-9645).
+                if let Some(success) = m.success {
+                    row["success"] = serde_json::json!(success);
+                }
+                if let Some(stopped) = m.stopped {
+                    row["stopped"] = serde_json::json!(stopped);
+                }
+                out.push(row);
+            }
         }
     }
     out
 }
 
 /// Emit the reloaded conversation to the frontend so it repopulates the chat.
-pub fn emit_loaded(app: &AppHandle, messages: &[Message]) -> Result<(), String> {
+///
+/// `agent_running`: a turn is in flight, so an unanswered step is still open.
+/// Otherwise it is closed as `stopped` on the way out (see [`to_ui_messages_for`]).
+pub fn emit_loaded(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+) -> Result<(), String> {
+    emit_loaded_at(app, messages, agent_running, None)
+}
+
+/// Whether a UI row is something a person said or Juno answered (the rows a
+/// search can match), as opposed to a tool step.
+pub(crate) fn is_spoken_row(row: &serde_json::Value) -> bool {
+    matches!(
+        row.get("role").and_then(|r| r.as_str()),
+        Some("user") | Some("assistant")
+    )
+}
+
+/// Row index (in the payload sent to the chat, which indexes its conversation
+/// array 1:1 and puts it in `data-message-index`) of the `n`th user or
+/// assistant row.
+pub(crate) fn focus_row_index(rows: &[serde_json::Value], n: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| is_spoken_row(row))
+        .nth(n)
+        .map(|(i, _)| i)
+}
+
+/// Same, and ask the chat to bring one message into view (a search hit's match).
+/// `focus_ordinal` counts user and assistant rows only, which does not move when
+/// `to_ui_messages_for` adds "stopped" rows; it is resolved to a row of the
+/// payload actually sent, so the chat scrolls to the right one either way.
+pub fn emit_loaded_at(
+    app: &AppHandle,
+    messages: &[Message],
+    agent_running: bool,
+    focus_ordinal: Option<usize>,
+) -> Result<(), String> {
+    let rows = to_ui_messages_for(messages, !agent_running);
+    let focus_index = focus_ordinal.and_then(|n| focus_row_index(&rows, n));
     app.emit(
         events::messages::CONVERSATION_LOADED,
-        serde_json::json!({ "messages": to_ui_messages(messages) }),
+        serde_json::json!({ "messages": rows, "focus_index": focus_index }),
     )
     .map_err(|e| e.to_string())
 }
@@ -630,6 +749,8 @@ mod tests {
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         }
     }
 
@@ -656,6 +777,30 @@ mod tests {
                 (Role::Assistant, "Noted.".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_export_can_be_imported_again() {
+        let mut asked = msg(
+            Role::User,
+            "Current time: noon\n\nUser Query: what is this?",
+        );
+        asked.images = Some(vec!["data:image/png;base64,AA==".to_string()]);
+        let messages = [
+            msg(Role::System, "be brief"),
+            asked,
+            msg(Role::Assistant, "A cat."),
+            // Written to the file, and must not make import refuse it.
+            msg(Role::Tool, "done"),
+        ];
+        let json = chat_export_json(&messages).unwrap();
+        assert!(!json.contains("be brief"));
+        assert!(!json.contains("Current time"));
+        let back = parse_chat_export(&json).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].content, "what is this?");
+        assert_eq!(back[0].images.as_ref().map(Vec::len), Some(1));
+        assert_eq!(back[1].content, "A cat.");
     }
 
     #[test]
@@ -914,5 +1059,152 @@ mod tests {
         let ui = to_ui_messages(&file.messages);
         assert_eq!(ui.len(), 1);
         assert_eq!(ui[0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_stored_request_with_no_result_loads_as_stopped_when_nothing_is_running() {
+        let mut assistant = msg(Role::Assistant, "");
+        assistant.tool_calls = Some(vec![
+            crate::agent::core::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "git status"}),
+            },
+            crate::agent::core::ToolCall {
+                id: "t2".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "/a/b.rs"}),
+            },
+        ]);
+        let mut answered = msg(Role::Tool, "clean");
+        answered.tool_call_id = Some("t1".into());
+        answered.name = Some("Bash".into());
+        let history = [msg(Role::User, "hi"), assistant, answered];
+
+        // Not running: t2 never got a result, so one is materialized for it.
+        let ui = to_ui_messages_for(&history, true);
+        let results: Vec<_> = ui
+            .iter()
+            .filter(|row| row["role"] == "tool_call_result")
+            .collect();
+        assert_eq!(results.len(), 2, "one result per request: {ui:?}");
+        let stopped = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t2")
+            .expect("t2 closed");
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(stopped["success"], false);
+        let answered_row = results
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1")
+            .expect("t1 kept");
+        assert!(
+            answered_row.get("stopped").is_none(),
+            "a real result stays real"
+        );
+        // Requests carry the shared title.
+        let request = ui
+            .iter()
+            .find(|row| row["tool_use_id"] == "t1" && row["role"] == "tool_call_request")
+            .expect("request row");
+        assert_eq!(request["title"], "Running `git status`");
+
+        // Running: the open step is genuinely open, so it is left alone.
+        let live = to_ui_messages_for(&history, false);
+        assert_eq!(
+            live.iter()
+                .filter(|row| row["role"] == "tool_call_result")
+                .count(),
+            1
+        );
+    }
+
+    /// The store's own write and read path (`save_conversation` /
+    /// `load_messages`), minus the Tauri store handle.
+    fn through_the_store(messages: &[Message]) -> Vec<Message> {
+        let file = build_file("c", messages, 1, 2);
+        let value = serde_json::to_value(&file).expect("serialize");
+        let back: ConversationFile = serde_json::from_value(value).expect("deserialize");
+        back.messages
+    }
+
+    fn tool_row(id: &str, success: Option<bool>, stopped: Option<bool>) -> Message {
+        let mut m = msg(Role::Tool, "out");
+        m.tool_call_id = Some(id.to_string());
+        m.name = Some("bash".to_string());
+        m.success = success;
+        m.stopped = stopped;
+        m
+    }
+
+    #[test]
+    fn focus_ordinal_lands_on_the_same_row_when_stopped_rows_are_added() {
+        // The loader inserts a "stopped" result for the unanswered call, which
+        // shifts every later row; the ordinal must still find the right one.
+        let mut asst = msg(Role::Assistant, "clicking");
+        asst.tool_calls = Some(vec![ToolCall {
+            id: "c".to_string(),
+            name: "click".to_string(),
+            input: serde_json::json!({}),
+        }]);
+        let messages = [
+            msg(Role::User, "first"),
+            asst,
+            msg(Role::User, "second"),
+            msg(Role::Assistant, "done"),
+        ];
+        let rows = to_ui_messages_for(&messages, true);
+        let at = |n: usize| focus_row_index(&rows, n).map(|i| rows[i]["content"].clone());
+        assert_eq!(at(0), Some(serde_json::json!("first")));
+        assert_eq!(at(1), Some(serde_json::json!("clicking")));
+        assert_eq!(at(2), Some(serde_json::json!("second")));
+        assert_eq!(at(3), Some(serde_json::json!("done")));
+        assert_eq!(focus_row_index(&rows, 4), None);
+        // A shift really happened: ordinal 2 is not row 2.
+        assert_ne!(focus_row_index(&rows, 2), Some(2));
+    }
+
+    #[test]
+    fn a_failed_and_a_stopped_step_keep_their_outcome_across_a_reload() {
+        let loaded = through_the_store(&[
+            tool_row("ok", Some(true), Some(false)),
+            tool_row("bad", Some(false), Some(false)),
+            tool_row("esc", Some(false), Some(true)),
+        ]);
+        let ui = to_ui_messages(&loaded);
+        let by = |id: &str| {
+            ui.iter()
+                .find(|r| r["tool_use_id"] == id)
+                .cloned()
+                .expect("row")
+        };
+        assert_eq!(by("ok")["success"], true);
+        assert_eq!(by("bad")["success"], false);
+        assert_eq!(by("bad")["stopped"], false);
+        assert_eq!(by("esc")["success"], false);
+        assert_eq!(by("esc")["stopped"], true);
+    }
+
+    #[test]
+    fn a_row_stored_before_the_fields_existed_loads_without_them() {
+        // Exactly what an older build wrote: no `success`, no `stopped`.
+        let legacy = serde_json::json!({
+            "version": 1, "id": "c", "title": "t", "created_at": 1, "updated_at": 2,
+            "messages": [{
+                "role": "Tool", "content": "out",
+                "tool_call_id": "old", "name": "bash"
+            }]
+        });
+        let file: ConversationFile = serde_json::from_value(legacy).expect("legacy row loads");
+        assert_eq!(file.messages[0].success, None);
+        assert_eq!(file.messages[0].stopped, None);
+        let ui = to_ui_messages(&file.messages);
+        let row = ui[0].as_object().expect("object");
+        assert!(!row.contains_key("success"), "absent, not backfilled true");
+        assert!(!row.contains_key("stopped"));
+        // And a rewrite does not invent them either.
+        let rewritten = through_the_store(&file.messages);
+        assert_eq!(rewritten[0].success, None);
+        assert_eq!(rewritten[0].stopped, None);
     }
 }

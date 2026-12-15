@@ -243,6 +243,10 @@ impl StopCoordinator {
         let app_state = app_handle.state::<AppState>();
         let mut cleanup_results = Vec::new();
 
+        // 0. Queued messages go back to the text box, before anything is
+        // cancelled: a stopped run ending must find nothing left to send.
+        crate::message_queue::return_to_composer(app_handle);
+
         // 1. Stop TTS immediately (highest priority)
         if let Some(tts_op_id) = self.try_register_operation("tts_stop").await {
             info!("[StopCoordinator] Stopping TTS");

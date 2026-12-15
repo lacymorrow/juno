@@ -15,6 +15,8 @@ import type { ProviderInfo } from "@/types/settings";
  */
 export function providerUnavailableReason(provider: ProviderInfo): string | null {
   if (provider.is_available) return null;
+  // A short label; the sentence in `unavailable_reason` is shown beside it.
+  if (provider.unavailable_reason) return "No usable model";
   if (provider.needs_sign_in) {
     if (provider.id === "copilot") return "Sign in to GitHub Copilot";
     return provider.id === "codex_cli" ? "Sign in to Codex" : "Sign in to Claude Code";

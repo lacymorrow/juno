@@ -1,9 +1,11 @@
-//! Screen capture must not call a macOS 14 API on a macOS 12.3 host.
+//! Screen capture must not call a macOS 14 API on a host below macOS 14.
 //!
-//! `bundle.macOS.minimumSystemVersion` is 12.3 and `SCScreenshotManager` is
-//! macOS 14.0+, so these two facts have to be reconciled somewhere. They are
-//! reconciled in `platforms::macos::capture_backend`, and this file is what
-//! holds that in place.
+//! `bundle.macOS.minimumSystemVersion` is 14.0 and `SCScreenshotManager` is
+//! macOS 14.0+, so the margin is zero: a host one version lower hangs the
+//! capture thread forever rather than erroring. The floor is a LaunchServices
+//! check and not a property of the binary, so the version still has to be
+//! checked in code. That happens in `platforms::macos::capture_backend`, and
+//! this file is what holds it in place.
 //!
 //! **Why these live in the `juno` package and not next to the code.** CI runs
 //! `cargo test --manifest-path src-tauri/Cargo.toml`, which selects the `juno`
@@ -32,9 +34,9 @@ const NO_SUCH_WINDOW: u32 = u32::MAX;
 // until then it is the only one of the pair that runs anywhere.
 #[test]
 fn a_host_below_macos_14_does_not_get_screencapturekit() {
-    // 12.3 is Juno's declared floor, 13 the other version in range. On either,
-    // `SCScreenshotManager`'s class reference is NULL and the call hangs the
-    // calling thread forever rather than returning an error.
+    // Both are below Juno's 14.0 floor. On either, `SCScreenshotManager`'s
+    // class reference is NULL and the call hangs the calling thread forever
+    // rather than returning an error.
     assert_eq!(capture_backend_for(Some(12)), CaptureBackend::CoreGraphics);
     assert_eq!(capture_backend_for(Some(13)), CaptureBackend::CoreGraphics);
 }
@@ -75,8 +77,8 @@ fn macos_14_and_newer_still_get_the_fast_path() {
 fn this_host_reads_its_own_macos_version() {
     let major = host_macos_major().expect("the host must report a macOS major version");
     assert!(
-        major >= 12,
-        "macOS major read as {major}, below Juno's own floor of 12.3"
+        major >= 14,
+        "macOS major read as {major}, below Juno's own floor of 14.0"
     );
     assert_eq!(capture_backend(), capture_backend_for(Some(major)));
 }

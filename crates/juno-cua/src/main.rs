@@ -28,6 +28,8 @@
 // `unwrap_or_else`.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod elements;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use computer_use_ai_sdk::Desktop;
@@ -463,6 +465,8 @@ async fn mcp_server_loop() -> Result<()> {
 
     // Lazy-init Desktop on first tool use (initialize/ping respond without permissions)
     let mut desktop: Option<Desktop> = None;
+    // Element ids and earlier listings last as long as this server.
+    let mut elements = elements::Elements::default();
 
     let mut line = String::new();
     loop {
@@ -522,7 +526,7 @@ async fn mcp_server_loop() -> Result<()> {
             "tools/list" => {
                 let desktop_ref = get_or_init_desktop(&mut desktop)?;
                 let tools = desktop_ref.list_tools();
-                let mcp_tools: Vec<Value> = tools
+                let mut mcp_tools: Vec<Value> = tools
                     .iter()
                     .map(|t| {
                         json!({
@@ -532,6 +536,7 @@ async fn mcp_server_loop() -> Result<()> {
                         })
                     })
                     .collect();
+                mcp_tools.extend(elements::Elements::definitions());
                 jsonrpc_ok(id, json!({ "tools": mcp_tools }))
             }
 
@@ -542,6 +547,18 @@ async fn mcp_server_loop() -> Result<()> {
 
                 if tool_name.is_empty() {
                     jsonrpc_error(id, -32602, "Missing tool name in params.name")
+                } else if let Some(result) = elements.call(tool_name, &tool_args) {
+                    let (text, failed) = match result {
+                        Ok(result) => (result.to_string(), false),
+                        Err(reason) => (format!("Error: {reason}"), true),
+                    };
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": failed
+                        }),
+                    )
                 } else {
                     let desktop_ref = get_or_init_desktop(&mut desktop)?;
                     match desktop_ref.call_tool(tool_name, tool_args) {
@@ -688,6 +705,10 @@ fn print_capabilities() {
   juno-cua list-tools                          Full JSON schemas for all tools
   juno-cua call --tool NAME --args '{{...}}'     Generic tool invocation
   juno-cua capabilities                        Print this catalog
+
+## MCP only (serve-mcp)
+  listElements {{"window": "Calculator"}}        Controls with ids; repeats send only changes
+  pressElement {{"element": "e7"}}              Press by id, returns what changed
 
 ## Notes
 - Requires macOS accessibility permissions (System Settings → Privacy → Accessibility)

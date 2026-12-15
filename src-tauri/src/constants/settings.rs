@@ -221,6 +221,13 @@ pub mod defaults {
     pub fn dictation_cleanup() -> bool {
         DICTATION_CLEANUP
     }
+    /// Juno says hello on every launch, as she always has. Turning it off is
+    /// the person's choice, so an install that never made one keeps the greeting.
+    pub const LAUNCH_GREETING: bool = true;
+
+    pub fn launch_greeting() -> bool {
+        LAUNCH_GREETING
+    }
     /// The personal dictionary starts with the one word every speech model
     /// misspells in this app: its name. The person adds their own.
     pub fn dictation_dictionary() -> Vec<String> {

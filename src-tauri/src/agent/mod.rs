@@ -10,6 +10,7 @@ pub mod prompts; // Centralized prompt management system
 pub mod providers;
 pub mod router; // Smart routing beta: a model and a route per request
 pub mod tool_logger;
+pub mod tool_title; // The words for a tool call, one place for both providers
 pub mod tools;
 pub mod traits; // Tool choice intelligence system
 pub mod tts_tags;

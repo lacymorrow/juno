@@ -18,6 +18,10 @@ export interface CopilotStatus {
   copilot_cli_login: string | null;
   /** Why a found token cannot be used. */
   problem: string | null;
+  /** The models this plan can call; empty when signed out or unknown. */
+  usable_models: string[];
+  /** Says so when the model picked in Settings is not on this plan. */
+  model_note: string | null;
 }
 
 export interface CopilotStatusText {
@@ -44,7 +48,7 @@ export function describeCopilotStatus(status: CopilotStatus | null): CopilotStat
       headline: "No API key needed",
       detail: `Juno is using your GitHub Copilot${plan ? ` ${plan}` : ""} plan, signed in${who}${
         status.source ? ` (${status.source})` : ""
-      }.`,
+      }.${status.model_note ? ` ${status.model_note}` : ""}`,
       canImport: false,
     };
   }

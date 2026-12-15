@@ -11,6 +11,8 @@ const none: CopilotStatus = {
   source: null,
   copilot_cli_login: null,
   problem: null,
+  usable_models: [],
+  model_note: null,
 };
 
 describe("describeCopilotStatus", () => {
@@ -28,6 +30,17 @@ describe("describeCopilotStatus", () => {
       "Juno is using your GitHub Copilot Enterprise plan, signed in as lacy (from the GitHub CLI).",
     );
     expect(text.canImport).toBe(false);
+  });
+
+  it("says when another model stands in for the one picked", () => {
+    const text = describeCopilotStatus({
+      ...none,
+      signed_in: true,
+      model_note: "Claude Opus 5.5 is not available on this plan, so Juno uses Claude Haiku 4.5.",
+    });
+    expect(text.detail).toBe(
+      "Juno is using your GitHub Copilot plan, signed in. Claude Opus 5.5 is not available on this plan, so Juno uses Claude Haiku 4.5.",
+    );
   });
 
   it("offers the Copilot CLI sign-in when that is all there is", () => {
@@ -59,5 +72,15 @@ describe("providerUnavailableReason for Copilot", () => {
       needs_sign_in: true,
     } as ProviderInfo;
     expect(providerUnavailableReason(copilot)).toBe("Sign in to GitHub Copilot");
+  });
+
+  it("does not ask for a sign-in that would change nothing", () => {
+    const copilot = {
+      id: "copilot",
+      is_available: false,
+      needs_sign_in: true,
+      unavailable_reason: "This GitHub Copilot plan has no Claude model Juno can use.",
+    } as ProviderInfo;
+    expect(providerUnavailableReason(copilot)).toBe("No usable model");
   });
 });

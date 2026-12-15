@@ -9,6 +9,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -59,6 +60,10 @@ import { useBarDragging } from "@/hooks/useBarSnapWells";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { useStartupReadiness } from "@/hooks/useStartupReadiness";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
+import { useMessageQueue } from "@/hooks/useMessageQueue";
+import { useScrollFade } from "@/hooks/useScrollFade";
+import { QueuedMessages } from "@/components/chat/QueuedMessages";
+import { joinDrafts, queuedHeight } from "@/lib/queuedMessages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { dotLabel } from "@/lib/pillStatus";
 import { ChatContainerV2 } from "@/components/chat/ChatContainerV2";
@@ -115,7 +120,8 @@ import {
  * a capsule at rest (its controls under the pointer); past rest the island is
  * the text box, whatever Rust is doing, its placeholder saying what that is;
  * an answer streams in above the box, which stays as the follow-up field; a
- * component answer is the hero, edge to edge. The composer is one element for
+ * component with at most a one-paragraph caption is the hero, edge to edge
+ * (more prose than that and the whole answer is shown). The composer is one element for
  * the life of the island, so a draft or a dictation landing in it can never
  * lose its field to a state change (LAC-4240).
  *
@@ -321,6 +327,7 @@ export function IslandBar() {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -375,6 +382,22 @@ export function IslandBar() {
   useDraft(draft, setDraft, pasted, () => {
     if (!composerFocused) setDismissed(true);
   });
+  // Messages sent while Juno works wait in Rust. A stop, or Edit on a card,
+  // hands the text back here.
+  const showReturnedEndRef = useRef(false);
+  const queued = useMessageQueue("bar", (returned) => {
+    showReturnedEndRef.current = true;
+    changeDraft(joinDrafts(returned.text, draftRef.current));
+    pasted.add(returned.images);
+    setDismissed(false);
+    setComposerHeld(true);
+  });
+  // A message joining the queue brings a put-away box back, so it is seen.
+  const queuedCountRef = useRef(0);
+  useEffect(() => {
+    if (queued.length > queuedCountRef.current) setDismissed(false);
+    queuedCountRef.current = queued.length;
+  }, [queued.length]);
 
   // A reply that arrives while the island is up opens the answer. One that was
   // already there when it mounted (history) does not.
@@ -401,6 +424,10 @@ export function IslandBar() {
   // the follow-up under the answer).
   const dictatingNow = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   const spokenTurnRef = useRef(false);
+  const workingTurnRef = useRef(chat.isProcessing);
+  useLayoutEffect(() => {
+    workingTurnRef.current = chat.isProcessing;
+  }, [chat.isProcessing]);
   useEffect(() => {
     const state = bar.barState;
     if (dictatingNow) spokenTurnRef.current = false;
@@ -409,6 +436,9 @@ export function IslandBar() {
       state === UI.BAR_STATES_TRANSCRIBING && !bar.transcriptionProvisional && spokenTurnRef.current;
     if (decodingSpokenTurn || state === UI.BAR_STATES_SUBMITTING) {
       spokenTurnRef.current = false;
+      // A spoken follow-up while Juno works is queued: the turn on screen is
+      // still the one running, so its answer stays.
+      if (decodingSpokenTurn && workingTurnRef.current) return;
       setAnswerOpen(false);
     }
   }, [bar.barState, bar.transcriptionProvisional, dictatingNow]);
@@ -419,7 +449,9 @@ export function IslandBar() {
   const componentShown = !!hero && steppedBack !== key && !turn.approval;
   const dictation = bar.isDictationMode || bar.barState === UI.BAR_STATES_DICTATING;
   // A pasted picture is a draft: the box is not the small bar while one waits.
-  const composerEngaged = draft.trim() !== "" || composerFocused || pasted.images.length > 0;
+  // A queued message keeps the box up too: its card lives there.
+  const composerEngaged =
+    draft.trim() !== "" || composerFocused || pasted.images.length > 0 || queued.length > 0;
   const face: Face = faceFor({
     state: bar.barState,
     answerOpen: answerShowing,
@@ -442,7 +474,19 @@ export function IslandBar() {
     maxHeightPx: COMPOSER_MAX_TEXT_PX,
     minHeightPx: COMPOSER_LINE_PX,
   });
-  const composerH = composerHeightFor(composer.height, pasted.images.length);
+  const composerH = composerHeightFor(composer.height, pasted.images.length) + queuedHeight(queued.length);
+  // Returned text taller than the box opens at its end, where the caret is.
+  useLayoutEffect(() => {
+    const el = composer.ref.current;
+    if (!el || !showReturnedEndRef.current) return;
+    showReturnedEndRef.current = false;
+    el.scrollTop = el.scrollHeight;
+  }, [draft, composer.ref]);
+  // After the scroll above, so the fade reads where the box ended up.
+  const composerFade = useScrollFade(composer.ref, {
+    value: draft,
+    canScroll: composer.height >= COMPOSER_MAX_TEXT_PX,
+  });
   const skill = useSkillAutocomplete({
     value: draft,
     onAccept: setDraft,
@@ -476,12 +520,13 @@ export function IslandBar() {
     const images = imagesRef.current;
     // A turn is already on its way; Enter pressed twice must not send twice.
     // A picture on its own is a message ("what is this?").
-    if (!canSend({ draft: value, images: images.length, working })) return;
+    // While Juno works, Rust queues this and sends it after.
+    if (!canSend({ draft: value, images: images.length })) return;
     if (images.length > 0) void dispatchWithImages(value, images, "Island");
     else void sendInteraction(UI.INTERACTION_TYPES_SUBMIT, { value });
     setDraft("");
     pasted.clear();
-  }, [working, pasted]);
+  }, [pasted]);
 
   /** Back to the capsule: the answer closes and the composer goes away. */
   const [hoverHeld, setHoverHeld] = useState(false);
@@ -662,12 +707,11 @@ export function IslandBar() {
 
   // ── New chat: the tray, the right-click menu, Cmd+N, the + in a header ──
   //
-  // The Pill's rule: stop an answer still arriving (rotating under a live
-  // stream left it landing in a conversation nobody could see), start a fresh
-  // conversation in Rust, clear the screen, and leave the caret in the box.
-  // The chat face stays the chat face, empty with its example prompts.
-  const workingRef = useRef(working);
-  workingRef.current = working;
+  // The Pill's rule: start a fresh conversation in Rust, clear the screen,
+  // and leave the caret in the box. Rust stops an answer still arriving and
+  // carries queued messages into the new chat's box (LAC-10151). Stopping
+  // here first would hand them back to the old chat's box, which saves them
+  // there. The chat face stays the chat face, empty with its example prompts.
   const mainWindowOpenRef = useRef(false);
   useEventListener(EVENTS.BAR_MAIN_WINDOW_OPENED, () => {
     mainWindowOpenRef.current = true;
@@ -677,7 +721,6 @@ export function IslandBar() {
   });
   const startNewChat = useCallback(() => {
     void (async () => {
-      if (workingRef.current) await chat.stop();
       await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION).catch(() => {});
       chat.startNewChat();
       setAnswerOpen(false);
@@ -689,7 +732,7 @@ export function IslandBar() {
       activateWindow();
       focusComposer();
     })();
-  }, [chat.stop, chat.startNewChat, focusComposer]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [chat.startNewChat, focusComposer]); // eslint-disable-line react-hooks/exhaustive-deps
   // While the full-size window is up it owns the conversation and answers
   // the menu itself.
   useEventListener(EVENTS.MENU_NEW_CHAT_REQUESTED, () => {
@@ -953,7 +996,7 @@ export function IslandBar() {
     working,
     // An empty chat (opened from the hover capsule before any turn) asks, it does not follow up.
     answerShown: face === "answer" || face === "component" || (face === "chat" && hasTurn),
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
   });
 
@@ -1223,7 +1266,7 @@ export function IslandBar() {
                     {spokenText}
                   </p>
                 ) : working && !turn.approval ? (
-                  <p className="text-white/45">{turn.runningTool || "Working…"}</p>
+                  <p className="text-white/45">{stepText ?? "Thinking…"}</p>
                 ) : null}
                 {visibleText && spokenText && spokenOpen && (
                   <p
@@ -1253,7 +1296,7 @@ export function IslandBar() {
     void sendInteraction(UI.INTERACTION_TYPES_CLICK);
   }, []);
 
-  const sendable = canSend({ draft, images: pasted.images.length, working });
+  const sendable = canSend({ draft, images: pasted.images.length });
   const textBlockH = composerHeightFor(composer.height);
   const composerNode = (
     <motion.div
@@ -1278,11 +1321,13 @@ export function IslandBar() {
       )}
       style={{
         height: miniVoice ? shape.height : composerH,
-        paddingTop: miniVoice ? 0 : pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
+        paddingTop:
+          miniVoice ? 0 : pasted.images.length ? COMPOSER_PAD_Y : (textBlockH - composer.height) / 2,
         bottom: 0,
       }}
       onClick={(e) => e.stopPropagation()}
     >
+      {!miniVoice && <QueuedMessages items={queued} className="dark shrink-0 pr-0.5" />}
       {pasted.images.length > 0 && (
         <div className="flex shrink-0 items-center gap-1.5" style={{ height: THUMB_PX, marginBottom: THUMB_GAP }} data-testid="island-thumbs">
           {pasted.images.map((src, i) => (
@@ -1321,6 +1366,8 @@ export function IslandBar() {
             ref={composer.attach}
             rows={1}
             value={draft}
+            onScroll={composerFade.onScroll}
+            style={composerFade.style}
             tabIndex={idle || miniVoice ? -1 : 0}
             onChange={(e) => {
               engage();

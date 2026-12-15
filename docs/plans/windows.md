@@ -52,6 +52,10 @@ Safari tools don't come to Windows. Chrome and Edge already work over CDP.
 - **Chromium and Electron apps.** Their UI Automation tree is built lazily, hidden while the window isn't visible, and can take over 300 ms to appear. Send `WM_GETOBJECT` to wake it and wait on the tree, not a fixed sleep ([notes](https://github.com/Descolada/UIAutomation/wiki/08.-Common-pitfalls;-tips-and-tricks)).
 - **Juno's overlays in agent screenshots.** Exclude them with `contentProtected`, except where someone wants the bar visible to a screen share (#836).
 
+## Known gaps
+
+- **A launch while Juno is quitting starts a second copy.** `tauri-plugin-single-instance` 2.4.5 releases its mutex on `RunEvent::Exit`, before Juno's exit cleanup and any pending update install. macOS and Linux hold their lock until the process ends, so a new launch waits (`single_instance::quitting`). Windows needs the same before launch, probably a mutex Juno owns, holds until the process ends and has a second launch wait on. Source reading only, since no Windows build exists (LAC-9370).
+
 ## Order of work
 
 0. **Spike.** Prove the engine before anything else (below).

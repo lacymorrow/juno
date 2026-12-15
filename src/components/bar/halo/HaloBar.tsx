@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,6 +13,7 @@ import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
 import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -250,6 +252,7 @@ export function HaloBar() {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const { visible, spoken } = answerText(turn.answer);
   const text = visible || spoken;
@@ -358,6 +361,7 @@ export function HaloBar() {
   // ── Composer ──
   const [input, setInput] = useState("");
   useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composerOpen = isInputState(state) && !approval;
@@ -457,7 +461,7 @@ export function HaloBar() {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     answerShowing,
     approvalPending: !!approval,

@@ -94,7 +94,6 @@ vi.mock("@/components/AppHeader", () => ({
 vi.mock("@/components/chat/ChatInput", () => ({ ChatInput: surface("composer-input") }));
 vi.mock("@/components/HistoryView", () => ({ HistoryView: surface("history") }));
 vi.mock("@/components/DevToolsPanel", () => ({ default: surface("dev-panel") }));
-vi.mock("@/components/ModalSystem", () => ({ ModalSystem: surface("dialogs") }));
 vi.mock("@/components/ClickVisualizer", () => ({ default: surface("click-overlay") }));
 vi.mock("@/components/CommandOverlay", () => ({ default: () => null }));
 vi.mock("@/components/KeyPressOverlay", () => ({ default: () => null }));
@@ -496,7 +495,7 @@ describe("agent session cards", () => {
 });
 
 describe("main window panels", () => {
-  it.each(["header", "click-overlay", "dialogs"])(
+  it.each(["header", "click-overlay"])(
     "a broken %s leaves the composer",
     (name) => {
       broken.add(name);
@@ -514,16 +513,6 @@ describe("main window panels", () => {
     expect(screen.queryByTestId("history")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Chat" }));
     expect(screen.getByTestId("composer-input")).toBeInTheDocument();
-  });
-
-  it("draws a dialog that failed when the same menu item is chosen again", async () => {
-    render(<App />);
-    broken.add("dialogs");
-    await emitBackend(EVENTS.MENU_SHOW_HELP);
-    expect(screen.queryByTestId("dialogs")).not.toBeInTheDocument();
-    broken.clear();
-    await emitBackend(EVENTS.MENU_SHOW_HELP);
-    expect(screen.getByTestId("dialogs")).toBeInTheDocument();
   });
 
   it("a broken developer panel leaves the composer", () => {

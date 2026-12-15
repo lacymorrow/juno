@@ -40,6 +40,8 @@ import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
 import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { useBarConversation } from "@/hooks/useBarConversation";
+import { useStepLine } from "@/hooks/useStepLine";
+import { conversationActivity } from "@/lib/stepActivity";
 import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
 import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
@@ -139,6 +141,8 @@ interface BarStateData {
   isDictationMode: boolean;
   isAlwaysListening: boolean;
   agentState: string | null;
+  /** The step Juno is on, one line with its clock; falls back before "working". */
+  runningStep?: string | null;
 }
 
 /** Matches UIInteractionEvent in ui_commands.rs */
@@ -642,7 +646,7 @@ function statusLabel(state: UIState, data: BarStateData): string | null {
       return "sending";
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return data.agentState || "working";
+      return data.runningStep || data.agentState || "thinking";
     case UI.BAR_STATES_FINISHING:
       return "finishing";
     case UI.BAR_STATES_STOPPING:
@@ -683,7 +687,7 @@ export function composerPlaceholder({
   }
   // Working, sending, speaking, done, stopping: the status row's word, said
   // the way a placeholder says it. Ongoing work gets the ellipsis.
-  const label = statusLabel(state, data) ?? "working";
+  const label = statusLabel(state, data) ?? "thinking";
   const said = `${label.charAt(0).toUpperCase()}${label.slice(1)}`;
   return working ? `${said}…` : said;
 }
@@ -954,6 +958,9 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // === CONVERSATION (same pipeline as the main window) ===
 
   const chat = useBarConversation();
+  const pillStep = useStepLine(
+    useMemo(() => conversationActivity(chat.messages), [chat.messages]),
+  );
 
   // Whether the pane is up is its own answer, not something inferred from the
   // message count. It used to be `messages.length > 0 && !dismissed`, which
@@ -1055,18 +1062,18 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // bar used to clear the screen while the agent kept appending to the same
   // conversation and memory buffer.
   //
-  // Mid-answer it has to stop that answer first. Rotating under a live stream
-  // left the reply arriving into a conversation nobody could see any more.
-  // Stopping is what the person meant by starting again.
+  // Mid-answer Rust stops that answer first (rotating under a live stream left
+  // the reply arriving into a conversation nobody could see), and carries
+  // queued messages into the new chat's box (LAC-10151). Stopping here first
+  // would hand them to the old chat's box, which saves them there.
   const startNewChat = useCallback(() => {
     void (async () => {
-      if (isWorkingRef.current) await chat.stop();
       await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION).catch(() => {});
       chat.startNewChat();
       setPaneShown(true);
       setInputOpen(true);
     })();
-  }, [chat.startNewChat, chat.stop]);
+  }, [chat.startNewChat]);
 
   // "New Chat" from the tray or the bar's right-click menu: the same call the
   // pane's + makes. While the full-size window is up it owns the conversation
@@ -1881,6 +1888,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
             driving: isDriving,
             voicePaused: voiceConfigured && !voiceListening,
             loading: warmingUp,
+            step: pillStep,
           })}
           forcedOpen={hoveredButton === "dot"}
           side={tooltipSide}
@@ -2032,7 +2040,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
               onBlur={handleInputBlur}
               placeholder={composerPlaceholder({
                 state: currentUiState,
-                data: barState,
+                data: { ...barState, runningStep: pillStep },
                 recording: isRecording,
                 working: isWorking,
                 paneOpen,

@@ -788,6 +788,8 @@ impl AdvancedMemoryManager {
                 tool_call_id: None,
                 name: Some("memory_summary".to_string()),
                 images: None,
+                success: None,
+                stopped: None,
             });
         }
 
@@ -843,6 +845,8 @@ impl AdvancedMemoryManager {
                 tool_call_id: None,
                 name: Some("session_context".to_string()),
                 images: None,
+                success: None,
+                stopped: None,
             };
 
             let mut messages = self.messages.write().await;

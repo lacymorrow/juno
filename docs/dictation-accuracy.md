@@ -1,7 +1,14 @@
 # Dictation accuracy
 
-Juno scores its dictation on 26 fixed English clips (621 words). The score
+Juno scores its dictation on 34 fixed English clips (627 words). The score
 answers one question about a change: did it make dictation better or worse?
+
+Eight of the clips test the filter that drops the "Thank you." Whisper invents
+for a silent hold (`caption_boilerplate.rs`). Two are a quiet speaker saying
+"thank you" after a pause, set to -40 dBFS, which must come through. Six are
+holds with no speech in them (a cough, a sigh, a breath, typing, heavy
+breathing, a laptop keyboard) and an empty reference, so any word typed over
+them counts against the row.
 
 ## Run it
 
@@ -133,7 +140,8 @@ The log says
 - Whisper decodes on the CPU here. The app uses the GPU for the larger models,
   which can differ by a word.
 
-Clips are from LibriSpeech (CC BY 4.0); see the
+Clips are from LibriSpeech (CC BY 4.0), Lingua Libre and Wikimedia Commons
+(CC0 and public domain); see the
 [clip notes](../tauri-plugin-voice-transcription/tests/dictation/README.md).
 The idea of scoring on a fixed set comes from Orca and whisper-flow; no code was
 taken from either.

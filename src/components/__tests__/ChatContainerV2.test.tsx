@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { isDevelopment } from "@/lib";
+import { describe, expect, it, vi } from "vitest";
 import { ChatContainerV2 } from "../chat/ChatContainerV2";
 import type { ChatMessage } from "@/types/chat";
 
@@ -20,7 +19,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/plugin-process", () => ({ exit: vi.fn() }));
 vi.mock("@/hooks/useEventListener", () => ({ useEventListener: vi.fn() }));
-vi.mock("@/lib", () => ({ isDevelopment: vi.fn(async () => false) }));
 
 const CONNECTED = "Connected. Enter your query below.";
 
@@ -128,89 +126,101 @@ describe("ChatContainerV2 empty state", () => {
   });
 });
 
-describe("tool rows outside development", () => {
-  beforeEach(() => {
-    vi.mocked(isDevelopment).mockResolvedValue(false);
-  });
-
-  it("keeps the tool calls out of the transcript", async () => {
+describe("the activity block", () => {
+  it("lists each step of a finished turn under one fold, in every build", async () => {
     const { container } = renderChat([
       user("Take a screenshot", 1_700_000_000_000),
-      toolCall("computer", 1_700_000_001_000),
-      {
-        role: "assistant",
-        content: "Here it is.",
-        timestamp: 1_700_000_002_000,
-      },
+      { ...toolCall("computer", 1_700_000_001_000), title: "Taking a screenshot", success: true, duration_ms: 300 },
+      { role: "assistant", content: "Here it is.", timestamp: 1_700_000_002_000 },
     ]);
 
-    await waitFor(() => {
-      expect(screen.queryByText(/Using tool: computer/)).not.toBeInTheDocument();
-    });
-    expect(screen.queryByText("computer")).not.toBeInTheDocument();
     expect(screen.getByText("Take a screenshot")).toBeInTheDocument();
     expect(screen.getByText("Here it is.")).toBeInTheDocument();
-    // The turn still says what it spent, which is what replaces the rows.
-    expect(screen.getByText(/1 action/)).toBeInTheDocument();
-    // Two rows, not three with a hole in the middle.
+    // The reply landed and nothing failed, so the block is folded to its header.
+    expect(screen.getByRole("button", { name: /Worked for 0\.3s · 1 step/ })).toBeInTheDocument();
+    expect(screen.queryByText("Taking a screenshot")).not.toBeInTheDocument();
+    // Question, block, reply: no hole in the list.
     const rows = messageRows(container);
-    expect(rows).toHaveLength(2);
-    for (const row of rows) {
-      expect(row.textContent?.trim()).not.toBe("");
-    }
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row.textContent?.trim()).not.toBe("");
+    fireEvent.click(screen.getByRole("button", { name: /Worked for/ }));
+    expect(screen.getByText("Taking a screenshot")).toBeInTheDocument();
   });
 
-  it("still asks before a risky action, in words, with both answers", async () => {
-    // Hiding this row would leave the agent waiting forever on an answer the
-    // person was never asked for.
+  it("stays open and ticks while a step runs, with no bare 'Working...' line", () => {
+    renderChat([
+      user("Open Safari and read the page", 1_700_000_000_000),
+      { ...toolCall("computer", Date.now()), title: "Reading cleanup.rs", requested_at: Date.now() },
+    ]);
+    expect(screen.getByRole("button", { name: /Working · 1 step/ })).toBeInTheDocument();
+    expect(screen.getByText("Reading cleanup.rs")).toBeInTheDocument();
+    expect(screen.queryByText("Working...")).not.toBeInTheDocument();
+  });
+
+  it("keeps a failed step open after the reply, red, with the first error line", () => {
+    renderChat([
+      user("Run the tests", 1_700_000_000_000),
+      {
+        ...toolCall("bash", 1_700_000_001_000),
+        title: "Running `cargo test`",
+        success: false,
+        duration_ms: 8000,
+        result_content: "error: test failed\nsecond line",
+      },
+      { role: "assistant", content: "One failed.", timestamp: 1_700_000_010_000 },
+    ]);
+    expect(screen.getByRole("button", { name: /Worked for 8s · 1 step · 1 failed/ })).toBeInTheDocument();
+    expect(screen.getByText("error: test failed")).toBeInTheDocument();
+    expect(screen.queryByText(/second line/)).not.toBeInTheDocument();
+  });
+
+  it("draws a stopped row from the backend's word and says Stopped", () => {
+    renderChat([
+      user("Run the tests", 1_700_000_000_000),
+      {
+        ...toolCall("bash", 1_700_000_001_000),
+        title: "Running `cargo test`",
+        success: false,
+        stopped: true,
+        duration_ms: 9000,
+      },
+    ]);
+    expect(screen.getByRole("button", { name: /Stopped after 9s · 1 step/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Running `cargo test`, stopped/ })).toBeInTheDocument();
+  });
+
+  it("keeps the approval question at the top level, outside the block", async () => {
     renderChat([
       user("Clean up the scratch folder", 1_700_000_000_000),
+      { ...toolCall("computer", 1_700_000_000_500), title: "Reading cleanup.rs", success: true, duration_ms: 200 },
       pendingApproval(1_700_000_001_000),
     ]);
-
     await waitFor(() => {
       expect(screen.getByText("Juno needs your OK")).toBeInTheDocument();
     });
-    expect(screen.getByText("Run bash: rm -rf /tmp/scratch")).toBeInTheDocument();
-    // Both answers are on screen with nothing opened first: the question sits
-    // at the top level, not inside the tool disclosure where it was buried.
     expect(screen.getByRole("button", { name: "Allow" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Don't allow" })).toBeInTheDocument();
-    expect(screen.getByText("Terminal")).toBeInTheDocument();
-    // The tool card around it is gone: no disclosure, no status badge, no
-    // risk-level jargon, no JSON arguments.
-    expect(screen.queryByText(/Awaiting Approval/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/High risk/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/"command"/)).not.toBeInTheDocument();
-    expect(screen.queryByText("bash")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "What Juno did" })).not.toHaveTextContent("Juno needs your OK");
   });
 
-  it("says something is happening when the turn is nothing but hidden work", async () => {
+  it("draws a stored result with no verdict neutral, counted but never failed", () => {
     renderChat([
-      user("Open Safari and read the page", 1_700_000_000_000),
-      toolCall("computer", 1_700_000_001_000),
+      user("Run the tests", 1_700_000_000_000),
+      { role: "tool_call_result", content: "ok", tool_name: "bash", timestamp: 1_700_000_001_000 },
+      { role: "assistant", content: "Done.", timestamp: 1_700_000_002_000 },
     ]);
-
-    await waitFor(() => {
-      expect(screen.getByText("Working...")).toBeInTheDocument();
-    });
+    const header = screen.getByRole("button", { name: /1 step/ });
+    expect(header).not.toHaveTextContent("failed");
+    fireEvent.click(header);
+    expect(screen.getByRole("button", { name: /finished/ })).toBeInTheDocument();
   });
 
-  it("drops the activity line once the reply lands", async () => {
+  it("leaves a thought with no tool calls standing alone", () => {
     renderChat([
-      user("Open Safari and read the page", 1_700_000_000_000),
-      toolCall("computer", 1_700_000_001_000),
-      {
-        role: "assistant",
-        content: "The page is about otters.",
-        timestamp: 1_700_000_002_000,
-      },
+      user("Why?", 1_700_000_000_000),
+      { role: "thinking", content: "hmm", timestamp: 1_700_000_001_000 },
+      { role: "assistant", content: "Because.", timestamp: 1_700_000_002_000 },
     ]);
-
-    await waitFor(() => {
-      expect(screen.getByText("The page is about otters.")).toBeInTheDocument();
-    });
-    expect(screen.queryByText("Working...")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "What Juno did" })).not.toBeInTheDocument();
   });
 });
 
@@ -224,10 +234,6 @@ describe("tool rows outside development", () => {
  * disclosure ever loses its way back to the reply.
  */
 describe("screenshots outside development", () => {
-  beforeEach(() => {
-    vi.mocked(isDevelopment).mockResolvedValue(false);
-  });
-
   it("offers what the agent saw on the reply, with the tool rows still hidden", async () => {
     renderChat([
       user("What is on my screen?", 1_700_000_000_000),
@@ -393,10 +399,6 @@ describe("screenshots outside development", () => {
 describe("the person's own attachments", () => {
   const PIXEL = "data:image/png;base64,aGVsbG8=";
 
-  beforeEach(() => {
-    vi.mocked(isDevelopment).mockResolvedValue(false);
-  });
-
   it("shows the attached photo alongside what they typed", async () => {
     renderChat([
       { ...user("What is this?", 1_700_000_000_000), images: [PIXEL] },
@@ -431,41 +433,5 @@ describe("the person's own attachments", () => {
       expect(screen.getByText("What is the capital of Spain?")).toBeInTheDocument();
     });
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
-  });
-});
-
-describe("tool rows in development", () => {
-  beforeEach(() => {
-    vi.mocked(isDevelopment).mockResolvedValue(true);
-  });
-
-  it("shows the whole tool card, arguments and all", async () => {
-    renderChat([
-      user("Take a screenshot", 1_700_000_000_000),
-      toolCall("computer", 1_700_000_001_000),
-    ]);
-
-    await waitFor(() => {
-      expect(screen.getByText("computer")).toBeInTheDocument();
-    });
-    expect(screen.queryByText("Working...")).not.toBeInTheDocument();
-  });
-
-  it("keeps the tool card on an approval, with Approve and Deny", async () => {
-    renderChat([
-      user("Clean up the scratch folder", 1_700_000_000_000),
-      pendingApproval(1_700_000_001_000),
-    ]);
-
-    // The dev card is a disclosure, so the buttons live one click in. That is
-    // how it already was; production is the surface that had to be redrawn.
-    const header = await waitFor(() =>
-      screen.getByRole("button", { name: /Awaiting Approval/ }),
-    );
-    fireEvent.click(header);
-
-    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
-    expect(screen.queryByText("Juno needs your OK")).not.toBeInTheDocument();
   });
 });

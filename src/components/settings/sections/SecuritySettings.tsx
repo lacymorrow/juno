@@ -102,7 +102,11 @@ function PermissionCard({
   // Show loading state
   if (isLoading) {
     return (
-      <SettingsRow label={permission.title} description={permission.description}>
+      <SettingsRow
+        id={`macos-permission-${permission.id}`}
+        label={permission.title}
+        description={permission.description}
+      >
         <RefreshCw className="w-4 h-4 animate-spin text-muted-foreground" />
       </SettingsRow>
     );
@@ -127,6 +131,7 @@ function PermissionCard({
 
   return (
     <SettingsRow
+      id={`macos-permission-${permission.id}`}
       label={label}
       description={permission.description}
       below={

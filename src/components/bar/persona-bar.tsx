@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
@@ -21,6 +22,7 @@ import { useEventListener } from "@/hooks/useEventListener";
 import { useDraft } from "@/hooks/useDraft";
 import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
 import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { SkillGhostText, SkillSuggestionList } from "@/components/SkillAutocomplete";
@@ -251,6 +253,7 @@ export function PersonaBar(_props: PersonaBarProps) {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -313,6 +316,7 @@ export function PersonaBar(_props: PersonaBarProps) {
   // ── Composer ──
   const [input, setInput] = useState("");
   useDraft(input, setInput);
+  useReturnedText(setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composerOpen = isInputState(bar.barState);
@@ -485,7 +489,7 @@ export function PersonaBar(_props: PersonaBarProps) {
     spokenText: bar.spokenText,
     currentError: bar.currentError,
     question,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     answerOpen,
     hasAnswerContent,

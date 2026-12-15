@@ -81,6 +81,22 @@ fn keyed_provider(
         .find(|id| *id != active_provider && has_credential(id, &saved_key))
 }
 
+/// Whether Copilot meets the bar for the rule. Someone already on it is kept
+/// through an unreachable GitHub; moving someone onto it takes a plan GitHub
+/// has confirmed and a model it has listed. Without the plan, a token only the
+/// models endpoint accepts could be Copilot Free, whose list looks usable and
+/// whose every query fails.
+pub(super) fn copilot_is_usable(
+    status: &copilot::CopilotStatus,
+    active: bool,
+    last: claude_cli::SignIn,
+) -> bool {
+    if status.signed_in {
+        return active || (status.plan.is_some() && !status.usable_models.is_empty());
+    }
+    active && status.token_found && last == claude_cli::SignIn::Unknown
+}
+
 /// Work out which provider should be active and write it down if it changed.
 ///
 /// Returns the provider id that is active afterwards, which is only used by
@@ -114,10 +130,11 @@ pub async fn apply(settings_manager: &SettingsManager) -> Result<String, String>
     let copilot_status = copilot::status(copilot_token.as_deref()).await;
     // GitHub unreachable is not signed out: a provider Juno already chose is
     // kept while its token is still there, rather than abandoned on a blip.
-    let copilot_signed_in = copilot_status.signed_in
-        || (config.active_provider == Provider::Copilot.id()
-            && copilot_status.token_found
-            && copilot::last_known_sign_in() == claude_cli::SignIn::Unknown);
+    let copilot_signed_in = copilot_is_usable(
+        &copilot_status,
+        config.active_provider == Provider::Copilot.id(),
+        copilot::last_known_sign_in(),
+    );
 
     // Preference order lives here: Claude, then Codex, then GitHub Copilot,
     // then (future) trial credits. The rule walks the list first-usable-wins, so this is the one
@@ -281,6 +298,39 @@ mod tests {
             return;
         }
         assert!(!has_credential("not-a-provider", nothing_saved));
+    }
+
+    #[test]
+    fn copilot_is_only_picked_with_a_model_to_call() {
+        use claude_cli::SignIn;
+        let no_model = copilot::CopilotStatus {
+            token_found: true,
+            problem: Some(copilot::NO_MODEL_MESSAGE.to_string()),
+            ..Default::default()
+        };
+        // Neither picked, nor kept when Juno had picked it.
+        for active in [false, true] {
+            assert!(!copilot_is_usable(&no_model, active, SignIn::SignedOut));
+        }
+        let unlisted = copilot::CopilotStatus {
+            signed_in: true,
+            token_found: true,
+            ..Default::default()
+        };
+        assert!(!copilot_is_usable(&unlisted, false, SignIn::SignedIn));
+        assert!(copilot_is_usable(&unlisted, true, SignIn::SignedIn));
+        let listed = copilot::CopilotStatus {
+            plan: Some("business".into()),
+            usable_models: vec!["claude-haiku-4.5".into()],
+            ..unlisted
+        };
+        assert!(copilot_is_usable(&listed, false, SignIn::SignedIn));
+        let offline = copilot::CopilotStatus {
+            token_found: true,
+            ..Default::default()
+        };
+        assert!(copilot_is_usable(&offline, true, SignIn::Unknown));
+        assert!(!copilot_is_usable(&offline, false, SignIn::Unknown));
     }
 
     #[test]

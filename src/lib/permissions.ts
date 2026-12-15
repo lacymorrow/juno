@@ -40,7 +40,7 @@ export const PERMISSION_MODES: readonly PermissionModeOption[] = [
     value: "ask_first",
     name: "Ask me first",
     consequence:
-      "Juno checks with you before it changes anything: running a command, saving a file, typing into a page. You will answer a lot of questions.",
+      "Juno checks with you before it runs a command, saves a file, or types into a page. Looking things up on the web is not checked. You will answer a lot of questions.",
   },
   {
     value: "ask_when_risky",

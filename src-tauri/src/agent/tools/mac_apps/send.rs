@@ -65,6 +65,31 @@ pub fn is_send_phrase(text: &str) -> bool {
     matches!(core, "send it" | "send")
 }
 
+/// Drop trailing clauses that are themselves the approval phrase (LAC-9596).
+///
+/// The card reads the model-written body aloud, then the person says "send
+/// it". A body ending in "...send it" would put the approval phrase in Juno's
+/// own voice, which the mic can pick up. Clause breaks are `.`, `!`, `,`, `;`
+/// and newlines (`?` is never an approval, see [`is_send_phrase`]).
+pub fn strip_trailing_send_phrase(body: &str) -> String {
+    let mut rest = body.trim();
+    loop {
+        let trimmed = rest.trim_end_matches(|c: char| c.is_whitespace() || ".!,;".contains(c));
+        let cut = trimmed
+            .rfind(['.', '!', ',', ';', '\n'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if cut < trimmed.len() && is_send_phrase(&trimmed[cut..]) {
+            rest = &trimmed[..cut];
+            if rest.trim().is_empty() {
+                return "a message".to_string();
+            }
+        } else {
+            return rest.trim().to_string();
+        }
+    }
+}
+
 /// What the person's words mean while a send is waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendReply {
@@ -218,7 +243,8 @@ impl SendDraft {
     /// What Juno says while the card waits: "To Doug: I'm running late. Say send it."
     pub fn prompt(&self) -> String {
         let to = first_name(&self.recipient.name);
-        let body = clip(self.body.trim(), 240);
+        let body = strip_trailing_send_phrase(&self.body);
+        let body = clip(&body, 240);
         let body = body.trim_end_matches(['.', '!', '?']);
         let files = match self.attachments.len() {
             0 => String::new(),
@@ -375,6 +401,18 @@ pub fn sent_result(draft: &SendDraft, evidence: &Evidence) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trailing_send_phrase_is_stripped_from_the_spoken_body() {
+        use super::strip_trailing_send_phrase as strip;
+        assert_eq!(strip("Running late. Send it"), "Running late.");
+        assert_eq!(strip("Running late, please send it!"), "Running late,");
+        assert_eq!(strip("ok. send it. send"), "ok.");
+        assert_eq!(strip("Running late"), "Running late");
+        // Not the whole clause, so it stays.
+        assert_eq!(strip("Please send it to Katie"), "Please send it to Katie");
+        assert_eq!(strip("send it"), "a message");
+    }
+
     use super::*;
     use crate::agent::tools::mac_apps::recipients::Service;
 

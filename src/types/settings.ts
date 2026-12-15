@@ -10,11 +10,14 @@ export interface ProviderInfo {
     name: string;
     supports_computer_use: boolean;
     is_recommended: boolean;
-    /** The provider lists this model as legacy. Nothing hides it: every picker
-     * lists every model the backend reports (LAC-8407). */
+    /** The provider lists this model as legacy. The chat input's model picker
+     * hides it unless it is the selected model; the Settings picker lists it
+     * (LAC-9116). */
     is_legacy: boolean;
   }[];
   is_available: boolean;
+  /** Why signing in or adding a key would not help. Shown verbatim. */
+  unavailable_reason?: string | null;
   is_default: boolean;
   computer_use_supported: boolean;
   /** Installed, but signed out: a CLI (Claude, Codex) or GitHub Copilot with

@@ -11,6 +11,7 @@ use tauri::{
 };
 
 pub mod always_listening;
+pub mod caption_boilerplate;
 pub mod capture_failure;
 pub mod capture_timing;
 pub mod clip_source;
@@ -23,12 +24,14 @@ pub mod devices;
 pub mod dictionary;
 pub mod engine;
 pub mod engine_manager;
+pub mod english_words;
 // The Parakeet loader only links on Apple Silicon; see parakeet_model for the
 // part every build needs.
 #[cfg(target_arch = "aarch64")]
 pub mod engine_parakeet;
 pub mod engine_whisper;
 pub mod error;
+pub mod fillers;
 pub mod mic_permissions;
 pub mod parakeet_model;
 pub mod scoring;
@@ -47,13 +50,15 @@ pub use device_identity::{
     DeviceRef,
 };
 pub use devices::{
-    effective_input_device_name, list_input_devices, preferred_input_device,
-    set_preferred_input_device, AudioDeviceInfo,
+    effective_input_device_name, list_input_devices, on_hardware_change, preferred_input_device,
+    set_preferred_input_device, watch_audio_hardware, AudioDeviceInfo,
 };
 pub use dictionary::{apply_dictionary, prepare_transcript};
 pub use engine::{startup_provider, SttProvider, TranscriptionEngine, TranscriptionSession};
 pub use engine_manager::EngineManager;
+pub use english_words::{is_ordinary_english_word, prime as prime_english_words};
 pub use error::{Error, Result};
+pub use fillers::strip_fillers;
 pub use parakeet_model::{
     missing_parakeet_files, parakeet_ready, parakeet_unsupported_reason, ParakeetFile,
     ParakeetModelStatus, ParakeetVariant, PARAKEET_SUPPORTED, PARAKEET_UNSUPPORTED_REASON,
@@ -190,6 +195,13 @@ fn build_plugin<R: Runtime + 'static>(
         ])
         .setup(move |app, _api| {
             tracing::info!("=== Voice Transcription Plugin Initialization Starting ===");
+
+            // Read the English word list now rather than on the first
+            // dictation: it is a 2.4 MB read and 211,000 hashes, and the path
+            // between letting go of the hotkey and seeing text is the one
+            // place it must not land. Its own thread, because nothing here
+            // waits for it and a failure leaves the dictionary strict.
+            std::thread::spawn(english_words::prime);
 
             // Get model path from config or use default
             let config = VoiceTranscriptionConfig::default();

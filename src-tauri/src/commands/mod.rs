@@ -38,6 +38,7 @@ pub mod enhanced_visual_reasoning_commands;
 pub mod error_recovery;
 pub mod escape_key_coordinator;
 pub mod filesystem;
+pub mod message_queue;
 // floating_bar and floating_panel modules removed - functionality migrated to ui_commands
 pub mod issue_report; // "Report Issue...": the prefilled GitHub issue form (LAC-5069)
 pub mod keyboard;
@@ -273,6 +274,12 @@ pub async fn load_audio_settings_from_centralized_settings(
     let _ = state.set_output_device(crate::commands::audio_devices::output_choice(
         &audio_settings,
     ));
+
+    // From here on, a microphone or speaker coming or going reaches the
+    // windows showing the lists. Unconditional: the plugin's own watch waits
+    // for microphone permission because it rebuilds a stream, and a list of
+    // devices should not wait for permission it does not need.
+    crate::commands::audio_devices::watch_audio_hardware(app_handle);
 
     // Juno's voice, resolved and in force before anything can speak in it,
     // and the local model warming in the background if Kokoro is the engine.

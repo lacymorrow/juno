@@ -1,15 +1,7 @@
-use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
 
-use crate::persistent_memory::{MemoryCategory, PersistentMemoryEntry, PersistentMemoryStore};
-
-/// Request body for adding a new memory entry
-#[derive(Debug, Deserialize)]
-pub struct AddMemoryRequest {
-    pub category: String,
-    pub content: String,
-    pub relevance_score: Option<f32>,
-}
+use crate::persistent_memory::{PersistentMemoryEntry, PersistentMemoryStore};
 
 /// Response shape returned to the frontend
 #[derive(Debug, Serialize)]
@@ -37,62 +29,12 @@ impl From<PersistentMemoryEntry> for MemoryEntryDto {
     }
 }
 
-fn parse_category(s: &str) -> Result<MemoryCategory, String> {
-    match s {
-        "preference" => Ok(MemoryCategory::Preference),
-        "correction" => Ok(MemoryCategory::Correction),
-        "fact" => Ok(MemoryCategory::Fact),
-        "shortcut" => Ok(MemoryCategory::Shortcut),
-        "context" => Ok(MemoryCategory::Context),
-        other => Err(format!(
-            "Unknown memory category '{}'. Valid values: preference, correction, fact, shortcut, context",
-            other
-        )),
-    }
-}
-
 /// List all persistent memory entries
 #[tauri::command]
 pub async fn get_persistent_memory(app_handle: AppHandle) -> Result<Vec<MemoryEntryDto>, String> {
     let store = PersistentMemoryStore::new(app_handle);
     let entries = store.load_entries()?;
     Ok(entries.into_iter().map(MemoryEntryDto::from).collect())
-}
-
-/// Add a new persistent memory entry
-#[tauri::command]
-pub async fn add_persistent_memory(
-    app_handle: AppHandle,
-    category: String,
-    content: String,
-    relevance_score: Option<f32>,
-) -> Result<MemoryEntryDto, String> {
-    if content.trim().is_empty() {
-        return Err("Memory content cannot be empty".to_string());
-    }
-    let cat = parse_category(&category)?;
-    let score = relevance_score.unwrap_or(0.7).clamp(0.0, 1.0);
-    let store = PersistentMemoryStore::new(app_handle);
-    let entry = store.add_entry(cat, content.trim().to_string(), score)?;
-    Ok(MemoryEntryDto::from(entry))
-}
-
-/// Update an existing memory entry's content and/or relevance score
-#[tauri::command]
-pub async fn update_persistent_memory(
-    app_handle: AppHandle,
-    id: String,
-    content: Option<String>,
-    relevance_score: Option<f32>,
-) -> Result<MemoryEntryDto, String> {
-    if let Some(ref c) = content {
-        if c.trim().is_empty() {
-            return Err("Memory content cannot be empty".to_string());
-        }
-    }
-    let store = PersistentMemoryStore::new(app_handle);
-    let entry = store.update_entry(&id, content.map(|c| c.trim().to_string()), relevance_score)?;
-    Ok(MemoryEntryDto::from(entry))
 }
 
 /// Delete a specific memory entry by ID
@@ -113,8 +55,37 @@ pub async fn clear_persistent_memory(app_handle: AppHandle) -> Result<(), String
 #[tauri::command]
 pub async fn preview_memory_injection(app_handle: AppHandle) -> Result<Option<String>, String> {
     let store = PersistentMemoryStore::new(app_handle);
-    match store.build_injection_block()? {
-        Some((block, _)) => Ok(Some(block)),
-        None => Ok(None),
+    Ok(Some(store.injection_block()?))
+}
+
+/// The extra line the Memory pane shows under the list: Claude Code keeps notes
+/// of its own, which Juno cannot list. Decided here so the page only renders it.
+pub const CLAUDE_CLI_NOTE: &str = "Claude Code also keeps its own notes. They aren't listed here.";
+
+/// Provider-specific note for the Memory pane, if any.
+#[tauri::command]
+pub async fn get_memory_pane_note(app_handle: AppHandle) -> Result<Option<String>, String> {
+    let Some(manager) = app_handle.try_state::<crate::settings::manager::SettingsManager>() else {
+        return Ok(None);
+    };
+    let active = manager.get_provider_settings().await?.active_provider;
+    Ok(note_for_provider(&active).map(str::to_string))
+}
+
+fn note_for_provider(active_provider: &str) -> Option<&'static str> {
+    crate::agent::providers::types::Provider::from_str(active_provider)
+        .filter(|p| matches!(p, crate::agent::providers::types::Provider::ClaudeCli))
+        .map(|_| CLAUDE_CLI_NOTE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_claude_cli_gets_the_extra_line() {
+        assert_eq!(note_for_provider("claude_cli"), Some(CLAUDE_CLI_NOTE));
+        assert_eq!(note_for_provider("anthropic"), None);
+        assert_eq!(note_for_provider("nonsense"), None);
     }
 }

@@ -14,7 +14,7 @@
 //!   Input Monitoring.
 //!
 //! Both IOKit calls are available from macOS 10.15; the app's minimum system
-//! version is 12.3, so no availability guard is needed. This is the single
+//! version is 14.0, so no availability guard is needed. This is the single
 //! home for the FFI; everything else goes through the safe wrappers below.
 
 /// What macOS says about this process's Input Monitoring grant.

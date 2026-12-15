@@ -41,9 +41,24 @@ fn saved_copilot_token() -> Option<String> {
 /// running `gh` and asking GitHub on each focus.
 #[tauri::command]
 pub(crate) async fn get_copilot_status(
+    app_handle: tauri::AppHandle,
 ) -> Result<crate::agent::providers::copilot::CopilotStatus, String> {
+    use crate::agent::providers::{copilot, Provider};
     let token = saved_copilot_token();
-    Ok(crate::agent::providers::copilot::status_for_display(token.as_deref()).await)
+    let mut status = copilot::status_for_display(token.as_deref()).await;
+    // The note is about a saved choice, so unreadable settings just mean none.
+    if let Ok(manager) = SettingsManager::new(app_handle) {
+        if let Ok(config) = ProviderConfig::load_from_centralized_settings(&manager).await {
+            let wanted = config
+                .providers
+                .iter()
+                .find(|p| p.id == Provider::Copilot.id())
+                .and_then(|p| p.model.clone())
+                .unwrap_or_else(|| Provider::Copilot.default_model().to_string());
+            status.model_note = copilot::substitution_note(&wanted, &status.usable_models);
+        }
+    }
+    Ok(status)
 }
 
 /// Use the Copilot CLI's sign-in: read its token from the Keychain (macOS

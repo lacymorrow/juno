@@ -10,6 +10,7 @@ export { default as NetworkSettings } from './sections/NetworkSettings';
 export { default as ToolsSettings } from './sections/ToolsSettings';
 export { default as TriggersSettings } from './sections/TriggersSettings';
 export { default as AutomationsSettings } from './sections/AutomationsSettings';
+export { default as MemorySettings } from './sections/MemorySettings';
 
 // Export shared components
 export { ShortcutRecorder } from './ShortcutRecorder';

@@ -19,7 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tracing::{debug, warn};
 
-use crate::agents::{AgentSessionId, AgentSessionInfo};
+use crate::agents::{AgentSessionId, AgentSessionInfo, AgentSessionRegistry};
 use crate::constants::events;
 use crate::state::AppState;
 
@@ -105,6 +105,7 @@ pub async fn cancel_focused_agent_session(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let registry = state.agent_sessions();
+    crate::message_queue::return_to_composer(&app);
     let cancelled = registry.cancel_focused().await?;
     if cancelled {
         emit_sessions_updated(&app, &state).await;
@@ -123,18 +124,33 @@ pub async fn cancel_agent_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    let registry = state.agent_sessions();
     let id = AgentSessionId::from(session_id);
-    registry.cancel(&id).await?;
+    cancel_session(&state.agent_sessions(), &id, || {
+        crate::message_queue::return_to_composer(&app)
+    })
+    .await?;
     emit_sessions_updated(&app, &state).await;
     Ok(())
+}
+
+/// Cancel one session. Stopping the focused one is the person's stop, so the
+/// queued messages go back to the text box first: otherwise the next one would
+/// send as the run ends. A background session's stop leaves the queue alone.
+async fn cancel_session(
+    registry: &AgentSessionRegistry,
+    id: &AgentSessionId,
+    return_queued: impl FnOnce(),
+) -> Result<(), String> {
+    if registry.focused().as_ref() == Some(id) {
+        return_queued();
+    }
+    registry.cancel(id).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::input_arbiter::InputArbiter;
-    use crate::agents::AgentSessionRegistry;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -162,5 +178,35 @@ mod tests {
             .await
             .expect("cancel_focused with no sessions returns Ok(false)");
         assert!(!cancelled);
+    }
+
+    #[tokio::test]
+    async fn only_stopping_the_focused_session_returns_the_queue() {
+        let registry = registry();
+        let first = registry
+            .create("first".to_string())
+            .await
+            .expect("create first");
+        let second = registry
+            .create("second".to_string())
+            .await
+            .expect("create second");
+        let focused = first.id().clone();
+        let background = second.id().clone();
+        registry
+            .set_focused(Some(focused.clone()))
+            .await
+            .expect("focus first");
+
+        let mut returned = 0;
+        cancel_session(&registry, &background, || returned += 1)
+            .await
+            .expect("cancel background");
+        assert_eq!(returned, 0, "a background stop leaves the queue alone");
+
+        cancel_session(&registry, &focused, || returned += 1)
+            .await
+            .expect("cancel focused");
+        assert_eq!(returned, 1);
     }
 }

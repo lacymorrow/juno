@@ -34,7 +34,7 @@ use crate::constants::events::juno_voice::{
 };
 use crate::state::AppState;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -938,12 +938,16 @@ fn kokoro_voices_dir() -> Option<PathBuf> {
     )
 }
 
+/// The directory holding Kokoro's weights, config and voices. Same cache
+/// layout as [`kokoro_voices_dir`].
+pub fn kokoro_model_dir() -> Option<PathBuf> {
+    kokoro_voices_dir()?.parent().map(Path::to_path_buf)
+}
+
 /// Whether Kokoro's weights are on disk, so loading it is a parse and not a
-/// download. Same cache layout as [`kokoro_voices_dir`].
+/// download.
 pub fn kokoro_model_on_disk() -> bool {
-    kokoro_voices_dir()
-        .and_then(|voices| voices.parent().map(|dir| dir.join("kokoro-v1_0.pth")))
-        .is_some_and(|weights| weights.is_file())
+    kokoro_model_dir().is_some_and(|dir| dir.join("kokoro-v1_0.pth").is_file())
 }
 
 /// The Kokoro voices on disk, by id.
