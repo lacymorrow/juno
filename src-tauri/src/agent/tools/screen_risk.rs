@@ -165,7 +165,7 @@ const MAX_LABEL_WORDS: usize = 5;
 
 fn reads_as_hazard(label: &str) -> bool {
     // Web labels carry direction marks and shortcut hints: Gmail's button is
-    // "Send ‪(⌘Enter)‬".
+    // "Send (⌘Enter)", wrapped in direction marks.
     let cleaned: String = label
         .chars()
         .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
