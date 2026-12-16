@@ -117,7 +117,8 @@ impl Stage {
                 }
             }
             stage.session =
-                crate::agents::begin_session_run(&state.agent_sessions(), AGENT_NAME, app).await;
+                crate::agents::begin_session_run(&state.agent_sessions(), AGENT_NAME, None, app)
+                    .await;
         }
         if !headless {
             let coordinator = crate::commands::escape_key_coordinator::get_escape_key_coordinator();

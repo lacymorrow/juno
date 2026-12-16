@@ -1,7 +1,7 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EVENTS } from "@/lib/constants.generated";
-import { FADE_OUT_MS, FOREGROUND_LINGER_MS } from "@/lib/agentCursor";
+import { FADE_OUT_MS, FOREGROUND_LINGER_MS, GHOST_IDLE_MS } from "@/lib/agentCursor";
 
 // Capture every handler the overlay registers, so a test can play the part of
 // the Rust backend and emit events at it.
@@ -78,6 +78,109 @@ describe("DesktopCursorOverlay", () => {
     expect(tint?.style.backgroundColor).toBe("rgb(10, 132, 255)");
     // The click pulses.
     expect(el!.querySelector(".juno-glow--pulse")).not.toBeNull();
+  });
+
+  it("names the session and its step on a tag beside the cursor (LAC-9902)", () => {
+    const { container } = render(<DesktopCursorOverlay />);
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      agent_id: "s1",
+      x: 500,
+      y: 300,
+      state: "clicking",
+      color: "#FF9F0A",
+      foreground: false,
+      origin_x: 0,
+      origin_y: 0,
+      label: { name: "Figma export", step: "Clicking Export", needs_you: false },
+    });
+    const tag = cursorEl(container, "s1")!.querySelector<HTMLElement>(".juno-cursor-tag");
+    expect(tag).not.toBeNull();
+    expect(tag!.textContent).toBe("Figma exportClicking Export");
+    expect(tag!.getAttribute("aria-label")).toBe("Figma export: Clicking Export");
+    // A live region would announce every step (LAC-10122).
+    expect(tag!.getAttribute("role")).toBe("img");
+    expect(tag!.getAttribute("aria-live")).toBeNull();
+    expect(tag!.dataset.needsYou).toBe("false");
+    // Black pill, the island hover pill's height and radius.
+    expect(tag!.style.background).toBe("rgb(0, 0, 0)");
+    expect(tag!.style.height).toBe("28px");
+    expect(tag!.style.borderRadius).toBe("14px");
+    // The ghost arrow wears the session color.
+    const arrow = cursorEl(container, "s1")!.querySelector("img")!;
+    expect(decodeURIComponent(arrow.getAttribute("src")!)).toContain('fill="#FF9F0A"');
+
+    // Needs you: the tag turns solid in the session color.
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      agent_id: "s1",
+      x: 500,
+      y: 300,
+      state: "idle",
+      color: "#FF9F0A",
+      foreground: false,
+      origin_x: 0,
+      origin_y: 0,
+      label: { name: "Stripe", step: "needs you: sign in", needs_you: true },
+    });
+    const solid = cursorEl(container, "s1")!.querySelector<HTMLElement>(".juno-cursor-tag")!;
+    expect(solid.dataset.needsYou).toBe("true");
+    expect(solid.style.background).toBe("rgb(255, 159, 10)");
+    expect(solid.textContent).toBe("!Stripeneeds you: sign in");
+  });
+
+  it("keeps a cursor that needs the person on screen however long they take (LAC-9904)", () => {
+    const { container } = render(<DesktopCursorOverlay />);
+    const waiting = (agent_id: string, foreground: boolean) =>
+      emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+        agent_id,
+        x: 500,
+        y: 300,
+        state: "idle",
+        color: "#FF9F0A",
+        foreground,
+        origin_x: 0,
+        origin_y: 0,
+        label: { name: "Stripe", step: "needs you: sign in", needs_you: true },
+      });
+    waiting("ghost", false);
+    waiting("glow", true);
+    act(() => {
+      vi.advanceTimersByTime(GHOST_IDLE_MS * 4);
+    });
+    expect(cursorEl(container, "ghost")!.style.opacity).not.toBe("0");
+    expect(cursorEl(container, "glow")!.style.opacity).not.toBe("0");
+
+    // The wait ends: the ordinary idle fade applies again.
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      agent_id: "ghost",
+      x: 500,
+      y: 300,
+      state: "idle",
+      color: "#FF9F0A",
+      foreground: false,
+      origin_x: 0,
+      origin_y: 0,
+      label: { name: "Stripe", step: "Signing in", needs_you: false },
+    });
+    act(() => {
+      vi.advanceTimersByTime(GHOST_IDLE_MS + 1);
+    });
+    expect(cursorEl(container, "ghost")!.style.opacity).toBe("0");
+  });
+
+  it("draws no tag for a cursor no session owns", () => {
+    const { container } = render(<DesktopCursorOverlay />);
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      agent_id: "agent-1",
+      x: 500,
+      y: 300,
+      state: "moving",
+      color: "#0A84FF",
+      foreground: false,
+      origin_x: 0,
+      origin_y: 0,
+    });
+    expect(cursorEl(container, "agent-1")).not.toBeNull();
+    expect(container.querySelector(".juno-cursor-tag")).toBeNull();
   });
 
   it("glows behind the real cursor in its own shape when Juno moves it", () => {
