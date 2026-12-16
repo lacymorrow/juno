@@ -97,23 +97,26 @@ fn current_session_id() -> Option<String> {
 /// pid-scoped and shared, deliberately, so the warm spare's fingerprint
 /// matches the turn that adopts it.
 ///
+/// Codex names no step on its tool calls, only its thread, so a Codex turn
+/// claims the thread id here and holds it until the turn ends (LAC-10367).
+///
 /// The id is attribution, not authorization. A `tools/call` presenting one
-/// gets that session's *scope*, and scope reaches two things: the
-/// `session_id` on the step's log rows, and the `current_action` the roster
-/// shows (both in `emit_agent_event`). An approval asked over MCP also shows
-/// that session as "needs you" while the card is up. The action is built from the call's
-/// own arguments before the owner is looked up, and nothing in the gates
-/// reads the scoped session: `risk_classifier`, `permission_policy`,
-/// `cli_approval` and `path_gate` mention it nowhere. So an id that is
-/// guessed, replayed or merely stale buys a wrong name on a log line and a
-/// wrong row in the roster, not a widened step. Keep it that way: a
-/// permission decision that read the scoped session would turn a vendor
-/// `_meta` field Juno does not control into a capability.
+/// gets that session's *scope*, and scope reaches two things: the `session_id`
+/// on the step's log rows, and the `current_action` the roster shows (both in
+/// `emit_agent_event`). An approval asked over MCP also shows that session as
+/// "needs you" while the card is up. The action is built from the call's own
+/// arguments before the owner is looked up, and nothing in the gates reads the
+/// scoped session: `risk_classifier`, `permission_policy`, `cli_approval` and
+/// `path_gate` mention it nowhere. So an id that is guessed, replayed or
+/// merely stale buys a wrong name on a log line and a wrong row in the roster,
+/// not a widened step. Keep it that way: a permission decision that read the
+/// scoped session would turn a vendor `_meta` field Juno does not control into
+/// a capability.
 ///
 /// A `BTreeMap` because `BTreeMap::new` is a `const fn` and `HashMap::new` is
 /// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
-/// one entry per in-flight CLI tool call, which is the width of one tool
-/// batch.
+/// one entry per in-flight CLI tool call (the width of one tool batch) or
+/// Codex turn.
 static STEP_OWNERS: std::sync::Mutex<std::collections::BTreeMap<String, StepClaim>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 

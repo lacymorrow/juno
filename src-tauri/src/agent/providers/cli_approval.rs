@@ -1096,8 +1096,8 @@ pub async fn ask_person(
     }
     info!("[CliApproval] Waiting for approval: {}", description);
     let waiting = match asker {
-        Some(id) if crate::agents::mark_needs_input(app, id, &description).await => Some(id),
-        _ => None,
+        Some(id) => crate::agents::InputWait::begin(app, id, &description).await,
+        None => None,
     };
 
     // On voice, say what is being asked; the sheet stays on screen as the
@@ -1132,8 +1132,8 @@ pub async fn ask_person(
         remaining -= 1;
     }
     app_state.remove_tool_approval(&request_id).await;
-    if let Some(id) = waiting {
-        crate::agents::clear_needs_input(app, id).await;
+    if let Some(wait) = waiting {
+        wait.end().await;
     }
     decision
 }

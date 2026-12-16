@@ -470,12 +470,7 @@ async fn call_tool(
         );
     }
     if is_mac_app_tool(name) {
-        let asker = asking_session(
-            params
-                .get("_meta")
-                .and_then(|meta| meta.get(CLAUDE_TOOL_USE_ID_META))
-                .and_then(Value::as_str),
-        );
+        let asker = owning_session(&params).map(|s| s.id().clone());
         // Before anything else, and before the send gate resolves a name through
         // Contacts: no system dialog lands unannounced.
         if let Some(early) = permissions_first(app, name, &arguments, asker.as_ref()).await {
@@ -518,8 +513,9 @@ async fn call_tool(
     }
 }
 
-/// The session to show as "needs you" while the person is asked about the step
-/// `tool_use_id` names (LAC-10189). Display only, never an input to the answer.
+/// The session to show as "needs you" for Claude's permission prompt, which
+/// names the step in its arguments rather than in `_meta` (LAC-10189). Display
+/// only, never an input to the answer.
 fn asking_session(tool_use_id: Option<&str>) -> Option<AgentSessionId> {
     let owner = crate::agent::tool_logger::step_owner(tool_use_id?)?;
     Some(owner.id().clone())
@@ -533,10 +529,19 @@ fn asking_session(tool_use_id: Option<&str>) -> Option<AgentSessionId> {
 /// on the one-shot path and on `--input-format stream-json`.
 const CLAUDE_TOOL_USE_ID_META: &str = "claudecode/toolUseId";
 
+/// The `_meta` key Codex names its thread under, on every `tools/call`
+/// (LAC-10367). Codex sends nothing Claude does, so a turn claims its thread id
+/// rather than one step: the id is known before `turn/start`, where a per-call
+/// claim would race the call itself. Wire-verified on codex-cli 0.161.0, on
+/// `app-server` (the `thread/start` id) and on `exec --json` (`thread.started`).
+/// As undocumented as Claude's key, and read the same way.
+const CODEX_THREAD_ID_META: &str = "threadId";
+
 /// Set once [`warn_missing_tool_use_id_once`] has had its say.
 static MISSING_TOOL_USE_ID_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// The session that owns this call, named by the id the turn claimed.
+/// The session that owns this call, named by the id the turn claimed: Claude's
+/// tool-use id, or failing that Codex's thread id.
 ///
 /// `None` when the client sent no id Juno recognises, when the turn is one the
 /// CLI started for itself, or when the step's claim has already been released.
@@ -552,21 +557,26 @@ fn owning_session_noting(
     params: &Value,
     missing_id_seen: &AtomicBool,
 ) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
-    let tool_use_id = params
-        .get("_meta")
-        .and_then(|meta| meta.get(CLAUDE_TOOL_USE_ID_META))
-        .and_then(Value::as_str);
-    let Some(tool_use_id) = tool_use_id else {
+    let meta_str = |key: &str| {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get(key))
+            .and_then(Value::as_str)
+    };
+    let claim_id = meta_str(CLAUDE_TOOL_USE_ID_META).or_else(|| meta_str(CODEX_THREAD_ID_META));
+    let Some(claim_id) = claim_id else {
         warn_missing_tool_use_id_once(missing_id_seen);
         return None;
     };
-    let owner = crate::agent::tool_logger::step_owner(tool_use_id);
+    let owner = crate::agent::tool_logger::step_owner(claim_id);
     if owner.is_none() {
         // Expected, so no louder than `debug`: the claim is made when the
         // reader task sees the streamed `tool_use`, so under load a call can
         // beat its own claim, and a turn the CLI started for itself is never
         // claimed at all. Either way the step runs, untagged.
-        debug!("[JunoMCP] computer call {tool_use_id} is claimed by no session; the step runs untagged");
+        debug!(
+            "[JunoMCP] computer call {claim_id} is claimed by no session; the step runs untagged"
+        );
     }
     owner
 }
@@ -1286,6 +1296,61 @@ mod tests {
             owning_session(&params).map(|s| s.id().to_string()),
             Some(want)
         );
+    }
+
+    /// LAC-10367: a Codex computer call carries no Claude key, only its thread
+    /// (the `_meta` below is what codex-cli 0.161.0 put on the wire), so every
+    /// Codex step ran untagged. Two sessions, so that an answer of "whichever
+    /// claimed last" cannot pass.
+    #[tokio::test]
+    async fn a_codex_call_is_owned_by_the_session_whose_turn_claimed_its_thread() {
+        let registry = crate::agents::AgentSessionRegistry::new(
+            2,
+            std::sync::Arc::new(crate::agent::input_arbiter::InputArbiter::new(
+                std::time::Duration::from_millis(0),
+            )),
+        );
+        let mut turns = Vec::new();
+        for thread_id in ["01a27f5c-codex-thread-a", "01a27f5c-codex-thread-b"] {
+            let session = match registry.create("t".to_string()).await {
+                Ok(session) => session,
+                Err(e) => panic!("could not create a test session: {e}"),
+            };
+            let want = session.id().to_string();
+            let claim = crate::agent::tool_logger::scope_session(session, async {
+                crate::agent::tool_logger::claim_step(thread_id)
+            })
+            .await;
+            turns.push((thread_id, want, claim));
+        }
+        let call = |thread_id: &str| {
+            json!({
+                "name": "computer",
+                "arguments": { "action": "left_click" },
+                "_meta": {
+                    "callId": "exec-b58b63a1",
+                    "x-codex-turn-metadata": { "thread_id": thread_id },
+                    "threadId": thread_id,
+                    "progressToken": 1
+                }
+            })
+        };
+
+        for (thread_id, want, _claim) in &turns {
+            let seen = AtomicBool::new(false);
+            assert_eq!(
+                owning_session_noting(&call(thread_id), &seen).map(|s| s.id().to_string()),
+                Some(want.clone())
+            );
+            assert!(
+                !seen.load(Ordering::SeqCst),
+                "a Codex call is not missing its id"
+            );
+        }
+
+        // The turn is over: a late call on its thread is nobody's.
+        turns.clear();
+        assert!(owning_session(&call("01a27f5c-codex-thread-a")).is_none());
     }
 
     /// Every shape that names no session Juno is holding a step for. All of
