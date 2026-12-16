@@ -296,7 +296,9 @@ static HARDWARE_CHANGES: ChangeCoalescer = ChangeCoalescer::new();
 /// A read that fails is tried once more after another settle, inside the same
 /// worker, so a change arriving meanwhile still coalesces and no second worker
 /// starts. A device just plugged in may not answer at once, and without the
-/// retry the pane stays stale until some later hardware event.
+/// retry the pane stays stale until some later hardware event. The retry is
+/// per hardware state, not per worker run: a read overtaken by a change
+/// restores it, so fail, stale, fail still gets its retry.
 ///
 /// `list` and `emit` are passed in so a test can drive the loop on paused time.
 async fn run_report_worker<T, F, Fut>(
@@ -314,7 +316,10 @@ async fn run_report_worker<T, F, Fut>(
         let result = list().await;
         if !changes.is_current(seen) {
             // Something changed during the read: this answer may already be
-            // old. Settle and read again rather than show it.
+            // old. Settle and read again rather than show it. The read after
+            // this is of a newer state, so it gets its own retry: a failure
+            // from before the change says nothing about the device now.
+            retried = false;
             continue;
         }
         match result {
@@ -782,6 +787,7 @@ mod worker_tests {
     use super::{run_report_worker, ChangeCoalescer};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// A list that fails once (a device not answering yet) is read again, and
     /// the second answer is the one emitted.
@@ -812,6 +818,11 @@ mod worker_tests {
         assert!(changes.note_change(), "the worker released its slot");
     }
 
+    /// Upper bound on a worker run in these tests, in paused time. A run that
+    /// is meant to end takes a few settles; one that never ends hits this and
+    /// fails at once instead of hanging until the CI job times out.
+    const WORKER_DEADLINE: Duration = Duration::from_secs(60);
+
     /// Two failures in a row stop at one retry: no endless loop, nothing emitted.
     #[tokio::test(start_paused = true)]
     async fn a_second_failure_gives_up() {
@@ -819,17 +830,52 @@ mod worker_tests {
         assert!(changes.note_change());
         let reads = Arc::new(AtomicUsize::new(0));
         let r = reads.clone();
-        run_report_worker(
+        let run = run_report_worker(
             &changes,
             move || {
                 r.fetch_add(1, Ordering::SeqCst);
                 async { Err::<u32, _>("busy".to_string()) }
             },
             |_| panic!("nothing to emit"),
-        )
-        .await;
+        );
+        assert!(
+            tokio::time::timeout(WORKER_DEADLINE, run).await.is_ok(),
+            "the worker kept retrying after the second failure"
+        );
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         assert!(changes.note_change());
+    }
+
+    /// Fail, then a read overtaken by a change, then fail again: the newer
+    /// state gets its own retry, and the read after it is emitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_read_restores_the_retry() {
+        let changes = Arc::new(ChangeCoalescer::new());
+        assert!(changes.note_change());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let (c, r, e) = (changes.clone(), reads.clone(), emitted.clone());
+        let run = run_report_worker(
+            &changes,
+            move || {
+                let n = r.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    assert!(!c.note_change(), "the running worker owns it");
+                }
+                async move {
+                    match n {
+                        0..=2 => Err("busy".to_string()),
+                        _ => Ok(n),
+                    }
+                }
+            },
+            move |v| e.lock().map(|mut g| g.push(v)).unwrap_or(()),
+        );
+        assert!(tokio::time::timeout(WORKER_DEADLINE, run).await.is_ok());
+        // 0 fails (retry), 1 is stale (retry restored), 2 fails (retry), 3 emits.
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        assert_eq!(*emitted.lock().unwrap(), vec![3]);
+        assert!(changes.note_change(), "the worker released its slot");
     }
 
     /// A change landing during a read drops that read (stale) and emits only

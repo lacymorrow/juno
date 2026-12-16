@@ -134,8 +134,10 @@ async fn load_into_live(
     focus_index: Option<usize>,
 ) -> Result<(), String> {
     let messages = conversation_history::load_messages(app_handle, &id)?;
-    // Queued messages belong to the conversation being left.
-    crate::message_queue::return_to_composer(app_handle);
+    // Queued messages go with the person into the conversation being opened
+    // (LAC-10151). Taken before anything else, so no box can save them into
+    // the one being left.
+    let carried = crate::message_queue::take_all(app_handle);
     {
         let memory_manager = state.get_memory_manager().await;
         let guard = memory_manager.lock().await;
@@ -152,7 +154,7 @@ async fn load_into_live(
         &id,
     );
     *state.current_conversation_id.lock().await = id.clone();
-    crate::drafts::show(app_handle, &id);
+    crate::drafts::show_carrying(app_handle, &id, carried);
     conversation_history::emit_loaded_at(app_handle, &messages, running_here, focus_index)
 }
 
@@ -209,8 +211,21 @@ pub async fn new_conversation(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    // A message queued for the old conversation must not land in this one.
-    crate::message_queue::return_to_composer(&app_handle);
+    // Messages still queued are the person moving on with them: they become
+    // the new chat's draft (LAC-10151). They are taken before the stop below,
+    // which would otherwise hand them to the box while it still shows the old
+    // chat, and the box would save them there.
+    let carried = crate::message_queue::take_all(&app_handle);
+    // A reply still streaming would land in a chat nobody can see any more.
+    // Every window's New Chat stops it, so the stop lives here.
+    if state.is_agent_executing() {
+        if let Err(e) = crate::commands::stop_coordinator::get_stop_coordinator()
+            .stop_all_operations(&app_handle, "New chat")
+            .await
+        {
+            log::warn!("[Conversations] stopping for a new chat failed: {e}");
+        }
+    }
     let id = conversation_history::new_id();
     *state.current_conversation_id.lock().await = id.clone();
     {
@@ -218,7 +233,7 @@ pub async fn new_conversation(
         let guard = memory_manager.lock().await;
         guard.replace_messages(Vec::new()).await;
     }
-    crate::drafts::show(&app_handle, &id);
+    crate::drafts::show_carrying(&app_handle, &id, carried);
     Ok(())
 }
 

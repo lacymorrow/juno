@@ -50,9 +50,12 @@ pub mod model_ids {
     //
     // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
     // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
-    // (verified live 2026-12-01, LAC-9474).
+    // (verified live 2026-12-01, LAC-9474; still `Deprecated` with the same
+    // dates when re-read 2026-12-07, LAC-10022).
     //
-    // Every other row here reads `Active`, Haiku 4.5 included.
+    // Every other row here reads `Active`, Haiku 4.5 included (re-read
+    // 2026-12-07 against the full deprecations status table: 13 of this
+    // catalog's 14 rows `Active`, Opus 4.5 the one exception).
     //
     // Do not act on an announced retirement date alone: verify the page says
     // `Retired`. Keep each date here rather than in notes elsewhere, because
@@ -321,9 +324,43 @@ pub struct ModelDefinition {
     pub computer_use: ComputerUse,
     /// Whether the model is offered by default or only under advanced settings.
     pub availability: Availability,
-    /// Whether Anthropic lists this model under `supportedModels` for the GA
+    /// Whether Anthropic documents this model as GA on the
     /// `computer_toolset_20260801` client toolset, at
     /// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool>.
+    ///
+    /// Read it off that page's **Availability** section, under "Cloud
+    /// platform: Claude API", which lists every model with computer-use
+    /// support. A row annotated "Beta requires computer-use-2025-11-24" or
+    /// "Beta requires computer-use-2025-01-24" is **not** toolset-GA; a row
+    /// with no beta annotation is. The **Earlier tool versions** table names
+    /// the models for each earlier version and corroborates it. Both read
+    /// live 2026-12-07 (LAC-10022). Groups as of that date, Claude API:
+    ///
+    /// - toolset only (in neither earlier-version row): Fable 5.2, Opus 5.5,
+    ///   Sonnet 5.5, Haiku 5.5
+    /// - toolset and `computer_20251124`: Fable 5.1, Fable 5, Opus 5,
+    ///   Opus 4.8, Sonnet 5
+    /// - `computer_20251124` only: Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 4.6
+    /// - `computer_20250124` only: Haiku 4.5
+    ///
+    /// **Those four groups are a dated snapshot, not a spec.** The live
+    /// Availability section is the authority; re-derive from it rather than
+    /// extending this list, which is only as good as its date. Reading a
+    /// dated claim in this file as a current rule is what produced both of
+    /// the defects LAC-10022 fixed.
+    ///
+    /// This doc comment used to say "lists this model under `supportedModels`".
+    /// Do not go back to that. `supportedModels` was a frontmatter block
+    /// holding the page's *general* computer-use list, Haiku 4.5 and the then
+    /// current Sonnet 4.5 included, both of which drive the computer on
+    /// `computer_20250124` and return a 400 for the toolset. Reading it as the
+    /// toolset list marks such a row toolset-GA, and because the test below
+    /// only asserts the two fields *agree*, it then pushes `computer_use` to
+    /// the toolset to match: two consistent wrong fields, a passing guard, and
+    /// a 400 on every request for that model. That is the #580 conflation of
+    /// lifecycle and toolset support in a new place. The block has since been
+    /// removed from the page altogether (0 occurrences, 2026-12-07), so the
+    /// citation named a construct that no longer existed.
     ///
     /// This is the documented fact. What Juno *sends* is the tool version in
     /// `computer_use`, and for every Anthropic row the two must agree — a model
@@ -677,11 +714,20 @@ impl Provider {
                         id: model_ids::CLAUDE_SONNET_5_5,
                         name: "Claude Sonnet 5.5",
                         price: Price::per_mtok(2.0, 10.0, 0.10, 2.50),
-                        // Toolset-only on the Claude API, exactly like Opus 5.5:
-                        // "Claude 5.5 and later models support computer use only
-                        // through the computer_toolset_20260801 toolset and
-                        // return an error for the earlier computer_20251124 tool
-                        // version." Sending the legacy tool here would 400.
+                        // Toolset-only on the Claude API, exactly like Opus 5.5.
+                        // Sending the legacy tool here would 400.
+                        //
+                        // This used to quote the docs as "Claude 5.5 and later
+                        // models support computer use only through the
+                        // computer_toolset_20260801 toolset". That sentence is
+                        // no longer on the page (0 occurrences, 2026-12-07), and
+                        // the generation rule it states is not the rule: Fable
+                        // 5.2 sorts below 5.5 and is toolset-only anyway, while
+                        // Fable 5.1, Fable 5, Opus 5, Opus 4.8 and Sonnet 5 all
+                        // sort below 5.5 and take the toolset too. Toolset
+                        // support is per model, read off the Availability
+                        // section (see `toolset_ga`), never inferred from a
+                        // version number.
                         computer_use: CU_TOOLSET,
                         availability: Availability::Current,
                         toolset_ga: true,

@@ -425,6 +425,21 @@ pub fn list_visible_windows() -> Result<Vec<VisibleWindowInfo>, AutomationError>
 /// Titles need Screen Recording permission; without it they are `None` and only
 /// id selection works. Returns an empty list when the call fails.
 pub fn list_window_records() -> Vec<crate::window_target::WindowRecord> {
+    list_window_records_with(
+        CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+    )
+}
+
+/// Every on-screen window, desktop picture and icons included, front-to-back.
+///
+/// What a whole-display screenshot is composited from. `list_window_records`
+/// leaves the desktop out because nothing targets it, but a screenshot without
+/// it would have a black hole where the wallpaper is.
+pub fn list_screen_window_records() -> Vec<crate::window_target::WindowRecord> {
+    list_window_records_with(CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY)
+}
+
+fn list_window_records_with(option: u32) -> Vec<crate::window_target::WindowRecord> {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
@@ -433,7 +448,6 @@ pub fn list_window_records() -> Vec<crate::window_target::WindowRecord> {
     use core_foundation_sys::string::CFStringRef;
     use std::os::raw::c_void;
 
-    let option = CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
     let array_ref = unsafe { CGWindowListCopyWindowInfo(option, 0) };
     if array_ref.is_null() {
         return Vec::new();

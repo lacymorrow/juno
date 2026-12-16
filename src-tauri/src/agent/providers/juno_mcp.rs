@@ -30,6 +30,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use axum::{
@@ -64,7 +65,7 @@ const HOOK_ROUTE: &str = "/hook/pretooluse";
 /// The overlay cursor identity for work the Claude CLI drives.
 ///
 /// One identity, because the CLI is one agent however many turns it takes.
-const CLI_CURSOR_ID: &str = "claude-cli";
+pub(crate) const CLI_CURSOR_ID: &str = "claude-cli";
 
 /// The header MCP's streamable HTTP transport uses to name one client
 /// connection. The server mints it on `initialize`; the client echoes it on
@@ -83,6 +84,11 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 
 /// The cursor identity for the CLI connection that sent `headers`: one id per
 /// connection, `claude-cli` when the client sent none (or a malformed one).
+///
+/// The id is a label only. The server keeps no per-connection state, so any
+/// well-formed value is accepted; the bearer token (`authorized`) is what
+/// gates the route. Only the first 8 characters are used, so two ids that
+/// differ only after character 8 share a cursor, by design.
 fn cursor_id_for(headers: &HeaderMap) -> String {
     let presented = headers
         .get(MCP_SESSION_HEADER)
@@ -169,6 +175,20 @@ pub async fn ensure_running(app: &tauri::AppHandle) -> Result<Endpoint, AgentErr
     // both callers get the same one.
     Ok(ENDPOINT.get_or_init(|| endpoint).clone())
 }
+
+/// Juno's own `computer` tool as the Claude CLI names it.
+///
+/// The CLI prefixes an MCP tool with the server it came from, so Juno's tool
+/// arrives as `mcp__<server>__computer`, where `<server>` is the key
+/// [`mcp_config`] writes. A test below fails if the two drift apart.
+///
+/// This is the name to match on, never the friendly one: [`friendly_tool_name`]
+/// strips the prefix, and `computer` with the prefix off is a name anybody's
+/// MCP server may use. Account connectors load by default (LAC-4056), so one
+/// is reachable in an ordinary turn, and Juno does not run it (LAC-10031).
+///
+/// [`friendly_tool_name`]: crate::agent::tool_title::friendly_tool_name
+pub const CLI_COMPUTER_TOOL: &str = "mcp__juno__computer";
 
 /// The `--mcp-config` contents pointing the CLI at this server.
 pub fn mcp_config(endpoint: &Endpoint) -> Value {
@@ -321,7 +341,12 @@ async fn handle_rpc(
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e.to_json() }),
     };
-    // `initialize` opens a connection: hand it an id the client will echo back.
+    (StatusCode::OK, response_headers(method), Json(body)).into_response()
+}
+
+/// `initialize` opens a connection: hand it an id the client will echo back.
+/// Every other method answers with no extra headers.
+fn response_headers(method: &str) -> HeaderMap {
     let mut extra = HeaderMap::new();
     if method == "initialize" {
         if let Ok(value) = axum::http::HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()) {
@@ -331,7 +356,7 @@ async fn handle_rpc(
             );
         }
     }
-    (StatusCode::OK, extra, Json(body)).into_response()
+    extra
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
@@ -493,16 +518,60 @@ async fn call_tool(
 /// on the one-shot path and on `--input-format stream-json`.
 const CLAUDE_TOOL_USE_ID_META: &str = "claudecode/toolUseId";
 
+/// Set once [`warn_missing_tool_use_id_once`] has had its say.
+static MISSING_TOOL_USE_ID_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// The session that owns this call, named by the id the turn claimed.
 ///
 /// `None` when the client sent no id Juno recognises, when the turn is one the
 /// CLI started for itself, or when the step's claim has already been released.
 fn owning_session(params: &Value) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
+    owning_session_noting(params, &MISSING_TOOL_USE_ID_SEEN)
+}
+
+/// [`owning_session`], with the no-id latch handed in.
+///
+/// The real latch is process-wide and other tests here call `owning_session`
+/// with no-id params, so a test that read the real one would race them.
+fn owning_session_noting(
+    params: &Value,
+    missing_id_seen: &AtomicBool,
+) -> Option<std::sync::Arc<crate::agents::AgentSession>> {
     let tool_use_id = params
-        .get("_meta")?
-        .get(CLAUDE_TOOL_USE_ID_META)?
-        .as_str()?;
-    crate::agent::tool_logger::step_owner(tool_use_id)
+        .get("_meta")
+        .and_then(|meta| meta.get(CLAUDE_TOOL_USE_ID_META))
+        .and_then(Value::as_str);
+    let Some(tool_use_id) = tool_use_id else {
+        warn_missing_tool_use_id_once(missing_id_seen);
+        return None;
+    };
+    let owner = crate::agent::tool_logger::step_owner(tool_use_id);
+    if owner.is_none() {
+        // Expected, so no louder than `debug`: the claim is made when the
+        // reader task sees the streamed `tool_use`, so under load a call can
+        // beat its own claim, and a turn the CLI started for itself is never
+        // claimed at all. Either way the step runs, untagged.
+        debug!("[JunoMCP] computer call {tool_use_id} is claimed by no session; the step runs untagged");
+    }
+    owner
+}
+
+/// Log, once per latch, that a `computer` call carried no usable
+/// [`CLAUDE_TOOL_USE_ID_META`]. True when this call was the first.
+///
+/// The key is undocumented, so this is the tripwire for a `claude` upgrade
+/// that drops it: without the id every CLI `computer` step quietly goes back
+/// to the `session=-` rows LAC-9971 removed, and nothing else would say so.
+/// Once, because the alternative is a line per mouse move.
+fn warn_missing_tool_use_id_once(missing_id_seen: &AtomicBool) -> bool {
+    let first = !missing_id_seen.swap(true, Ordering::SeqCst);
+    if first {
+        warn!(
+            "[JunoMCP] A computer call arrived with no usable `{}` in `_meta`, so its step runs untagged. Either the client is not Claude Code, or this `claude` no longer sends the key (LAC-9971). Logged once per run.",
+            CLAUDE_TOOL_USE_ID_META
+        );
+    }
+    first
 }
 
 /// The permission preflight for one Mac app tool (`mac_apps::preflight`).
@@ -1068,6 +1137,37 @@ mod tests {
         assert_ne!(cursor_id_for(&a), cursor_id_for(&b));
     }
 
+    /// The overlay spares and sweeps CLI cursors by `is_cli_cursor`; every id
+    /// this server mints has to pass it, or that cursor is treated as a
+    /// sessionless API run's and dropped when any query ends.
+    #[test]
+    fn every_cli_cursor_id_is_one_the_overlay_treats_as_cli() {
+        let mut cases = vec![HeaderMap::new()];
+        let long = "a".repeat(65);
+        for value in [
+            "aaaaaaaa-1111",
+            "b",
+            "0123456789abcdef",
+            "not valid!",
+            "",
+            long.as_str(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                MCP_SESSION_HEADER,
+                axum::http::HeaderValue::from_str(value).expect("a valid header value"),
+            );
+            cases.push(headers);
+        }
+        for headers in &cases {
+            let id = cursor_id_for(headers);
+            assert!(
+                crate::cursor_overlay::is_cli_cursor(&id),
+                "{id} is minted for the CLI but the overlay would not treat it as one"
+            );
+        }
+    }
+
     #[test]
     fn a_missing_or_malformed_session_header_keeps_the_shared_cursor() {
         assert_eq!(cursor_id_for(&HeaderMap::new()), CLI_CURSOR_ID);
@@ -1077,6 +1177,63 @@ mod tests {
             axum::http::HeaderValue::from_static("has space"),
         );
         assert_eq!(cursor_id_for(&bad), CLI_CURSOR_ID);
+
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            if let Ok(value) = axum::http::HeaderValue::from_str(v) {
+                h.insert(MCP_SESSION_HEADER, value);
+            }
+            h
+        };
+        // Empty header.
+        assert_eq!(cursor_id_for(&with("")), CLI_CURSOR_ID);
+        // Longer than 64 characters, though every character is valid.
+        assert_eq!(cursor_id_for(&with(&"a".repeat(65))), CLI_CURSOR_ID);
+        assert_eq!(cursor_id_for(&with(&"a".repeat(64))), "claude-cli:aaaaaaaa");
+        // Non-ASCII: `to_str` refuses it outright, so build the header from bytes.
+        let mut non_ascii = HeaderMap::new();
+        let bytes = axum::http::HeaderValue::from_bytes("caf\u{e9}-1234".as_bytes())
+            .expect("header values accept obs-text bytes");
+        non_ascii.insert(MCP_SESSION_HEADER, bytes);
+        // Guard the premise: the header is present and non-empty, so it is the
+        // ASCII filter, not a missing header, that sends this to the default.
+        assert!(non_ascii
+            .get(MCP_SESSION_HEADER)
+            .is_some_and(|v| !v.is_empty()));
+        assert_eq!(cursor_id_for(&non_ascii), CLI_CURSOR_ID);
+    }
+
+    #[test]
+    fn two_ids_differing_only_after_char_8_share_a_cursor() {
+        let with = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(MCP_SESSION_HEADER, axum::http::HeaderValue::from_static(v));
+            h
+        };
+        assert_eq!(
+            cursor_id_for(&with("aaaaaaaa-1111")),
+            cursor_id_for(&with("aaaaaaaa-2222"))
+        );
+    }
+
+    #[test]
+    fn initialize_returns_a_fresh_session_id_and_nothing_else_does() {
+        let first = response_headers("initialize");
+        let second = response_headers("initialize");
+        let a = first
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let b = second
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert!(a.is_some(), "initialize must mint mcp-session-id");
+        assert_ne!(a, b, "each connection gets its own id");
+        // What it mints must be an id cursor_id_for accepts.
+        assert_ne!(cursor_id_for(&first), CLI_CURSOR_ID);
+        assert!(response_headers("tools/call").is_empty());
+        assert!(response_headers("ping").is_empty());
     }
 
     /// The key is spelled out here rather than taken from the constant: it is
@@ -1132,6 +1289,57 @@ mod tests {
                 "unexpected owner for {params}"
             );
         }
+    }
+
+    /// The tripwire for the undocumented `_meta` key going away, and the
+    /// reason it is latched: one line per run, not one per mouse move.
+    #[test]
+    fn the_missing_tool_use_id_warning_fires_once_not_per_call() {
+        let seen = AtomicBool::new(false);
+        assert!(
+            warn_missing_tool_use_id_once(&seen),
+            "the first call is the one that logs"
+        );
+        for _ in 0..3 {
+            assert!(
+                !warn_missing_tool_use_id_once(&seen),
+                "only the first call logs"
+            );
+        }
+    }
+
+    /// Which of the two no-owner cases gets which line. Every shape carrying
+    /// no usable id is the key having gone missing, so it trips the
+    /// once-per-run warning; a well-formed id Juno holds no claim for is
+    /// expected (the reader task can lag the call, and a turn the CLI started
+    /// for itself is never claimed) and gets the per-call `debug` instead, so
+    /// it must not spend the warning.
+    #[test]
+    fn only_a_call_with_no_usable_tool_use_id_trips_the_warning() {
+        for params in [
+            json!({ "name": "computer", "arguments": {} }),
+            json!({ "name": "computer", "_meta": { "progressToken": 2 } }),
+            json!({ "name": "computer", "_meta": { "claudecode/toolUseId": 7 } }),
+            json!({ "name": "computer", "_meta": "claudecode/toolUseId" }),
+        ] {
+            let seen = AtomicBool::new(false);
+            assert!(owning_session_noting(&params, &seen).is_none());
+            assert!(
+                seen.load(Ordering::SeqCst),
+                "{params} carries no usable id, so it should have tripped the warning"
+            );
+        }
+
+        let unclaimed = json!({
+            "name": "computer",
+            "_meta": { "claudecode/toolUseId": "toolu_never_claimed" }
+        });
+        let seen = AtomicBool::new(false);
+        assert!(owning_session_noting(&unclaimed, &seen).is_none());
+        assert!(
+            !seen.load(Ordering::SeqCst),
+            "an id Juno holds no claim for is not the key having gone missing"
+        );
     }
 
     fn test_endpoint() -> Endpoint {
@@ -1226,6 +1434,25 @@ mod tests {
         assert_eq!(server["type"], "http");
         assert_eq!(server["url"], "http://127.0.0.1:51234/mcp");
         assert_eq!(server["headers"]["Authorization"], "Bearer secret");
+    }
+
+    /// `CLI_COMPUTER_TOOL` spells out a prefix this config decides. Renaming
+    /// the server key here would silently stop every match on that constant
+    /// from recognising Juno's own tool, which is the LAC-10031 bug again
+    /// with the blame moved one file over.
+    #[test]
+    fn the_cli_tool_name_follows_the_server_key_in_the_config() {
+        let config = mcp_config(&test_endpoint());
+        let servers = config["mcpServers"]
+            .as_object()
+            .expect("mcpServers is an object");
+        let keys: Vec<&String> = servers.keys().collect();
+        assert_eq!(keys.len(), 1, "one server, so one prefix: {keys:?}");
+        assert_eq!(
+            CLI_COMPUTER_TOOL,
+            format!("mcp__{}__computer", keys[0]).as_str(),
+            "rename the server and CLI_COMPUTER_TOOL has to move with it"
+        );
     }
 
     #[test]

@@ -571,6 +571,7 @@ export const COMMANDS = {
   AGENT_SUBMIT_QUERY: 'submit_query',
   AGENT_DISPATCH_QUERY: 'dispatch_query',
   AGENT_CLI_SETUP_RUN: 'cli_setup_run',
+  AGENT_CLI_SETUP_STATUS: 'cli_setup_status',
   AGENT_GET_AGENT_MODE: 'get_agent_mode',
   AGENT_SET_AGENT_MODE: 'set_agent_mode',
   AGENT_GET_AGENT_TRIGGER_MODE: 'get_agent_trigger_mode',

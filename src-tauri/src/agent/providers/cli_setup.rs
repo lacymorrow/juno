@@ -153,6 +153,8 @@ pub fn setup_reply(
     conversation: Option<&str>,
 ) -> Reply {
     let retry_id = uuid::Uuid::new_v4().to_string();
+    #[cfg(test)]
+    RETRIES_REGISTERED.with(|c| c.set(c.get() + 1));
     if let Ok(mut retries) = PENDING_RETRIES.lock() {
         retries.push_back((
             retry_id.clone(),
@@ -221,6 +223,28 @@ pub fn refusal_card(
     Some(setup_reply(tool, problem, query, conversation))
 }
 
+/// What a refusal says, with no card and no entry on the retry list. For text
+/// that no button will ever act on (the unfocused-session notification), where
+/// `refusal_card` would leave a retry nothing can spend. `None` for an id this
+/// build does not know.
+pub fn refusal_text(tool_id: &str, problem_id: &str) -> Option<String> {
+    let tool = CliTool::from_id(tool_id)?;
+    let problem = CliProblem::from_id(problem_id)?;
+    Some(problem_line(tool, problem))
+}
+
+#[cfg(test)]
+thread_local! {
+    static RETRIES_REGISTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Retries the calling thread has registered. Per thread, so tests running in
+/// parallel cannot disturb each other's count. Tests only.
+#[cfg(test)]
+pub fn retries_registered_here() -> usize {
+    RETRIES_REGISTERED.with(|c| c.get())
+}
+
 /// The conversation whose turn was just refused: the one that owns the running
 /// turn, else the one on screen. An empty id is no conversation.
 pub async fn conversation_of_turn(app: &tauri::AppHandle) -> Option<String> {
@@ -269,6 +293,29 @@ async fn is_signed_in(tool: CliTool) -> bool {
     match tool {
         CliTool::Claude => claude_cli::refresh_sign_in().await,
         CliTool::Codex => codex_cli::cli_status().await.is_signed_in(),
+    }
+}
+
+/// The tool's state right now, read from the tool. The button's text comes
+/// from this and never from the card's `problem` attribute, which a model can
+/// write: a model-authored card saying `problem="signed_out"` on a Mac with no
+/// CLI must not read "Sign in" and then install (LAC-10048).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CliStatus {
+    Missing,
+    SignedOut,
+    Ready,
+}
+
+/// The same checks `run_setup` makes, in the same order, without acting.
+pub async fn probe_status(tool: CliTool) -> CliStatus {
+    if !is_installed(tool).await {
+        CliStatus::Missing
+    } else if !is_signed_in(tool).await {
+        CliStatus::SignedOut
+    } else {
+        CliStatus::Ready
     }
 }
 
@@ -450,9 +497,39 @@ pub async fn cli_setup_run(
     Ok(outcome)
 }
 
+/// What the button should say for `tool`: `missing`, `signed_out` or `ready`.
+#[tauri::command]
+pub async fn cli_setup_status(tool: String) -> Result<CliStatus, String> {
+    let tool = CliTool::from_id(&tool).ok_or_else(|| "Unknown tool".to_string())?;
+    Ok(probe_status(tool).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_ids_match_problem_ids() {
+        // The button and the Rust card speak the same words (LAC-10048).
+        for (status, problem) in [
+            (CliStatus::Missing, CliProblem::Missing),
+            (CliStatus::SignedOut, CliProblem::SignedOut),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&status).ok(),
+                Some(format!("\"{}\"", problem.id()))
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&CliStatus::Ready).as_deref().ok(),
+            Some("\"ready\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_refuses_an_unknown_tool() {
+        assert!(cli_setup_status("nope".to_string()).await.is_err());
+    }
 
     #[test]
     fn ids_round_trip() {
@@ -637,6 +714,16 @@ mod tests {
     #[test]
     fn the_claude_install_fails_when_the_download_fails() {
         assert!(CLAUDE_INSTALL_SCRIPT.starts_with("set -o pipefail;"));
+        // Absolute paths: a bare `curl` or `bash` resolves through PATH, which
+        // a GUI-launched app does not control.
+        assert!(CLAUDE_INSTALL_SCRIPT.contains("/usr/bin/curl"));
+        assert!(CLAUDE_INSTALL_SCRIPT.contains("| /bin/bash"));
+        // And nothing beside them: a bare `curl` or `bash` added next to the
+        // absolute ones would pass both checks above (LAC-10041).
+        assert_eq!(
+            CLAUDE_INSTALL_SCRIPT,
+            "set -o pipefail; /usr/bin/curl -fsSL https://claude.ai/install.sh | /bin/bash"
+        );
     }
 
     #[tokio::test]
@@ -677,5 +764,18 @@ mod tests {
         assert!(refusal_card("codex", "missing", "hello", None).is_some());
         assert!(refusal_card("gemini", "missing", "hello", None).is_none());
         assert!(refusal_card("claude", "on_fire", "hello", None).is_none());
+    }
+
+    #[test]
+    fn refusal_text_is_the_card_line_and_leaves_no_retry() {
+        let before = retries_registered_here();
+        let line = refusal_text("claude", "missing").expect("a line");
+        assert_eq!(
+            line,
+            problem_line(CliTool::from_id("claude").unwrap(), CliProblem::Missing)
+        );
+        assert!(refusal_text("gemini", "missing").is_none());
+        assert!(refusal_text("claude", "on_fire").is_none());
+        assert_eq!(retries_registered_here(), before);
     }
 }
