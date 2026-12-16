@@ -1426,6 +1426,7 @@ where
         crate::agents::mark_needs_input(self.app_handle.as_ref(), session_id, description).await
     }
 
+    /// Close the wait that [`Self::mark_session_needs_input`] opened.
     async fn clear_session_needs_input(&self) {
         if let Some(session_id) = self.session_id.as_ref() {
             crate::agents::clear_needs_input(self.app_handle.as_ref(), session_id).await;

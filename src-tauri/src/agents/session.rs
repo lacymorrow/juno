@@ -393,7 +393,8 @@ impl AgentSession {
     }
 
     /// Close one approval card. True when it was the last and the session went
-    /// back to running.
+    /// back to running. A cancel mid-wait leaves the count behind; nothing reads
+    /// it, and the next wait from `Running` starts again at one.
     async fn end_input_wait(&self) -> bool {
         let mut guard = self.inner.lock().await;
         if guard.status != AgentSessionStatus::NeedsInput {
@@ -813,7 +814,18 @@ impl InputWait {
     }
 
     pub async fn end(mut self) {
-        clear_needs_input(&self.app, &self.id).await;
+        // Its own task, so abandoning this future cannot stop the close half
+        // way. `open` goes false first: `Drop` must never close a second card.
+        self.open = false;
+        let (app, id) = (self.app.clone(), self.id.clone());
+        let close = tauri::async_runtime::spawn(async move { clear_needs_input(&app, &id).await });
+        if let Err(e) = close.await {
+            warn!("Failed to close the input wait: {}", e);
+        }
+    }
+
+    /// Hand the close to the caller, who now owes a [`clear_needs_input`].
+    fn disarm(mut self) {
         self.open = false;
     }
 }
@@ -831,10 +843,13 @@ impl Drop for InputWait {
 /// [`InputWait::begin`] for a caller that handles every exit itself: returns
 /// whether it owes a [`clear_needs_input`] once the wait resolves.
 pub async fn mark_needs_input(app: &AppHandle, id: &AgentSessionId, description: &str) -> bool {
-    InputWait::begin(app, id, description)
-        .await
-        .map(|mut wait| wait.open = false)
-        .is_some()
+    match InputWait::begin(app, id, description).await {
+        Some(wait) => {
+            wait.disarm();
+            true
+        }
+        None => false,
+    }
 }
 
 /// Close one wait. Guarded by the registry, so a cancellation that landed
