@@ -90,16 +90,18 @@ export function useDraft(
 
   const save = useCallback((changed: { text?: string; images?: string[] }) => {
     stored.current = { ...stored.current, ...changed };
+    const conversationId = conversation.current;
     void Promise.resolve(
       invoke<unknown>(COMMANDS.DRAFTS_SAVE_DRAFT, {
-        conversationId: conversation.current,
+        conversationId,
         text: changed.text ?? box.current.text,
         images: changed.images ?? null,
       }),
     )
       .then((answer) => {
-        // Only a save that carried pictures can say anything about them.
-        if (!changed.images) return;
+        // Only a save that carried pictures can say anything about them, and
+        // only while the box still shows the conversation it saved.
+        if (!changed.images || conversationId !== conversation.current) return;
         const positions = Array.isArray(answer)
           ? answer.filter((n): n is number => Number.isInteger(n))
           : NO_POSITIONS;
@@ -111,6 +113,8 @@ export function useDraft(
   }, []);
 
   const show = useCallback((draft: Draft) => {
+    // Positions describe one conversation's pictures, not the next one's.
+    if (draft.conversationId !== conversation.current) setLeftOut(NO_POSITIONS);
     conversation.current = draft.conversationId;
     const before = stored.current;
     stored.current = {

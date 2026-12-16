@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PromptInput } from "@/components/ai-elements/prompt-input";
 import { ComposerDraft } from "@/components/chat/ComposerDraft";
@@ -12,7 +18,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ label: "main" }),
 }));
-vi.mock("@/hooks/useEventListener", () => ({ useEventListener: () => {} }));
+let draftChanged: ((payload: unknown) => void) | undefined;
+vi.mock("@/hooks/useEventListener", () => ({
+  useEventListener: (_name: string, handler: (payload: unknown) => void) => {
+    draftChanged = handler;
+  },
+}));
 
 const PICTURE = "data:image/png;base64,AA==";
 
@@ -85,5 +96,57 @@ describe("ComposerDraft", () => {
     expect(screen.getByAltText("Attachment 1").parentElement).toHaveAttribute(
       "data-too-big",
     );
+  });
+
+  it("drops the too-big notice when another conversation's draft is shown", async () => {
+    // Each picture has to come back as itself, or the two drafts look alike.
+    const blobs: Blob[] = [];
+    URL.createObjectURL = vi.fn((blob: Blob) => `blob:${blobs.push(blob) - 1}`);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("blob:")) {
+          return { blob: async () => blobs[Number(url.slice(5))] };
+        }
+        const bytes = Uint8Array.from(atob(url.split(",")[1]), (c) =>
+          c.charCodeAt(0),
+        );
+        return { blob: async () => new Blob([bytes], { type: "image/png" }) };
+      }),
+    );
+    invoke.mockImplementation(async (command: string) => {
+      if (command === COMMANDS.DRAFTS_GET_DRAFT) {
+        return {
+          conversationId: "one",
+          text: "",
+          images: [PICTURE, PICTURE],
+          source: null,
+        };
+      }
+      return command === COMMANDS.DRAFTS_SAVE_DRAFT ? [0] : undefined;
+    });
+    render(
+      <PromptInput onSubmit={() => {}}>
+        <ComposerDraft query="" onQueryChange={() => {}} />
+      </PromptInput>,
+    );
+    await screen.findByAltText("Attachment 2");
+    fireEvent.click(screen.getByRole("button", { name: "Remove picture 2" }));
+    await screen.findByRole("status");
+
+    await act(async () => {
+      draftChanged?.({
+        conversationId: "two",
+        text: "",
+        images: ["data:image/png;base64,AQ=="],
+        source: null,
+      });
+    });
+
+    expect(await screen.findByAltText("Attachment 1")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(
+      screen.getByAltText("Attachment 1").parentElement,
+    ).not.toHaveAttribute("data-too-big");
   });
 });

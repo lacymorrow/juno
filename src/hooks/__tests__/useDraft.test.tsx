@@ -194,4 +194,26 @@ describe("useDraft", () => {
     expect(result.current.text).toBe("still works");
     expect(saves()).toEqual([]);
   });
+
+  it("ignores a save's answer once another conversation is shown", async () => {
+    let answerSave: (value: unknown) => void = () => {};
+    invoke.mockImplementation(
+      (command: string) =>
+        new Promise((resolve) => {
+          if (command === COMMANDS.DRAFTS_GET_DRAFT) answer = resolve;
+          else answerSave = resolve;
+        }),
+    );
+    const { result } = renderHook(() => {
+      const [images, setImages] = useState<string[]>([]);
+      const leftOut = useDraft("", () => {}, { images, replace: setImages });
+      return { leftOut, setImages };
+    });
+    await give(draft());
+    act(() => result.current.setImages(["data:a"]));
+    await tell(draft({ conversationId: "two", images: ["data:b"] }));
+    await act(async () => answerSave([0]));
+
+    expect(result.current.leftOut).toEqual([]);
+  });
 });
