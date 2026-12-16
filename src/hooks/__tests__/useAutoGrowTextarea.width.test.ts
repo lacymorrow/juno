@@ -58,6 +58,30 @@ describe("useAutoGrowTextarea on a width change", () => {
     expect(disconnect).toHaveBeenCalled();
   });
 
+  it("drops a measurement still queued when the composer goes away", () => {
+    const queued = new Map<number, () => void>();
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+      queued.set(1, callback);
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => queued.delete(id));
+    let width = 0;
+    const el = textarea(
+      () => width,
+      () => 1,
+    );
+    const { result, unmount } = renderHook(() =>
+      useAutoGrowTextarea({ value: "a draft", maxHeightPx: 72, minHeightPx: 18 }),
+    );
+    act(() => result.current.attach(el));
+    width = 300;
+    act(() => resized());
+    expect(queued.size).toBe(1);
+
+    unmount();
+    expect(queued.size).toBe(0);
+  });
+
   it("ignores a change of height alone, so it cannot set itself off", () => {
     let lines = 1;
     const el = textarea(
