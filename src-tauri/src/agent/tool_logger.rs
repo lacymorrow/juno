@@ -96,6 +96,9 @@ fn current_session_id() -> Option<String> {
 /// pid-scoped and shared, deliberately, so the warm spare's fingerprint
 /// matches the turn that adopts it.
 ///
+/// Codex names no step on its tool calls, only its thread, so a Codex turn
+/// claims the thread id here and holds it until the turn ends (LAC-10367).
+///
 /// The id is attribution, not authorization. A `tools/call` presenting one
 /// gets that session's *scope*, and scope reaches two things: the
 /// `session_id` on the step's log rows, and the `current_action` the roster
@@ -110,8 +113,8 @@ fn current_session_id() -> Option<String> {
 ///
 /// A `BTreeMap` because `BTreeMap::new` is a `const fn` and `HashMap::new` is
 /// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
-/// one entry per in-flight out-of-band step, which is the width of one tool
-/// batch.
+/// one entry per in-flight out-of-band step (the width of one tool batch) or
+/// Codex turn.
 static STEP_OWNERS: std::sync::Mutex<std::collections::BTreeMap<String, StepClaim>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
