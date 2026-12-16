@@ -56,4 +56,34 @@ describe("ComposerDraft", () => {
       }),
     );
   });
+
+  it("says so when a picture is too big to keep, and marks it", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === COMMANDS.DRAFTS_GET_DRAFT) {
+        return {
+          conversationId: "one",
+          text: "",
+          images: [PICTURE, PICTURE],
+          source: null,
+        };
+      }
+      // Rust keeps one and names the position of the one it could not.
+      return command === COMMANDS.DRAFTS_SAVE_DRAFT ? [0] : undefined;
+    });
+    render(
+      <PromptInput onSubmit={() => {}}>
+        <ComposerDraft query="" onQueryChange={() => {}} />
+      </PromptInput>,
+    );
+
+    await screen.findByAltText("Attachment 2");
+    fireEvent.click(screen.getByRole("button", { name: "Remove picture 2" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "One picture was too big to keep with your draft",
+    );
+    expect(screen.getByAltText("Attachment 1").parentElement).toHaveAttribute(
+      "data-too-big",
+    );
+  });
 });
