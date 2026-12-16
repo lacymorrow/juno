@@ -146,6 +146,11 @@ pub struct AgentCursorState {
     /// what it is doing. `None` for a cursor no session owns.
     #[serde(default)]
     pub label: Option<CursorLabel>,
+    /// The session this cursor's last step ran for, so a later status or color
+    /// change can find it. A Claude CLI cursor is keyed by its connection, not
+    /// its session (LAC-10189). The overlay page never needs it.
+    #[serde(skip)]
+    pub session_id: Option<String>,
 }
 
 /// What a cursor's name tag says. Composed here, in Rust, from the owning

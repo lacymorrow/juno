@@ -2779,15 +2779,14 @@ pub(super) fn begin_tool_step(
     // tripwire learns them here too. Announcing twice is harmless: it is a map.
     pending_tools.gate.tool_started(tool_use_id, name);
     let label = friendly_tool_name(name).to_string();
+    // Every call is claimed, not only `computer`: an approval card for any of
+    // them has to say which session is waiting (LAC-10189).
+    pending_tools.claim_out_of_band(tool_use_id);
     // `computer` is the one tool Juno runs for the CLI rather than watching the
     // CLI run, and it runs on an axum task that belongs to no session. This is
     // the last place inside the turn that sees the id before the CLI calls the
-    // tool with it, so the owner is recorded here (LAC-9971). The row itself
-    // still belongs to the MCP server, which writes a richer one.
-    //
-    // It is also the only MCP tool that needs this: the Mac app, settings and
-    // schedule tools emit no step events of their own, so the rows they get
-    // are the renderer's, written inside the turn's scope and tagged already.
+    // tool with it, which is why the claim above is made here (LAC-9971). The
+    // row itself still belongs to the MCP server, which writes a richer one.
     //
     // Matched on the name the CLI sent, not on `label`: with the prefix
     // stripped, a `computer` tool from any other MCP server reads the same,
@@ -2797,7 +2796,6 @@ pub(super) fn begin_tool_step(
     if is_juno_computer_tool(name) {
         // Announced so its result can close it and take its indicator down.
         pending_tools.announced_entry(tool_use_id, &label);
-        pending_tools.claim_out_of_band(tool_use_id);
         return;
     }
     let entry = pending_tools.announced_entry(tool_use_id, &label);
@@ -3786,10 +3784,10 @@ mod tests {
         );
     }
 
-    /// A tool Juno only watches the CLI run needs no owner handed to it: its
-    /// rows are written by the renderer, inside the turn's own scope.
+    /// A tool Juno only watches the CLI run still has its owner recorded, so an
+    /// approval card for it marks the right session (LAC-10189).
     #[tokio::test]
-    async fn a_step_juno_does_not_run_claims_nothing() {
+    async fn a_step_juno_does_not_run_still_names_its_session() {
         let session = a_session().await;
         let mut pending_tools = PendingTools::new(None);
         crate::agent::tool_logger::scope_session(session, async {
@@ -3802,7 +3800,7 @@ mod tests {
             );
         })
         .await;
-        assert!(crate::agent::tool_logger::step_owner("owner-bash").is_none());
+        assert!(crate::agent::tool_logger::step_owner("owner-bash").is_some());
         let step = pending_tools.get("owner-bash").expect("announced");
         assert!(step.durable, "Bash still opens its durable row");
     }
@@ -3811,10 +3809,10 @@ mod tests {
     /// CLI loads account connectors by default (LAC-4056), so one reaches an
     /// ordinary turn. With the prefix stripped it is indistinguishable from
     /// Juno's, which is why the match is on the whole name: Juno does not run
-    /// this tool, so no server writes its row and nothing may claim its step
-    /// (LAC-10031).
+    /// this tool, so no server writes its row and the renderer's row must still
+    /// open (LAC-10031).
     #[tokio::test]
-    async fn another_servers_computer_tool_gets_a_row_and_is_not_claimed() {
+    async fn another_servers_computer_tool_still_gets_its_row() {
         let session = a_session().await;
         let mut pending_tools = PendingTools::new(None);
         crate::agent::tool_logger::scope_session(session, async {
@@ -3827,10 +3825,6 @@ mod tests {
             );
         })
         .await;
-        assert!(
-            crate::agent::tool_logger::step_owner("owner-foreign").is_none(),
-            "Juno does not run this tool, so it owns no step"
-        );
         let step = pending_tools
             .get("owner-foreign")
             .expect("announced like any other watched tool");

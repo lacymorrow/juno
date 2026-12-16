@@ -28,6 +28,7 @@
 //! the machine can reach 127.0.0.1, and this tool moves the mouse and presses
 //! keys. The token is what makes "only the child we spawned" true.
 
+use crate::agents::AgentSessionId;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -448,7 +449,8 @@ async fn call_tool(
         .unwrap_or_else(|| json!({}));
 
     if name == cli_approval::APPROVE_TOOL_NAME {
-        return Ok(cli_approval::handle_approve(app, &arguments).await);
+        let asker = asking_session(arguments.get("tool_use_id").and_then(Value::as_str));
+        return Ok(cli_approval::handle_approve(app, &arguments, asker.as_ref()).await);
     }
     if name == tool_names::SETTINGS {
         return Ok(match settings_tool::run(app, arguments).await {
@@ -468,9 +470,15 @@ async fn call_tool(
         );
     }
     if is_mac_app_tool(name) {
+        let asker = asking_session(
+            params
+                .get("_meta")
+                .and_then(|meta| meta.get(CLAUDE_TOOL_USE_ID_META))
+                .and_then(Value::as_str),
+        );
         // Before anything else, and before the send gate resolves a name through
         // Contacts: no system dialog lands unannounced.
-        if let Some(early) = permissions_first(app, name, &arguments).await {
+        if let Some(early) = permissions_first(app, name, &arguments, asker.as_ref()).await {
             return Ok(early);
         }
         let mode = permission_mode(app).await;
@@ -479,7 +487,7 @@ async fn call_tool(
             arguments,
             mode,
             mac_apps::preview_send,
-            |request| cli_approval::ask_person(app, request),
+            |request| cli_approval::ask_person(app, request, asker.as_ref()),
             mac_apps::dispatch,
         )
         .await);
@@ -508,6 +516,13 @@ async fn call_tool(
             "isError": true
         })),
     }
+}
+
+/// The session to show as "needs you" while the person is asked about the step
+/// `tool_use_id` names (LAC-10189). Display only, never an input to the answer.
+fn asking_session(tool_use_id: Option<&str>) -> Option<AgentSessionId> {
+    let owner = crate::agent::tool_logger::step_owner(tool_use_id?)?;
+    Some(owner.id().clone())
 }
 
 /// Where Claude Code puts its own `tool_use` id on a `tools/call`.
@@ -580,7 +595,12 @@ fn warn_missing_tool_use_id_once(missing_id_seen: &AtomicBool) -> bool {
 /// `Some(answer)`: hand this back as the tool's answer and do not run it. A
 /// permission that was never asked becomes one line and a Continue button; the
 /// system dialog comes up only after "continue" or the button.
-async fn permissions_first(app: &tauri::AppHandle, name: &str, input: &Value) -> Option<Value> {
+async fn permissions_first(
+    app: &tauri::AppHandle,
+    name: &str,
+    input: &Value,
+    asker: Option<&AgentSessionId>,
+) -> Option<Value> {
     use mac_apps::preflight::{self, Preflight};
 
     let asked = match preflight::preflight(name, input).await {
@@ -593,7 +613,7 @@ async fn permissions_first(app: &tauri::AppHandle, name: &str, input: &Value) ->
         "[JunoMCP] Asking before a system dialog: {}",
         request.description
     );
-    match cli_approval::ask_person(app, request).await {
+    match cli_approval::ask_person(app, request, asker).await {
         Some(true) => match preflight::continue_after_ask(name, input, asked).await {
             Preflight::Clear => None,
             Preflight::Blocked(answer) => Some(to_mcp_content(answer)),

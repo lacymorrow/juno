@@ -31,6 +31,7 @@
 //! there can switch the gate off before Juno is asked anything.
 //! [`PERMISSION_PIN`] is what stops that.
 
+use crate::agents::AgentSessionId;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
@@ -710,6 +711,7 @@ async fn ask_first_answer(
     input: &Value,
     approved: &Value,
     mode: PermissionMode,
+    asker: Option<&AgentSessionId>,
 ) -> Option<Value> {
     let (mapped, mapped_input, risk) = ask_first_risk(tool_name, input)?;
     if !permission_policy::requires_approval_for(mapped, mode, &risk, false) {
@@ -746,7 +748,7 @@ async fn ask_first_answer(
     .with_risk(risk)
     .with_timeout(APPROVAL_TIMEOUT_SECS);
 
-    Some(match ask_person(app, request).await {
+    Some(match ask_person(app, request, asker).await {
         Some(true) => {
             clear_denial(&key);
             info!("[CliApproval] Ask me first, approved: {description}");
@@ -1048,7 +1050,16 @@ fn describe(tool_name: &str, input: &Value) -> String {
 /// request's timeout. This is the one sheet both CLI gates use: `approve`
 /// (the CLI's permission prompt) and the gate in front of Juno's own Mac app
 /// tools on the MCP server (`juno_mcp`), which the CLI never prompts for.
-pub async fn ask_person(app: &tauri::AppHandle, request: ToolApprovalRequest) -> Option<bool> {
+///
+/// `asker` is the session waiting on the answer, marked "needs you" for as long
+/// as the card is up. It is for display only: nothing about the decision may
+/// read it, because it comes from a `tool_use` id Juno does not control. The
+/// in-process runner passes `None` and marks its own session.
+pub async fn ask_person(
+    app: &tauri::AppHandle,
+    request: ToolApprovalRequest,
+    asker: Option<&AgentSessionId>,
+) -> Option<bool> {
     let request_id = request.tool_id.clone();
     let description = request.description.clone();
     let timeout_secs = request.timeout_seconds;
@@ -1084,6 +1095,10 @@ pub async fn ask_person(app: &tauri::AppHandle, request: ToolApprovalRequest) ->
         warn!("[CliApproval] Failed to emit approval request: {}", e);
     }
     info!("[CliApproval] Waiting for approval: {}", description);
+    let waiting = match asker {
+        Some(id) if crate::agents::mark_needs_input(app, id, &description).await => Some(id),
+        _ => None,
+    };
 
     // On voice, say what is being asked; the sheet stays on screen as the
     // answer surface either way. `invoke_tts` already no-ops when the TTS
@@ -1117,6 +1132,9 @@ pub async fn ask_person(app: &tauri::AppHandle, request: ToolApprovalRequest) ->
         remaining -= 1;
     }
     app_state.remove_tool_approval(&request_id).await;
+    if let Some(id) = waiting {
+        crate::agents::clear_needs_input(app, id).await;
+    }
     decision
 }
 
@@ -1151,7 +1169,11 @@ fn read_background(policy: Option<ShellPolicy>) -> BackgroundRead {
 
 /// Handle a `tools/call` for `approve`: decide, maybe show the sheet, wait,
 /// and answer in the CLI's permission-prompt shape.
-pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value {
+pub async fn handle_approve(
+    app: &tauri::AppHandle,
+    arguments: &Value,
+    asker: Option<&AgentSessionId>,
+) -> Value {
     let tool_name = arguments
         .get("tool_name")
         .and_then(Value::as_str)
@@ -1222,7 +1244,7 @@ pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value 
     // as it does in the in-process runner. Below the floor, other modes get
     // `None` and carry on as before.
     let mode = per_call_mode(super::juno_mcp::permission_mode_known(app).await);
-    if let Some(answer) = ask_first_answer(app, tool_name, &input, &approved, mode).await {
+    if let Some(answer) = ask_first_answer(app, tool_name, &input, &approved, mode, asker).await {
         return answer;
     }
 
@@ -1259,7 +1281,7 @@ pub async fn handle_approve(app: &tauri::AppHandle, arguments: &Value) -> Value 
     .with_risk(RiskLevel::High)
     .with_timeout(APPROVAL_TIMEOUT_SECS);
 
-    let decision = ask_person(app, request).await;
+    let decision = ask_person(app, request, asker).await;
 
     match decision {
         Some(true) => {

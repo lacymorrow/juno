@@ -741,6 +741,56 @@ pub async fn broadcast_sessions_updated(app: &AppHandle, registry: &Arc<AgentSes
     crate::cursor_overlay::relabel_session_cursors(app, &list);
 }
 
+/// Flip a session to `NeedsInput` while a person is being asked something.
+/// Emits the needs-input lifecycle event, rebroadcasts the roster (which also
+/// turns the cursor's tag to "needs you"), and notifies when the session is in
+/// the background (LAC-1432 criterion 5b). Returns whether the transition
+/// happened; only then call [`clear_needs_input`] once the wait resolves.
+pub async fn mark_needs_input(app: &AppHandle, id: &AgentSessionId, description: &str) -> bool {
+    let app_state = app.state::<crate::state::AppState>();
+    let registry = app_state.agent_sessions();
+    let Some(snapshot) = registry.begin_needs_input(id).await else {
+        return false;
+    };
+
+    if let Err(e) = app.emit(events::agent_sessions::NEEDS_INPUT, &snapshot) {
+        warn!("Failed to emit agent-session-needs-input: {}", e);
+    }
+    broadcast_sessions_updated(app, &registry).await;
+
+    // The focused session's approval dialog is already on screen; notifying
+    // for it would be noise (same gate as terminal-state notifications).
+    if !snapshot.focused && !crate::cli::headless::is_headless_mode() {
+        let data = crate::commands::notifications::NotificationData {
+            title: format!("{} needs input", snapshot.agent_name),
+            message: description.chars().take(140).collect::<String>(),
+            level: "warning".to_string(),
+            important: Some(true),
+            timeout: None,
+            // The click has to land on the session that is waiting.
+            action: crate::commands::notifications::ClickAction::ShowSession {
+                session_id: id.as_str().to_string(),
+            },
+        };
+        if let Err(e) =
+            crate::commands::notifications::send_notification(app.clone(), app_state.clone(), data)
+                .await
+        {
+            warn!("Failed to send needs-input notification: {}", e);
+        }
+    }
+    true
+}
+
+/// Restore `Running` after the wait resolves. Guarded by the registry, so a
+/// cancellation that landed mid-wait is never overwritten.
+pub async fn clear_needs_input(app: &AppHandle, id: &AgentSessionId) {
+    let registry = app.state::<crate::state::AppState>().agent_sessions();
+    if registry.end_needs_input(id).await {
+        broadcast_sessions_updated(app, &registry).await;
+    }
+}
+
 /// Register a new run in the parallel-session registry and announce it.
 ///
 /// Shared entry sequence for every execution path that participates in the
@@ -1369,6 +1419,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                session_id: None,
             },
         );
         // The running tag, as the cursor's last move would have drawn it.
@@ -1420,6 +1471,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                session_id: None,
             },
         );
 
@@ -1459,6 +1511,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             label: None,
+            session_id: None,
         };
         // The color the cursor was drawn in before Settings changed. The
         // process-wide Settings color is never written from a test, so the
@@ -1500,5 +1553,48 @@ mod tests {
         let mut cursors = HashMap::new();
         assert!(crate::cursor_overlay::relabel(&mut cursors, &registry.list().await).is_empty());
         assert!(cursors.is_empty());
+    }
+
+    /// A Claude CLI cursor is keyed by its connection, so the tag, color and
+    /// needs-you flip have to find it through the session it last acted for
+    /// (LAC-10189).
+    #[tokio::test]
+    async fn a_cli_cursor_follows_the_session_it_acted_for() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+        use std::collections::HashMap;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        session.begin_action("Clicking Export".into());
+
+        let cursor_id = "claude-cli:aaaaaaaa".to_string();
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            cursor_id.clone(),
+            AgentCursorState {
+                agent_id: cursor_id.clone(),
+                x: 10.0,
+                y: 20.0,
+                state: "clicking".into(),
+                color: "#123456".into(),
+                foreground: false,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                label: None,
+                session_id: Some(session.id().as_str().to_string()),
+            },
+        );
+
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].agent_id, cursor_id);
+        assert_eq!(sent[0].color, session.display_color());
+
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].label.as_ref().is_some_and(|l| l.needs_you));
     }
 }
