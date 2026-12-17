@@ -144,6 +144,8 @@ The log says
 - Read speech from audiobooks, mostly clean. It says little about noisy rooms,
   accents outside this set, or technical vocabulary.
 - English only.
+- A real "Thank you" said alone and briefly is dropped when the audio had to
+  be padded to decode, as it was dropped before the padding existed.
 - The wait at release is not measured, and the stop tail is not exercised.
   All the audio, ending in 300 ms of quiet, has arrived before the stop, so
   the 250 ms capture continues past the release with nothing left to hear: a

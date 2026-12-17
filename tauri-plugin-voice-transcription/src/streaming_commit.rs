@@ -91,7 +91,9 @@ pub fn is_near_silent(audio: &[f32], sample_rate: u32) -> bool {
 /// committed text for audio like that. A word said after the pause is at
 /// speech level, ten times the threshold or more, and is decoded as before.
 /// The release path applies this only to a tail under that floor; a longer
-/// one was always decoded and still is.
+/// one was always decoded and still is. A final word whispered below the
+/// threshold is skipped too; a tail that short was never decoded before
+/// LAC-10093, so that is no regression.
 pub fn is_rest_of_pause(audio: &[f32], sample_rate: u32, pause_threshold: f32) -> bool {
     audio
         .chunks(frame_len(sample_rate))

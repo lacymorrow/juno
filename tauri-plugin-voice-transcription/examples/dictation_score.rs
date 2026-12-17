@@ -109,7 +109,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// Something that is not speech but is loud enough to be decoded: a brush of
 /// the microphone, a breath, a desk knock. Broadband noise at about -30 dBFS
-/// RMS with 10 ms fades, the same every time. Whisper's habit of writing
+/// RMS with 10 ms fades, the same every time (the xorshift seed is fixed). Whisper's habit of writing
 /// "Thank you." for audio like this is what the `noise-tap` clip measures.
 fn tap_noise(ms: u32, sample_rate: u32) -> Vec<f32> {
     let n = (u64::from(ms) * u64::from(sample_rate) / 1000) as usize;
