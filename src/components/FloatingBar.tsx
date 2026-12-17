@@ -47,7 +47,7 @@ import { useDraft } from "@/hooks/useDraft";
 import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { BarFlameBorder } from "@/components/bar/BarFlameBorder";
-import { flameForState, useShowGlowBorder } from "@/components/bar/barFlame";
+import { flameForState, useFlameSignal, useShowGlowBorder } from "@/components/bar/barFlame";
 
 // Re-exported for existing tests and callers.
 export { flameForState };
@@ -1427,11 +1427,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // follows the focused session so parallel agents read apart.
   const focusedSessionColor =
     agentSessions.find((s) => s.focused)?.display_color ?? "#0A84FF";
+  const flameSignal = useFlameSignal(isWorking);
   const flame = flameForState(
     currentUiState,
     isWorking,
     focusedSessionColor,
-    barState.isDictationMode,
+    flameSignal,
   );
 
   const showGlowBorder = useShowGlowBorder();
@@ -1873,7 +1874,8 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
           <BarFlameBorder
             color={flame.color}
             intensity={flame.intensity}
-            pulse={flame.pulse}
+            breath={flame.breath}
+            accent={flame.accent}
             radius={pill.height / 2}
           />
         )}

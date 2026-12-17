@@ -212,15 +212,20 @@ function previewParam(name: string): string | null {
 
 const PREVIEW_AGENT_COLORS = ["#0A84FF", "#FF9F0A", "#30D158", "#BF5AF2", "#FF375F", "#64D2FF", "#FFD60A", "#AC8E68"];
 
-/** `agents=N`: that many parallel sessions, the first focused and working. */
+/**
+ * `agents=N`: that many parallel sessions, the first focused and working.
+ * `session=K` (1-8) makes the focused session wear colour slot K, and implies
+ * at least one session, so a state can be shot in each session's colour.
+ */
 function previewSessions(): unknown[] {
-  const n = Math.max(0, Math.min(12, Number(previewParam("agents") ?? 0) || 0));
+  const slot = Math.max(0, Math.min(8, Number(previewParam("session") ?? 0) || 0));
+  const n = Math.max(slot ? 1 : 0, Math.min(12, Number(previewParam("agents") ?? 0) || 0));
   const statuses = ["running", "running", "needs_input", "finished"];
   return Array.from({ length: n }, (_, i) => ({
     id: `preview-${i}`,
     agent_name: ["Juno", "Research", "Mail", "Calendar"][i % 4],
-    color_slot: i % 8,
-    display_color: PREVIEW_AGENT_COLORS[i % 8],
+    color_slot: i === 0 && slot ? slot - 1 : i % 8,
+    display_color: PREVIEW_AGENT_COLORS[i === 0 && slot ? slot - 1 : i % 8],
     status: statuses[i % statuses.length],
     current_action: i === 0 ? "Drafting the reply" : null,
     started_at_ms: 0,

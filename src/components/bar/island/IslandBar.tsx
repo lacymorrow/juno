@@ -54,7 +54,7 @@ import { useLinger } from "./useLinger";
 import { ISLAND_BUTTON_ATTR, useIslandHover } from "./useIslandHover";
 import { useIslandFrame } from "./useIslandFrame";
 import { clampLevel } from "../voiceLevel";
-import { flameForState, useShowGlowBorder } from "../barFlame";
+import { flameForState, useFlameSignal, useShowGlowBorder } from "../barFlame";
 import { useAgentSessions } from "@/hooks/useAgentSessions";
 import { useBarDragging } from "@/hooks/useBarSnapWells";
 import { useConnectivity } from "@/hooks/useConnectivity";
@@ -339,13 +339,14 @@ export function IslandBar() {
   const recording = isRecording(bar.barState, bar.transcriptionProvisional);
   const working = (isWorkingState(bar.barState) && !recording) || chat.isProcessing;
 
-  // The Pill's activity flame, same language: green for your dictation, blue
-  // for listening, red for an error, the focused session's colour while Juno
-  // works. Off when the glow-border setting is off.
+  // The Pill's activity flame, same language: always the focused session's
+  // colour; the state rides on intensity, breath rate and a short accent.
+  // Off when the glow-border setting is off.
   const { sessions: agentSessions, focusSession } = useAgentSessions();
   const showGlowBorder = useShowGlowBorder();
+  const flameSignal = useFlameSignal(working);
   const sessionColor = agentSessions.find((s) => s.focused)?.display_color ?? "#0A84FF";
-  const flame = showGlowBorder ? flameForState(bar.barState, working, sessionColor, bar.isDictationMode) : null;
+  const flame = showGlowBorder ? flameForState(bar.barState, working, sessionColor, flameSignal) : null;
   const hero = useMemo(
     () => (visibleText ? splitHeroContent(visibleText, streaming) : null),
     [visibleText, streaming],
