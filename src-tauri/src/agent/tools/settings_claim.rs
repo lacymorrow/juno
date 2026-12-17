@@ -59,6 +59,16 @@ const CLAIMS: &[&str] = &[
     "i've updated your",
     "i'll stop",
     "i will stop",
+    // Phrasings seen in real replies (LAC-10138 eval): the announcement before
+    // the call, the result after it, and the promise about later behaviour.
+    "i'll turn off",
+    "i'll switch off",
+    "i'll change",
+    "i'll disable",
+    " is off",
+    " are off",
+    "won't say hello",
+    "won't greet",
     "i'll no longer",
     "i will no longer",
     "i won't greet",
@@ -134,6 +144,11 @@ mod tests {
             "Done. I\u{2019}ve turned off the launch greeting.",
             "The startup hello is now off.",
             "Sure, I will no longer say hello when I launch.",
+            // Real replies from the eval, curly apostrophes included.
+            "I\u{2019}ll turn off the startup greeting in Juno\u{2019}s settings.",
+            "Done \u{2014} Juno\u{2019}s startup hello is off.",
+            "Launch greetings are off.",
+            "Done. Juno won\u{2019}t say hello at startup anymore.",
         ] {
             assert!(claimed_change(reply).is_some(), "missed: {reply}");
         }
@@ -153,6 +168,8 @@ mod tests {
             "I've changed the config file and the tests pass.",
             "I'll stop here; the build is green.",
             "Wi-Fi is now off.",
+            // "this off" must not read as " is off".
+            "Want me to turn this off for the launch greeting?",
         ] {
             assert_eq!(claimed_change(reply), None, "false claim: {reply}");
         }
