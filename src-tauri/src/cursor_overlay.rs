@@ -243,6 +243,7 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
         origin_y: origin.y,
         label,
         label_only: false,
+        owner_session: session.as_ref().map(|s| s.id().to_string()),
     };
     if let Some(state) = app.try_state::<AppState>() {
         state.update_agent_cursor(cursor.clone());
@@ -283,37 +284,41 @@ pub fn relabel(
 ) -> Vec<AgentCursorState> {
     let mut changed = Vec::new();
     for session in sessions {
-        let Some(cursor) = cursors.get_mut(&session.id) else {
-            continue;
-        };
         let label = cursor_label(
             session.title.clone(),
             session.current_action.clone(),
             session.status,
         );
-        // The session's color is live (a Settings change recolors session 1),
-        // so a parked cursor takes it here too, not only on its next move.
-        let recolored = !cursor.color.eq_ignore_ascii_case(&session.display_color);
-        if cursor.label.as_ref() == Some(&label) && !recolored {
-            continue;
-        }
-        cursor.color = session.display_color.clone();
-        // The glow rides the real cursor and fades 1.2 s after Juno's last
-        // move, so a full re-send for a new step would flash it back at a
-        // stale point. Only the needs-you flip is worth showing it again for.
-        // Every other change still reaches the screen, as a label-only update
-        // the page applies without redrawing anything (LAC-10398).
-        let was_waiting = cursor.label.as_ref().is_some_and(|l| l.needs_you);
-        let redraw = !cursor.foreground || label.needs_you || was_waiting;
-        cursor.label = Some(label);
-        if redraw {
-            // A new tag is not a new click: sending "clicking" again would pulse.
-            cursor.state = "idle".to_string();
-            changed.push(cursor.clone());
-        } else {
-            let mut update = cursor.clone();
-            update.label_only = true;
-            changed.push(update);
+        // A cursor belongs to a session by its own id (in-app runs) or by the
+        // owner it was drawn for (a CLI step is `claude-cli:<8 chars>`), so
+        // match both (LAC-10402).
+        for cursor in cursors.values_mut().filter(|c| {
+            c.agent_id == session.id || c.owner_session.as_deref() == Some(session.id.as_str())
+        }) {
+            // The session's color is live (a Settings change recolors session 1),
+            // so a parked cursor takes it here too, not only on its next move.
+            let recolored = !cursor.color.eq_ignore_ascii_case(&session.display_color);
+            if cursor.label.as_ref() == Some(&label) && !recolored {
+                continue;
+            }
+            cursor.color = session.display_color.clone();
+            // The glow rides the real cursor and fades 1.2 s after Juno's last
+            // move, so a full re-send for a new step would flash it back at a
+            // stale point. Only the needs-you flip is worth showing it again for.
+            // Every other change still reaches the screen, as a label-only update
+            // the page applies without redrawing anything (LAC-10398).
+            let was_waiting = cursor.label.as_ref().is_some_and(|l| l.needs_you);
+            let redraw = !cursor.foreground || label.needs_you || was_waiting;
+            cursor.label = Some(label.clone());
+            if redraw {
+                // A new tag is not a new click: sending "clicking" again would pulse.
+                cursor.state = "idle".to_string();
+                changed.push(cursor.clone());
+            } else {
+                let mut update = cursor.clone();
+                update.label_only = true;
+                changed.push(update);
+            }
         }
     }
     changed
@@ -721,6 +726,7 @@ mod tests {
                 AgentSessionStatus::NeedsInput,
             )),
             label_only: false,
+            owner_session: None,
         };
         let v = serde_json::to_value(cursor).unwrap();
         for key in [

@@ -151,6 +151,11 @@ pub struct AgentCursorState {
     /// alone, so a glow already fading is not drawn back at a stale point.
     #[serde(default)]
     pub label_only: bool,
+    /// The session that owns this cursor, when it differs from `agent_id`: a
+    /// CLI step draws as `claude-cli:<8 chars>`, so a relabel keyed on the
+    /// session id never found it (LAC-10402). Not sent to the page.
+    #[serde(default, skip_serializing)]
+    pub owner_session: Option<String>,
 }
 
 /// What a cursor's name tag says. Composed here, in Rust, from the owning

@@ -245,4 +245,29 @@ describe("DesktopCursorOverlay", () => {
     });
     expect(cursorEl(container, "s1")).toBeNull();
   });
+
+  it("the tag text follows a click, then a key press, with no cursor move (LAC-10402)", () => {
+    const { container } = render(<DesktopCursorOverlay />);
+    const id = "claude-cli:abcd1234";
+    const base = { agent_id: id, x: 200, y: 300, color: "#0A84FF", foreground: true };
+    const tag = () => container.querySelector(".juno-cursor-tag")?.getAttribute("aria-label");
+
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      ...base,
+      state: "clicking",
+      label: { name: "Calculator", step: "Using computer/left click" },
+    });
+    expect(tag()).toBe("Calculator: Using computer/left click");
+    const [x, y] = translate(cursorEl(container, id) as HTMLElement);
+
+    emit(EVENTS.UI_AGENT_CURSOR_UPDATE, {
+      ...base,
+      state: "clicking",
+      label_only: true,
+      label: { name: "Calculator", step: "Using computer/press key()" },
+    });
+    expect(tag()).toBe("Calculator: Using computer/press key()");
+    expect(container.querySelector(".juno-cursor-tag")?.textContent).toContain("press key()");
+    expect(translate(cursorEl(container, id) as HTMLElement)).toEqual([x, y]);
+  });
 });

@@ -1370,6 +1370,7 @@ mod tests {
                 origin_y: 0.0,
                 label: None,
                 label_only: false,
+                owner_session: None,
             },
         );
         // The running tag, as the cursor's last move would have drawn it.
@@ -1423,6 +1424,7 @@ mod tests {
                 origin_y: 0.0,
                 label: None,
                 label_only: false,
+                owner_session: None,
             },
         );
 
@@ -1453,6 +1455,46 @@ mod tests {
         assert!(!sent[0].label_only);
     }
 
+    /// A CLI step (Codex, Claude CLI) draws as `claude-cli:<8 chars>`, not as
+    /// the session id, so a relabel keyed on the id never reached its tag: the
+    /// click's words stayed up while the island moved on (LAC-10402).
+    #[tokio::test]
+    async fn a_cli_cursor_takes_its_sessions_new_step() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+        use std::collections::HashMap;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        session.begin_action("Clicking 6".into());
+        let cli_id = "claude-cli:abcd1234".to_string();
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            cli_id.clone(),
+            AgentCursorState {
+                agent_id: cli_id,
+                x: 10.0,
+                y: 20.0,
+                state: "clicking".into(),
+                color: session.display_color().to_string(),
+                foreground: true,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                label: None,
+                label_only: false,
+                owner_session: Some(session.id().as_str().to_string()),
+            },
+        );
+        assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+        session.begin_action("Pressing a key".into());
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1, "the key press reaches the CLI cursor's tag");
+        assert!(sent[0].label_only);
+        let step = sent[0].label.as_ref().and_then(|l| l.step.clone());
+        assert_eq!(step.as_deref(), Some("Pressing a key"));
+    }
+
     /// A Settings color change reaches a parked cursor without it moving: a
     /// ghost is re-sent in the new color, a glow keeps it quietly (LAC-9904).
     #[tokio::test]
@@ -1476,6 +1518,7 @@ mod tests {
             origin_y: 0.0,
             label: None,
             label_only: false,
+            owner_session: None,
         };
         // The color the cursor was drawn in before Settings changed. The
         // process-wide Settings color is never written from a test, so the
