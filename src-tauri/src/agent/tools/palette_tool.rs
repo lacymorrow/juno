@@ -35,6 +35,11 @@ const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// stray pixel), not a color anyone would paint with.
 const MIN_SHARE_PCT: f32 = 1.0;
 
+// Positional spread, in frame widths, past which a color is "across the frame"
+// rather than in one of the nine cells. Pixels spread evenly over the frame
+// sit at 0.289, a color filling one third at about 0.1.
+const SPREAD_WHOLE_FRAME: f32 = 0.25;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DominantColor {
     pub hex: String,
@@ -122,11 +127,11 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
             counts[*a] += 1;
         }
         let mut moved = false;
-        for ((center, sum), n) in centers.iter_mut().zip(&sums).zip(&counts) {
-            if *n == 0 {
+        for ((center, sum), members) in centers.iter_mut().zip(&sums).zip(&counts) {
+            if *members == 0 {
                 continue;
             }
-            let c = *n as f32;
+            let c = *members as f32;
             let next = [sum[0] / c, sum[1] / c, sum[2] / c];
             if dist2(&next, center) > 0.25 {
                 moved = true;
@@ -138,12 +143,26 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
         }
     }
 
+    // The loop assigns, then moves the centers. If it stopped at the iteration
+    // cap instead of settling, `assign` still belongs to the centers from
+    // before that last move, so the shares and regions below would describe a
+    // palette we are not returning. One more pass puts them on the final
+    // centers.
+    for (a, s) in assign.iter_mut().zip(samples) {
+        *a = nearest(&centers, &s.rgb);
+    }
+
     let mut counts = vec![0u32; k];
     let mut pos = vec![(0.0f32, 0.0f32); k];
+    // Sum of squares too: a color spread over the whole frame should say so
+    // rather than be called "center" by its centroid.
+    let mut spread = vec![(0.0f32, 0.0f32); k];
     for (a, s) in assign.iter().zip(samples) {
         counts[*a] += 1;
         pos[*a].0 += s.x;
         pos[*a].1 += s.y;
+        spread[*a].0 += s.x * s.x;
+        spread[*a].1 += s.y * s.y;
     }
 
     let mut out: Vec<(u32, DominantColor)> = (0..k)
@@ -157,13 +176,20 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
                 centers[i][1].round().clamp(0.0, 255.0) as u8,
                 centers[i][2].round().clamp(0.0, 255.0) as u8,
             ];
+            let (mx, my) = (pos[i].0 / c, pos[i].1 / c);
+            let sx = (spread[i].0 / c - mx * mx).max(0.0).sqrt();
+            let sy = (spread[i].1 / c - my * my).max(0.0).sqrt();
             (
                 counts[i],
                 DominantColor {
                     hex: format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
                     name: color_name(rgb),
                     share: ((c / count) * 100.0).round() as u32,
-                    region: region_name(pos[i].0 / c, pos[i].1 / c),
+                    region: if sx >= SPREAD_WHOLE_FRAME && sy >= SPREAD_WHOLE_FRAME {
+                        "across the frame".to_string()
+                    } else {
+                        region_name(mx, my)
+                    },
                 },
             )
         })
@@ -342,8 +368,9 @@ fn definition() -> ToolDefinition {
             "Call this before naming or offering colors for something in an image (the walls ",
             "of a pasted room, a logo, an outfit): your own read of a photo is usually off by ",
             "a shade, this is measured from the pixels. Returns hex, a rough name, the share ",
-            "of the frame, and where in the frame each color sits. Use the result to build a ",
-            "<SwatchPicker>."
+            "of the frame, and where in the frame each color sits. Shares are rounded and ",
+            "leave out colors under 1% of the frame, so they do not add up to 100. Use the ",
+            "result to build a <SwatchPicker>."
         )
         .to_string(),
         input_schema: json!({
@@ -516,7 +543,7 @@ mod tests {
         assert_eq!(colors.len(), 1, "{colors:?}");
         assert_eq!(colors[0].hex, "#7A9E7E");
         assert_eq!(colors[0].share, 100);
-        assert_eq!(colors[0].region, "center");
+        assert_eq!(colors[0].region, "across the frame");
     }
 
     #[test]
@@ -585,6 +612,70 @@ mod tests {
         assert_eq!(color_name([0x80, 0x80, 0x80]), "gray");
         assert_eq!(color_name([0xE8, 0xD9, 0xBE]), "beige");
         assert_eq!(color_name([0x1E, 0x2A, 0x4A]), "dark blue");
+    }
+
+    #[test]
+    fn a_color_that_surrounds_the_photo_says_across_the_frame_not_center() {
+        // Blue everywhere, a red block in the top-left corner. Blue's centroid
+        // lands near the middle, but it is not a color "in the center".
+        let bytes = png(96, 96, |x, y| {
+            if x < 30 && y < 30 {
+                [255, 0, 0]
+            } else {
+                [0x3B, 0x5B, 0x8C]
+            }
+        });
+        let colors = dominant_colors(&bytes, 4).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(colors.len(), 2, "{colors:?}");
+        assert_eq!(colors[0].hex, "#3B5B8C");
+        assert_eq!(colors[0].region, "across the frame");
+        assert_eq!(colors[1].hex, "#FF0000");
+        assert_eq!(colors[1].region, "top left");
+    }
+
+    #[tokio::test]
+    async fn a_credential_path_is_refused_before_the_file_is_opened() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let key = ssh.join("id_rsa");
+        std::fs::write(&key, b"not really a key").unwrap_or_else(|e| panic!("write: {e}"));
+
+        let err = read_file(&key.to_string_lossy())
+            .await
+            .expect_err("an ssh key is not a photo");
+        assert!(err.contains("refusing to read that image"), "{err}");
+        assert!(err.contains(".ssh"), "{err}");
+
+        // Also refused when the name alone gives it away, outside any .ssh dir.
+        let loose = dir.path().join("id_ed25519.old");
+        std::fs::write(&loose, b"not really a key").unwrap_or_else(|e| panic!("write: {e}"));
+        let err = read_file(&loose.to_string_lossy())
+            .await
+            .expect_err("an ssh key is not a photo");
+        assert!(err.contains("SSH key file"), "{err}");
+
+        let env = dir.path().join(".env");
+        std::fs::write(&env, b"TOKEN=1").unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(read_file(&env.to_string_lossy()).await.is_err(), "dotenv");
+    }
+
+    #[tokio::test]
+    async fn a_directory_is_not_a_photo() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let err = read_file(&dir.path().to_string_lossy())
+            .await
+            .expect_err("a directory has no pixels");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_a_plain_read_error() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let err = read_file(&dir.path().join("nope.png").to_string_lossy())
+            .await
+            .expect_err("missing file");
+        assert!(err.starts_with("read image:"), "{err}");
     }
 
     #[test]

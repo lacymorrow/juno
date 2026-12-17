@@ -22,7 +22,8 @@ import { cn } from "@/lib/utils";
 export interface Swatch {
   hex: string;
   name: string;
-  /** What the color is for in the photo ("walls", "trim"). Defaults to walls. */
+  /** What the color is for in the photo ("walls", "trim", "logo"). Left out,
+   * the press asks for the whole photo instead of naming a part of it. */
   role?: string;
 }
 
@@ -42,7 +43,11 @@ function clean(text: string | undefined, max: number): string {
 
 /** The one query a swatch sends. Fixed, so a press always means the same thing. */
 export function repaintQuery({ hex, name, role }: Swatch): string {
-  return `Repaint the ${clean(role, 24) || "walls"} in ${clean(name, 40)} ${hex.toUpperCase()}`;
+  const target = clean(role, 24);
+  const color = `${clean(name, 40)} ${hex.toUpperCase()}`;
+  // Without a role the photo may be a logo or an outfit, not a room, so the
+  // press must not say "walls".
+  return target ? `Repaint the ${target} in ${color}` : `Recolor the photo in ${color}`;
 }
 
 function SwatchRow({ swatch }: { swatch: Swatch }) {
