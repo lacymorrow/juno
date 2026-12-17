@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.347] - 2026-12-17
+
+### Fixed
+
+- **composer:** a restored draft no longer opens four lines tall (LAC-10376) (#1266) (309c7343)
+
 ## [0.8.346] - 2026-12-15
 
 ### Fixed
@@ -2283,7 +2289,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.346...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.347...HEAD
+[0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
 [0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346
 [0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
 [0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
