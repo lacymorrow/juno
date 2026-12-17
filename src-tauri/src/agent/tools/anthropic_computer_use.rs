@@ -1599,18 +1599,33 @@ async fn run_element_action(
                     (center_x, center_y) = (x, y);
                     scrolled_into_view = scrolled;
                 }
-                PointerTarget::Covered(cover) => {
+                PointerTarget::Covered { cover, scrolled } => {
+                    // Say when the view moved. The scroll happens before the
+                    // cover is known, so on this path the person's window has
+                    // already scrolled and nothing was clicked; without this
+                    // the model is told only that something covers the
+                    // element and assumes the view is where it left it.
+                    let moved = if scrolled {
+                        " It was scrolled into view first, so the view has moved."
+                    } else {
+                        ""
+                    };
                     return Ok(create_anthropic_error_response(format!(
-                        "{element_id} is covered by {}. Nothing was clicked. Dismiss it first, \
-                         then list the elements again",
+                        "{element_id} is covered by {}. Nothing was clicked.{moved} Dismiss it \
+                         first, then list the elements again",
                         cover.describe()
-                    )))
+                    )));
                 }
-                PointerTarget::OffScreen => {
+                PointerTarget::OffScreen { scrolled } => {
+                    let tried = if scrolled {
+                        "is off-screen and scrolling it into view did not bring it far enough"
+                    } else {
+                        "is off-screen and the app would not scroll it into view"
+                    };
                     return Ok(create_anthropic_error_response(format!(
-                        "{element_id} is off-screen and the app would not scroll it into view. \
-                         Nothing was clicked. Scroll to it yourself, then list the elements again"
-                    )))
+                        "{element_id} {tried}. Nothing was clicked. Scroll to it yourself, then \
+                         list the elements again"
+                    )));
                 }
                 PointerTarget::Gone => {
                     return Ok(create_anthropic_error_response(format!(

@@ -399,10 +399,12 @@ pub enum PointerTarget {
     /// Click here. `scrolled` when the app was asked to scroll first.
     Point { x: f64, y: f64, scrolled: bool },
     /// Something covers the element at every point tried: nothing is clicked.
-    Covered(Cover),
-    /// The element exists but none of it shows, and the app did not scroll it
-    /// into view.
-    OffScreen,
+    /// `scrolled` when the view was moved before the cover was found, so the
+    /// caller can say the person's view changed even though nothing was clicked.
+    Covered { cover: Cover, scrolled: bool },
+    /// The element exists but none of it shows. `scrolled` when the one
+    /// permitted scroll was attempted and still did not bring it into view.
+    OffScreen { scrolled: bool },
     /// The element is gone.
     Gone,
 }
@@ -778,7 +780,7 @@ mod macos_impl {
             viewport
         };
         let Some(rect) = clickable_rect(frame, viewport) else {
-            return PointerTarget::OffScreen;
+            return PointerTarget::OffScreen { scrolled };
         };
 
         let mut next_id = 0usize;
@@ -826,7 +828,7 @@ mod macos_impl {
         }
         match reached {
             Ok((x, y)) => PointerTarget::Point { x, y, scrolled },
-            Err(cover) => PointerTarget::Covered(cover),
+            Err(cover) => PointerTarget::Covered { cover, scrolled },
         }
     }
 }
