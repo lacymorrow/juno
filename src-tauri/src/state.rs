@@ -146,6 +146,11 @@ pub struct AgentCursorState {
     /// what it is doing. `None` for a cursor no session owns.
     #[serde(default)]
     pub label: Option<CursorLabel>,
+    /// A tag-and-color refresh for a cursor the page already draws (LAC-10398):
+    /// the page updates the name, step and color and leaves everything else
+    /// alone, so a glow already fading is not drawn back at a stale point.
+    #[serde(default)]
+    pub label_only: bool,
 }
 
 /// What a cursor's name tag says. Composed here, in Rust, from the owning

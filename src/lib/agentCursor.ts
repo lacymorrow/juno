@@ -27,6 +27,11 @@ export interface AgentCursorUpdate {
   origin_y?: number;
   /** The name tag beside the cursor; absent for a cursor no session owns. */
   label?: CursorLabel | null;
+  /**
+   * Refresh the name tag and color of a cursor already drawn, and nothing else:
+   * no move, no pulse, no glow (LAC-10398).
+   */
+  label_only?: boolean;
 }
 
 /** What a cursor's name tag says. Field names match `CursorLabel` in Rust. */
@@ -175,6 +180,16 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
       const originY = u.origin_y ?? state.originY;
       const look = lookFor(u);
       const existing = state.cursors.find((c) => c.id === u.agent_id);
+      if (u.label_only) {
+        // A tag refresh for a cursor the page does not draw has nothing to land on.
+        if (!existing) return state;
+        return {
+          ...state,
+          cursors: state.cursors.map((c) =>
+            c.id === u.agent_id ? { ...c, color: u.color, label: u.label ?? null } : c,
+          ),
+        };
+      }
       const clicked = u.state === "clicking";
       const next: DrawnCursor = {
         id: u.agent_id,

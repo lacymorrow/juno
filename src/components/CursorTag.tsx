@@ -19,6 +19,7 @@ const STEP_GREY = "#C7C7CC";
 const DOT_PX = 8;
 const BADGE_PX = 16;
 const MAX_WIDTH_PX = 320;
+const TRUNCATE = { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" } as const;
 
 export const CursorTag = ({ label, color }: { label: CursorLabel; color: string }) => {
   const needsYou = label.needs_you === true;
@@ -73,13 +74,12 @@ export const CursorTag = ({ label, color }: { label: CursorLabel; color: string 
           style={{ flex: "none", width: DOT_PX, height: DOT_PX, borderRadius: DOT_PX / 2, background: color }}
         />
       )}
-      <span style={{ flex: "none", fontWeight: 600 }}>{label.name}</span>
+      {/* Name and step shrink and end in "..." the same way. */}
+      <span style={{ ...TRUNCATE, flex: "0 1 auto", fontWeight: 600 }}>{label.name}</span>
       {step && (
         <span
           style={{
-            minWidth: 0,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
+            ...TRUNCATE,
             color: needsYou ? "#000000" : STEP_GREY,
           }}
         >

@@ -242,6 +242,7 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
         origin_x: origin.x,
         origin_y: origin.y,
         label,
+        label_only: false,
     };
     if let Some(state) = app.try_state::<AppState>() {
         state.update_agent_cursor(cursor.clone());
@@ -298,17 +299,22 @@ pub fn relabel(
         }
         cursor.color = session.display_color.clone();
         // The glow rides the real cursor and fades 1.2 s after Juno's last
-        // move, so re-sending it for a new step would flash it back at a stale
-        // point. Only the needs-you flip is worth showing it again for.
+        // move, so a full re-send for a new step would flash it back at a
+        // stale point. Only the needs-you flip is worth showing it again for.
+        // Every other change still reaches the screen, as a label-only update
+        // the page applies without redrawing anything (LAC-10398).
         let was_waiting = cursor.label.as_ref().is_some_and(|l| l.needs_you);
-        let resend = !cursor.foreground || label.needs_you || was_waiting;
+        let redraw = !cursor.foreground || label.needs_you || was_waiting;
         cursor.label = Some(label);
-        if !resend {
-            continue;
+        if redraw {
+            // A new tag is not a new click: sending "clicking" again would pulse.
+            cursor.state = "idle".to_string();
+            changed.push(cursor.clone());
+        } else {
+            let mut update = cursor.clone();
+            update.label_only = true;
+            changed.push(update);
         }
-        // A new tag is not a new click: sending "clicking" again would pulse.
-        cursor.state = "idle".to_string();
-        changed.push(cursor.clone());
     }
     changed
 }
@@ -714,6 +720,7 @@ mod tests {
                 Some("Clicking Export".into()),
                 AgentSessionStatus::NeedsInput,
             )),
+            label_only: false,
         };
         let v = serde_json::to_value(cursor).unwrap();
         for key in [

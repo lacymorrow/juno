@@ -211,6 +211,9 @@ export const DesktopCursorOverlay = () => {
 
   useEventListener<AgentCursorUpdate>(EVENTS.UI_AGENT_CURSOR_UPDATE, (update) => {
     dispatch({ type: "update", update });
+    // A tag refresh moves nothing and draws nothing, so it must not restart
+    // the fade timer either (LAC-10398).
+    if (update.label_only) return;
     // The glow belongs to the real cursor, which the person takes back the
     // moment they move it, so it lingers only briefly. The ghost stays until
     // Juno lets go; the long timeout only covers a release that never came.

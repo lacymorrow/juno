@@ -1369,6 +1369,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                label_only: false,
             },
         );
         // The running tag, as the cursor's last move would have drawn it.
@@ -1394,10 +1395,11 @@ mod tests {
         assert_eq!(label.step.as_deref(), Some("Clicking Export"));
     }
 
-    /// The glow fades 1.2 s after Juno's last move; a new step must not flash
-    /// it back at a stale point, but a needs-you flip must (LAC-9904).
+    /// The glow fades 1.2 s after Juno's last move; a new step must reach the
+    /// tag without flashing it back at a stale point, and only a needs-you
+    /// flip redraws it (LAC-9904, LAC-10398).
     #[tokio::test]
-    async fn a_glow_cursor_is_resent_only_for_needs_you() {
+    async fn a_glow_cursor_is_redrawn_only_for_needs_you() {
         use crate::cursor_overlay::relabel;
         use crate::state::AgentCursorState;
         use std::collections::HashMap;
@@ -1420,21 +1422,35 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                label_only: false,
             },
         );
 
-        // A new step updates the tag but sends nothing.
-        assert!(relabel(&mut cursors, &registry.list().await).is_empty());
+        // A new step is sent to the screen, as a label-only update the page
+        // applies without redrawing the glow.
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].label_only, "the first tag must not redraw the glow");
         session.begin_action("Typing".into());
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1, "the new step reaches the screen");
+        assert!(sent[0].label_only, "and does not redraw the glow");
+        let on_screen = sent[0].label.clone().expect("tag");
+        assert_eq!(on_screen.step.as_deref(), Some("Typing"));
+        assert_eq!(sent[0].state, "clicking", "a label update is not a click");
+        assert_eq!((sent[0].x, sent[0].y), (10.0, 20.0));
+        // Nothing changed, nothing is sent.
         assert!(relabel(&mut cursors, &registry.list().await).is_empty());
-        let kept = cursors[&id].label.clone().expect("tag kept current");
-        assert_eq!(kept.step.as_deref(), Some("Typing"));
 
-        // Waiting on the person, and the end of that wait, are both sent.
+        // Waiting on the person, and the end of that wait, redraw it.
         assert!(registry.begin_needs_input(session.id()).await.is_some());
-        assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].label_only);
         assert!(registry.end_needs_input(session.id()).await);
-        assert_eq!(relabel(&mut cursors, &registry.list().await).len(), 1);
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].label_only);
     }
 
     /// A Settings color change reaches a parked cursor without it moving: a
@@ -1459,6 +1475,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             label: None,
+            label_only: false,
         };
         // The color the cursor was drawn in before Settings changed. The
         // process-wide Settings color is never written from a test, so the
@@ -1478,7 +1495,9 @@ mod tests {
                 "fg={foreground}"
             );
             if foreground {
-                assert!(sent.is_empty(), "a faded glow is not flashed back");
+                assert_eq!(sent.len(), 1, "the new color reaches the screen");
+                assert!(sent[0].label_only, "a faded glow is not flashed back");
+                assert_eq!(sent[0].color, session.display_color());
             } else {
                 assert_eq!(sent.len(), 1, "the ghost is re-sent");
                 assert_eq!(sent[0].color, session.display_color());
