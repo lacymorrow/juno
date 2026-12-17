@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.349] - 2026-12-17
+
+### Fixed
+
+- **remember:** escape markdown in the reply echo, pin 'remember :' (LAC-9726) (#1165) (e911993e)
+- **setup:** share a stalled CLI status read for 4s so mounting cards cost one probe (LAC-10417) (#1270) (fb7e32a3)
+- **setup:** one branch order, single-flight status probe, busy state (LAC-10071) (#1231) (b6565e1c)
+
 ## [0.8.348] - 2026-12-17
 
 ### Fixed
@@ -2296,7 +2304,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.348...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.349...HEAD
+[0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
 [0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
 [0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
 [0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346
