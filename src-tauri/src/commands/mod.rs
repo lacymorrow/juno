@@ -32,6 +32,7 @@ pub mod conversations; // Conversation history: list/load/delete/new past chats
 pub mod cost_log; // Per-turn cost logging switch and CSV export (LAC-4127)
 pub mod debug_tools;
 pub mod dictation_state_manager;
+pub mod display_follow; // Hidden switch: does the bar follow the cursor between displays
 pub mod dock_icon; // Dock icon visibility and menu-bar-only mode recovery
 pub mod element;
 pub mod enhanced_visual_reasoning_commands;

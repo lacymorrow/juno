@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn missing_key_keeps_todays_behaviour() {
         assert!(enabled_from(None));
-        assert!(defaults::GRAVITY_WELLS_ENABLED);
+        const { assert!(defaults::GRAVITY_WELLS_ENABLED) };
     }
 
     #[test]

@@ -417,6 +417,9 @@ pub mod bar {
     /// Hidden setting: whether a dropped bar snaps into a gravity well.
     pub const GET_GRAVITY_WELLS_ENABLED: &str = "get_gravity_wells_enabled";
     pub const SET_GRAVITY_WELLS_ENABLED: &str = "set_gravity_wells_enabled";
+    /// Hidden setting: whether the bar follows the cursor between displays.
+    pub const GET_FOLLOW_CURSOR_DISPLAY_ENABLED: &str = "get_follow_cursor_display_enabled";
+    pub const SET_FOLLOW_CURSOR_DISPLAY_ENABLED: &str = "set_follow_cursor_display_enabled";
 }
 
 /// Conversation history, import and export

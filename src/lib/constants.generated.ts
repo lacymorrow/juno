@@ -777,6 +777,8 @@ export const COMMANDS = {
   BAR_SHOW_CONTEXT_MENU: 'show_bar_context_menu',
   BAR_GET_GRAVITY_WELLS_ENABLED: 'get_gravity_wells_enabled',
   BAR_SET_GRAVITY_WELLS_ENABLED: 'set_gravity_wells_enabled',
+  BAR_GET_FOLLOW_CURSOR_DISPLAY_ENABLED: 'get_follow_cursor_display_enabled',
+  BAR_SET_FOLLOW_CURSOR_DISPLAY_ENABLED: 'set_follow_cursor_display_enabled',
   CONVERSATIONS_LIST_CONVERSATIONS: 'list_conversations',
   CONVERSATIONS_SEARCH_CONVERSATIONS: 'search_conversations',
   CONVERSATIONS_LOAD_CONVERSATION: 'load_conversation',
