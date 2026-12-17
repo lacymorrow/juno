@@ -323,6 +323,13 @@ pub enum CliStatus {
 /// card (LAC-10071).
 const STATUS_TTL: Duration = Duration::from_secs(5);
 
+/// How long a stalled read (`Unknown`) answers for cards that mount while it
+/// is fresh. Counted from when the stall ended, not when the probe began: the
+/// probe itself can have run for 20s. Short, so a tool that recovers is
+/// noticed soon; it exists so N cards mounting together cost one probe wait
+/// instead of N (LAC-10417).
+const UNKNOWN_TTL: Duration = Duration::from_secs(4);
+
 /// How long one status probe may hold the slot. A little past the auth
 /// check's own limit, so that limit normally fires first; this one catches
 /// anything else that stalls (LAC-10076).
@@ -337,6 +344,8 @@ struct StatusRead {
     status: CliStatus,
     /// When the probe began. A read is only as new as its start.
     started: Instant,
+    /// When the answer arrived. Only `Unknown` ages from here.
+    answered: Instant,
     epoch: u64,
 }
 
@@ -350,10 +359,11 @@ static CODEX_STATUS: StatusSlot = tokio::sync::Mutex::const_new(None);
 /// `fresh` asks for a probe that began after this call did: the post-press
 /// read, which must see what the press changed.
 ///
-/// A probe that runs past [`STATUS_PROBE_TIMEOUT`] answers `Unknown` and is
-/// not kept, and neither is an `Unknown` the probe itself returns: a stalled
-/// check releases the slot so the next read tries again, and never reads as a
-/// confident `SignedOut` shared with every card (LAC-10076). `Busy` is only a
+/// A probe that runs past [`STATUS_PROBE_TIMEOUT`] answers `Unknown`, and so
+/// can one the probe returns. Either is kept only for [`UNKNOWN_TTL`] so cards
+/// mounting together share it instead of each waiting out its own probe
+/// (LAC-10417). It is never kept as `SignedOut` or `Ready` (LAC-10076), a
+/// `fresh` read still probes, and a setup ending retires it. `Busy` is only a
 /// running setup, added by [`status_while`] (LAC-10166).
 async fn read_through<F, Fut>(
     slot: &StatusSlot,
@@ -376,7 +386,12 @@ where
             && if fresh {
                 read.started >= asked
             } else {
-                asked.saturating_duration_since(read.started) < STATUS_TTL
+                let (since, ttl) = if read.status == CliStatus::Unknown {
+                    (read.answered, UNKNOWN_TTL)
+                } else {
+                    (read.started, STATUS_TTL)
+                };
+                asked.saturating_duration_since(since) < ttl
             };
         if good {
             return read.status;
@@ -388,16 +403,22 @@ where
             "[CliSetup] status probe gave up after {}s",
             STATUS_PROBE_TIMEOUT.as_secs()
         );
-        *cached = None;
+        *cached = Some(StatusRead {
+            status: CliStatus::Unknown,
+            started,
+            answered: Instant::now(),
+            epoch,
+        });
         return CliStatus::Unknown;
     };
-    if matches!(status, CliStatus::Unknown | CliStatus::Busy) {
+    if status == CliStatus::Busy {
         *cached = None;
         return status;
     }
     *cached = Some(StatusRead {
         status,
         started,
+        answered: Instant::now(),
         epoch,
     });
     status
@@ -928,11 +949,47 @@ mod tests {
         // `Unknown`, not `Busy`: nothing is running, so the button must stay
         // pressable instead of polling (LAC-10166).
         assert_eq!(stalled, CliStatus::Unknown);
-        assert!(slot.try_lock().map(|read| read.is_none()).unwrap_or(false));
-        // The next card probes again instead of being served the stall.
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let next = read_through(&slot, &setups, false, || counted(&calls, CliStatus::Ready)).await;
-        assert_eq!((next, calls.load(Ordering::SeqCst)), (CliStatus::Ready, 1));
+        // Cards mounting inside the window share the stall: no new probe.
+        let shared =
+            read_through(&slot, &setups, false, || counted(&calls, CliStatus::Ready)).await;
+        assert_eq!(
+            (shared, calls.load(Ordering::SeqCst)),
+            (CliStatus::Unknown, 0)
+        );
+        // A fresh read still probes.
+        let fresh = read_through(&slot, &setups, true, || counted(&calls, CliStatus::Ready)).await;
+        assert_eq!((fresh, calls.load(Ordering::SeqCst)), (CliStatus::Ready, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn twenty_cards_against_a_stall_cost_one_probe_wait() {
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = futures::future::join_all((0..20).map(|_| {
+            read_through(&slot, &setups, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<CliStatus>()
+            })
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(reads.iter().all(|s| *s == CliStatus::Unknown));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_setup_retires_a_kept_stall() {
+        let slot: StatusSlot = tokio::sync::Mutex::const_new(None);
+        let setups = AtomicU64::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        read_through(&slot, &setups, false, || {
+            counted(&calls, CliStatus::Unknown)
+        })
+        .await;
+        setups.fetch_add(1, Ordering::SeqCst);
+        let after = read_through(&slot, &setups, false, || counted(&calls, CliStatus::Ready)).await;
+        assert_eq!((after, calls.load(Ordering::SeqCst)), (CliStatus::Ready, 2));
     }
 
     #[tokio::test]
@@ -952,8 +1009,9 @@ mod tests {
             counted(&calls, CliStatus::SignedOut)
         })
         .await;
-        assert_eq!((first, second), (CliStatus::Unknown, CliStatus::SignedOut));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The stall is shared briefly, never turned into a confident answer.
+        assert_eq!((first, second), (CliStatus::Unknown, CliStatus::Unknown));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
