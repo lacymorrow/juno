@@ -14,7 +14,7 @@
  * plain #RRGGBB is dropped rather than drawn wrong.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { CopyButton, dispatchQuery } from "@/components/ui/agent-actions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -62,7 +62,9 @@ function SwatchRow({ swatch }: { swatch: Swatch }) {
   }, [status]);
   const hex = swatch.hex.toUpperCase();
 
-  const repaint = useCallback(async () => {
+  // Not memoized: `swatch` is a fresh object on every parent render, so a
+  // useCallback here would allocate and compare for nothing.
+  const repaint = async () => {
     setStatus("sending");
     try {
       await dispatchQuery(repaintQuery(swatch));
@@ -71,7 +73,7 @@ function SwatchRow({ swatch }: { swatch: Swatch }) {
       console.error("SwatchPicker: failed to send repaint:", err);
       setStatus("error");
     }
-  }, [swatch]);
+  };
 
   return (
     <li className="flex items-center gap-3 py-1.5">

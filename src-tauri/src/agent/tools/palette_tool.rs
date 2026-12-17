@@ -84,6 +84,10 @@ fn cluster(samples: &[Sample], n: usize) -> Vec<DominantColor> {
 
     // Farthest-point seeding from the pixel nearest the mean. Deterministic,
     // so the same photo always gives the same palette.
+    //
+    // Distances are plain sRGB, not OKLab, so grouping and names are a little
+    // off perceptually for dark or muted tones. That is the deal this tool
+    // makes: the hex is exact, the name is rough.
     let count = samples.len() as f32;
     let mean = samples.iter().fold([0.0f32; 3], |acc, s| {
         [acc[0] + s.rgb[0], acc[1] + s.rgb[1], acc[2] + s.rgb[2]]
