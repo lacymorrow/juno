@@ -125,11 +125,11 @@ function App() {
   // runs the agent. Voice, the bar, and agent-rendered components enter the
   // same pipeline, so every source behaves identically.
   const handleSubmit = useCallback(
-    async (text: string, images?: string[]) => {
+    async (text: string, images?: string[]): Promise<boolean> => {
       const query = text.trim();
       // An image on its own is a message: "what is this?".
       const hasImages = Boolean(images && images.length > 0);
-      if (!appState.canSubmit || (!query && !hasImages)) return;
+      if (!appState.canSubmit || (!query && !hasImages)) return false;
 
       console.log(
         `🚀 Submitting query: ${query.length} chars, ${images?.length ?? 0} images`,
@@ -143,6 +143,7 @@ function App() {
           // The composer is the person's own message; components send none.
           origin: "person",
         });
+        return true;
       } catch (error) {
         console.error("❌ Failed to submit query:", error);
         // The words go back in the box (and so stay saved), unless the person
@@ -151,6 +152,8 @@ function App() {
         // The reason goes to the console; the person gets one plain line.
         conversation.addSystemMessage("That didn't go through. Try again.");
         playError();
+        // False tells the composer to keep the pictures too.
+        return false;
       }
     },
     [

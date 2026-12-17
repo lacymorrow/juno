@@ -325,6 +325,16 @@ function handleInvoke(cmd: string, args: Record<string, unknown> = {}): unknown 
         agent: { shortcut: "Control+Option", gesture: "Hold", sentence: "Hold to talk to Juno" },
         dictation: null,
       };
+    // `drafts=full`: a draft keeps only its first picture, as `save_draft`
+    // does when the rest pass its size cap, and names the others.
+    case COMMANDS.DRAFTS_GET_DRAFT:
+      return previewParam("drafts") === "full"
+        ? { conversationId: "preview", text: "", images: [], source: null }
+        : null;
+    case COMMANDS.DRAFTS_SAVE_DRAFT: {
+      if (previewParam("drafts") !== "full" || !Array.isArray(args.images)) return [];
+      return args.images.map((_, index) => index).slice(1);
+    }
     // `net=offline`: Juno cannot answer, as Rust's connectivity monitor says it.
     case COMMANDS.APP_GET_CONNECTIVITY:
       return previewParam("net") === "offline"
