@@ -1181,7 +1181,7 @@ where
 
             let mut cancel = cancel_rx.clone();
             let decision = tokio::select! {
-                answer = cli_approval::ask_person(&self.app_handle, request) => answer,
+                answer = cli_approval::ask_person(&self.app_handle, request, None) => answer,
                 // Drop the watch guard inside the branch future so nothing
                 // non-Send is held across the awaits below.
                 _ = async { cancel.wait_for(|&v| v).await.map(|_| ()) } => {
@@ -1416,75 +1416,20 @@ where
         }
     }
 
-    /// Flip this runner's session row to `NeedsInput` while a tool-approval
-    /// prompt is pending. Emits the discrete needs-input lifecycle event,
-    /// rebroadcasts the session list for the switcher UI, and — when the
-    /// session is unfocused (running in the background) — sends a
-    /// notification so the user learns an agent is waiting on them
-    /// (LAC-1432 criterion 5b). Returns whether the transition happened;
-    /// the caller must call `clear_session_needs_input` once the wait
-    /// resolves.
+    /// Mark this runner's session as waiting on the person. See
+    /// [`crate::agents::mark_needs_input`]; returns whether the caller owes a
+    /// `clear_session_needs_input`.
     async fn mark_session_needs_input(&self, description: &str) -> bool {
         let Some(session_id) = self.session_id.as_ref() else {
             return false;
         };
-        let app_state = self.app_handle.state::<crate::state::AppState>();
-        let registry = app_state.agent_sessions();
-        let Some(snapshot) = registry.begin_needs_input(session_id).await else {
-            return false;
-        };
-        let was_focused = snapshot.focused;
-        let agent_name = snapshot.agent_name.clone();
-
-        if let Err(e) = self.app_handle.emit(
-            crate::constants::events::agent_sessions::NEEDS_INPUT,
-            &snapshot,
-        ) {
-            log::error!("Failed to emit agent-session-needs-input: {}", e);
-        }
-        crate::agents::broadcast_sessions_updated(self.app_handle.as_ref(), &registry).await;
-
-        // The focused session's approval dialog is already on screen;
-        // notifying for it would be noise (same gate as terminal-state
-        // notifications in anthropic.rs).
-        if !was_focused && !crate::cli::headless::is_headless_mode() {
-            let data = crate::commands::notifications::NotificationData {
-                title: format!("{} — Needs input", agent_name),
-                message: description.chars().take(140).collect::<String>(),
-                level: "warning".to_string(),
-                important: Some(true),
-                timeout: None,
-                // This session is waiting on a person, so the click has to
-                // land on the session that is waiting. Unlike a finished one,
-                // it is still in the registry, so the focus takes.
-                action: crate::commands::notifications::ClickAction::ShowSession {
-                    session_id: session_id.as_str().to_string(),
-                },
-            };
-            if let Err(e) = crate::commands::notifications::send_notification(
-                self.app_handle.as_ref().clone(),
-                app_state.clone(),
-                data,
-            )
-            .await
-            {
-                log::warn!("Failed to send needs-input notification: {}", e);
-            }
-        }
-        true
+        crate::agents::mark_needs_input(self.app_handle.as_ref(), session_id, description).await
     }
 
-    /// Restore the session to `Running` after the approval wait resolves.
-    /// The registry guards the transition, so a cancellation that landed
-    /// mid-wait (status `Cancelling`) is never overwritten.
+    /// Close the wait that [`Self::mark_session_needs_input`] opened.
     async fn clear_session_needs_input(&self) {
-        let Some(session_id) = self.session_id.as_ref() else {
-            return;
-        };
-        let app_state = self.app_handle.state::<crate::state::AppState>();
-        let registry = app_state.agent_sessions();
-        if registry.end_needs_input(session_id).await {
-            crate::agents::broadcast_sessions_updated(self.app_handle.as_ref(), &registry).await;
+        if let Some(session_id) = self.session_id.as_ref() {
+            crate::agents::clear_needs_input(self.app_handle.as_ref(), session_id).await;
         }
     }
 

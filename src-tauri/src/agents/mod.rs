@@ -24,9 +24,10 @@
 pub mod session;
 
 pub use session::{
-    apply_first_session_color, begin_session_run, broadcast_sessions_updated, color_for_slot,
-    set_first_session_color, task_title, AgentSession, AgentSessionId, AgentSessionInfo,
-    AgentSessionRegistry, AgentSessionStatus, SessionHandle, SESSION_COLOR_SLOTS,
+    apply_first_session_color, begin_session_run, broadcast_sessions_updated, clear_needs_input,
+    color_for_slot, mark_needs_input, set_first_session_color, task_title, AgentSession,
+    AgentSessionId, AgentSessionInfo, AgentSessionRegistry, AgentSessionStatus, InputWait,
+    SessionHandle, SESSION_COLOR_SLOTS,
 };
 
 #[cfg(test)]

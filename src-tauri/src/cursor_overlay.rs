@@ -242,6 +242,7 @@ pub async fn take(app: &AppHandle, act: CursorAction<'_>) {
         origin_x: origin.x,
         origin_y: origin.y,
         label,
+        session_id: session.as_ref().map(|s| s.id().to_string()),
     };
     if let Some(state) = app.try_state::<AppState>() {
         state.update_agent_cursor(cursor.clone());
@@ -281,8 +282,11 @@ pub fn relabel(
     sessions: &[AgentSessionInfo],
 ) -> Vec<AgentCursorState> {
     let mut changed = Vec::new();
-    for session in sessions {
-        let Some(cursor) = cursors.get_mut(&session.id) else {
+    for cursor in cursors.values_mut() {
+        // The session the last step ran for; a session's own cursor is also
+        // keyed by its id.
+        let owner = cursor.session_id.as_deref().unwrap_or(&cursor.agent_id);
+        let Some(session) = sessions.iter().find(|s| s.id == owner) else {
             continue;
         };
         let label = cursor_label(
@@ -714,6 +718,7 @@ mod tests {
                 Some("Clicking Export".into()),
                 AgentSessionStatus::NeedsInput,
             )),
+            session_id: None,
         };
         let v = serde_json::to_value(cursor).unwrap();
         for key in [

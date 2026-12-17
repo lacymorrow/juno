@@ -74,7 +74,8 @@ fn current_session_id() -> Option<String> {
     event_session().map(|s| s.id().to_string())
 }
 
-/// Which session owns a step that some other task is going to run (LAC-9971).
+/// Which session owns a step that some other task is going to run or ask about
+/// (LAC-9971, LAC-10189).
 ///
 /// [`scope_session`] carries the owner down one task's await chain, which is
 /// enough for every step Juno runs itself. The Claude CLI's `computer` steps
@@ -100,20 +101,21 @@ fn current_session_id() -> Option<String> {
 /// claims the thread id here and holds it until the turn ends (LAC-10367).
 ///
 /// The id is attribution, not authorization. A `tools/call` presenting one
-/// gets that session's *scope*, and scope reaches two things: the
-/// `session_id` on the step's log rows, and the `current_action` the roster
-/// shows (both in `emit_agent_event`). The action is built from the call's
-/// own arguments before the owner is looked up, and nothing in the gates
-/// reads the scoped session: `risk_classifier`, `permission_policy`,
-/// `cli_approval` and `path_gate` mention it nowhere. So an id that is
-/// guessed, replayed or merely stale buys a wrong name on a log line and a
-/// wrong row in the roster, not a widened step. Keep it that way: a
-/// permission decision that read the scoped session would turn a vendor
-/// `_meta` field Juno does not control into a capability.
+/// gets that session's *scope*, and scope reaches two things: the `session_id`
+/// on the step's log rows, and the `current_action` the roster shows (both in
+/// `emit_agent_event`). An approval asked over MCP also shows that session as
+/// "needs you" while the card is up. The action is built from the call's own
+/// arguments before the owner is looked up, and nothing in the gates reads the
+/// scoped session: `risk_classifier`, `permission_policy`, `cli_approval` and
+/// `path_gate` mention it nowhere. So an id that is guessed, replayed or
+/// merely stale buys a wrong name on a log line and a wrong row in the roster,
+/// not a widened step. Keep it that way: a permission decision that read the
+/// scoped session would turn a vendor `_meta` field Juno does not control into
+/// a capability.
 ///
 /// A `BTreeMap` because `BTreeMap::new` is a `const fn` and `HashMap::new` is
 /// not, so this needs no `LazyLock` around it. It costs nothing: the map holds
-/// one entry per in-flight out-of-band step (the width of one tool batch) or
+/// one entry per in-flight CLI tool call (the width of one tool batch) or
 /// Codex turn.
 static STEP_OWNERS: std::sync::Mutex<std::collections::BTreeMap<String, StepClaim>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());

@@ -303,6 +303,9 @@ struct CurrentAction {
 struct AgentSessionInner {
     status: AgentSessionStatus,
     last_activity_ms: u64,
+    /// Approval cards still open while `NeedsInput`. The Claude CLI can have
+    /// more than one up at once.
+    input_waits: u32,
 }
 
 impl AgentSession {
@@ -322,6 +325,7 @@ impl AgentSession {
             inner: TokioMutex::new(AgentSessionInner {
                 status: AgentSessionStatus::Starting,
                 last_activity_ms: started_at_ms,
+                input_waits: 0,
             }),
         })
     }
@@ -372,20 +376,40 @@ impl AgentSession {
         guard.last_activity_ms = now_ms();
     }
 
-    /// Compare-and-set: transition to `next` only while the status is still
-    /// `expected`. Returns whether the transition happened. Used by the
-    /// needs-input flow so a cancellation that lands mid-wait (status
-    /// `Cancelling`) is never overwritten.
-    pub async fn set_status_if(
-        &self,
-        expected: AgentSessionStatus,
-        next: AgentSessionStatus,
-    ) -> bool {
+    /// Count one more open approval card. False when the session is neither
+    /// running nor already waiting.
+    ///
+    /// Invariant: `Running` is the only way into `NeedsInput` through here, so
+    /// a session that is `Running` has no card open and the count restarts at
+    /// one. That is what makes resetting (not adding) correct there: any count
+    /// left over from a wait that a cancel cut short is stale by definition.
+    async fn begin_input_wait(&self) -> bool {
         let mut guard = self.inner.lock().await;
-        if guard.status != expected {
+        match guard.status {
+            AgentSessionStatus::Running => guard.input_waits = 1,
+            AgentSessionStatus::NeedsInput => {
+                guard.input_waits = guard.input_waits.saturating_add(1)
+            }
+            _ => return false,
+        }
+        guard.status = AgentSessionStatus::NeedsInput;
+        guard.last_activity_ms = now_ms();
+        true
+    }
+
+    /// Close one approval card. True when it was the last and the session went
+    /// back to running. A cancel mid-wait leaves the count behind; nothing reads
+    /// it, and the next wait from `Running` starts again at one.
+    async fn end_input_wait(&self) -> bool {
+        let mut guard = self.inner.lock().await;
+        if guard.status != AgentSessionStatus::NeedsInput {
             return false;
         }
-        guard.status = next;
+        guard.input_waits = guard.input_waits.saturating_sub(1);
+        if guard.input_waits > 0 {
+            return false;
+        }
+        guard.status = AgentSessionStatus::Running;
         guard.last_activity_ms = now_ms();
         true
     }
@@ -668,19 +692,16 @@ impl AgentSessionRegistry {
     }
 
     /// Mark a session as blocked on the user (a risky tool batch is waiting
-    /// for approval). Guarded on `Running` so a session that is already
-    /// cancelling or terminal never flips back into a waiting state.
+    /// for approval). Only a `Running` or already waiting session can, so one
+    /// that is cancelling or terminal never flips back into a waiting state.
     ///
     /// Returns the post-transition snapshot — `focused` is captured here, in
     /// the same call, so the caller's notify-if-background gate and the
     /// snapshot it emits cannot disagree. `None` when the session is unknown
-    /// or not currently `Running`.
+    /// or neither running nor waiting.
     pub async fn begin_needs_input(&self, id: &AgentSessionId) -> Option<AgentSessionInfo> {
         let session = self.get(id).await?;
-        if !session
-            .set_status_if(AgentSessionStatus::Running, AgentSessionStatus::NeedsInput)
-            .await
-        {
+        if !session.begin_input_wait().await {
             return None;
         }
         let focused = self.focused().as_ref() == Some(id);
@@ -688,15 +709,12 @@ impl AgentSessionRegistry {
     }
 
     /// Restore `Running` after the input wait resolves (approved, denied, or
-    /// timed out). Guarded on `NeedsInput` so a cancellation that arrived
-    /// mid-wait is not clobbered. Returns whether the status changed.
+    /// timed out) of the last open card. Guarded on `NeedsInput` so a
+    /// cancellation that arrived mid-wait is not clobbered. Returns whether the
+    /// status changed.
     pub async fn end_needs_input(&self, id: &AgentSessionId) -> bool {
         match self.get(id).await {
-            Some(session) => {
-                session
-                    .set_status_if(AgentSessionStatus::NeedsInput, AgentSessionStatus::Running)
-                    .await
-            }
+            Some(session) => session.end_input_wait().await,
             None => false,
         }
     }
@@ -739,6 +757,113 @@ pub async fn broadcast_sessions_updated(app: &AppHandle, registry: &Arc<AgentSes
     // A status or step change does not move the cursor, so its tag would
     // keep the old words (and never say "needs you") without this (LAC-10122).
     crate::cursor_overlay::relabel_session_cursors(app, &list);
+}
+
+/// One open wait on the person. [`InputWait::end`] closes it; dropping it
+/// unclosed does too, because the MCP request that is waiting can be abandoned
+/// mid-card (Escape kills the CLI) and the session must not stay "needs you".
+pub struct InputWait {
+    app: AppHandle,
+    id: AgentSessionId,
+    open: bool,
+}
+
+impl InputWait {
+    /// Flip a session to `NeedsInput` while a person is being asked something.
+    /// Emits the needs-input lifecycle event, rebroadcasts the roster (which
+    /// also turns the cursor's tag to "needs you"), and notifies when the
+    /// session is in the background (LAC-1432 criterion 5b). `None` when the
+    /// session cannot wait.
+    pub async fn begin(app: &AppHandle, id: &AgentSessionId, description: &str) -> Option<Self> {
+        let app_state = app.state::<crate::state::AppState>();
+        let registry = app_state.agent_sessions();
+        let snapshot = registry.begin_needs_input(id).await?;
+        // Held from here, so a drop during the awaits below still closes it.
+        let wait = Self {
+            app: app.clone(),
+            id: id.clone(),
+            open: true,
+        };
+
+        if let Err(e) = app.emit(events::agent_sessions::NEEDS_INPUT, &snapshot) {
+            warn!("Failed to emit agent-session-needs-input: {}", e);
+        }
+        broadcast_sessions_updated(app, &registry).await;
+
+        // The focused session's approval dialog is already on screen;
+        // notifying for it would be noise (same gate as terminal-state
+        // notifications).
+        if !snapshot.focused && !crate::cli::headless::is_headless_mode() {
+            let data = crate::commands::notifications::NotificationData {
+                title: format!("{} needs input", snapshot.agent_name),
+                message: description.chars().take(140).collect::<String>(),
+                level: "warning".to_string(),
+                important: Some(true),
+                timeout: None,
+                // The click has to land on the session that is waiting.
+                action: crate::commands::notifications::ClickAction::ShowSession {
+                    session_id: id.as_str().to_string(),
+                },
+            };
+            if let Err(e) = crate::commands::notifications::send_notification(
+                app.clone(),
+                app_state.clone(),
+                data,
+            )
+            .await
+            {
+                warn!("Failed to send needs-input notification: {}", e);
+            }
+        }
+        Some(wait)
+    }
+
+    pub async fn end(mut self) {
+        // Its own task, so abandoning this future cannot stop the close half
+        // way. `open` goes false first: `Drop` must never close a second card.
+        self.open = false;
+        let (app, id) = (self.app.clone(), self.id.clone());
+        let close = tauri::async_runtime::spawn(async move { clear_needs_input(&app, &id).await });
+        if let Err(e) = close.await {
+            warn!("Failed to close the input wait: {}", e);
+        }
+    }
+
+    /// Hand the close to the caller, who now owes a [`clear_needs_input`].
+    fn disarm(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for InputWait {
+    fn drop(&mut self) {
+        if self.open {
+            let app = self.app.clone();
+            let id = self.id.clone();
+            tauri::async_runtime::spawn(async move { clear_needs_input(&app, &id).await });
+        }
+    }
+}
+
+/// [`InputWait::begin`] for a caller that handles every exit itself: returns
+/// whether it owes a [`clear_needs_input`] once the wait resolves.
+pub async fn mark_needs_input(app: &AppHandle, id: &AgentSessionId, description: &str) -> bool {
+    match InputWait::begin(app, id, description).await {
+        Some(wait) => {
+            wait.disarm();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Close one wait. Guarded by the registry, so a cancellation that landed
+/// mid-wait is never overwritten.
+pub async fn clear_needs_input(app: &AppHandle, id: &AgentSessionId) {
+    let registry = app.state::<crate::state::AppState>().agent_sessions();
+    if registry.end_needs_input(id).await {
+        broadcast_sessions_updated(app, &registry).await;
+    }
 }
 
 /// Register a new run in the parallel-session registry and announce it.
@@ -1369,6 +1494,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                session_id: None,
             },
         );
         // The running tag, as the cursor's last move would have drawn it.
@@ -1420,6 +1546,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 label: None,
+                session_id: None,
             },
         );
 
@@ -1459,6 +1586,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             label: None,
+            session_id: None,
         };
         // The color the cursor was drawn in before Settings changed. The
         // process-wide Settings color is never written from a test, so the
@@ -1500,5 +1628,65 @@ mod tests {
         let mut cursors = HashMap::new();
         assert!(crate::cursor_overlay::relabel(&mut cursors, &registry.list().await).is_empty());
         assert!(cursors.is_empty());
+    }
+
+    /// A Claude CLI cursor is keyed by its connection, so the tag, color and
+    /// needs-you flip have to find it through the session it last acted for
+    /// (LAC-10189).
+    #[tokio::test]
+    async fn a_cli_cursor_follows_the_session_it_acted_for() {
+        use crate::cursor_overlay::relabel;
+        use crate::state::AgentCursorState;
+        use std::collections::HashMap;
+
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+        session.begin_action("Clicking Export".into());
+
+        let cursor_id = "claude-cli:aaaaaaaa".to_string();
+        let mut cursors = HashMap::new();
+        cursors.insert(
+            cursor_id.clone(),
+            AgentCursorState {
+                agent_id: cursor_id.clone(),
+                x: 10.0,
+                y: 20.0,
+                state: "clicking".into(),
+                color: "#123456".into(),
+                foreground: false,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                label: None,
+                session_id: Some(session.id().as_str().to_string()),
+            },
+        );
+
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].agent_id, cursor_id);
+        assert_eq!(sent[0].color, session.display_color());
+
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+        let sent = relabel(&mut cursors, &registry.list().await);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].label.as_ref().is_some_and(|l| l.needs_you));
+    }
+
+    /// Two cards can be up for one CLI session; answering the first must not
+    /// clear "needs you" while the second is still open.
+    #[tokio::test]
+    async fn needs_input_lasts_until_the_last_card_closes() {
+        let registry = AgentSessionRegistry::new(4, arbiter());
+        let session = registry.create("desktop".into()).await.expect("created");
+        session.set_status(AgentSessionStatus::Running).await;
+
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+        assert!(registry.begin_needs_input(session.id()).await.is_some());
+
+        assert!(!registry.end_needs_input(session.id()).await);
+        assert_eq!(session.status().await, AgentSessionStatus::NeedsInput);
+        assert!(registry.end_needs_input(session.id()).await);
+        assert_eq!(session.status().await, AgentSessionStatus::Running);
     }
 }
