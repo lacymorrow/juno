@@ -90,8 +90,7 @@ set's speech.** On the same speech clips it scores as before. It types words
 over three of the six no-speech clips ("Whew. Thank you." on the sigh,
 "Captions by GetTranscribed.com" on typing, ". Thank you." on the keyboard):
 9 invented words, 1.4 points. `main` shows the same without this change
-(4.63% cut on the 34-clip set). The pips follow the measurement, so large-v3
-drops to 3 and large-v3-turbo rises to 5.
+(4.63% cut on the 34-clip set). The pips test fails on these numbers (see below).
 
 **Cutting at pauses costs accuracy on the small Whisper models.** It is worst
 for small.en (1.6 points) and tiny.en (0.8 points). Parakeet CTC loses 0.5.
@@ -107,6 +106,12 @@ These measurements constrain the pips in Settings. A test in
 model that measures more than 1 point better than another does not have more
 pips. Models closer than that are a tie on a set this size (1 point is about 6
 words), and their relative pips are a judgement this score does not settle.
+
+On the 2026-12-11 numbers the test fails twice: large-v3-turbo measures 1.09
+points better than Parakeet CTC (both have 4 pips), and large-v3 measures worse
+than both (5 pips). Moving large-v3 to 3 pips would make Settings say that
+"Most accurate" is less accurate than "Balanced", so the pips are left for a
+decision (LAC-10147).
 
 A model added to the catalog in that file needs its row in `baseline.json` in
 the same pull request, or the test panics with "has no measured score".

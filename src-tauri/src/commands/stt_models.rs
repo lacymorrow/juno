@@ -142,7 +142,7 @@ const CATALOG: &[ModelDef] = &[
         bundled: false,
         arm64_only: false,
         speed: 3,
-        accuracy: 5,
+        accuracy: 4,
     },
     ModelDef {
         id: "large-v3",
@@ -153,7 +153,7 @@ const CATALOG: &[ModelDef] = &[
         bundled: false,
         arm64_only: false,
         speed: 1,
-        accuracy: 3,
+        accuracy: 5,
     },
     ModelDef {
         id: "small-en",
@@ -2818,10 +2818,10 @@ mod tests {
         let spd = |id: &str| find_def(id).unwrap().speed;
         // The ties and the order within them, which the measured set cannot
         // decide.
-        assert_eq!(acc("parakeet-tdt"), acc("large-v3-turbo"));
-        assert!(acc("large-v3-turbo") > acc("parakeet-ctc"));
-        assert!(acc("parakeet-ctc") > acc("large-v3"));
-        assert_eq!(acc("large-v3"), acc("small-en"));
+        assert_eq!(acc("parakeet-tdt"), acc("large-v3"));
+        assert!(acc("large-v3") > acc("parakeet-ctc"));
+        assert_eq!(acc("parakeet-ctc"), acc("large-v3-turbo"));
+        assert!(acc("large-v3-turbo") > acc("small-en"));
         assert!(acc("small-en") > acc("tiny-en"));
         // Speed: tiny.en fastest, large-v3 slowest, both Parakeets with the
         // small models.
