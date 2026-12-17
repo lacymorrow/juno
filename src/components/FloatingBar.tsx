@@ -1062,18 +1062,18 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // bar used to clear the screen while the agent kept appending to the same
   // conversation and memory buffer.
   //
-  // Mid-answer it has to stop that answer first. Rotating under a live stream
-  // left the reply arriving into a conversation nobody could see any more.
-  // Stopping is what the person meant by starting again.
+  // Mid-answer Rust stops that answer first (rotating under a live stream left
+  // the reply arriving into a conversation nobody could see), and carries
+  // queued messages into the new chat's box (LAC-10151). Stopping here first
+  // would hand them to the old chat's box, which saves them there.
   const startNewChat = useCallback(() => {
     void (async () => {
-      if (isWorkingRef.current) await chat.stop();
       await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION).catch(() => {});
       chat.startNewChat();
       setPaneShown(true);
       setInputOpen(true);
     })();
-  }, [chat.startNewChat, chat.stop]);
+  }, [chat.startNewChat]);
 
   // "New Chat" from the tray or the bar's right-click menu: the same call the
   // pane's + makes. While the full-size window is up it owns the conversation

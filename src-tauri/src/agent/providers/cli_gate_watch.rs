@@ -21,6 +21,16 @@
 //! conversation arming, or approving, can therefore only raise the bar a gated
 //! tool is held to: a missed alarm at worst, and never a false one. The armed
 //! flag lives in the turn too, so a sibling cannot disarm or arm it.
+//!
+//! **Limits.** Every one of these is a missed alarm, never a false one:
+//! - An `is_error` result is read as "the tool did not run", so a Bash
+//!   command that ran and failed (non-zero exit) is silent: it looks the same
+//!   as a refusal.
+//! - An `approve` call counts toward `asked` whether the person approved or
+//!   denied it, so a denied approve can cover a later write that was never
+//!   asked about.
+//! - A poisoned `ASKED` mutex means the count is unknown, so the turn stays
+//!   silent rather than guess.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -84,13 +94,29 @@ impl GateWatch {
     /// A `tool_result` arrived. `Some(name)` means that gated tool ran with
     /// no approve call behind it, once per turn.
     pub fn tool_finished(&mut self, tool_use_id: &str, is_error: bool) -> Option<String> {
+        self.tool_finished_from(&ASKED, tool_use_id, is_error)
+    }
+
+    /// [`Self::tool_finished`] reading the count from `asked`. A poisoned lock
+    /// means the count is unknown, and unknown stays silent: reading it as 0
+    /// would call every gated tool unasked, a false alarm.
+    fn tool_finished_from(
+        &mut self,
+        asked_counts: &Mutex<HashMap<String, u32>>,
+        tool_use_id: &str,
+        is_error: bool,
+    ) -> Option<String> {
         // Only a gated call we announced needs the count, so the common
         // result (a read, a search) takes no lock and clones nothing.
         let name = self.announced.get(tool_use_id)?.clone();
-        let now = ASKED
+        let Some(now) = asked_counts
             .lock()
+            .ok()
             .map(|a| a.get(&name).copied().unwrap_or(0))
-            .unwrap_or(0);
+        else {
+            self.announced.remove(tool_use_id);
+            return None;
+        };
         let since = now.saturating_sub(self.baseline.get(&name).copied().unwrap_or(0));
         let asked = HashMap::from([(name, since)]);
         self.finish_against(tool_use_id, is_error, &asked)
@@ -131,6 +157,55 @@ pub fn notice() -> &'static str {
      went through without a question. Updating Claude Code may fix it. If it \
      keeps happening, restart Juno, or turn on a different provider in \
      Settings until it is sorted out."
+}
+
+/// Tell the person, as a notice of its own and not as words in the model's
+/// reply (LAC-9951). It used to ride the turn's own message id through
+/// `emit_streaming_text_chunk`, which recorded it under that id and so saved
+/// it into history as something the model said. Now it is its own message,
+/// marked `notice` the way onboarding's messages are, so the chat renders it
+/// as app guidance and an export leaves it out of what was said. No spoken
+/// content, so nobody is read it aloud. No `agent_state` on the end event,
+/// which the chat treats as closing one message and not the run.
+pub fn announce(app_handle: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let message_id = uuid::Uuid::new_v4().to_string();
+    for (event, payload) in notice_events(&message_id) {
+        if let Err(e) = app_handle.emit(event, payload) {
+            tracing::warn!("[CliGateWatch] failed to emit {event}: {e}");
+        }
+    }
+}
+
+/// The three stream events [`announce`] sends, built apart so a test can
+/// read them with no `AppHandle`.
+fn notice_events(message_id: &str) -> [(&'static str, serde_json::Value); 3] {
+    use crate::constants::events::streaming;
+    let text = notice();
+    [
+        (
+            streaming::STREAM_START,
+            serde_json::json!({ "message_id": message_id, "notice": true }),
+        ),
+        (
+            streaming::TEXT_STREAM,
+            serde_json::json!({
+                "chunk": text,
+                "message_id": message_id,
+                "tts_content": null,
+                "metadata": { "has_spoken_content": false, "spoken_text": null }
+            }),
+        ),
+        (
+            streaming::STREAM_END,
+            serde_json::json!({
+                "message_id": message_id,
+                "complete_text": text,
+                "is_jsx": false,
+                "notice": true
+            }),
+        ),
+    ]
 }
 
 /// The loud log line, naming the cause.
@@ -256,6 +331,48 @@ mod tests {
         assert_eq!(b.tool_finished("b1", false), Some("Write".to_string()));
     }
 
+    /// A poisoned count is unknown, not zero: zero would trip on every gated
+    /// tool. Uses a local mutex so the process-global one stays healthy for
+    /// the other tests.
+    #[test]
+    fn a_poisoned_count_is_silent_not_a_false_alarm() {
+        let poisoned = Mutex::new(HashMap::<String, u32>::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock();
+            panic!("poison it");
+        }));
+        assert!(poisoned.is_poisoned());
+        let mut watch = armed_watch();
+        watch.tool_started("a", "Write");
+        assert_eq!(watch.tool_finished_from(&poisoned, "a", false), None);
+        assert!(!watch.reported, "an unknown count must not spend the alarm");
+        // Control: the same call against a healthy empty count does trip.
+        let healthy = Mutex::new(HashMap::<String, u32>::new());
+        watch.tool_started("b", "Write");
+        assert_eq!(
+            watch.tool_finished_from(&healthy, "b", false),
+            Some("Write".to_string())
+        );
+    }
+
+    /// The notice is a notice: flagged on start and end, never spoken, and
+    /// no `agent_state`, so it cannot end the run it interrupts.
+    #[test]
+    fn the_notice_is_flagged_unspoken_and_does_not_end_the_run() {
+        let events = notice_events("n1");
+        let (start, chunk, end) = (&events[0].1, &events[1].1, &events[2].1);
+        assert_eq!(start["notice"], true);
+        assert_eq!(end["notice"], true);
+        assert!(chunk["tts_content"].is_null());
+        assert_eq!(chunk["metadata"]["has_spoken_content"], false);
+        assert!(end.get("agent_state").is_none());
+        for (_, payload) in &events {
+            assert_eq!(payload["message_id"], "n1");
+        }
+        assert_eq!(chunk["chunk"], notice());
+        assert_eq!(end["complete_text"], notice());
+    }
+
     /// Last turn's approvals cannot cover this turn's write.
     #[test]
     fn a_new_turn_is_not_covered_by_an_older_turns_approvals() {
@@ -369,8 +486,10 @@ mod tests {
         assert_eq!(
             sites,
             ["claude_cli.rs"],
-            "a second spawn site skips claude_command and loses the cwd and \
-             PATH it sets, silently: route it through claude_command"
+            "a second spawn site in claude_cli.rs, claude_cli_session.rs or \
+             cli_approval.rs (the only three files this scan reads) skips \
+             claude_command and loses the cwd and PATH it sets, silently: \
+             route it through claude_command"
         );
 
         // Positive control: the one site is inside `claude_command`, and the

@@ -55,30 +55,38 @@ interface Resolved {
   src: string;
 }
 
-/** Absolute path plus asset URL for a path the model may have written with `~/`. */
-function useAssetSrc(path?: string): Resolved | null {
-  const [resolved, setResolved] = useState<Resolved | null>(null);
+type AssetState = Resolved | "failed" | null;
+
+/**
+ * Absolute path plus asset URL for a path the model may have written with
+ * `~/`. `"failed"` when the home folder could not be read; `null` while it is
+ * still resolving.
+ *
+ * The answer is stored with the path it belongs to, so the render after
+ * `path` changes reads `null` rather than the previous picture: without that
+ * the card showed the old image under the new caption until the effect caught
+ * up (LAC-8891).
+ */
+function useAssetSrc(path?: string): AssetState {
+  const [state, setState] = useState<{ path: string; value: Resolved | "failed" } | null>(null);
 
   useEffect(() => {
-    if (!path) {
-      setResolved(null);
-      return;
-    }
+    if (!path) return;
     let live = true;
     expandHome(path)
       .then((abs) => {
-        if (live) setResolved({ abs, src: convertFileSrc(abs) });
+        if (live) setState({ path, value: { abs, src: convertFileSrc(abs) } });
       })
       .catch((err) => {
         console.error("ImageCard: could not resolve path:", err);
-        if (live) setResolved(null);
+        if (live) setState({ path, value: "failed" });
       });
     return () => {
       live = false;
     };
   }, [path]);
 
-  return resolved;
+  return path && state?.path === path ? state.value : null;
 }
 
 /**
@@ -104,13 +112,16 @@ function useFailureFlag(token: unknown): [boolean, () => void] {
  * Show in Finder. The image tools write the PNG before the model ever
  * mentions it, so the file is already saved and a Save button would be a lie
  * about what just happened. This reveals it instead.
+ *
+ * It takes the path as written and expands it on click, so it still works
+ * (or says it could not) when the card's own resolve failed.
  */
 function RevealButton({ path }: { path: string }) {
   const [status, setStatus] = useState<"idle" | "error">("idle");
 
   const handleClick = useCallback(async () => {
     try {
-      await revealItemInDir(path);
+      await revealItemInDir(await expandHome(path));
       setStatus("idle");
     } catch (err) {
       console.error("ImageCard: Failed to reveal:", err);
@@ -165,7 +176,8 @@ function Picture({ after, beforeImage, label, caption, onError, onBeforeError }:
 
 export function ImageCard({ path, caption, before, className }: ImageCardProps) {
   const after = useAssetSrc(path);
-  const beforeImage = useAssetSrc(before);
+  const beforeAsset = useAssetSrc(before);
+  const beforeImage = beforeAsset === "failed" ? null : beforeAsset;
   const [missing, markMissing] = useFailureFlag(path);
   const [beforeMissing, markBeforeMissing] = useFailureFlag(before);
 
@@ -179,6 +191,12 @@ export function ImageCard({ path, caption, before, className }: ImageCardProps) 
     picture = (
       <div className="px-3 py-6 text-[13px] text-muted-foreground">
         That picture is not at {fileName} any more.
+      </div>
+    );
+  } else if (after === "failed") {
+    picture = (
+      <div className="px-3 py-6 text-[13px] text-muted-foreground">
+        Could not find where {fileName} is saved.
       </div>
     );
   } else if (!after) {
@@ -206,7 +224,7 @@ export function ImageCard({ path, caption, before, className }: ImageCardProps) 
       <div className="flex items-center justify-between gap-3 px-3 py-2.5">
         <div className="min-w-0 truncate text-[13px]">{label}</div>
         <div className="flex shrink-0 items-start gap-2">
-          {after && <RevealButton path={after.abs} />}
+          {after && <RevealButton path={path} />}
           <OpenButton path={path} label="Open" primary />
         </div>
       </div>

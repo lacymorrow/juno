@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::test::MockRuntime;
 use tauri::{App, Listener};
-use tauri_plugin_voice_transcription::clip_source::room_noise;
+use tauri_plugin_voice_transcription::clip_source::{at_peak_dbfs, room_noise};
 use tauri_plugin_voice_transcription::constants::voice_transcription as events;
 use tauri_plugin_voice_transcription::engine_whisper::WhisperEngine;
 use tauri_plugin_voice_transcription::scoring::{
@@ -125,14 +125,32 @@ fn compose(entry: &Value, audio_dir: &Path) -> Result<Fixture, String> {
                 return Err(format!("{id} mixes sample rates"));
             }
             let from = ms(part, "from_ms").unwrap_or(0);
-            speech.push((source.slice_ms(from, ms(part, "to_ms")).to_vec(), None));
+            let slice = source.slice_ms(from, ms(part, "to_ms"));
+            // A quiet speaker: the recording set to a level on the app's meter.
+            let audio = match part["peak_dbfs"].as_f64() {
+                Some(dbfs) => at_peak_dbfs(slice, source.sample_rate, dbfs as f32),
+                None => slice.to_vec(),
+            };
+            speech.push((audio, None));
         } else {
             return Err(format!("{id} has a part with no file and no silence"));
         }
     }
     let rate = rate.ok_or_else(|| format!("{id} has no audio"))?;
 
-    let has_pause = speech.iter().any(|(_, silence)| silence.is_some());
+    // Only a pause between two spoken parts is somewhere a cut can land. Quiet
+    // before the first word (a quiet-speaker clip's lead-in) is not.
+    let spoken = || {
+        speech
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, silence))| silence.is_none())
+            .map(|(at, _)| at)
+    };
+    let has_pause = match (spoken().next(), spoken().last()) {
+        (Some(first), Some(last)) => speech[first..last].iter().any(|(_, s)| s.is_some()),
+        _ => false,
+    };
 
     let mut samples = room_noise(LEAD_MS, rate);
     for (audio, silence) in speech {

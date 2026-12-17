@@ -338,6 +338,33 @@ mod tests {
         assert!(off.contains("<NowPlayingCard"));
     }
 
+    /// LAC-9928: the settings rule has to reach the person with speech off as
+    /// well. It is placed outside every span `without_voice_instructions`
+    /// removes, and nothing in the stripper says so. A reorder that moved it
+    /// between `**PREFILL STARTERS**` and `**QUALITY GUIDELINES**` would
+    /// delete it silently, and `no_prompt_mentions_speech_when_voice_is_off`
+    /// would go *greener* rather than red, so that test cannot catch it.
+    #[test]
+    fn the_settings_rule_survives_voice_silent() {
+        for (name, template) in [
+            ("system_default", DefaultPrompts::system_default()),
+            (
+                "system_default_development",
+                DefaultPrompts::system_default_development(),
+            ),
+        ] {
+            let off = apply(template.content, false);
+            assert!(
+                off.contains("<settings_changes>"),
+                "{name} loses the settings rule with voice off"
+            );
+            assert!(
+                off.contains("Call the `settings` tool with `set` first"),
+                "{name} loses the settings rule instruction with voice off"
+            );
+        }
+    }
+
     #[test]
     fn examples_survive_as_plain_replies() {
         let off = apply(DefaultPrompts::system_default().content, false);

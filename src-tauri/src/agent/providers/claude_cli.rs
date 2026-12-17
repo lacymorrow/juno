@@ -822,38 +822,74 @@ For music, directions, the person's own shortcuts and Do Not Disturb use music_p
 maps_directions, shortcuts_run and focus_set from the same server. For a mood or genre pick a well-known \
 song or artist yourself and pass that to music_play. A tool's `observed` read-back is the truth: never narrate what you could not see on screen, and never tell the person a result is unconfirmed when the tool observed it. A tool's limits are never the end of the request: when a typed tool cannot do part of it, finish that part with AppleScript or computer use in the app itself, and never tell the person you can't.";
 
-/// Check if Claude CLI is both installed and authenticated.
-/// Runs `claude auth status --json` and returns Ok(()) if logged in.
-pub async fn check_cli_auth_status() -> Result<(), AgentError> {
-    let binary_path = detect_claude_cli()?;
-    check_auth_status(&binary_path).await
-}
-
 /// Ask the CLI afresh whether it is signed in, ignoring the session cache.
 /// Used after the sign-in button has run (LAC-9324).
-pub(crate) async fn refresh_sign_in() -> bool {
+///
+/// `None` when the check did not answer within [`AUTH_CHECK_TIMEOUT`]: a
+/// stalled check is no answer, and must never read as signed out (LAC-10076).
+pub(crate) async fn refresh_sign_in() -> Option<bool> {
     AUTH_VERIFIED.store(false, Ordering::Relaxed);
-    check_cli_auth_status().await.is_ok()
+    let checked = match detect_claude_cli() {
+        Ok(binary_path) => check_auth_status_within(&binary_path, Some(AUTH_CHECK_TIMEOUT)).await,
+        Err(e) => Err(e),
+    };
+    match checked {
+        Ok(()) => Some(true),
+        Err(AgentError::Timeout(_)) => None,
+        Err(_) => Some(false),
+    }
 }
 
+/// How long `claude auth status` may take on the setup path. It is a local
+/// read, so a check still running after this is stalled (a keychain prompt, a
+/// network hang in the CLI), and waiting longer would hold the setup button's
+/// status read and the setup slot with it (LAC-10076). The chat-turn path has
+/// no bound: a cold first turn may sit behind a keychain prompt the person is
+/// answering, and failing it there would be worse than waiting (LAC-10166).
+const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Check Claude CLI authentication status by running `claude auth status`.
-/// Caches the result for the session — only runs the subprocess once.
-/// Returns Ok(()) if authenticated, or an error with details.
-async fn check_auth_status(binary_path: &PathBuf) -> Result<(), AgentError> {
+/// Caches the result for the session: only runs the subprocess once.
+/// Returns Ok(()) if authenticated, or an error with details. No time limit;
+/// this is the chat-turn path (see [`AUTH_CHECK_TIMEOUT`]).
+async fn check_auth_status(binary_path: &std::path::Path) -> Result<(), AgentError> {
+    check_auth_status_within(binary_path, None).await
+}
+
+/// [`check_auth_status`] with an optional limit. Past `limit` the check
+/// answers `AgentError::Timeout` and the CLI is killed.
+async fn check_auth_status_within(
+    binary_path: &std::path::Path,
+    limit: Option<Duration>,
+) -> Result<(), AgentError> {
     // Fast path: already verified this session
     if AUTH_VERIFIED.load(Ordering::Relaxed) {
         return Ok(());
     }
 
-    let output = claude_command(binary_path)
+    // `kill_on_drop`: when the timeout (or a cancelled turn) drops the spawn,
+    // the CLI dies with it instead of lingering.
+    let mut command = claude_command(binary_path);
+    command
         .args(["auth", "status", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| {
-            AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
-        })?;
+        .kill_on_drop(true);
+    let output = match limit {
+        None => command.output().await,
+        Some(limit) => tokio::time::timeout(limit, command.output())
+            .await
+            .map_err(|_| {
+                warn!("[ClaudeCLI] auth check gave up after {}s", limit.as_secs());
+                AgentError::Timeout(format!(
+                    "claude auth status did not answer within {}s",
+                    limit.as_secs()
+                ))
+            })?,
+    }
+    .map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to run claude auth status: {}", e))
+    })?;
 
     read_auth_output(
         output.status.success(),
@@ -2593,6 +2629,10 @@ pub(super) struct PendingTools {
     /// test with no `AppHandle` see what would have gone out.
     #[cfg(test)]
     pub(super) terminals: Vec<(String, bool)>,
+    /// Every gate trip this turn reported, by tool. Same purpose as
+    /// `terminals`: a test with no `AppHandle` sees what would have been said.
+    #[cfg(test)]
+    pub(super) gate_trips: Vec<String>,
 }
 
 impl PendingTools {
@@ -2606,6 +2646,8 @@ impl PendingTools {
             claimed: std::collections::HashMap::new(),
             #[cfg(test)]
             terminals: Vec::new(),
+            #[cfg(test)]
+            gate_trips: Vec::new(),
         }
     }
 
@@ -2935,13 +2977,10 @@ pub(super) fn clear_finished_tools(
         // pin did not hold (LAC-8393). Loud in the log, plain in the chat.
         if let Some(tool) = pending_tools.gate.tool_finished(tool_use_id, is_error) {
             cli_gate_watch::log_tripped(&tool);
+            #[cfg(test)]
+            pending_tools.gate_trips.push(tool.clone());
             if let Some(handle) = app_handle {
-                crate::agent::tool_logger::emit_streaming_text_chunk(
-                    handle,
-                    format!("\n\n{}\n\n", cli_gate_watch::notice()),
-                    Some(msg_id.to_string()),
-                    None,
-                );
+                cli_gate_watch::announce(handle);
             }
         }
         if let Some(PendingTool {
@@ -3689,6 +3728,66 @@ mod tests {
             clear_finished_tools(&user_frame(id), &None, "msg", &mut pending_tools);
         }
         assert!(pending_tools.is_empty());
+    }
+
+    /// The tripwire through the real reader path (`begin_tool_step` then
+    /// `clear_finished_tools`, what both readers call), not `GateWatch` alone:
+    /// an unasked gated write trips exactly once however many follow it. Uses
+    /// `NotebookEdit` only: the approve counts are process-global and parallel
+    /// tests note `Write`/`Bash`, which could cover a call here and flake it.
+    #[test]
+    fn a_gate_trip_is_reported_exactly_once_through_the_reader_path() {
+        let mut pending_tools = PendingTools::new(None);
+        pending_tools.gate = cli_gate_watch::GateWatch::for_turn(true);
+        let result = |id: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+        };
+        for (id, tool) in [
+            ("g0", "NotebookEdit"),
+            ("g1", "NotebookEdit"),
+            ("g2", "NotebookEdit"),
+        ] {
+            begin_tool_step(
+                &None,
+                &mut pending_tools,
+                id,
+                tool,
+                serde_json::json!({"command": "echo hi"}),
+            );
+        }
+        // A read raises nothing, whatever the order.
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "r0",
+            "Read",
+            serde_json::json!({"file_path": "/tmp/x"}),
+        );
+        clear_finished_tools(&result("r0"), &None, "msg", &mut pending_tools);
+        assert!(pending_tools.gate_trips.is_empty());
+
+        for id in ["g0", "g1", "g2"] {
+            clear_finished_tools(&result(id), &None, "msg", &mut pending_tools);
+        }
+        assert_eq!(pending_tools.gate_trips.len(), 1, "one alarm per turn");
+    }
+
+    /// A turn nobody armed is silent through the same path.
+    #[test]
+    fn a_disarmed_turn_reports_no_gate_trip_through_the_reader_path() {
+        let mut pending_tools = PendingTools::new(None);
+        begin_tool_step(
+            &None,
+            &mut pending_tools,
+            "g0",
+            "Write",
+            serde_json::json!({"file_path": "/tmp/x"}),
+        );
+        let frame = serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "g0", "content": "ok"}]}});
+        clear_finished_tools(&frame, &None, "msg", &mut pending_tools);
+        assert!(pending_tools.gate_trips.is_empty());
     }
 
     /// A session to run a turn for. Ids are per-test strings: the step-owner
