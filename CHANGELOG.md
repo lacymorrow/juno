@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.348] - 2026-12-17
+
+### Fixed
+
+- **agents:** Codex computer steps read as phrases, not tool paths (LAC-10399) (#1269) (9a2e89b1)
+- **capture:** ScreenCaptureKit display capture requests native pixel size (LAC-10185) (#1268) (47d570df)
+
 ## [0.8.347] - 2026-12-17
 
 ### Fixed
@@ -2289,7 +2296,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.347...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.348...HEAD
+[0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
 [0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
 [0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346
 [0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
