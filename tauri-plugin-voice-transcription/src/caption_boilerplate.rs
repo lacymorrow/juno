@@ -96,7 +96,7 @@
 //! kept. Reaching it needs a span over 4 s, since no stock phrase is longer than
 //! five words, so it is rare. Pinned by test, not fixed.
 
-use tracing::info;
+use tracing::{debug, info};
 
 /// Words per second below which a stock phrase is not something anyone said.
 ///
@@ -240,8 +240,9 @@ const VOICED_MIN_RMS: f32 = 0.005;
 /// Every window counted toward a burst stands this many times over the span's
 /// median window RMS. Steady noise on the real clips peaks at 2.0.
 const VOICED_OVER_MEDIAN: f32 = 4.0;
-/// And reaches this (-60 dBFS), so a span of digital silence, whose median is
-/// zero, does not count every window as standing out.
+/// A window under this (-60 dBFS) never counts toward a burst. Without it, a
+/// span of digital silence, whose median is zero, would count every window as
+/// standing out.
 const SUPPORT_MIN_RMS: f32 = 0.001;
 /// Voiced windows needed inside any [`BURST_FRAME`] consecutive ones. A
 /// transient of 100 ms touches at most two windows, so it can never reach this.
@@ -324,12 +325,15 @@ pub fn is_stock_phrase(text: &str) -> bool {
 /// seconds, which is under the floor, so it is kept: an unjudgeable segment is
 /// not a hallucination.
 pub fn is_invented(segment: &TimedSegment) -> bool {
+    !segment.voiced && reads_as_invented(segment)
+}
+
+/// Rules 1 to 3 alone: what the text and the span say, before the audio has its
+/// say in rule 4.
+fn reads_as_invented(segment: &TimedSegment) -> bool {
     let Some(phrase) = stock_phrase(&segment.text) else {
         return false;
     };
-    if segment.voiced {
-        return false;
-    }
     let seconds = segment.duration_secs();
     if seconds < MIN_DROP_SECONDS {
         return false;
@@ -345,13 +349,22 @@ pub fn is_invented(segment: &TimedSegment) -> bool {
 pub fn keep_spoken(segments: &[TimedSegment]) -> String {
     let mut out = String::new();
     for segment in segments {
-        if is_invented(segment) {
-            info!(
-                "[CaptionBoilerplate] Dropping {:?} stamped across {:.1}s of audio: nobody talks that slowly",
-                segment.text.trim(),
-                segment.duration_secs()
+        if reads_as_invented(segment) {
+            if !segment.voiced {
+                info!(
+                    "[CaptionBoilerplate] Dropping {:?} stamped across {:.1}s of audio: nobody talks that slowly",
+                    segment.text.trim(),
+                    segment.duration_secs()
+                );
+                continue;
+            }
+            // Numbers only: this is a segment that gets typed.
+            debug!(
+                "[CaptionBoilerplate] Kept a segment on the burst check: {}..{} ms, {} words",
+                segment.start_ms,
+                segment.end_ms,
+                segment.text.split_whitespace().count()
             );
-            continue;
         }
         out.push_str(&segment.text);
     }
@@ -629,6 +642,29 @@ mod tests {
             clip[start * 16..start * 16 + 1_600].copy_from_slice(&w);
         }
         assert!(!span_has_voiced_burst(&clip, 0, 5_000));
+    }
+
+    #[test]
+    fn a_frame_needs_a_third_window_but_only_the_loudest_must_reach_the_floor() {
+        // One constant level per 100 ms window, over a quiet median.
+        let voiced = |frame: &[f32]| {
+            let quiet = [0.0005_f32; 4];
+            let clip: Vec<f32> = [&quiet[..], frame, &quiet[..]]
+                .concat()
+                .into_iter()
+                .flat_map(|level| [level; WINDOW])
+                .collect();
+            span_has_voiced_burst(&clip, 0, (clip.len() / 16) as i64)
+        };
+        let (loud, mid, quiet) = (0.1, 0.004, 0.0005);
+        assert!(mid < VOICED_MIN_RMS);
+
+        // Two loud windows with a gap between them are not a burst.
+        assert!(!voiced(&[loud, quiet, quiet, loud]));
+        // A third window that only stands out completes it, adjacent or not.
+        assert!(voiced(&[loud, mid, quiet, loud]));
+        // It has to be inside the same four windows.
+        assert!(!voiced(&[loud, quiet, quiet, loud, mid]));
     }
 
     /// A word of `envelope` (one amplitude per 10 ms, 0..=1) at `crest` RMS,
