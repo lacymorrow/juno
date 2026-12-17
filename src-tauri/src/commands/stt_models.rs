@@ -142,7 +142,7 @@ const CATALOG: &[ModelDef] = &[
         bundled: false,
         arm64_only: false,
         speed: 3,
-        accuracy: 4,
+        accuracy: 5,
     },
     ModelDef {
         id: "large-v3",
@@ -153,7 +153,7 @@ const CATALOG: &[ModelDef] = &[
         bundled: false,
         arm64_only: false,
         speed: 1,
-        accuracy: 5,
+        accuracy: 3,
     },
     ModelDef {
         id: "small-en",
@@ -2777,9 +2777,9 @@ mod tests {
 
     #[test]
     fn accuracy_pips_do_not_contradict_the_measured_scores() {
-        /// Closer than this is a tie. On the set's 633 words, one model at 3%
+        /// Closer than this is a tie. On the set's 639 words, one model at 3%
         /// word error has a standard error of about 0.7 points
-        /// (sqrt(0.03 * 0.97 / 633)), and the difference between two models,
+        /// (sqrt(0.03 * 0.97 / 639)), and the difference between two models,
         /// treated as unpaired, about 1.0.
         const TIE_POINTS: f64 = 1.0;
         let baseline: serde_json::Value = serde_json::from_str(include_str!(
@@ -2818,10 +2818,10 @@ mod tests {
         let spd = |id: &str| find_def(id).unwrap().speed;
         // The ties and the order within them, which the measured set cannot
         // decide.
-        assert_eq!(acc("parakeet-tdt"), acc("large-v3"));
-        assert!(acc("large-v3") > acc("parakeet-ctc"));
-        assert_eq!(acc("parakeet-ctc"), acc("large-v3-turbo"));
-        assert!(acc("large-v3-turbo") > acc("small-en"));
+        assert_eq!(acc("parakeet-tdt"), acc("large-v3-turbo"));
+        assert!(acc("large-v3-turbo") > acc("parakeet-ctc"));
+        assert!(acc("parakeet-ctc") > acc("large-v3"));
+        assert_eq!(acc("large-v3"), acc("small-en"));
         assert!(acc("small-en") > acc("tiny-en"));
         // Speed: tiny.en fastest, large-v3 slowest, both Parakeets with the
         // small models.

@@ -70,28 +70,35 @@ When a change makes a row better, or changes the clips, record a new baseline in
 the same pull request: copy the `rows` from the run's `report.json` into
 `baseline.json`. A worse baseline needs a reason in the pull request.
 
-## Measurements, 2026-12-08
+## Measurements, 2026-12-11
 
-GitHub `macos-latest` (Apple Silicon), Whisper on the CPU, on the 29 clips and
-633 words above. The first set, from 2026-11-30, had 621 words and none of the
-short-word clips added in LAC-10093, so its numbers are not comparable.
+GitHub `macos-latest` (Apple Silicon), Whisper on the CPU, on the 37 clips and
+639 words above. Earlier sets had 621, 627 and 633 words, so their numbers are
+not comparable.
 
 | Model | WER, cut at pauses | WER, whole utterance | Extra sentence breaks |
 |---|---|---|---|
-| Whisper tiny.en (bundled) | 7.27% | 5.85% | 9 |
-| Whisper small.en | 5.06% | 3.32% | 11 |
-| Whisper large-v3-turbo | 2.37% | 2.69% | 11 |
-| Whisper large-v3 | 3.16% | 2.53% | 16 |
-| Parakeet TDT 0.6B | 2.21% | 2.84% | 4 |
-| Parakeet CTC 0.6B | 3.00% | 2.53% | 0 |
+| Whisper tiny.en (bundled) | 8.61% | 7.82% | 9 |
+| Whisper small.en | 5.32% | 3.76% | 11 |
+| Whisper large-v3-turbo | 2.35% | 3.91% | 11 |
+| Whisper large-v3 | 4.54% | 3.29% | 16 |
+| Parakeet TDT 0.6B | 2.19% | 2.82% | 4 |
+| Parakeet CTC 0.6B | 3.44% | 2.97% | 0 |
 
-**Cutting at pauses costs accuracy on the Whisper models that are not
-turbo.** It is worst for small.en (1.7 points) and tiny.en (1.4 points), then
-large-v3 (0.6) and Parakeet CTC (0.5). large-v3-turbo and Parakeet TDT score
-0.3 and 0.6 points better cut than whole, which is inside what this set can
-tell apart (see below). large-v3 was measured in a separate run; it is not in
-the default rows. Parakeet CTC writes no punctuation, so it cannot add
-sentence breaks.
+**large-v3 is the worst of the large models here, and not because of this
+set's speech.** On the same speech clips it scores as before. It types words
+over three of the six no-speech clips ("Whew. Thank you." on the sigh,
+"Captions by GetTranscribed.com" on typing, ". Thank you." on the keyboard):
+9 invented words, 1.4 points. `main` shows the same without this change
+(4.63% cut on the 34-clip set). The pips follow the measurement, so large-v3
+drops to 3 and large-v3-turbo rises to 5.
+
+**Cutting at pauses costs accuracy on the small Whisper models.** It is worst
+for small.en (1.6 points) and tiny.en (0.8 points). Parakeet CTC loses 0.5.
+large-v3-turbo, Parakeet TDT and large-v3 (whole 3.29%) are not hurt by cuts,
+within what this set can tell apart (see below). large-v3 was measured in a
+separate run; it is not in the default rows. Parakeet CTC writes no
+punctuation, so it cannot add sentence breaks.
 
 ## The accuracy pips
 
