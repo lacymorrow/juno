@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.350] - 2026-12-17
+
+### Added
+
+- **agent:** say when the plan resets instead of showing an error (LAC-9323) (#1131) (2996028d)
+
+### Fixed
+
+- **drafts:** save a draft without waiting for the disk on every key (LAC-9651) (#1149) (2b7906ec)
+
 ## [0.8.349] - 2026-12-17
 
 ### Fixed
@@ -2304,7 +2314,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.349...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.350...HEAD
+[0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
 [0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
 [0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
 [0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
