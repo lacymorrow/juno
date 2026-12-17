@@ -112,7 +112,7 @@ describe("CliSetupButton", () => {
     expect(await screen.findByRole("button", { name: "Install" })).toBeTruthy();
     expect(screen.queryByText("Sign in")).toBeNull();
     expect(screen.queryByText("Continue")).toBeNull();
-    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude" });
+    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: false });
   });
 
   it("says Sign in only when the tool reads signed out, whatever the problem prop says (LAC-10048)", async () => {
@@ -133,12 +133,12 @@ describe("CliSetupButton", () => {
     mockedInvoke.mockReset();
     mockedInvoke.mockRejectedValue(new Error("probe failed"));
     const second = render(<CliSetupButton tool="claude" problem="missing" />);
-    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: false }));
     expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
     second.unmount();
     mockCli("bogus");
     render(<CliSetupButton tool="claude" problem="signed_out" />);
-    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: false }));
     expect(screen.getByRole("button", { name: "Set up" })).toBeTruthy();
   });
 
@@ -155,6 +155,76 @@ describe("CliSetupButton", () => {
     render(<CliSetupButton tool="claude" />);
     fireEvent.click(await screen.findByRole("button", { name: "Install" }));
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
+  });
+
+  it("the read after a press asks for a fresh probe, the mount read does not (LAC-10071)", async () => {
+    mockCli("signed_out", (cmd) => (cmd === "cli_setup_run" ? "still_signed_out" : undefined));
+    render(<CliSetupButton tool="codex" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "codex", fresh: true }),
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "codex", fresh: false });
+  });
+
+  it("waits, disabled, while another card sets the tool up, then offers the press (LAC-10071)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let state = "busy";
+      mockedInvoke.mockImplementation(async (cmd: string) =>
+        cmd === "cli_setup_status" ? state : undefined,
+      );
+      render(<CliSetupButton tool="claude" />);
+      const waiting = await screen.findByRole("button", { name: "Setting up…" });
+      expect(waiting).toBeDisabled();
+      expect(screen.queryByText("Install")).toBeNull();
+      const reads = () => mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cli_setup_status").length;
+      // A re-read that answers `busy` again does not re-render; the poll must
+      // still go on (LAC-10166).
+      for (let tick = 1; tick <= 3; tick++) {
+        await act(async () => {
+          vi.advanceTimersByTime(2000);
+        });
+        expect(reads()).toBe(1 + tick);
+        expect(screen.getByRole("button", { name: "Setting up…" })).toBeDisabled();
+      }
+      state = "missing";
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+      });
+      const install = await screen.findByRole("button", { name: "Install" });
+      expect(install).not.toBeDisabled();
+      const settled = reads();
+      await act(async () => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(reads()).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a stalled check reads neutral and pressable, and does not poll (LAC-10166)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mockCli("unknown", (cmd) => (cmd === "cli_setup_run" ? "still_signed_out" : undefined));
+      render(<CliSetupButton tool="claude" />);
+      await waitFor(() => expect(mockedInvoke).toHaveBeenCalledTimes(1));
+      const button = screen.getByRole("button", { name: "Set up" });
+      expect(button).not.toBeDisabled();
+      expect(screen.queryByText("Sign in")).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(mockedInvoke).toHaveBeenCalledTimes(1);
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", { tool: "claude", retry: null }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a slow mount probe does not overwrite the newer post-press one (LAC-10065)", async () => {
@@ -176,11 +246,26 @@ describe("CliSetupButton", () => {
     expect(screen.queryByText("Install")).toBeNull();
   });
 
+  it("a press that ends after the card unmounts probes nothing more (LAC-10076)", async () => {
+    let finish: (value: unknown) => void = () => {};
+    mockCli("signed_out", (cmd) =>
+      cmd === "cli_setup_run" ? new Promise((resolve) => { finish = resolve; }) : undefined,
+    );
+    const card = render(<CliSetupButton tool="claude" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", expect.anything()));
+    card.unmount();
+    const before = mockedInvoke.mock.calls.length;
+    await act(async () => finish("still_signed_out"));
+    expect(mockedInvoke.mock.calls.length).toBe(before);
+    expect(mockedInvoke).not.toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: true });
+  });
+
   it("says neutral \"Setting up…\" while working when the state is unknown (LAC-10041)", async () => {
     let finish: (value: unknown) => void = () => {};
     mockCli(null, (cmd) => (cmd === "cli_setup_run" ? new Promise((resolve) => { finish = resolve; }) : undefined));
     render(<CliSetupButton tool="claude" problem="signed_out" />);
-    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_status", { tool: "claude", fresh: false }));
     fireEvent.click(await screen.findByRole("button", { name: "Set up" }));
     expect(await screen.findByRole("button", { name: "Setting up…" })).toBeTruthy();
     expect(screen.queryByText("Waiting for sign in…")).toBeNull();
