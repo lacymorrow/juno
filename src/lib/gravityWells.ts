@@ -35,7 +35,12 @@ export function setGravityWellsEnabled(next: unknown): void {
 
 /**
  * Ask Rust once. Launch placement awaits it so a bar left off-well reopens
- * where it was left. An older backend, or any failure, keeps the default.
+ * where it was left. An older backend, or any failure, keeps the default for
+ * now, and the next call asks again.
+ *
+ * Callers: the bar's launch placement (each look's frame hook) and
+ * `useBarDisplayFollow`, which every look mounts through `useBarDrag`. A
+ * window that drags a bar without that hook reads the default.
  */
 export function loadGravityWells(): Promise<boolean> {
   if (!loading) {
@@ -44,7 +49,10 @@ export function loadGravityWells(): Promise<boolean> {
         setGravityWellsEnabled(value);
         return enabled;
       })
-      .catch(() => enabled);
+      .catch(() => {
+        loading = null;
+        return enabled;
+      });
   }
   return loading;
 }
@@ -58,7 +66,9 @@ export function resetGravityWells(): void {
 /**
  * A well at `at` itself: the slot (growth direction) of the nearest well on
  * the display under the footprint's centre, the position and size of the
- * footprint as dropped. Null when the footprint's centre is on no display.
+ * footprint as dropped, pulled back inside that display if it hung over an
+ * edge (a bar half off the screen is half unreachable). Null when the
+ * footprint's centre is on no display.
  */
 export function freeWell(
   at: { x: number; y: number },
@@ -71,11 +81,14 @@ export function freeWell(
   const onMon = wells.filter((w) => w.monitorIndex === mon);
   const near = nearestWell(at, onMon.length ? onMon : wells);
   if (!near) return null;
+  const m = rects[mon];
+  const clamp = (v: number, lo: number, span: number) =>
+    Math.round(Math.max(lo, Math.min(v, lo + Math.max(0, span))));
   return {
     fx: near.fx,
     fy: near.fy,
-    x: Math.round(at.x),
-    y: Math.round(at.y),
+    x: clamp(at.x, m.position.x, m.size.width - size.width),
+    y: clamp(at.y, m.position.y, m.size.height - size.height),
     width: size.width,
     height: size.height,
     monitorIndex: mon,

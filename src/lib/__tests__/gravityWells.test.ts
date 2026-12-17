@@ -97,6 +97,24 @@ describe("where a dropped bar rests", () => {
     expect(restingWell(false, lost, size, wells, rects)).toEqual(nearestWell(lost, wells));
   });
 
+  it("off: a drop hanging over a display's edge is pulled back onto it", () => {
+    // Centre on display 0, right edge 60 points past the seam and bottom
+    // edge 10 points below the display: clamped to display 0's own edges.
+    const over = freeWell({ x: 1300, y: 870 }, size, wells, rects);
+    expect(over).toMatchObject({ monitorIndex: 0, x: 1440 - size.width, y: 900 - size.height });
+    const left = freeWell({ x: -50, y: -10 }, size, wells, rects);
+    expect(left).toMatchObject({ x: 0, y: 0 });
+  });
+
+  it("a failed load is asked again next time", async () => {
+    resetGravityWells();
+    invokeMock.mockReset();
+    invokeMock.mockRejectedValueOnce(new Error("not ready")).mockResolvedValueOnce(false);
+    expect(await loadGravityWells()).toBe(true);
+    expect(await loadGravityWells()).toBe(false);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
   it("off: rounds a fractional drop to whole points", () => {
     const rest = restingWell(false, { x: 100.6, y: 200.4 }, size, wells, rects);
     expect(rest).toMatchObject({ x: 101, y: 200 });
