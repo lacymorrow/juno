@@ -13,6 +13,7 @@
 //! Draft text is never logged.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,13 @@ struct Entry {
     seq: u64,
     has_images: bool,
 }
+
+/// Which files were written by [`write_unsynced`] and not flushed since:
+/// drafts, then pictures.
+static UNFLUSHED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// A save slower than this is logged with where the time went.
+const SLOW_SAVE: std::time::Duration = std::time::Duration::from_millis(10);
 
 type Entries = BTreeMap<String, Entry>;
 type Images = BTreeMap<String, Vec<String>>;
@@ -189,6 +197,39 @@ fn write<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), Str
     store.save().map_err(|e| e.to_string())
 }
 
+/// [`write`] for the save that follows every key. The bytes are with the OS
+/// when this returns, so a quit, a kill or a crash right after keeps them, but
+/// it does not wait for the disk: that wait was ~40 ms on every key, on the main
+/// thread (LAC-9651). A power cut can lose what was typed since the last
+/// [`flush`], and the file may then read as empty, which starts the drafts over.
+fn write_unsynced<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), String> {
+    let store = app.store(file).map_err(|e| e.to_string())?;
+    store.set(KEY, serde_json::to_value(value).map_err(|e| e.to_string())?);
+    store.save_unsynced().map_err(|e| e.to_string())?;
+    let slot = usize::from(file == IMAGES_FILE);
+    UNFLUSHED[slot].store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Wait for the disk: what the per-key saves left with the OS is now safe from
+/// a power cut too. Runs when Juno quits and when another chat comes on screen.
+pub(crate) fn flush(app: &AppHandle) {
+    let _guard = lock();
+    for (slot, file) in [DRAFTS_FILE, IMAGES_FILE].into_iter().enumerate() {
+        if !UNFLUSHED[slot].swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        if let Err(e) = app
+            .store(file)
+            .map_err(|e| e.to_string())
+            .and_then(|store| store.save().map_err(|e| e.to_string()))
+        {
+            UNFLUSHED[slot].store(true, Ordering::Release);
+            log::warn!("[Drafts] could not flush {file}: {e}");
+        }
+    }
+}
+
 fn is_saved(app: &AppHandle, id: &str) -> bool {
     conversation_history::list(app)
         .iter()
@@ -285,9 +326,9 @@ fn store_draft(
         if let Some(list) = new_images {
             pictures.insert(slot, list);
         }
-        write(app, IMAGES_FILE, &pictures)?;
+        write_unsynced(app, IMAGES_FILE, &pictures)?;
     }
-    write(app, DRAFTS_FILE, &entries)
+    write_unsynced(app, DRAFTS_FILE, &entries)
 }
 
 /// A conversation was written to history for the first time.
@@ -317,6 +358,7 @@ pub(crate) fn forget(app: &AppHandle, id: &str) {
 
 /// A different conversation is on screen: every message box shows its draft.
 pub(crate) fn show(app: &AppHandle, id: &str) {
+    flush(app);
     if let Err(e) = app.emit(events::messages::DRAFT_CHANGED, load(app, id)) {
         log::warn!("[Drafts] could not announce the draft: {e}");
     }
@@ -385,18 +427,31 @@ pub fn save_draft(
     text: String,
     images: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     store_draft(&app, &conversation_id, &text, images.as_deref())?;
+    let stored = started.elapsed();
     // Other windows may be showing the same conversation's box.
-    app.emit(
-        events::messages::DRAFT_CHANGED,
-        Draft {
-            conversation_id,
-            text,
-            images,
-            source: Some(window.label().to_string()),
-        },
-    )
-    .map_err(|e| e.to_string())
+    let announced = app
+        .emit(
+            events::messages::DRAFT_CHANGED,
+            Draft {
+                conversation_id,
+                text,
+                images,
+                source: Some(window.label().to_string()),
+            },
+        )
+        .map_err(|e| e.to_string());
+    // This runs on the main thread once per key, so a slow one is worth a line:
+    // it says which half (the write or the announcement) took the time.
+    let total = started.elapsed();
+    if total > SLOW_SAVE {
+        log::info!(
+            "[Drafts] save_draft took {total:?} (write {stored:?}, announce {:?})",
+            total.saturating_sub(stored)
+        );
+    }
+    announced
 }
 
 #[cfg(test)]
