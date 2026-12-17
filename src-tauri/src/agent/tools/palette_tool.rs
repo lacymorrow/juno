@@ -17,7 +17,7 @@ use crate::constants::agent;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use tauri::AppHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Longest edge of the copy we cluster. 96 px is ~9k pixels: enough to find
 /// every color that covers a visible part of the frame, cheap enough to run
@@ -327,9 +327,14 @@ fn sample_image(bytes: &[u8]) -> Result<Vec<Sample>, String> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| format!("open image decoder: {e}"))?;
-    let orientation = decoder
-        .orientation()
-        .map_err(|e| format!("read image orientation: {e}"))?;
+    // An unreadable EXIF block must not cost the whole palette: the colors are
+    // still there, only the rotation is unknown (regions may read rotated, which
+    // the log says). `edit_image` fails here on purpose instead, because it
+    // writes the image back and a guessed rotation is a wrong file.
+    let orientation = decoder.orientation().unwrap_or_else(|e| {
+        warn!("dominant_colors: unreadable EXIF orientation, sampling unrotated: {e}");
+        image::metadata::Orientation::NoTransforms
+    });
     let mut decoded =
         image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode image: {e}"))?;
     decoded.apply_orientation(orientation);

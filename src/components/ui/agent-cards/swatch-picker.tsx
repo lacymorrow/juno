@@ -35,10 +35,22 @@ export interface SwatchPickerProps {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
-/** Model-written text going into a query: one line, control characters out, capped. */
+/** Model-written text going into a query: one line, control characters out, capped.
+ *
+ * Char codes rather than a control-character regex, so this needs no
+ * `no-control-regex` suppression. The cap counts code points, not UTF-16 units:
+ * `slice` can cut a surrogate pair in half, and a name that ends in an emoji
+ * must not reach the agent ending in half of one. */
 function clean(text: string | undefined, max: number): string {
-  // eslint-disable-next-line no-control-regex
-  return (text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  const printable = Array.from(text ?? "")
+    .map((c) => {
+      const code = c.codePointAt(0) ?? 0;
+      return code <= 0x1f || code === 0x7f ? " " : c;
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(printable).slice(0, max).join("");
 }
 
 /** The one query a swatch sends. Fixed, so a press always means the same thing. */

@@ -81,6 +81,19 @@ describe("SwatchPicker", () => {
     );
   });
 
+  it("the cap cannot cut an emoji in half", () => {
+    // 39 plain characters put a two-unit emoji across the 40-code-point cap.
+    // Cutting UTF-16 units kept its leading half only, and half a pair is not
+    // text: it reaches the agent as a replacement character.
+    const q = repaintQuery({ hex: "#7A9E7E", name: `${"x".repeat(39)}\u{1F33F} Fern` });
+    expect(q).toBe(`Recolor the photo in ${"x".repeat(39)}\u{1F33F} #7A9E7E`);
+    const halfPair = Array.from(q).some((c) => {
+      const code = c.codePointAt(0) ?? 0;
+      return code >= 0xd800 && code <= 0xdfff;
+    });
+    expect(halfPair).toBe(false);
+  });
+
   it("a swatch whose name is only whitespace is dropped", () => {
     render(<SwatchPicker swatches={[{ hex: "#7A9E7E", name: "   " }, { hex: "#4F6B52", name: "Fern" }]} />);
     expect(screen.getAllByRole("button", { name: /see it in/i })).toHaveLength(1);
