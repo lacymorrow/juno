@@ -387,6 +387,18 @@ async fn exec(app: AppHandle, input: Value) -> Result<Value, String> {
     }))
 }
 
+/// Every tool this module registers, as definitions alone.
+///
+/// Registration needs an `AppHandle`; the names do not. The risk gate's
+/// completeness test walks catalogs shaped like this one
+/// (`risk_classifier::gate_name_truth::enumerable_tool_names`), and while this
+/// function did not exist `dominant_colors` was invisible to it, and so was
+/// `edit_image` next door, which is the hole LAC-10336 closes. Derived from the
+/// same `definition()` the registration below calls, so the two cannot drift.
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![definition()]
+}
+
 /// Register `dominant_colors` with the given tool provider.
 pub async fn register_palette_tool(provider: &mut LocalToolProvider, app: AppHandle) {
     provider

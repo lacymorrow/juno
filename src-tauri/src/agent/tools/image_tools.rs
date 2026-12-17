@@ -621,6 +621,20 @@ async fn edit_exec(app: AppHandle, input: Value) -> Result<Value, String> {
     }))
 }
 
+/// Every tool this module registers, as definitions alone.
+///
+/// Registration needs an `AppHandle`; the names do not. The risk gate's
+/// completeness test walks catalogs shaped like this one
+/// (`risk_classifier::gate_name_truth::enumerable_tool_names`), and while this
+/// function did not exist both names were invisible to it, so the test went on
+/// passing while `edit_image` and `generate_image` classified as
+/// `RiskLevel::Low` and ran unprompted in "Ask me first" (LAC-10336). Derived
+/// from the same definition functions the registration below calls, so the two
+/// cannot drift.
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![generate_definition(), edit_definition()]
+}
+
 /// Register `generate_image` and `edit_image` with the given tool provider.
 ///
 /// Both tools carry the `image_edits` entitlement. The hook from LAC-4134 is
