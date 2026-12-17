@@ -378,6 +378,11 @@ impl AgentSession {
 
     /// Count one more open approval card. False when the session is neither
     /// running nor already waiting.
+    ///
+    /// Invariant: `Running` is the only way into `NeedsInput` through here, so
+    /// a session that is `Running` has no card open and the count restarts at
+    /// one. That is what makes resetting (not adding) correct there: any count
+    /// left over from a wait that a cancel cut short is stale by definition.
     async fn begin_input_wait(&self) -> bool {
         let mut guard = self.inner.lock().await;
         match guard.status {

@@ -2695,8 +2695,8 @@ impl PendingTools {
     /// process, a dropped future. Steps that already have a terminal result are skipped.
     pub(super) fn stop_all(&mut self) {
         // Nothing is still running, so no step still owns a session. Cleared
-        // for every id, not only the durable ones: a `computer` step never
-        // becomes durable, and it is the only kind that claims.
+        // for every id, not only the durable ones: every call claims now
+        // (LAC-10189), and a `computer` step never becomes durable.
         self.claimed.clear();
         let leftovers: Vec<(String, PendingTool)> = self.map.drain().collect();
         for (tool_use_id, label, elapsed_ms) in steps_to_stop(leftovers) {
@@ -3899,6 +3899,45 @@ mod tests {
         assert!(
             pending_tools.is_empty(),
             "winding down also empties the in-flight map"
+        );
+    }
+
+    /// Every call claims, not only `computer` (LAC-10189), so a durable tool
+    /// like Bash must be claimed on start and released on both exits: its
+    /// result arriving (`finish`) and the turn winding down (`stop_all`).
+    #[tokio::test]
+    async fn a_non_computer_step_is_claimed_and_released_on_both_exits() {
+        let session = a_session().await;
+        let mut pending_tools = PendingTools::new(None);
+        crate::agent::tool_logger::scope_session(session, async {
+            for id in ["owner-bash-finish", "owner-bash-stop"] {
+                begin_tool_step(
+                    &None,
+                    &mut pending_tools,
+                    id,
+                    "Bash",
+                    serde_json::json!({"command": "ls"}),
+                );
+            }
+        })
+        .await;
+        assert!(crate::agent::tool_logger::step_owner("owner-bash-finish").is_some());
+        assert!(crate::agent::tool_logger::step_owner("owner-bash-stop").is_some());
+
+        pending_tools.finish("owner-bash-finish");
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-bash-finish").is_none(),
+            "a result arriving must release the claim"
+        );
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-bash-stop").is_some(),
+            "finishing one step must not release another"
+        );
+
+        clear_pending_tools(&None, "msg", &mut pending_tools);
+        assert!(
+            crate::agent::tool_logger::step_owner("owner-bash-stop").is_none(),
+            "winding the turn down must release the rest"
         );
     }
 
