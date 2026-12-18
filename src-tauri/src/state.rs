@@ -3278,6 +3278,12 @@ mod tests {
             builders.push(name.clone());
             // `init_app_state` is the only constructor, so either spelling of
             // the argument counts; what must not happen is no `.manage` of it.
+            //
+            // This matches the file, not the builder expression, so a comment
+            // or an unrelated `.manage(app_state)` elsewhere in the same file
+            // satisfies it. Deliberate: the failure this guards is a new
+            // builder that never manages AppState at all, and a parse of the
+            // builder chain would cost more than that is worth.
             let manages = text.contains(".manage(app_state)")
                 || text.contains("manage(startup::init_app_state")
                 || text.contains("manage(init_app_state");

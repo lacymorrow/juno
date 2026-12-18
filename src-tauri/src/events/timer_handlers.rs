@@ -280,6 +280,7 @@ impl TimerEventHandler {
         match strategy {
             TimerHandlingStrategy::ExecuteImmediately => {
                 self.restart_agent_with_context(
+                    &timer_data.id,
                     &timer_data.context,
                     &timer_data.description,
                     &mut lane,
@@ -295,6 +296,7 @@ impl TimerEventHandler {
             TimerHandlingStrategy::EvaluateContext => {
                 // Additional context evaluation logic would go here
                 self.restart_agent_with_context(
+                    &timer_data.id,
                     &timer_data.context,
                     &timer_data.description,
                     &mut lane,
@@ -426,6 +428,7 @@ impl TimerEventHandler {
     /// Restart agent with provided context
     async fn restart_agent_with_context(
         &self,
+        id: &str,
         context: &Value,
         description: &str,
         lane: &mut Option<OwnedMutexGuard<()>>,
@@ -461,10 +464,16 @@ impl TimerEventHandler {
                     let waited = held_since.elapsed();
                     if crate::state::held_wait_should_report(waited, said) {
                         said = said.saturating_add(1);
+                        // The timer id, not its description: this line
+                        // repeats for as long as the hold lasts, and a long
+                        // hold is exactly the report that gets pasted into a
+                        // public issue. `handle_timer_expired` logs the id and
+                        // the description together once, so the id is enough
+                        // to recover which timer this was.
                         info!(
-                            "Timer '{}' is still held after {}s: an approval is waiting, \
+                            "Timer {} is still held after {}s: an approval is waiting, \
                              or the run that asked for one has not ended",
-                            description,
+                            id,
                             waited.as_secs()
                         );
                     }
@@ -550,8 +559,13 @@ impl TimerEventHandler {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Restart with timer context
-        self.restart_agent_with_context(&timer_data.context, &timer_data.description, lane)
-            .await
+        self.restart_agent_with_context(
+            &timer_data.id,
+            &timer_data.context,
+            &timer_data.description,
+            lane,
+        )
+        .await
     }
 
     /// Check rate limit for timer processing

@@ -91,9 +91,13 @@ fn in_flight() -> &'static StdMutex<HashSet<String>> {
 }
 
 /// How long each automation has been waiting on a busy unattended lane, and how
-/// many times it has said so. Keyed by automation id, dropped when it gets the
-/// lane. An automation deleted while it waits leaves one small entry behind
-/// until the next launch, which is cheaper than re-reading the store to prune.
+/// many times it has said so. Keyed by automation id, and cleared by
+/// [`StaysDueGuard`] on any pass over the automation that does not end in
+/// "the lane is busy", so every wait is timed from its own start.
+///
+/// An automation *deleted* while it waits is the one entry that lingers: the
+/// tick stops seeing it, so nothing passes over it to clear it. One small
+/// entry until the next launch is cheaper than re-reading the store to prune.
 static STAYS_DUE: OnceLock<StdMutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
 
 fn stays_due() -> &'static StdMutex<HashMap<String, (Instant, u32)>> {
@@ -130,6 +134,50 @@ fn forget_stays_due(id: &str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(id);
+}
+
+/// Clears an automation's [`stays_due`] entry on every way out of one pass over
+/// it that did not end in "the lane is busy", so a later wait is timed from its
+/// own start. [`StaysDueGuard::keep`] disarms it on the one path that has to
+/// carry a wait into the next tick.
+///
+/// A guard rather than a `forget_stays_due` call per exit, because the
+/// invariant is one-sided: of the nine ways a pass over an automation can end
+/// (paused, no next run, not yet due, already firing, past its grace window,
+/// no longer due, lane busy, fired, fire failed) exactly one -- the lane being
+/// busy -- carries the wait forward. Spelling the rest out as eight calls
+/// leaves a ninth, added later, silently inheriting a stale entry, and the
+/// commonest of them is a plain pause.
+///
+/// A leftover entry is not only a wrong number of seconds in the log: with a
+/// gap shorter than [`crate::state::HELD_REPORT_EVERY`] the carried-over count
+/// also suppresses the next wait's first line, which is the line LAC-9597
+/// added (LAC-10471).
+struct StaysDueGuard {
+    id: String,
+    forget: bool,
+}
+
+impl StaysDueGuard {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            forget: true,
+        }
+    }
+
+    /// Still waiting for the lane: carry this wait into the next tick.
+    fn keep(&mut self) {
+        self.forget = false;
+    }
+}
+
+impl Drop for StaysDueGuard {
+    fn drop(&mut self) {
+        if self.forget {
+            forget_stays_due(&self.id);
+        }
+    }
 }
 
 /// RAII claim on a firing automation; releases the id when dropped, so every
@@ -787,6 +835,12 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     let now = now_secs();
 
     for automation in automations {
+        // Declared before the first `continue`, not inside the due arm: the
+        // check below is itself one of the ways a waiting automation stops
+        // being due (someone paused it), so a guard further down would miss
+        // the commonest case it exists for.
+        let mut wait = StaysDueGuard::new(&automation.id);
+
         if !automation.enabled {
             continue;
         }
@@ -880,10 +934,14 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                     // minutes rather than every tick, because every tick is 120
                     // identical lines an hour per automation in a log kept a
                     // week and pasted into public bug reports (LAC-10471).
+                    wait.keep();
                     report_stays_due(&fired.name, &fired.id);
                     continue;
                 };
-                // It has the lane, so any later wait is a fresh one.
+                // It has the lane, so any later wait is a fresh one. The
+                // guard would clear this at the end of the pass anyway; said
+                // here because this is the moment the wait ends, and
+                // `fire_automation` below can take minutes.
                 forget_stays_due(&fired.id);
                 if !fire_automation(app, &mut fired).await {
                     // Still due, so the next tick tries again.
@@ -1232,6 +1290,54 @@ mod tests {
         });
         let a: ScheduledAutomation = serde_json::from_value(stored).expect("valid record");
         assert_eq!(a.missed_run_grace_secs, 12 * HOUR);
+    }
+
+    fn is_waiting(id: &str) -> bool {
+        stays_due()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    }
+
+    /// A wait belongs to one unbroken run of lane-busy passes. An automation
+    /// that stops being due (paused, rescheduled, deleted) and comes back must
+    /// be timed from its own start, or the log reports a wait that never
+    /// happened -- and, with a gap under `HELD_REPORT_EVERY`, the carried-over
+    /// count suppresses the next wait's first line entirely (LAC-10471).
+    ///
+    /// Pins the guard, not its placement: `tick` needs an `AppHandle` and fires
+    /// real agent turns, so that it is constructed before the first `continue`
+    /// is carried by the comment at the declaration, not by a test.
+    #[test]
+    fn a_wait_ends_with_its_pass_unless_the_lane_was_busy() {
+        // STAYS_DUE is global and tests share a process, so these ids are
+        // unique to this test rather than reused from the fixtures above.
+        let busy = "test-lane-was-busy";
+        let ended = "test-pass-ended-otherwise";
+
+        // The one ending that carries the wait into the next tick.
+        {
+            let mut wait = StaysDueGuard::new(busy);
+            report_stays_due("busy", busy);
+            wait.keep();
+        }
+        assert!(
+            is_waiting(busy),
+            "a reported wait must survive the pass that reported it, or every \
+             tick restarts the clock and the elapsed figure never grows"
+        );
+
+        // Every other ending.
+        {
+            let _wait = StaysDueGuard::new(ended);
+            report_stays_due("ended", ended);
+        }
+        assert!(
+            !is_waiting(ended),
+            "a wait whose pass ended any other way must not outlive it"
+        );
+
+        forget_stays_due(busy);
     }
 
     /// Re-checked against the stored record just before firing: a pause or a
