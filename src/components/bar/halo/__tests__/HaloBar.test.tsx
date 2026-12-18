@@ -84,6 +84,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { HaloBar } from "../HaloBar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -405,4 +406,11 @@ describe("HaloBar", () => {
     expect(verb()).toBe("travel");
     expect(screen.getByTestId("halo-caption")).toHaveTextContent("using the mouse in Safari");
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<HaloBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

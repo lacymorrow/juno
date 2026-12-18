@@ -446,6 +446,40 @@ pub async fn set_advanced_settings_enabled(
     Ok(())
 }
 
+/// Whether beta features are on.
+#[command]
+pub async fn get_beta_features(app_handle: AppHandle) -> Result<bool, String> {
+    Ok(crate::settings::beta_features_active(&app_handle))
+}
+
+/// Turn beta features on or off. Persisted; an open Settings window follows
+/// through the event.
+#[command]
+pub async fn set_beta_features(app_handle: AppHandle, enabled: bool) -> Result<(), String> {
+    let settings_manager = SettingsManager::new(app_handle.clone()).map_err(|e| {
+        format_error(
+            templates::FAILED_TO_INITIALIZE,
+            components::SETTINGS_MANAGER,
+            e,
+        )
+    })?;
+
+    settings_manager
+        .set_beta_features(enabled)
+        .await
+        .map_err(|e| format_error(templates::FAILED_TO_SET, actions::BETA_FEATURES_TOGGLE, e))?;
+
+    if let Err(e) = app_handle.emit(
+        crate::constants::settings::events::BETA_FEATURES_CHANGED,
+        enabled,
+    ) {
+        tracing::warn!("Could not announce the beta features change: {}", e);
+    }
+    // A beta look gives way to the default, or comes back, at once.
+    crate::commands::ui_commands::announce_bar_config(&app_handle);
+    Ok(())
+}
+
 /// The pane and row the agent pointed the Settings window at before the
 /// window existed. Taken once, by the window, when it mounts.
 #[command]
@@ -484,6 +518,7 @@ pub async fn reset_centralized_settings(
         )
     })?;
 
+    let before = crate::settings::reset::Before::capture(&settings_manager).await;
     let active_provider = crate::settings::reset::reset_to_available_defaults(&settings_manager)
         .await
         .map_err(|e| format_error(templates::FAILED_TO_RESTORE, actions::SETTINGS, e))?;
@@ -503,6 +538,11 @@ pub async fn reset_centralized_settings(
     // controller kept the flag it was last given, so live words went on
     // showing until the next launch.
     crate::commands::stt::apply_persisted_live_partial(&app_handle).await;
+
+    // And everything else that kept its own copy since launch: shortcuts, the
+    // tool configuration, the bar, where Juno shows up, the login item. See
+    // `settings::reset`.
+    crate::settings::reset::refresh_running_app(&app_handle, &before).await;
 
     let display_name = crate::agent::providers::types::Provider::from_str(&active_provider)
         .map(|p| p.display_name().to_string());
@@ -553,6 +593,8 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "onboarding",
     "autostart_enabled",
     "advanced_settings_enabled",
+    "beta_features_enabled",
+    "notifications_enabled",
     "cli",
     "voice_transcription",
     "triggers",

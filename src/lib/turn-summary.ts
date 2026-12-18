@@ -1,15 +1,5 @@
 import type { ChatMessage } from "@/types/chat";
 
-/** What one assistant turn cost, in the units a person actually asks about. */
-export type TurnSummary = {
-	/** Tool calls the model made in this turn. */
-	actions: number;
-	/** How many of those were screenshots. */
-	screenshots: number;
-	/** Wall time from the question to the finished answer, in ms. */
-	durationMs?: number;
-};
-
 /**
  * A screenshot is any call that came back with an image, plus the calls whose
  * name says so even when the image was dropped.
@@ -86,57 +76,4 @@ export function turnScreenshots(
 		shots.push({ base64: msg.screenshot_base64, toolName: msg.tool_name });
 	}
 	return shots;
-}
-
-/**
- * Count what the assistant message at `index` spent getting to its answer.
- *
- * Returns `null` when the turn used no tools, which is how a plain chat reply
- * renders nothing instead of "0 actions". The window is the run of messages
- * between the previous user message and this reply — tool calls are inserted
- * ahead of the open assistant bubble, so they sit in exactly that span.
- */
-export function summarizeTurn(
-	conversation: ChatMessage[],
-	index: number
-): TurnSummary | null {
-	const reply = conversation[index];
-	if (!reply || reply.role !== "assistant" || reply.isStreaming) return null;
-
-	const start = turnStart(conversation, index);
-
-	let actions = 0;
-	for (let i = start + 1; i < index; i++) {
-		if (isToolRow(conversation[i])) actions++;
-	}
-	if (actions === 0) return null;
-
-	// Derived, not recounted: the summary's number is the length of the list the
-	// disclosure draws, so "4 screenshots" and four images are the same fact.
-	const screenshots = turnScreenshots(conversation, index).length;
-
-	const question = start >= 0 ? conversation[start] : undefined;
-	const durationMs =
-		question?.timestamp && reply.timestamp
-			? Math.max(0, reply.timestamp - question.timestamp)
-			: undefined;
-
-	return { actions, screenshots, durationMs };
-}
-
-/** `12 actions · 4 screenshots · 38s` — the one line a person reads. */
-export function formatTurnSummary(summary: TurnSummary): string {
-	const parts = [
-		`${summary.actions} ${summary.actions === 1 ? "action" : "actions"}`,
-	];
-	if (summary.screenshots > 0) {
-		parts.push(
-			`${summary.screenshots} ${summary.screenshots === 1 ? "screenshot" : "screenshots"}`
-		);
-	}
-	if (summary.durationMs !== undefined) {
-		const seconds = summary.durationMs / 1000;
-		parts.push(seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds / 60)}m`);
-	}
-	return parts.join(" · ");
 }

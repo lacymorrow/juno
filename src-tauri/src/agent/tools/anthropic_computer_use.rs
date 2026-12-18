@@ -112,7 +112,12 @@ async fn run_scoped_computer_action(
     cursor_id: &str,
     cursor_color: &str,
 ) -> Result<Value, String> {
-    let result = execute_computer_tool(app_handle, input.clone(), session_id).await;
+    let mut result = execute_computer_tool(app_handle, input.clone(), session_id).await;
+    if let (Ok(response), Some(action)) = (&mut result, input["action"].as_str()) {
+        if reports_window_changes(action) && !is_anthropic_error_response(response) {
+            attach_window_changes(response).await;
+        }
+    }
 
     // Put Juno's cursor where the action landed. A screenshot or a keystroke
     // has no point, so the cursor is left where it is rather than moved to
@@ -148,6 +153,86 @@ async fn run_scoped_computer_action(
     result
 }
 
+/// A zoom region `(x0, y0, x1, y1)` given in a picture's own pixels, clamped
+/// to that picture: `(x, y, width, height)`, or `None` when nothing is left.
+fn picture_zoom_rect(
+    region: (i64, i64, i64, i64),
+    image: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let clamp = |v: i64, max: u32| v.clamp(0, i64::from(max)) as u32;
+    let (x0, y0) = (clamp(region.0, image.0), clamp(region.1, image.1));
+    let (x1, y1) = (clamp(region.2, image.0), clamp(region.3, image.1));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// A zoom region in standard-resolution coordinates, mapped onto a native
+/// capture of the display those coordinates were scaled from.
+///
+/// `scale` is display points to standard pixels (as recorded with the last
+/// screenshot), `display` the display's size in points, `image` the native
+/// capture's size in pixels (twice the points on Retina).
+fn native_zoom_rect(
+    region: (i64, i64, i64, i64),
+    scale: (f64, f64),
+    display: (u32, u32),
+    image: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    if scale.0 <= 0.0 || scale.1 <= 0.0 || display.0 == 0 || display.1 == 0 {
+        return None;
+    }
+    let px_x = f64::from(image.0) / f64::from(display.0) / scale.0;
+    let px_y = f64::from(image.1) / f64::from(display.1) / scale.1;
+    let to_px = |v: i64, per: f64, round_up: bool| {
+        let p = v as f64 * per;
+        (if round_up { p.ceil() } else { p.floor() }) as i64
+    };
+    picture_zoom_rect(
+        (
+            to_px(region.0, px_x, false),
+            to_px(region.1, px_y, false),
+            to_px(region.2, px_x, true),
+            to_px(region.3, px_y, true),
+        ),
+        image,
+    )
+}
+
+/// `size` shrunk to fit a `longest` x `longest` box, keeping its shape;
+/// never enlarged.
+fn fit_within(size: (u32, u32), longest: u32) -> (u32, u32) {
+    let edge = size.0.max(size.1);
+    if edge <= longest || edge == 0 {
+        return size;
+    }
+    let fit = f64::from(longest) / f64::from(edge);
+    (
+        ((f64::from(size.0) * fit).round() as u32).max(1),
+        ((f64::from(size.1) * fit).round() as u32).max(1),
+    )
+}
+
+/// Decode a base64 picture produced by a capture path.
+fn decode_base64_image(encoded: &str) -> Result<image::DynamicImage, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("Failed to decode the picture for zoom: {}", e))?;
+    image::load_from_memory(&bytes)
+        .map_err(|e| format!("Failed to load the picture for zoom: {}", e))
+}
+
+/// One display at its native resolution, for zoom.
+#[cfg(target_os = "macos")]
+fn capture_display_native(display_id: u32) -> Result<image::RgbaImage, String> {
+    computer_use_ai_sdk::platforms::macos::utils::capture_display_screenshot_buffer(display_id)
+        .map_err(|e| format!("Zoom capture failed: {}", e))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_display_native(_display_id: u32) -> Result<image::RgbaImage, String> {
+    Err("Zoom is only available on macOS".to_string())
+}
+
 /// Extract [x, y] from a computer tool input's "coordinate" field.
 /// Returns None if the field is absent or malformed.
 fn extract_coordinate(input: &Value) -> Option<(f64, f64)> {
@@ -180,6 +265,12 @@ pub(crate) fn is_ui_modifying_action(action: &str) -> bool {
             | "type"
             | "scroll"
     )
+}
+
+/// Whether an action's result says what it changed in the working window.
+/// Moving the pointer or pressing a button down is half a step.
+fn reports_window_changes(action: &str) -> bool {
+    is_ui_modifying_action(action) && !matches!(action, "mouse_move" | "left_mouse_down")
 }
 
 // --- computer_toolset_20260801 member dispatch ---
@@ -241,6 +332,21 @@ fn extract_screenshot_base64(output: &Value) -> Option<String> {
         }
     }
     output.as_str().map(|s| s.to_string())
+}
+
+/// The MIME type of a base64 screenshot, from the one byte that distinguishes them.
+///
+/// `screenshot` encodes JPEG; the `zoom` crop re-encodes as PNG, and a PNG's
+/// base64 always begins `iVBOR` (the `\x89PNG` magic). Both providers have to
+/// label the image for the wire — Anthropic in `source.media_type`, OpenAI in
+/// the `data:` URL — so the rule lives here, next to the code that produces
+/// the bytes, rather than being written out twice and drifting apart.
+pub fn screenshot_media_type(encoded: &str) -> &'static str {
+    if encoded.starts_with("iVBOR") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
 }
 
 /// Route a tool call that arrived with a `toolset_name` to Juno's computer tool.
@@ -1052,6 +1158,221 @@ where
     })
 }
 
+// --- Verified background clicks ---
+
+/// How a click ended once it was read back.
+#[derive(Debug, Clone, Copy)]
+enum ClickDelivery {
+    /// The click reached the app, or could not be told apart from one that did.
+    Delivered(computer_use_ai_sdk::InputOutcome),
+    /// The app did nothing with the click.
+    Ignored {
+        outcome: computer_use_ai_sdk::InputOutcome,
+        /// A foreground retry ran and the app still did nothing.
+        foreground_tried: bool,
+        /// The person said no to taking the mouse (or never answered).
+        declined: bool,
+    },
+}
+
+impl ClickDelivery {
+    /// The outcome of a delivered click, or the failure response of an ignored one.
+    fn accepted(self) -> Result<computer_use_ai_sdk::InputOutcome, Value> {
+        match self {
+            Self::Delivered(outcome) => Ok(outcome),
+            Self::Ignored {
+                outcome,
+                foreground_tried,
+                declined,
+            } => Err(ignored_response(&outcome, foreground_tried, declined)),
+        }
+    }
+}
+
+/// The response for a click the app ignored: not a success, and the agent is
+/// told what to try instead.
+fn ignored_response(
+    outcome: &computer_use_ai_sdk::InputOutcome,
+    foreground_tried: bool,
+    declined: bool,
+) -> Value {
+    let hint = computer_use_ai_sdk::click_verify::ignored_hint(foreground_tried, declined);
+    with_input_tier(
+        json!({
+            "success": false,
+            "is_error": true,
+            "error": hint,
+            "ignored_in_background": !foreground_tried,
+            "hint": hint,
+        }),
+        outcome,
+    )
+}
+
+/// Reads of the window after a click, and the gaps before them. The app answers
+/// a click a beat later, so one immediate read would call a slow reaction
+/// "ignored"; the loop ends the moment the window has changed.
+const CLICK_READBACK_GAPS_MS: [u64; 4] = [50, 100, 120, 150];
+
+/// Longest wait, in 30 ms reads, for an app to become frontmost after activation.
+const ACTIVATION_READS: u32 = 10;
+
+/// The window's fingerprint, read off the async runtime's worker threads.
+async fn window_fingerprint_async(pid: i32, window_id: u32) -> Option<u64> {
+    tauri::async_runtime::spawn_blocking(move || {
+        computer_use_ai_sdk::ax_elements::window_fingerprint(pid, window_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether the window changed after a click, read back a few times (bounded).
+async fn click_reaction(
+    target: (i32, u32),
+    before: Option<u64>,
+) -> computer_use_ai_sdk::click_verify::Verdict {
+    use computer_use_ai_sdk::click_verify::{compare, Verdict};
+    let mut verdict = Verdict::Unknown;
+    for gap in CLICK_READBACK_GAPS_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+        verdict = compare(before, window_fingerprint_async(target.0, target.1).await);
+        if verdict != Verdict::Unchanged {
+            break;
+        }
+    }
+    verdict
+}
+
+/// The (process, window) whose fingerprint judges a click: never Juno's own.
+fn fingerprint_target(x: f64, y: f64, window_pin: Option<PinnedWindow>) -> Option<(i32, u32)> {
+    let (pid, window) = click_target(x, y, window_pin)?;
+    (pid != std::process::id() as i32)
+        .then_some(())
+        .and(window.map(|w| (pid, w)))
+}
+
+/// Bring an app to the front so real input reaches it.
+#[cfg(target_os = "macos")]
+fn activate_app(pid: i32) {
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let app: *mut objc::runtime::Object =
+            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if app.is_null() {
+            return;
+        }
+        // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps
+        let _: () = msg_send![app, activateWithOptions: 3u64];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn activate_app(_pid: i32) {}
+
+/// Run one click and check the app reacted.
+///
+/// The click goes the background-first way. A process-targeted click is then
+/// read back: when the target window looks exactly as it did, the app dropped
+/// it. The click is retried once in the foreground, behind the same "ask before
+/// taking the mouse" request as any other step that needs the cursor; if the
+/// person declines, or the app still does nothing, the click is reported as
+/// ignored rather than as a success.
+async fn run_verified_click<F>(
+    app_handle: &tauri::AppHandle,
+    action: &str,
+    target_app: Option<&str>,
+    window_pin: Option<PinnedWindow>,
+    target: Option<(i32, u32)>,
+    attempt: F,
+) -> Result<ClickDelivery, String>
+where
+    F: Fn(bool) -> Result<Option<computer_use_ai_sdk::InputOutcome>, String>,
+{
+    use computer_use_ai_sdk::click_verify::{needs_verification, next_step, NextStep};
+
+    let before = match target {
+        Some((pid, window)) => window_fingerprint_async(pid, window).await,
+        None => None,
+    };
+    let outcome =
+        run_background_first(app_handle, action, target_app, window_pin, &attempt).await?;
+
+    let Some(target) = target.filter(|_| before.is_some() && needs_verification(outcome.tier))
+    else {
+        return Ok(ClickDelivery::Delivered(outcome));
+    };
+    let verdict = click_reaction(target, before).await;
+    if next_step(verdict, outcome.tier, false) != NextStep::RetryForeground {
+        return Ok(ClickDelivery::Delivered(outcome));
+    }
+
+    tracing::warn!(
+        "[Click] '{}' posted to pid {} changed nothing; asking to retry in the foreground",
+        action,
+        target.0
+    );
+    use crate::input_control::{commands::describe_request, request_physical_cursor};
+    let named_app = consent_target_app(target_app);
+    let request = describe_request(action, named_app.as_deref());
+    let grant = match request_physical_cursor(app_handle, request).await {
+        Ok(grant) => grant,
+        Err(denied) => {
+            tracing::info!(
+                "[Click] foreground retry for '{}' not allowed: {:?}",
+                action,
+                denied
+            );
+            return Ok(ClickDelivery::Ignored {
+                outcome,
+                foreground_tried: false,
+                declined: true,
+            });
+        }
+    };
+
+    activate_app(target.0);
+    // Activation is an event the app answers a moment later; wait for it a
+    // bounded time so the baseline below is not the activation itself.
+    for _ in 0..ACTIVATION_READS {
+        if frontmost_app_pid() == Some(target.0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let baseline = window_fingerprint_async(target.0, target.1).await;
+    let retried = {
+        let _pin = computer_use_ai_sdk::window_target::pin(window_pin);
+        let _forced = computer_use_ai_sdk::window_target::force_physical();
+        attempt(true)
+    };
+    let result = match retried {
+        Ok(Some(foreground)) => {
+            let verdict = click_reaction(target, baseline).await;
+            if next_step(verdict, foreground.tier, true) == NextStep::ReportIgnored {
+                ClickDelivery::Ignored {
+                    outcome: foreground,
+                    foreground_tried: true,
+                    declined: false,
+                }
+            } else {
+                ClickDelivery::Delivered(foreground)
+            }
+        }
+        Ok(None) => ClickDelivery::Ignored {
+            outcome,
+            foreground_tried: true,
+            declined: false,
+        },
+        Err(message) => {
+            drop(grant);
+            return Err(message);
+        }
+    };
+    drop(grant);
+    Ok(result)
+}
+
 /// Add the tier that carried an action to a tool response, so the agent (and the
 /// audit trail) can see whether the user's cursor was involved.
 fn with_input_tier(mut response: Value, outcome: &computer_use_ai_sdk::InputOutcome) -> Value {
@@ -1110,6 +1431,54 @@ fn resolve_named_window(input: &Value) -> Result<Option<NamedWindow>, String> {
     }
 }
 
+/// Add `window_changes` to an action's result: what now differs in the working
+/// window from what the agent was last told about it. Nothing is added for a
+/// window whose controls it has not listed recently, or one that can no longer
+/// be read (the action closed it).
+///
+/// An app answers an action a beat later, so "No change" is only believed after
+/// the same short, bounded read-back that judges a click.
+async fn attach_window_changes(response: &mut Value) {
+    use super::ax_targeting;
+
+    let Some(pin) = ax_targeting::window_to_report_on() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut gaps = CLICK_READBACK_GAPS_MS.into_iter();
+    loop {
+        let read = tauri::async_runtime::spawn_blocking(move || ax_targeting::read_elements(pin));
+        let Ok(Ok(listing)) = read.await else {
+            return;
+        };
+        let mut changes = ax_targeting::present_elements(listing, false);
+        if changes["changes"] == "No change" {
+            if let Some(gap) = gaps.next() {
+                tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+                continue;
+            }
+        }
+        // The tool description already says how to read these. What it cannot
+        // say is that the model may have lost the earlier list (the baseline is
+        // marked heard on description, not delivery), so keep one short hint.
+        if let Some(changes) = changes.as_object_mut() {
+            changes.remove("how");
+            changes.insert(
+                "note".to_string(),
+                json!(computer_use_ai_sdk::ax_elements::FULL_LISTING_HINT),
+            );
+        }
+        if let Some(response) = response.as_object_mut() {
+            response.insert("window_changes".to_string(), changes);
+        }
+        tracing::info!(
+            "[AX] Reading what changed added {}ms",
+            started.elapsed().as_millis()
+        );
+        return;
+    }
+}
+
 /// Read-only actions that still take a `window`: a picture of that window, or
 /// the list of its controls.
 fn takes_window_for_reading(action: &str) -> bool {
@@ -1134,6 +1503,7 @@ async fn run_element_action(
     app_handle: &tauri::AppHandle,
     action: &str,
     element_id: &str,
+    named_window: Option<u32>,
     session_id: Option<&str>,
 ) -> Result<Value, String> {
     use super::ax_targeting;
@@ -1143,38 +1513,126 @@ async fn run_element_action(
             "'element' works with left_click, right_click, double_click and type, not {action}"
         )));
     }
-    let resolved = match ax_targeting::resolve_element(element_id) {
+    let resolved = match ax_targeting::resolve_element(element_id, named_window) {
         Ok(resolved) => resolved,
         Err(message) => return Ok(create_anthropic_error_response(message)),
     };
     let pin = resolved.pin;
-    let (center_x, center_y) = resolved.screen_center();
+    let (mut center_x, mut center_y) = resolved.screen_center();
     ax_targeting::set_working_window(pin);
 
-    let accessibility = match action {
-        "left_click" => computer_use_ai_sdk::ax_elements::press(&resolved.element),
-        "right_click" => computer_use_ai_sdk::ax_elements::show_menu(&resolved.element),
-        // A double click means "open" to most apps, which has no reliable
-        // accessibility action; click the real centre twice instead.
-        _ => Err("double click goes to the centre".to_string()),
+    use computer_use_ai_sdk::ax_reach::PointerTarget;
+    use computer_use_ai_sdk::click_verify::{ClickKind, Verdict};
+    let fingerprint_of = Some((pin.pid, pin.window_id));
+
+    // An accessibility action first, on the element or the nearest ancestor
+    // that offers one fit for this click (a row around a title). A double click
+    // means "open", which only an open-style action stands in for.
+    let accessibility: Result<&'static str, String> = match action {
+        "left_click" => {
+            computer_use_ai_sdk::ax_elements::press_nearest(&resolved.element, ClickKind::Left)
+        }
+        "right_click" => {
+            computer_use_ai_sdk::ax_elements::show_menu(&resolved.element).map(|_| "AXShowMenu")
+        }
+        _ => {
+            let before = match fingerprint_of {
+                Some((pid, window)) => window_fingerprint_async(pid, window).await,
+                None => None,
+            };
+            match computer_use_ai_sdk::ax_elements::press_nearest(
+                &resolved.element,
+                ClickKind::Double,
+            ) {
+                // An action the app accepted but did nothing with is no better
+                // than none: fall through to the click.
+                Ok(name) => {
+                    let reaction = match fingerprint_of {
+                        Some(target) => click_reaction(target, before).await,
+                        None => Verdict::Unknown,
+                    };
+                    if reaction == Verdict::Unchanged {
+                        Err(format!("{name} changed nothing"))
+                    } else {
+                        Ok(name)
+                    }
+                }
+                Err(reason) => Err(reason),
+            }
+        }
     };
 
+    let mut scrolled_into_view = false;
     let mut response = match accessibility {
-        Ok(()) => {
+        Ok(method) => {
             computer_use_ai_sdk::background::remember_target_window(pin.pid, Some(pin.window_id));
-            info!(
-                "✨ AX {} on {} via accessibility",
-                action,
-                resolved.describe()
-            );
-            let method = if action == "right_click" {
-                "AXShowMenu"
-            } else {
-                "AXPress"
-            };
+            info!("✨ AX {} on {} via {}", action, resolved.describe(), method);
             json!({ "success": true, "method": method })
         }
         Err(reason) => {
+            // The listing's position is only as fresh as the listing. Click
+            // where the control is now; one that has gone is not clicked at
+            // all, or the click lands on whatever took its place.
+            // Scrolled into view once if it was off-screen, and never aimed
+            // at a point a sheet, popover or modal window sits on.
+            let reach = resolved.clone_element();
+            let reach_pid = pin.pid;
+            let reached = match tokio::task::spawn_blocking(move || {
+                computer_use_ai_sdk::ax_reach::pointer_target(&reach, reach_pid)
+            })
+            .await
+            {
+                Ok(reached) => reached,
+                // Not `Gone`: the element may well still be there. Saying it
+                // has gone sends the model off to list the elements again for
+                // a change that never happened.
+                Err(e) => {
+                    warn!("[AX] pointer_target task failed: {e}");
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} could not be checked for where it is and what is on top \
+                         of it, so nothing was clicked. Try again"
+                    )));
+                }
+            };
+            match reached {
+                PointerTarget::Point { x, y, scrolled } => {
+                    (center_x, center_y) = (x, y);
+                    scrolled_into_view = scrolled;
+                }
+                PointerTarget::Covered { cover, scrolled } => {
+                    // Say when the view moved. The scroll happens before the
+                    // cover is known, so on this path the person's window has
+                    // already scrolled and nothing was clicked; without this
+                    // the model is told only that something covers the
+                    // element and assumes the view is where it left it.
+                    let moved = if scrolled {
+                        " It was scrolled into view first, so the view has moved."
+                    } else {
+                        ""
+                    };
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} is covered by {}. Nothing was clicked.{moved} Dismiss it \
+                         first, then list the elements again",
+                        cover.describe()
+                    )));
+                }
+                PointerTarget::OffScreen { scrolled } => {
+                    let tried = if scrolled {
+                        "is off-screen and scrolling it into view did not bring it far enough"
+                    } else {
+                        "is off-screen and the app would not scroll it into view"
+                    };
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} {tried}. Nothing was clicked. Scroll to it yourself, then \
+                         list the elements again"
+                    )));
+                }
+                PointerTarget::Gone => {
+                    return Ok(create_anthropic_error_response(format!(
+                        "{element_id} is no longer on screen ({reason}). List the elements again"
+                    )))
+                }
+            }
             info!(
                 "[AX] {} on {}: {}; clicking its centre at ({:.0}, {:.0})",
                 action,
@@ -1187,11 +1645,12 @@ async fn run_element_action(
             let _guard = state_manager.input_arbiter().acquire(session_id).await;
             let target_app = get_frontmost_app_name();
             let window_pin = Some(pin);
-            let outcome = match run_background_first(
+            let delivery = match run_verified_click(
                 app_handle,
                 action,
                 target_app.as_deref(),
                 window_pin,
+                fingerprint_of,
                 |allow_physical| match action {
                     "right_click" => state_manager.desktop.right_click_no_warp(
                         center_x,
@@ -1214,13 +1673,22 @@ async fn run_element_action(
             )
             .await
             {
-                Ok(outcome) => outcome,
+                Ok(delivery) => delivery,
                 Err(message) => return Ok(create_anthropic_error_response(message)),
             };
-            with_input_tier(json!({ "success": true }), &outcome)
+            match delivery.accepted() {
+                Ok(outcome) => with_input_tier(json!({ "success": true }), &outcome),
+                Err(mut failure) => {
+                    failure["pressed"] = resolved.describe();
+                    return Ok(failure);
+                }
+            }
         }
     };
     response["pressed"] = resolved.describe();
+    if scrolled_into_view {
+        response["note"] = json!("It was off-screen, so it was scrolled into view first.");
+    }
     // Where the control is, so Juno's pointer can be drawn on it.
     response["screen_point"] = json!([center_x.round(), center_y.round()]);
     Ok(response)
@@ -1986,13 +2454,16 @@ pub async fn execute_computer_tool(
     info!("🖥️ Computer Use: {} → {}", descriptive_tool_name, action);
 
     // Record this session's current action so the roster/switcher UI can
-    // show what each parallel agent is doing right now.
+    // show what each parallel agent is doing right now. A repaint of the step
+    // event emitted just below, not a claim on it: this has no matching end,
+    // so counting it in flight would hold the title up after the step ends
+    // (LAC-10028).
     if let Some(session_id) = session_id {
         let registry = state_manager.agent_sessions();
         let id = crate::agents::AgentSessionId::from(session_id.to_string());
         if let Some(session) = registry.get(&id).await {
             session
-                .set_current_action(Some(descriptive_tool_name.clone()))
+                .show_current_action(descriptive_tool_name.clone())
                 .await;
             crate::agents::broadcast_sessions_updated(app_handle, &registry).await;
         }
@@ -2020,6 +2491,14 @@ pub async fn execute_computer_tool(
     // guard-taking actions: it saves nothing, and it is the ONLY spacing the
     // AX-grounded click/type paths below ever get.
     enforce_action_cooldown(action).await;
+
+    // The screen captured at push-to-talk release shows the screen before
+    // this action. Once anything is clicked or typed it no longer does, and a
+    // `screenshot` that handed it back would show the agent the screen from
+    // before its own click, as if the click had done nothing.
+    if is_ui_modifying_action(action) {
+        let _ = state_manager.take_pending_ptt_screenshot().await;
+    }
 
     // Serialize coordinate-based physical input across parallel sessions
     // (LAC-1432). macOS has one hardware pointer, so CGEvent-based actions
@@ -2141,12 +2620,27 @@ pub async fn execute_computer_tool(
     // normal verified typing path, pinned to the field's window.
     if let Some(element_id) = element_param(&input) {
         if action != "type" {
-            return run_element_action(app_handle, action, &element_id, session_id).await;
+            return run_element_action(
+                app_handle,
+                action,
+                &element_id,
+                named_window.as_ref().map(|w| w.id),
+                session_id,
+            )
+            .await;
         }
-        let resolved = match super::ax_targeting::resolve_element(&element_id) {
+        let named = named_window.as_ref().map(|w| w.id);
+        let resolved = match super::ax_targeting::resolve_element(&element_id, named) {
             Ok(resolved) => resolved,
             Err(message) => return Ok(create_anthropic_error_response(message)),
         };
+        // A field that has gone cannot take focus, and the text would land in
+        // whatever has it now.
+        if resolved.live_center().is_none() {
+            return Ok(create_anthropic_error_response(format!(
+                "{element_id} is no longer on screen. List the elements again"
+            )));
+        }
         if let Err(reason) = computer_use_ai_sdk::ax_elements::focus(&resolved.element) {
             tracing::info!(
                 "[AX] Focus before typing failed ({}); typing into the window",
@@ -2210,7 +2704,8 @@ pub async fn execute_computer_tool(
             .await
             .map_err(|e| format!("Element listing task failed: {}", e))
             .and_then(|r| r));
-            Ok::<Value, String>(super::ax_targeting::present_elements(listing))
+            let full = input["full"].as_bool().unwrap_or(false);
+            Ok::<Value, String>(super::ax_targeting::present_elements(listing, full))
         }
         "screenshot" => {
             // A full screenshot puts coordinates back in screen space.
@@ -2323,12 +2818,13 @@ pub async fn execute_computer_tool(
                         // Process-targeted injection (SkyLight → CGEventPostToPid) bypasses AX
                         // and works on canvas, games, Chromium web content and non-AX apps.
                         // Only if that fails does the shared cursor come into it.
-                        outcome = Some(handle_anthropic_result!(
-                            run_background_first(
+                        let delivery = handle_anthropic_result!(
+                            run_verified_click(
                                 app_handle,
                                 action,
                                 target_app.as_deref(),
                                 window_pin,
+                                fingerprint_target(screen_x, screen_y, window_pin),
                                 |allow_physical| {
                                     state_manager.desktop.left_click_no_warp(
                                         screen_x,
@@ -2339,7 +2835,11 @@ pub async fn execute_computer_tool(
                                 },
                             )
                             .await
-                        ));
+                        );
+                        match delivery.accepted() {
+                            Ok(done) => outcome = Some(done),
+                            Err(failure) => return Ok(failure),
+                        }
                     }
 
                     let mut response =
@@ -2492,12 +2992,13 @@ pub async fn execute_computer_tool(
                         // The AX branch above takes neither this guard nor its cooldown,
                         // which is why the floor has to be unconditional up there.
                         let _guard = state_manager.input_arbiter().acquire(session_id).await;
-                        outcome = Some(handle_anthropic_result!(
-                            run_background_first(
+                        let delivery = handle_anthropic_result!(
+                            run_verified_click(
                                 app_handle,
                                 action,
                                 target_app.as_deref(),
                                 window_pin,
+                                fingerprint_target(screen_x, screen_y, window_pin),
                                 |allow_physical| {
                                     state_manager.desktop.double_click_no_warp(
                                         screen_x,
@@ -2508,7 +3009,11 @@ pub async fn execute_computer_tool(
                                 },
                             )
                             .await
-                        ));
+                        );
+                        match delivery.accepted() {
+                            Ok(done) => outcome = Some(done),
+                            Err(failure) => return Ok(failure),
+                        }
                     }
 
                     let mut response =
@@ -3120,9 +3625,22 @@ pub async fn execute_computer_tool(
 
             // Crop from the same kind of picture the coordinates refer to: the
             // window on its own when the last screenshot was one window,
-            // otherwise the screen at the standard resolution.
-            let source_base64 = match coordinates::current_frame() {
-                coordinates::CoordinateFrame::Window { pid, window_id, .. } => {
+            // otherwise the display the last screenshot was of, captured at
+            // its native resolution. That display comes from the recorded
+            // scaling, not from where the pointer is now: a fresh "display
+            // under the cursor" screenshot here re-recorded the scaling, so a
+            // zoom after the person moved the pointer to another screen
+            // retargeted every later click to that screen. And it cropped the
+            // downscaled picture, which is what zoom exists to avoid.
+            use base64::Engine;
+            use image::ImageFormat;
+            use std::io::Cursor;
+            let engine = base64::engine::general_purpose::STANDARD;
+            let region = (api_x0, api_y0, api_x1, api_y1);
+            let recorded = coordinates::SCREENSHOT_SCALE.read().ok().map(|s| *s);
+
+            let (img, crop) = match (coordinates::current_frame(), recorded) {
+                (coordinates::CoordinateFrame::Window { pid, window_id, .. }, _) => {
                     let pin = PinnedWindow { pid, window_id };
                     let picture =
                         handle_anthropic_result!(tokio::task::spawn_blocking(move || {
@@ -3132,54 +3650,69 @@ pub async fn execute_computer_tool(
                         .map_err(|e| format!("Window capture task failed: {}", e))
                         .and_then(|r| r));
                     let picture = super::ax_targeting::adopt_picture(picture);
-                    picture["base64_image"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string()
+                    let img = handle_anthropic_result!(decode_base64_image(
+                        picture["base64_image"].as_str().unwrap_or_default()
+                    ));
+                    // Window coordinates are pixels in this same picture.
+                    let crop = picture_zoom_rect(region, (img.width(), img.height()));
+                    (img, crop)
                 }
-                coordinates::CoordinateFrame::Screen => {
-                    handle_anthropic_result!(crate::commands::core::capture_screenshot_command(
-                        app_handle.clone(),
-                        state_manager.clone()
-                    )
+                (coordinates::CoordinateFrame::Screen, Some(scaling))
+                    if scaling.display_width > 0 && scaling.display_height > 0 =>
+                {
+                    let Some(display_id) = scaling.display_id else {
+                        return Ok(create_anthropic_error_response(
+                            "Take a screenshot before zooming".to_string(),
+                        ));
+                    };
+                    let buffer = handle_anthropic_result!(tokio::task::spawn_blocking(move || {
+                        capture_display_native(display_id)
+                    })
                     .await
-                    .map_err(|e| format!("Zoom screenshot capture failed: {}", e)))
-                    .base64_image
+                    .map_err(|e| format!("Zoom capture task failed: {}", e))
+                    .and_then(|r| r));
+                    let img = image::DynamicImage::ImageRgba8(buffer);
+                    let crop = native_zoom_rect(
+                        region,
+                        (
+                            f64::from(scaling.display_to_standard_scale_x),
+                            f64::from(scaling.display_to_standard_scale_y),
+                        ),
+                        (scaling.display_width, scaling.display_height),
+                        (img.width(), img.height()),
+                    );
+                    (img, crop)
+                }
+                (coordinates::CoordinateFrame::Screen, _) => {
+                    return Ok(create_anthropic_error_response(
+                        "Take a screenshot before zooming".to_string(),
+                    ));
                 }
             };
 
-            // Decode the base64 screenshot for cropping
-            use base64::Engine;
-            use image::ImageFormat;
-            use std::io::Cursor;
-            let engine = base64::engine::general_purpose::STANDARD;
-            let image_data = handle_anthropic_result!(engine
-                .decode(&source_base64)
-                .map_err(|e| format!("Failed to decode screenshot for zoom: {}", e)));
-
-            let img = handle_anthropic_result!(image::load_from_memory(&image_data)
-                .map_err(|e| format!("Failed to load screenshot image for zoom: {}", e)));
-
-            // The screenshot was already resized to standard resolution by capture_screenshot_command.
-            // We need to map the API coordinates to the screenshot pixel space.
-            // Since capture_screenshot_command resizes to standard_width x standard_height,
-            // and the API coordinates ARE in standard resolution space, we can crop directly
-            // using the API coordinates (they map 1:1 to screenshot pixels).
-            let crop_x = api_x0.max(0) as u32;
-            let crop_y = api_y0.max(0) as u32;
-            let crop_w = ((api_x1 - api_x0) as u32).min(img.width().saturating_sub(crop_x));
-            let crop_h = ((api_y1 - api_y0) as u32).min(img.height().saturating_sub(crop_y));
-
-            if crop_w == 0 || crop_h == 0 {
+            let Some((crop_x, crop_y, crop_w, crop_h)) = crop else {
                 return Ok(create_anthropic_error_response(
                     "Zoom region results in zero-size crop after bounds clamping".to_string(),
                 ));
-            }
+            };
+            let (img_width, img_height) = (img.width(), img.height());
 
-            // Crop the image to the specified region
+            // The region at the resolution it was captured at, but never
+            // larger than a full screenshot, so one zoom cannot cost more than
+            // the screen it came from.
             let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+            drop(img);
+            let longest = recorded
+                .map(|s| s.standard_width.max(s.standard_height))
+                .filter(|edge| *edge > 0)
+                .unwrap_or(u32::MAX);
+            let (out_w, out_h) = fit_within((crop_w, crop_h), longest);
+            let cropped = if (out_w, out_h) == (crop_w, crop_h) {
+                cropped
+            } else {
+                cropped.resize_exact(out_w, out_h, image::imageops::FilterType::Lanczos3)
+            };
 
-            // Encode cropped region as PNG (no downscaling — return at native resolution)
             let mut png_buffer = Cursor::new(Vec::new());
             handle_anthropic_result!(cropped
                 .write_to(&mut png_buffer, ImageFormat::Png)
@@ -3188,7 +3721,7 @@ pub async fn execute_computer_tool(
             let zoomed_base64 = engine.encode(png_buffer.into_inner());
 
             info!("Zoom action: API region [{},{},{},{}] → crop {}x{} at ({},{}) from {}x{} screenshot",
-                api_x0, api_y0, api_x1, api_y1, crop_w, crop_h, crop_x, crop_y, img.width(), img.height());
+                api_x0, api_y0, api_x1, api_y1, crop_w, crop_h, crop_x, crop_y, img_width, img_height);
 
             Ok(json!({
                 "base64_image": zoomed_base64,
@@ -3254,6 +3787,10 @@ pub async fn execute_computer_tool(
 
     // Get screenshot from result if applicable AND operation was successful
     let screenshot_base64 = if success && action == "screenshot" {
+        // Count it against the turn being built. Screenshots are why a
+        // computer-use turn's cache reads grow, so the cost log reports them
+        // next to the tokens rather than leaving the correlation to guesswork.
+        crate::cost_log::note_screenshot();
         match &result {
             Ok(output) => extract_screenshot_base64(output),
             Err(_) => None,
@@ -3313,13 +3850,36 @@ pub async fn execute_bash_tool(
     // Handle restart parameter if provided (Anthropic Computer Use API requirement)
     let restart = input["restart"].as_bool().unwrap_or(false);
 
+    // Background mode covers the shell too (LAC-5007). `open -a Mail` takes
+    // the person's screen as surely as warping the pointer does, so it runs as
+    // `open -g -a Mail`, and an AppleScript `activate` does not run at all.
+    // The note travels with the output so the model does not then tell the
+    // person a window is in front of them when it is not.
+    use crate::agent::background_shell::ShellPolicy;
+    let (command, background_note) =
+        if crate::input_control::background_mode_enabled(app_handle).await {
+            match crate::agent::background_shell::policy_for(command) {
+                ShellPolicy::Run => (command.to_string(), None),
+                ShellPolicy::Rewritten { command, note } => {
+                    info!("[Bash] Background mode: running `{}` instead", command);
+                    (command, Some(note))
+                }
+                ShellPolicy::Refused(reason) => {
+                    info!("[Bash] Background mode refused `{}`", command);
+                    return Ok(create_anthropic_error_response(reason));
+                }
+            }
+        } else {
+            (command.to_string(), None)
+        };
+
     let state_manager = app_handle.state::<AppState>();
 
     // Use the Anthropic-compliant bash command execution - NO STRING COMPARISONS
     let result = handle_anthropic_result!(crate::commands::shell::bash_command(
         app_handle.clone(),
         state_manager,
-        command.to_string(),
+        command,
         None,          // timeout_seconds
         Some(restart), // restart parameter
         None,          // debug_mode
@@ -3331,28 +3891,33 @@ pub async fn execute_bash_tool(
     info!("Anthropic compliant bash result: {:?}", result);
 
     // Handle structured result - NO STRING COMPARISONS NEEDED
-    match result {
+    let mut answer = match result {
         crate::commands::shell::BashResult::Restarted => {
             // Tool was restarted - return official Anthropic message
-            Ok(json!({
+            json!({
                 "output": "tool has been restarted."
-            }))
+            })
         }
         crate::commands::shell::BashResult::Output(output) => {
             // Regular output
-            Ok(json!({
+            json!({
                 "output": output
-            }))
+            })
         }
         crate::commands::shell::BashResult::CommandResult { output, success } => {
             // Command execution result with exit code information
             let exit_code = if success { 0 } else { 1 };
-            Ok(json!({
+            json!({
                 "output": output,
                 "exit_code": exit_code
-            }))
+            })
         }
+    };
+
+    if let (Some(note), Some(map)) = (background_note, answer.as_object_mut()) {
+        map.insert("background_mode".to_string(), json!(note));
     }
+    Ok(answer)
 }
 
 /// Execute str_replace_based_edit_tool
@@ -3586,7 +4151,7 @@ pub fn app_controls_to_computer_input(input: &Value) -> Result<Value, String> {
         );
     }
     let mut computer = json!({ "action": computer_action });
-    for key in ["window", "element", "text"] {
+    for key in ["window", "element", "text", "full"] {
         if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
             computer[key] = value.clone();
         }
@@ -3607,7 +4172,7 @@ pub fn create_versioned_tools(version_config: ToolVersionConfig) -> Vec<ToolDefi
 Work through accessibility first and pixels last:
 1. List the window's controls: {\"action\": \"elements\", \"window\": \"Calculator\"}. You get every button, field and piece of text with an id, its name and its current value. It works on windows behind other windows and costs far fewer tokens than a screenshot.
 2. Act on a control by id: {\"action\": \"left_click\", \"element\": \"e7\"}, or {\"action\": \"type\", \"element\": \"e3\", \"text\": \"hello\"}. The result names the control that was pressed.
-3. Read the outcome from the values in a fresh elements listing.
+3. Read the outcome in the result: 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved. Controls it does not mention are unchanged and keep their ids. It reads only the window you last listed: a window the action opened is not covered, so list that one by name. If a result has no 'window_changes', list again. A repeat listing works the same way; add \"full\": true if you no longer have the earlier list.
 Use screenshots and coordinates only when a window has no controls to list (games, canvases, remote screens) or you need to see its layout. Then prefer {\"action\": \"screenshot\", \"window\": \"Calculator\"}: a picture of just that window, even when it is covered. Coordinates you send afterwards are pixels in that picture. A screenshot without 'window' is the whole screen, in screen coordinates.
 
 Always say which window you mean with 'window' (its title, its app's name, or its id). The window you name becomes your working window: later actions without 'window' go to it, never to whatever is on top, and a click that would land on another app is refused instead of sent.
@@ -3638,6 +4203,10 @@ Coordinates are [x, y] pixels in your last screenshot.".to_string(),
                     "type": "string",
                     "description": "The action to perform",
                     "enum": ["elements", "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "key", "hold_key", "type", "scroll", "cursor_position", "wait", "zoom"]
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "For elements: send every control, not only what changed since the last listing."
                 },
                 "element": {
                     "type": ["string", "integer"],
@@ -3787,7 +4356,9 @@ Example usage:
 - type: type 'text' into a field by its id (or into the working window's focused field without one).
 - screenshot: a picture of just that window, even when it is covered. Afterwards the computer tool's coordinates are pixels in that picture, and its clicks go to that window.
 
-Always name the window (its title, its app's name, or its id). It becomes your working window: computer-tool actions without a window go to it, and a click that would land on another app is refused. Read results from the values in a fresh list.".to_string(),
+Always name the window (its title, its app's name, or its id). It becomes your working window: computer-tool actions without a window go to it, and a click that would land on another app is refused.
+
+A control keeps its id while it exists. After an action, 'window_changes' holds only what changed (changed controls, removed ids, or \"No change\"), or the whole list when controls were added or moved; there is no need to list again to read the result, unless the result has no 'window_changes' (then list again). It reads only the window you last listed; a window the action opened is not covered, so list that one. A repeat list is told the same way; add full: true if you no longer have the earlier one.".to_string(),
         api_type: None,
         beta_flag: None,
         input_schema: json!({
@@ -3800,6 +4371,10 @@ Always name the window (its title, its app's name, or its id). It becomes your w
                 "window": {
                     "type": ["integer", "string"],
                     "description": "The window: its title, its app's name (when the app has one window), or its id. Optional after the first call: your working window is used."
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "For list: send every control, not only what changed since the last listing."
                 },
                 "element": {
                     "type": ["string", "integer"],
@@ -4883,7 +5458,12 @@ mod input_targeting_tests {
             .match_indices("run_background_first(\n")
             .map(|(i, _)| i)
             .collect();
-        assert!(calls.len() >= 12, "found {} call sites", calls.len());
+        // Left and double clicks go through `run_verified_click`, one call
+        // on a single line; every other action keeps its own call site.
+        assert!(calls.len() >= 9, "found {} call sites", calls.len());
+        assert!(SOURCE.contains(
+            "run_background_first(app_handle, action, target_app, window_pin, &attempt)"
+        ));
         for i in calls {
             let head: String = SOURCE[i..].chars().take(300).collect();
             assert!(
@@ -4892,5 +5472,103 @@ mod input_targeting_tests {
                 head
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ignored_click_tests {
+    use super::*;
+    use computer_use_ai_sdk::InputOutcome;
+
+    #[test]
+    fn an_ignored_background_click_is_not_a_success() {
+        let outcome = InputOutcome::process_targeted("SkyLight/SLEventPostToPid");
+        let response = ignored_response(&outcome, false, false);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["ignored_in_background"], true);
+        assert_eq!(response["input_tier"], "process_targeted");
+        assert!(response["hint"].as_str().is_some_and(|h| !h.is_empty()));
+        assert!(is_anthropic_error_response(&response));
+    }
+
+    #[test]
+    fn a_declined_retry_says_so() {
+        let outcome = InputOutcome::process_targeted("SkyLight/SLEventPostToPid");
+        let response = ignored_response(&outcome, false, true);
+        assert!(response["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("declined")));
+    }
+
+    #[test]
+    fn a_delivered_click_passes_through() {
+        let outcome = InputOutcome::physical_cursor("HID");
+        assert!(ClickDelivery::Delivered(outcome).accepted().is_ok());
+        let ignored = ClickDelivery::Ignored {
+            outcome,
+            foreground_tried: true,
+            declined: false,
+        };
+        assert!(ignored.accepted().is_err());
+    }
+}
+
+#[cfg(test)]
+mod stale_picture_tests {
+    /// A screenshot captured at push-to-talk release must not be handed back
+    /// after the agent has acted: it would show the screen before its click.
+    #[test]
+    fn an_action_retires_the_push_to_talk_screenshot() {
+        let source = include_str!("anthropic_computer_use.rs");
+        let body = &source[source
+            .find("pub async fn execute_computer_tool(")
+            .expect("executor exists")..];
+        let retire = body
+            .find("if is_ui_modifying_action(action) {\n        let _ = state_manager.take_pending_ptt_screenshot().await;")
+            .expect("a UI-changing action discards the cached screenshot");
+        let dispatch = body
+            .find("let result = match action {")
+            .expect("the action dispatch");
+        assert!(retire < dispatch);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn a_zoom_on_retina_crops_the_native_pixels() {
+        // A 1512x982 point Retina display (3024x1964 px), screenshots sent at
+        // 1280x831: the region maps through points to native pixels, so the
+        // crop holds about 2.4x the pixels the screenshot had for it.
+        let scale = (1280.0 / 1512.0, 831.0 / 982.0);
+        let crop = native_zoom_rect((640, 400, 740, 450), scale, (1512, 982), (3024, 1964));
+        let (x, y, w, h) = crop.expect("a region inside the display crops");
+        assert!((1511..=1512).contains(&x), "x {x}");
+        assert!((945..=946).contains(&y), "y {y}");
+        assert!((236..=238).contains(&w), "width {w}");
+        assert!((118..=120).contains(&h), "height {h}");
+    }
+
+    #[test]
+    fn a_zoom_on_a_1x_display_is_the_same_region_in_points() {
+        let crop = native_zoom_rect((0, 0, 100, 50), (1.0, 1.0), (1920, 1080), (1920, 1080));
+        assert_eq!(crop, Some((0, 0, 100, 50)));
+    }
+
+    #[test]
+    fn a_zoom_off_the_picture_is_clamped_or_refused() {
+        assert_eq!(
+            picture_zoom_rect((1200, 700, 2000, 2000), (1280, 800)),
+            Some((1200, 700, 80, 100))
+        );
+        assert_eq!(picture_zoom_rect((1300, 0, 1400, 10), (1280, 800)), None);
+    }
+
+    #[test]
+    fn a_zoom_never_costs_more_than_a_screenshot() {
+        assert_eq!(fit_within((3024, 1964), 1280), (1280, 831));
+        assert_eq!(fit_within((200, 100), 1280), (200, 100));
     }
 }

@@ -137,21 +137,56 @@ pub mod bar_appearances {
     /// because "react_orb" above still belongs to the ring.
     pub const SHADER_ORB: &str = "shader_orb";
     pub const PERSONA: &str = "persona";
+    /// Lives in the MacBook notch, flush with the top of the display, or as
+    /// the same tab on any other edge; dropped in a corner it becomes a page
+    /// peeled back from the corner. It has no well in the middle of the screen.
+    pub const NOTCH: &str = "notch";
 
-    /// The look a new install (and a settings reset) starts on: the Pill, a
-    /// small pill that opens when you speak. The others stay in the picker
-    /// unless listed in `HIDDEN`. Every fallback in Rust and the frontend
-    /// reads this, never a literal.
-    pub const DEFAULT: &str = FLOATING;
+    /// The look a new install (and a settings reset) starts on: the Dynamic
+    /// look, one small shape that grows to hold the answer. The others stay
+    /// in the picker unless listed in `HIDDEN`. Every fallback in Rust and the
+    /// frontend reads this, never a literal.
+    pub const DEFAULT: &str = DYNAMIC;
 
     /// Looks kept in the code but not offered anywhere a person chooses, and
     /// not kept if already saved: `resolve` turns them into `DEFAULT`. Bringing
     /// one back is deleting it from this list. Bar and Studio are not finished.
-    pub const HIDDEN: &[&str] = &[APP, VOICE_AI];
+    /// The Pill is retired: the Dynamic look replaced it, and anyone saved on
+    /// it sees the Island.
+    pub const HIDDEN: &[&str] = &[FLOATING, APP, VOICE_AI];
+
+    /// Looks offered only while Settings → Advanced → Beta features is on.
+    /// Presence, Halo and the Notch are still being finished; every other offered look
+    /// is shown by default. With beta off, a saved beta look is shown as `DEFAULT` but
+    /// kept, so turning beta back on brings it back (`effective`).
+    pub const BETA: &[&str] = &[ORB, REACT_ORB, NOTCH];
+
+    /// True when this look holds the whole chat itself, so there is no
+    /// full-size chat window to open beside it. The Island's large chat does
+    /// everything that window does.
+    pub fn owns_full_chat(id: &str) -> bool {
+        id == DYNAMIC
+    }
 
     /// True when this look is not offered to a person.
     pub fn is_hidden(id: &str) -> bool {
         HIDDEN.contains(&id)
+    }
+
+    /// True when this look is offered only with beta features on.
+    pub fn is_beta(id: &str) -> bool {
+        BETA.contains(&id)
+    }
+
+    /// The look the bar actually draws for a saved value: a hidden look, or
+    /// a beta look while beta features are off, draws `DEFAULT`. The saved
+    /// value itself is never rewritten here.
+    pub fn effective(id: &str, beta_on: bool) -> &str {
+        if is_hidden(id) || (is_beta(id) && !beta_on) {
+            DEFAULT
+        } else {
+            id
+        }
     }
 
     /// The look to show for a saved value: a hidden one becomes `DEFAULT`,
@@ -169,17 +204,43 @@ pub mod bar_appearances {
         use super::*;
 
         #[test]
+        fn only_the_island_holds_the_big_chat_itself() {
+            assert!(owns_full_chat(DYNAMIC));
+            for look in [
+                FLOATING, APP, VOICE_AI, ORB, REACT_ORB, SHADER_ORB, PERSONA, NOTCH,
+            ] {
+                assert!(!owns_full_chat(look), "{look} has no big chat of its own");
+            }
+        }
+
+        #[test]
         fn hidden_looks_are_not_offered_and_resolve_to_the_default() {
-            assert_eq!(DEFAULT, FLOATING);
-            for id in [APP, VOICE_AI] {
+            assert_eq!(DEFAULT, DYNAMIC);
+            for id in [FLOATING, APP, VOICE_AI] {
                 assert!(is_hidden(id), "{id} should be hidden");
                 assert_eq!(resolve(id), DEFAULT);
             }
-            for id in [FLOATING, DYNAMIC, ORB, REACT_ORB, SHADER_ORB, PERSONA] {
+            for id in [DYNAMIC, ORB, REACT_ORB, SHADER_ORB, PERSONA, NOTCH] {
                 assert!(!is_hidden(id), "{id} should be offered");
                 assert_eq!(resolve(id), id);
             }
             assert!(!is_hidden(DEFAULT));
+        }
+
+        #[test]
+        fn presence_halo_and_notch_are_beta() {
+            for id in [DYNAMIC, PERSONA, SHADER_ORB] {
+                assert!(!is_beta(id), "{id} should be out of beta");
+                assert_eq!(effective(id, false), id);
+            }
+            for id in [ORB, REACT_ORB, NOTCH] {
+                assert!(is_beta(id), "{id} should be beta");
+                assert_eq!(effective(id, false), DEFAULT);
+                assert_eq!(effective(id, true), id);
+            }
+            assert_eq!(effective(DYNAMIC, false), DYNAMIC);
+            assert_eq!(effective(APP, true), DEFAULT);
+            assert_eq!(effective(FLOATING, true), DEFAULT);
         }
     }
 }
@@ -237,6 +298,22 @@ pub mod agent_status {
     pub const RESPONSE: &str = "response";
 }
 
+/// Where `bar-ladder` asks the bar to climb to. Escape walks Juno down one
+/// rung at a time (big chat, floating chat, idle bar, hidden) and the Dock and
+/// tray icons walk her back up; see `window_management::climb_step`.
+pub mod ladder_steps {
+    /// Shown from hidden: open the small text input, ready to type.
+    pub const COMPOSER: &str = "composer";
+    /// Open the floating chat.
+    pub const FLOATING: &str = "floating";
+    /// One rung up from wherever the bar is: the idle bar or the text input
+    /// opens the floating chat, the floating chat opens the big chat.
+    pub const NEXT: &str = "next";
+    /// Open the big chat. Sent instead of opening the chat window when the
+    /// look holds the big chat itself (`bar_appearances::owns_full_chat`).
+    pub const FULL: &str = "full";
+}
+
 /// UI interaction types
 /// These values are used by the frontend UI interaction handlers
 pub mod interaction_types {
@@ -247,7 +324,6 @@ pub mod interaction_types {
     pub const INPUT: &str = "input";
     pub const SUBMIT: &str = "submit";
     pub const ESCAPE: &str = "escape";
-    pub const ENTER: &str = "enter";
     pub const INPUT_CHANGE: &str = "input_change";
     pub const INITIALIZE: &str = "initialize";
     pub const SET_CLICK_THROUGH: &str = "set_click_through";
@@ -343,6 +419,7 @@ pub mod standard_resolutions {
         [
             Provider::Anthropic,
             Provider::ClaudeCli,
+            Provider::Copilot,
             Provider::OpenAI,
             Provider::Gemini,
         ]

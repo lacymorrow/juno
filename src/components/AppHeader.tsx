@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 
 // Type for view state
-export type AppView = "chat" | "devtools" | "permissions" | "history";
+export type AppView = "chat" | "devtools" | "history";
 
 interface AppHeaderProps {
   serverStatus: "connected" | "connecting" | "error";
@@ -111,9 +111,8 @@ export function AppHeader({
             )}
           </>
         )}
-        {/* Back Button - show for devtools, permissions, history views */}
+        {/* Back Button - show for devtools and history views */}
         {(currentView === "devtools" ||
-          currentView === "permissions" ||
           currentView === "history") && (
           <Button
             variant="ghost"

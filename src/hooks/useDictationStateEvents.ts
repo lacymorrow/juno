@@ -14,7 +14,6 @@ interface DictationStateChangeEvent {
 interface UseDictationStateEventsProps {
   onStateChanged?: (event: DictationStateChangeEvent) => void;
   onForceReset?: (reason: string) => void;
-  onInputChanged?: (state: any) => void;
 }
 
 /**
@@ -24,7 +23,6 @@ interface UseDictationStateEventsProps {
 export function useDictationStateEvents({
   onStateChanged,
   onForceReset,
-  onInputChanged,
 }: UseDictationStateEventsProps) {
   useEffect(() => {
     let mounted = true;
@@ -37,7 +35,9 @@ export function useDictationStateEvents({
           EVENTS.DICTATION_STATE_CHANGED,
           (event) => {
             if (mounted) {
-              console.log("[Dictation State] State changed:", event.payload);
+              console.log(
+                `[Dictation State] State changed: ${event.payload.previous_state} -> ${event.payload.new_state} (${event.payload.reason})`,
+              );
               onStateChanged(event.payload);
             }
           }
@@ -52,23 +52,8 @@ export function useDictationStateEvents({
           EVENTS.DICTATION_STATE_FORCE_RESET,
           (event) => {
             if (mounted) {
-              console.log("[Dictation State] Force reset:", event.payload);
+              console.log(`[Dictation State] Force reset: ${event.payload}`);
               onForceReset(event.payload);
-            }
-          }
-        );
-        if (mounted) unlisteners.push(unlisten);
-        else safeCleanupEventListener(unlisten);
-      }
-
-      // Listen for input state changes
-      if (onInputChanged) {
-        const unlisten = await listen<any>(
-          EVENTS.DICTATION_STATE_INPUT_CHANGED,
-          (event) => {
-            if (mounted) {
-              console.log("[Dictation State] Input changed:", event.payload);
-              onInputChanged(event.payload);
             }
           }
         );
@@ -88,5 +73,5 @@ export function useDictationStateEvents({
         safeCleanupEventListener(unlisten);
       });
     };
-  }, [onStateChanged, onForceReset, onInputChanged]);
+  }, [onStateChanged, onForceReset]);
 }

@@ -1,4 +1,5 @@
 import { UI } from "@/lib/constants.generated";
+import { turnActivityFields } from "@/lib/stepActivity";
 import type { ChatMessage } from "@/types/chat";
 
 /**
@@ -288,8 +289,8 @@ export function lineFor(input: LineInput): Line | null {
       return { text: input.question || "Sending", tone: "dim" };
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      if (input.runningTool) return { text: `Juno runs ${input.runningTool}`, tone: "direction" };
-      return { text: input.question || "Working", tone: "dim" };
+      if (input.runningTool) return { text: input.runningTool, tone: "direction" };
+      return { text: input.question || "Thinking…", tone: "dim" };
     case UI.BAR_STATES_FINISHING:
     case UI.BAR_STATES_SUCCESS:
       return { text: "Done", tone: "plain" };
@@ -418,6 +419,13 @@ export interface Script {
   directions: Direction[];
   /** A tool running right now, described for the work line. */
   runningTool: string | null;
+  /** When the running step's request arrived, for its clock. */
+  startedAt: number | null;
+  /** "Thought for Ns", between the thinking and the first step. */
+  lastThought: string | null;
+  /** A step that failed with nothing started after it. */
+  failedTool: string | null;
+  failedAt: number | null;
 }
 
 function toolText(m: ChatMessage): string {
@@ -439,7 +447,6 @@ export function scriptFor(messages: ChatMessage[]): Script {
   const question = start >= 0 ? messages[start].content : "";
   let answer: ChatMessage | null = null;
   let approval: ChatMessage | null = null;
-  let runningTool: string | null = null;
   const directions: Direction[] = [];
   for (let i = start + 1; i < messages.length; i += 1) {
     const m = messages[i];
@@ -452,15 +459,13 @@ export function scriptFor(messages: ChatMessage[]): Script {
         approval = m;
         directions.push({ kind: "approval", text, message: m });
       } else if (m.success === undefined && m.approval_state !== "denied") {
-        runningTool = text;
         directions.push({ kind: "running", text, message: m });
       } else {
-        runningTool = null;
         directions.push({ kind: "done", text, message: m });
       }
     }
   }
-  return { question, answer, approval, directions, runningTool };
+  return { question, answer, approval, directions, ...turnActivityFields(messages, start) };
 }
 
 /** A stable identity for an answer, so a new one can be told from growth of the old. */

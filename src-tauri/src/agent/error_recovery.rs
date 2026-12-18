@@ -945,6 +945,8 @@ impl ErrorRecoveryManager {
             AgentError::ToolError(_) => ErrorPattern::ElementNotFound,
             AgentError::InputError(_) => ErrorPattern::InvalidInput,
             AgentError::ConfigurationError(_) => ErrorPattern::InvalidInput,
+            // A signed-out or missing CLI is the same class: no retry fixes it, a button does.
+            AgentError::CliSetup { .. } => ErrorPattern::InvalidInput,
             _ => ErrorPattern::Unknown(error_message),
         }
     }

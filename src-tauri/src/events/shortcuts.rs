@@ -156,9 +156,27 @@ pub fn handle_stop_key_event(app: &AppHandle, pressed: bool) {
 
     let app_handle_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        // A dictation open on top of a running agent is the layer Escape
-        // takes off first; the run keeps going (see `escape_scope`).
+        // An open dictation is the newest layer, whatever window is in front:
+        // it is a live microphone opened from a hotkey on top of everything
+        // else, Settings included. It comes off first (or the newer run above
+        // it does; see `escape_scope`). Checked before Settings because
+        // Settings used to take every press while it was focused, and when
+        // something inside it held Escape the window did not close either:
+        // ten presses in a row reached nothing and the microphone stayed open
+        // (juno-2026-10-17.log, 20:04:59 to 20:05:03).
         if crate::commands::dictation::escape_spent_on_dictation(&app_handle_clone).await {
+            return;
+        }
+
+        // Settings in front of the person is the top of the stack: the window
+        // closes on this press itself, and the work underneath waits for the
+        // next. Read here, off the monitor's callback, like every window query.
+        let settings_focused = app_handle_clone
+            .get_webview_window(crate::constants::window_labels::SETTINGS)
+            .and_then(|window| window.is_focused().ok())
+            .unwrap_or(false);
+        if settings_focused {
+            info!("[Escape Key] Settings is in front - it takes this press");
             return;
         }
 
@@ -273,6 +291,12 @@ pub mod recognizer {
     /// a question something else already answers.
     pub fn on_press(key: &str, gestures: KeyGestures, session: Option<TriggerTarget>) -> Decision {
         with(key, |s| {
+            // A key cannot go down twice without coming up. A swallow still
+            // pending here means the release it was set for never reached
+            // the recognizer (a bar voice query or onboarding took it first),
+            // and left standing it would eat the next real tap.
+            s.swallow_release = false;
+
             // A tap session is running: the next press of that key stops it on
             // the down edge, and its release is swallowed.
             if let Some(target) = session {
@@ -409,6 +433,20 @@ pub mod recognizer {
                 "the stop happened on the down edge"
             );
             // And the swallow was spent: the next release is an ordinary tap.
+            assert_eq!(on_release(key, g), Decision::Tap(Dictation));
+        }
+
+        #[test]
+        fn a_swallow_whose_release_was_lost_does_not_eat_the_next_tap() {
+            let key = "lost-release";
+            forget(key);
+            let g = tap_only(Dictation);
+
+            // The stop press arms a swallow, but the release never arrives
+            // (a bar voice query consumed it before the recognizer).
+            assert_eq!(on_press(key, g, Some(Dictation)), Decision::Tap(Dictation));
+            // The next press is a fresh gesture, and its release a real tap.
+            assert_eq!(on_press(key, g, None), Decision::Ignore);
             assert_eq!(on_release(key, g), Decision::Tap(Dictation));
         }
 
@@ -601,6 +639,22 @@ fn perform(app: &AppHandle, decision: recognizer::Decision) {
 }
 
 fn start_hold(app: &AppHandle, target: TriggerTarget) {
+    // The press, as early as Juno can see it: before the hold-edge queue, so
+    // the queue's own hop is inside the measurement rather than ahead of it.
+    // Every stage after this is timed from here (see
+    // `tauri_plugin_voice_transcription::capture_timing`).
+    match target {
+        TriggerTarget::Dictation => {
+            tauri_plugin_voice_transcription::capture_timing::press();
+        }
+        // The agent hold opens a microphone too, and it is not what this
+        // measures. Close any press still waiting so its stages cannot be
+        // credited to this one. The only caller that wants "whichever capture
+        // is open": this press does not know the id of the one it ends.
+        TriggerTarget::Agent => {
+            tauri_plugin_voice_transcription::capture_timing::finish_any("agent_press")
+        }
+    }
     hold_edges::enqueue(app, hold_edges::HoldEdge::Press(target));
 }
 
@@ -675,7 +729,7 @@ mod hold_edges {
     async fn run(app: &AppHandle, edge: HoldEdge) {
         match edge {
             HoldEdge::Press(TriggerTarget::Agent) => {
-                crate::agent_monitor::on_agent_input_pressed().await;
+                crate::agent_monitor::on_agent_input_pressed(app).await;
             }
             HoldEdge::Press(TriggerTarget::Dictation) => {
                 crate::dictation_monitor::on_dictation_input_pressed(app).await;
@@ -744,10 +798,7 @@ fn handle_dictation_tap_mode(app: &AppHandle) {
         // Immediate stop cue on the tap edge — before the async stop that waits
         // on speech-to-text finalization. Keeps tap-mode stop as responsive as
         // hold-mode release.
-        crate::commands::sound::play_cue(
-            app,
-            crate::commands::sound::SoundType::NotificationDecorative01,
-        );
+        crate::commands::sound::play_release_cue(app, state::VoiceTarget::Dictation);
 
         // Route through the same stop event as hold mode. Calling stop_dictation()
         // directly here skipped handle_dictation_stop, so no bar-state update was
@@ -759,13 +810,6 @@ fn handle_dictation_tap_mode(app: &AppHandle) {
         }
     } else {
         info!("[Dictation Input Shortcut] Tap mode - starting dictation mode transcription");
-
-        // Immediate start cue on the tap edge — before the async start that
-        // initializes audio capture.
-        crate::commands::sound::play_cue(
-            app,
-            crate::commands::sound::SoundType::NotificationAmbient,
-        );
 
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {

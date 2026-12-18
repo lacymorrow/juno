@@ -29,27 +29,6 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-/**
- * Raw names that are allowed, each with its reason. Keep this short.
- * `src/lib/ui-api.ts` and its only importer `src/components/AppBar.tsx` are
- * not rendered anywhere, and these commands are not registered in lib.rs, so
- * calling them would fail. They stay listed until that module is deleted.
- */
-const ALLOWED_RAW: Record<string, string[]> = {
-  "src/lib/ui-api.ts": [
-    "ui_get_state",
-    "ui_set_state",
-    "ui_get_config",
-    "ui_set_config",
-    "ui_resize_window",
-    "ui_move_window",
-    "ui_show_window",
-    "ui_hide_window",
-    "ui_set_click_through",
-    "ui_set_window_level",
-  ],
-};
-
 describe("constants guard", () => {
   it("calls invoke, listen and emit with constants, never a typed-out name", () => {
     // The first argument is a string literal: "x", 'x' or `x`.
@@ -60,7 +39,6 @@ describe("constants guard", () => {
       const text = read(file);
       for (const match of text.matchAll(rawCall)) {
         const name = match[4];
-        if (ALLOWED_RAW[file]?.includes(name)) continue;
         const line = text.slice(0, match.index).split("\n").length;
         offenders.push(`${file}:${line} ${match[1]}("${name}")`);
       }

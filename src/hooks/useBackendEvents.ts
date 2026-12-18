@@ -5,6 +5,8 @@ import type { ChatMessage } from "@/types/chat";
 import { EVENTS, COMMANDS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
 import { hasMixedContent } from "@/lib/mixedContent";
+import { shapeOf } from "@/lib/logShape";
+import { stepResultLine } from "@/lib/stepActivity";
 
 /** Index of the last element matching `predicate`, or -1. */
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
@@ -32,6 +34,22 @@ function insertBeforeOpenAssistant(
 	);
 	if (openBubble === -1) return [...prev, message];
 	return [...prev.slice(0, openBubble), message, ...prev.slice(openBubble)];
+}
+
+/**
+ * Close every bubble still marked as streaming.
+ *
+ * Called when the backend says the run is over (`agent-active` false,
+ * `agent-error`, `agent-stop-all`). A stream normally closes on its own
+ * `agent-stream-end`, but a run that is aborted mid-sentence may never send
+ * one, and a bubble left open has consequences: `insertBeforeOpenAssistant`
+ * keeps filing later rows in front of it, and `isCurrentReply` keeps its
+ * buttons inert for good (LAC-9617). The run has ended, so no more chunks can
+ * arrive for it; settling is display catching up with what Rust said.
+ */
+function settleOpenStreams(prev: ChatMessage[]): ChatMessage[] {
+	if (!prev.some((msg) => msg.isStreaming)) return prev;
+	return prev.map((msg) => (msg.isStreaming ? { ...msg, isStreaming: false } : msg));
 }
 
 // AX grounding audit payload emitted before each computer use click
@@ -151,13 +169,19 @@ export function useBackendEvents({
 	const hasCheckedServer = useRef(false);
 	// Single-slot buffer: ax-grounding-audit fires before tool_call_result, so we
 	// store the latest unattached audit here and consume it when the result arrives.
+	//
+	// The two are joined by nothing but their order, so an audit left here when a
+	// run ends would be attached to a later, unrelated action and label it with
+	// the wrong element. Every path that ends a run therefore discards it —
+	// agent-stopping, agent-error, agent-stop-all — synchronously, ahead of any
+	// await in those handlers.
 	const lastAxAudit = useRef<AxGroundingAuditEvent | null>(null);
 
 	// Handle backend responses via event listener.
 	// Use refs to keep the debounced function stable while always calling latest handler.
 	const backendResponseHandlerRef = useRef<(payload: BackendResponsePayload) => void>(() => {});
 	backendResponseHandlerRef.current = (payload: BackendResponsePayload) => {
-		console.log("Debounced handler executing for:", payload.query);
+		console.log(`Debounced handler executing for a ${payload.query.length}-char query`);
 		const { response } = payload;
 
 		setConversationWithPruning((prevConversation) => {
@@ -236,7 +260,9 @@ export function useBackendEvents({
 	useEventListener<BackendResponsePayload>(
 		EVENTS.SYSTEM_BACKEND_RESPONSE,
 		(payload) => {
-			console.log("Received backend-response event (raw):", payload);
+			console.log(
+				`Received backend-response event: ${payload.query.length}-char query, response ${shapeOf(payload.response)}`,
+			);
 			handleBackendResponse(payload);
 		}
 	);
@@ -245,7 +271,7 @@ export function useBackendEvents({
 	useEventListener(
 		EVENTS.SYSTEM_STATUS_UPDATE,
 		(payload) => {
-			console.log("System status update:", payload);
+			console.log("System status update:", shapeOf(payload));
 		}
 	);
 
@@ -254,6 +280,7 @@ export function useBackendEvents({
 		EVENTS.AGENT_STOPPING,
 		async () => {
 			console.log("Agent stopping event received - stopping TTS");
+			lastAxAudit.current = null; // see lastAxAudit
 			try {
 				await stopTTS((msg, level) =>
 					console.log(`[TTS-${level || "info"}] ${msg}`)
@@ -303,7 +330,27 @@ export function useBackendEvents({
 						tool_args: payload.tool_args,
 						content: payload.content || `Using tool: ${payload.tool_name}`,
 						timestamp: currentTime,
+						requested_at: currentTime,
+						...(payload.title && { title: payload.title }),
+						...(payload.tool_use_id && { tool_use_id: payload.tool_use_id }),
 					};
+					// A second request with the same id is a re-send (the title got
+					// final): update the row in place, never append a twin.
+					const existing = payload.tool_use_id
+						? prev.findIndex(
+								(msg) =>
+									msg.role === "tool_call_request" &&
+									msg.tool_use_id === payload.tool_use_id
+							)
+						: -1;
+					if (existing !== -1) {
+						const merged = [...prev];
+						const fresh = { ...newMessage } as Partial<ChatMessage>;
+						delete fresh.timestamp;
+						delete fresh.requested_at;
+						merged[existing] = { ...merged[existing], ...fresh };
+						return merged;
+					}
 				} else if (type === "tool_call_result" && payload.tool_name) {
 					// Consume the AX audit buffer for computer use tool results
 					const axAudit = payload.tool_name === "computer" ? lastAxAudit.current : null;
@@ -312,11 +359,17 @@ export function useBackendEvents({
 					const resultFields = {
 						tool_output: payload.tool_output,
 						success: payload.success,
-						result_content: payload.content ||
-							(payload.success
-								? `Tool ${payload.tool_name} executed successfully.`
-								: `Tool ${payload.tool_name} failed.`),
+						result_content: stepResultLine({
+							content: payload.content,
+							tool_output: payload.tool_output,
+							tool_name: payload.tool_name,
+							success: payload.success,
+						}),
 						screenshot_base64: payload.screenshot_base64,
+						...(payload.execution_time_ms !== undefined && {
+							duration_ms: payload.execution_time_ms,
+						}),
+						...(payload.stopped && { stopped: true }),
 						...(axAudit && {
 							ax_grounded: axAudit.ax_grounded,
 							ax_role: axAudit.ax_role,
@@ -330,13 +383,28 @@ export function useBackendEvents({
 					// adding a second row. One tool call is one thing that happened;
 					// showing the request and the result as separate messages doubled
 					// the height of every computer-use turn for no added information.
-					const pendingIndex = findLastIndex(
-						prev,
-						(msg) =>
-							msg.role === "tool_call_request" &&
-							msg.tool_name === payload.tool_name &&
-							msg.success === undefined
-					);
+					// By id when the backend sent one (a batch of the same tool
+					// would otherwise fold results into the wrong rows), else by
+					// the older heuristic: the last open request of that tool.
+					const byId = payload.tool_use_id
+						? prev.findIndex(
+								(msg) =>
+									msg.role === "tool_call_request" &&
+									msg.tool_use_id === payload.tool_use_id
+							)
+						: -1;
+					const pendingIndex =
+						byId !== -1
+							? byId
+							: payload.tool_use_id
+								? -1
+								: findLastIndex(
+										prev,
+										(msg) =>
+											msg.role === "tool_call_request" &&
+											msg.tool_name === payload.tool_name &&
+											msg.success === undefined
+									);
 
 					if (pendingIndex !== -1) {
 						const merged = [...prev];
@@ -351,6 +419,7 @@ export function useBackendEvents({
 						tool_name: payload.tool_name,
 						content: resultFields.result_content,
 						timestamp: currentTime,
+						...(payload.tool_use_id && { tool_use_id: payload.tool_use_id }),
 						...resultFields,
 					};
 				} else if (type === "generic_content" && payload.content) {
@@ -388,7 +457,12 @@ export function useBackendEvents({
 	}>(
 		EVENTS.TOOLS_APPROVAL_REQUEST,
 		(payload) => {
-			console.log("Tool approval request received (inline):", payload);
+			// Names the ask, never `tool_input`: tool input is file content, a shell
+			// command, or the MCP environment being set, and this line goes to disk
+			// (LAC-9338).
+			console.log(
+				`Tool approval request received (inline): ${payload.tool_name} ${payload.tool_id} risk=${payload.risk_level}`,
+			);
 			setConversationWithPruning((prev) => insertBeforeOpenAssistant(prev, {
 					role: "tool_call_request",
 					content: payload.description,
@@ -474,7 +548,7 @@ export function useBackendEvents({
 	useEventListener<StreamStartEvent>(
 		EVENTS.STREAMING_STREAM_START,
 		(payload) => {
-			console.log("Stream started:", payload);
+			console.log(`Stream started: ${payload.message_id}, notice=${payload.notice ?? false}`);
 			const { message_id, notice } = payload;
 
 			const streamingMessage: ChatMessage = {
@@ -528,7 +602,9 @@ export function useBackendEvents({
 	useEventListener<StreamEndEvent>(
 		EVENTS.STREAMING_STREAM_END,
 		(payload) => {
-			console.log("Stream ended:", payload);
+			console.log(
+				`Stream ended: ${payload.message_id}, ${payload.complete_text.length} chars, agent_state=${payload.agent_state ?? "none"}, is_jsx=${payload.is_jsx ?? false}`,
+			);
 			const { message_id, complete_text, agent_state, is_jsx, notice } = payload;
 
 			setConversationWithPruning((prev) =>
@@ -550,7 +626,14 @@ export function useBackendEvents({
 				})
 			);
 
-			setIsProcessing(false);
+			// A stream end closes one message, not the run. A tool-using turn
+			// ends a stream before every tool call, and settling here showed the
+			// chat idle (input open, no stop button) while the tools ran. Only a
+			// reply that carries its final state also ends the run; every run
+			// end is announced on `agent-active` below.
+			if (agent_state) {
+				setIsProcessing(false);
+			}
 		}
 	);
 
@@ -558,7 +641,7 @@ export function useBackendEvents({
 	useEventListener<{ message_id: string }>(
 		EVENTS.STREAMING_THINKING_START,
 		(payload) => {
-			console.log("Thinking stream started:", payload);
+			console.log(`Thinking stream started: ${payload.message_id}`);
 			const { message_id } = payload;
 
 			const thinkingMessage: ChatMessage = {
@@ -597,7 +680,9 @@ export function useBackendEvents({
 	useEventListener<{ message_id: string; complete_text: string }>(
 		EVENTS.STREAMING_THINKING_END,
 		(payload) => {
-			console.log("Thinking stream ended:", payload);
+			console.log(
+				`Thinking stream ended: ${payload.message_id}, ${payload.complete_text.length} chars`,
+			);
 			const { message_id, complete_text } = payload;
 
 			setConversationWithPruning((prev) => {
@@ -635,9 +720,15 @@ export function useBackendEvents({
 	}>(
 		EVENTS.AGENT_ERROR,
 		(payload) => {
-			console.log("Agent error event received:", payload);
+			// The error message is the diagnostic and is kept; `original_query` is
+			// what the user said and is not (LAC-9338).
+			console.log(
+				`Agent error event received: ${payload.agent_state}: ${payload.error_message}`,
+			);
 			const { agent_state, error_message } = payload;
 
+			lastAxAudit.current = null; // see lastAxAudit
+			setConversationWithPruning(settleOpenStreams);
 			setIsProcessing(false);
 			addSystemMessage(`Agent ${agent_state.toLowerCase()}: ${error_message}`);
 		}
@@ -653,7 +744,9 @@ export function useBackendEvents({
 	}>(
 		EVENTS.CONTINUATION_AGENT_REQUEST,
 		(payload) => {
-			console.log("Agent continuation request received:", payload);
+			console.log(
+				`Agent continuation request received: ${payload.request_id}, step ${payload.current_step}/${payload.max_steps}`,
+			);
 			const { request_id, current_step, max_steps } = payload;
 
 			setConversationWithPruning((prev) => [
@@ -669,25 +762,36 @@ export function useBackendEvents({
 		}
 	);
 
-	// Listen for agent continuation responses
+	// Settle the Stop / Continue row however the question ended.
+	//
+	// Rust emits this for every outcome: an answer from this window or the
+	// other one, Escape while the question was waiting, the timeout, and a
+	// press on a question that had already ended. Before that it fired only
+	// for an answer, so a row the person never answered kept its two live
+	// buttons for the rest of the conversation and a press on them went
+	// nowhere. The row itself is the feedback (Stopped, Continued); the
+	// system lines this used to append said the same thing a second time.
 	useEventListener<{
 		request_id: string;
 		approved: boolean;
-		additional_steps?: number;
+		additional_steps?: number | null;
+		reason?: string;
 	}>(
 		EVENTS.CONTINUATION_AGENT_RESPONSE,
 		(payload) => {
-			console.log("Agent continuation response received:", payload);
-			const { approved, additional_steps } = payload;
-
-			if (approved) {
-				const steps = additional_steps || 20;
-				addSystemMessage(
-					`✅ Agent continuation approved (+${steps} steps). Resuming execution...`
-				);
-			} else {
-				addSystemMessage("❌ Agent continuation denied. Execution stopped.");
-			}
+			console.log(
+				`Agent continuation resolved: ${payload.request_id}, approved=${payload.approved}, reason=${payload.reason ?? "answered"}`,
+			);
+			const { request_id, approved } = payload;
+			if (!request_id) return;
+			setConversationWithPruning((prev) =>
+				prev.map((msg) =>
+					msg.continuation_request_id === request_id &&
+					(msg.continuation_state ?? "pending") === "pending"
+						? { ...msg, continuation_state: approved ? "continued" : "stopped" }
+						: msg,
+				),
+			);
 		}
 	);
 
@@ -696,6 +800,8 @@ export function useBackendEvents({
 		EVENTS.AGENT_STOP_ALL,
 		async () => {
 			console.log("Agent stop all event received - performing comprehensive UI cleanup");
+			lastAxAudit.current = null; // see lastAxAudit
+			setConversationWithPruning(settleOpenStreams);
 			try {
 				await stopTTS((msg, level) =>
 					console.log(`[Agent Stop All TTS-${level || "info"}] ${msg}`)
@@ -712,7 +818,9 @@ export function useBackendEvents({
 	useEventListener<DictationStateChangeEvent>(
 		EVENTS.DICTATION_STATE_CHANGED,
 		(payload) => {
-			console.log("Dictation state changed:", payload);
+			console.log(
+				`Dictation state changed: ${payload.previous_state} -> ${payload.new_state} (${payload.reason}, ${payload.component})`,
+			);
 		}
 	);
 
@@ -720,11 +828,15 @@ export function useBackendEvents({
 	// (typed, voice, bar, rendered component, cloud, scheduled). This is the
 	// only place a user message enters the conversation and the only place
 	// processing switches on, so every source looks identical to the user.
-	useEventListener<{ content: string; timestamp: number }>(
+	useEventListener<{ content: string; timestamp: number; images?: string[] | null }>(
 		EVENTS.MESSAGES_USER_MESSAGE_SUBMITTED,
 		(payload) => {
-			console.log("User message submitted event received:", payload);
-			const { content, timestamp } = payload;
+			// A length, not the message: this is what the user said, and images
+			// arrive base64-encoded (LAC-9338).
+			console.log(
+				`User message submitted event received: ${payload.content.length} chars, ${payload.images?.length ?? 0} images`,
+			);
+			const { content, timestamp, images } = payload;
 
 			setConversationWithPruning((prev) => [
 				...prev,
@@ -732,6 +844,7 @@ export function useBackendEvents({
 					role: "user",
 					content,
 					timestamp,
+					...(images && images.length > 0 ? { images } : {}),
 				}
 			]);
 			setIsProcessing(true);
@@ -747,10 +860,15 @@ export function useBackendEvents({
 	// arriving mid-run switched the chat surface out of "working" while the
 	// agent kept going. The microphone now announces itself on
 	// `agent-capture-active`, which this hook deliberately does not listen to.
+	//
+	// The start counts too. A query sent while a run is going ends that run,
+	// and its `false` lands after the new query switched processing on; the
+	// new run's `true` is what puts the chat back to working.
 	useEventListener<boolean>(EVENTS.AGENT_ACTIVE, (active) => {
-		if (!active) {
-			setIsProcessing(false);
-		}
+		// Every run end is announced here, so this is where a stream the run
+		// never closed gets closed (see settleOpenStreams).
+		if (!active) setConversationWithPruning(settleOpenStreams);
+		setIsProcessing(active);
 	});
 }
 

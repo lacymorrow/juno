@@ -1,51 +1,24 @@
 /**
  * Interactive components for agent JSX responses.
  *
- * These components allow agent-rendered UI to trigger actions:
- * - ActionButton: Invoke a whitelisted Tauri command
  * - QueryButton: Submit a new query to the agent
- * - OpenButton: Open a URL or file path
+ * - OpenButton: Open a URL, file path or app
  * - CopyButton: Copy text to clipboard
+ * - Actions: the row they sit in, at most one primary
  *
- * Security: Only whitelisted commands can be invoked.
+ * All three are the shadcn `Button` at `size="card"` (24px, no icon), so they
+ * take their colours from the Mac tokens. `primary` is the blue one.
  * Components are registered in availableComponents for react-jsx-parser.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
+import { Button } from "@/components/ui/button";
+import { useReplyIsCurrent } from "@/components/ui/reply-context";
 import { cn } from "@/lib/utils";
+import { shapeOf } from "@/lib/logShape";
 import { COMMANDS } from "@/lib/constants.generated";
-import { useState, useCallback, useEffect, useRef } from "react";
-import {
-  ExternalLink,
-  Play,
-  Copy,
-  Check,
-  Loader2,
-  MessageSquare,
-  FolderOpen,
-  Terminal,
-} from "lucide-react";
-
-// ============================================================
-// Security: Command validation
-// ============================================================
-
-const ALLOWED_COMMANDS = new Set<string>([
-  COMMANDS.DESKTOP_OPEN_URL,
-  COMMANDS.DESKTOP_OPEN_APPLICATION,
-  COMMANDS.SCREENSHOTS_CAPTURE_SCREENSHOT,
-  COMMANDS.AGENT_SUBMIT_QUERY,
-  COMMANDS.AGENT_DISPATCH_QUERY,
-  COMMANDS.UTILS_GET_CLIPBOARD,
-  COMMANDS.UTILS_SET_CLIPBOARD,
-  COMMANDS.MEDIA_CONTROL,
-  COMMANDS.MEDIA_GET_STATE,
-]);
-
-function isCommandAllowed(command: string): boolean {
-  return ALLOWED_COMMANDS.has(command);
-}
+import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
 
 /**
  * Dispatch a query on behalf of an agent-rendered component.
@@ -55,8 +28,17 @@ function isCommandAllowed(command: string): boolean {
  * submitting state, and the promise resolves once the query is accepted
  * rather than after the entire agent run.
  */
-async function dispatchQuery(query: string): Promise<void> {
-  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, { query });
+export async function dispatchQuery(
+  query: string,
+  conversation?: string | null,
+  retryId?: string | null,
+): Promise<void> {
+  // `conversation` and `retryId` are only sent when a card names them, so the plain call stays `{ query }`.
+  await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
+    query,
+    ...(conversation ? { conversation } : {}),
+    ...(retryId ? { retryId } : {}),
+  });
 }
 
 /**
@@ -82,112 +64,30 @@ function useStatusResetTimer(reset: () => void) {
 }
 
 // ============================================================
-// ActionButton — invoke a whitelisted Tauri command
+// Actions: the row the buttons sit in
 // ============================================================
 
-interface ActionButtonProps {
-  /** The Tauri command to invoke */
-  command: string;
-  /** Arguments to pass to the command (JSON-serializable) */
-  args?: Record<string, unknown>;
-  /** Button label */
-  label?: string;
-  /** Visual variant */
-  variant?: "default" | "outline" | "ghost" | "destructive";
-  /** Size */
-  size?: "sm" | "default" | "lg";
-  /** Optional icon name */
-  icon?: string;
-  /** Additional CSS classes */
-  className?: string;
-}
-
-const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
-  play: Play,
-  terminal: Terminal,
-  folder: FolderOpen,
-  link: ExternalLink,
-  copy: Copy,
-  message: MessageSquare,
-};
-
-export function ActionButton({
-  command,
-  args,
-  label = "Run",
-  variant = "outline",
-  size = "sm",
-  icon,
-  className,
-}: ActionButtonProps) {
-  const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const handleClick = useCallback(async () => {
-    setStatus("loading");
-    setErrorMsg(null);
-
-    try {
-      if (isCommandAllowed(command)) {
-        await invoke(command, args || {});
-      } else {
-        const query = args && Object.keys(args).length > 0
-          ? `${command} ${JSON.stringify(args)}`
-          : command.replace(/_/g, " ");
-        await dispatchQuery(query);
-      }
-      setStatus("success");
-      setTimeout(() => setStatus("idle"), 2000);
-    } catch (err) {
-      setStatus("error");
-      setErrorMsg(String(err));
-      setTimeout(() => setStatus("idle"), 3000);
+/**
+ * A row of buttons. Left-aligned under prose, right-aligned in a card footer.
+ * Only the first `primary` stays primary: a card has one main action.
+ */
+export function Actions({ children, className }: { children?: React.ReactNode; className?: string }) {
+  let seenPrimary = false;
+  const items = Children.map(children, (child) => {
+    if (!isValidElement<{ primary?: boolean }>(child) || !child.props.primary) return child;
+    if (!seenPrimary) {
+      seenPrimary = true;
+      return child;
     }
-  }, [command, args]);
-
-  const Icon = icon ? ICON_MAP[icon] : null;
-
-  const variantClasses = {
-    default: "bg-primary text-primary-foreground hover:bg-primary/90",
-    outline: "border border-input bg-background hover:bg-accent hover:text-accent-foreground",
-    ghost: "hover:bg-accent hover:text-accent-foreground",
-    destructive: "bg-destructive text-destructive-foreground hover:bg-destructive/90",
-  };
-
-  const sizeClasses = {
-    sm: "h-7 px-2.5 text-xs",
-    default: "h-8 px-3 text-sm",
-    lg: "h-9 px-4 text-sm",
-  };
+    return cloneElement(child, { primary: false });
+  });
 
   return (
-    <div className="inline-flex flex-col items-start">
-      <button
-        onClick={handleClick}
-        disabled={status === "loading"}
-        className={cn(
-          "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          "disabled:pointer-events-none disabled:opacity-50",
-          variantClasses[variant],
-          sizeClasses[size],
-          className,
-        )}
-      >
-        {status === "loading" ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : status === "success" ? (
-          <Check className="h-3 w-3 text-green-500" />
-        ) : Icon ? (
-          <Icon className="h-3 w-3" />
-        ) : null}
-        {status === "success" ? "Done" : label}
-      </button>
-      {status === "error" && errorMsg && (
-        <span className="text-[10px] text-destructive mt-0.5 max-w-[200px] truncate">
-          {errorMsg}
-        </span>
-      )}
+    <div
+      data-slot="actions"
+      className={cn("flex flex-wrap items-center gap-2 [[data-slot=card-footer]_&]:justify-end", className)}
+    >
+      {items}
     </div>
   );
 }
@@ -196,34 +96,37 @@ export function ActionButton({
 // QueryButton — submit a new query to the agent
 // ============================================================
 
-interface QueryButtonProps {
+interface ButtonCommonProps {
+  /** The one main action of the card or row. */
+  primary?: boolean;
+  /** Older answers pass a variant or size; the card button has one of each. */
+  variant?: string;
+  size?: string;
+  className?: string;
+}
+
+interface QueryButtonProps extends ButtonCommonProps {
   /** The query to submit */
   query: string;
   /** Button label */
   label?: string;
-  /** Visual variant */
-  variant?: "default" | "outline" | "ghost";
-  /** Size */
-  size?: "sm" | "default" | "lg";
-  /** Additional CSS classes */
-  className?: string;
 }
 
-export function QueryButton({
-  query,
-  label,
-  variant = "outline",
-  size = "sm",
-  className,
-}: QueryButtonProps) {
+export function QueryButton({ query, label, primary, className }: QueryButtonProps) {
   const [status, setStatus] = useState<"idle" | "loading" | "sent" | "error">("idle");
   const resetToIdle = useCallback(() => setStatus("idle"), []);
   const scheduleReset = useStatusResetTimer(resetToIdle);
+  // A follow-up only makes sense under the reply it follows up. Once the
+  // conversation has moved past that reply the button goes inert: it stays
+  // where it was, so the record reads the same, but a press does nothing and
+  // cannot end whatever run is going now.
+  const current = useReplyIsCurrent();
 
   const handleClick = useCallback(async () => {
     setStatus("loading");
     try {
       await dispatchQuery(query);
+      // The new user message appearing is the feedback; the button just comes back.
       setStatus("sent");
       scheduleReset(1500);
     } catch (err) {
@@ -233,40 +136,54 @@ export function QueryButton({
     }
   }, [query, scheduleReset]);
 
-  const variantClasses = {
-    default: "bg-primary text-primary-foreground hover:bg-primary/90",
-    outline: "border border-input bg-background hover:bg-accent hover:text-accent-foreground",
-    ghost: "hover:bg-accent hover:text-accent-foreground",
-  };
-
-  const sizeClasses = {
-    sm: "h-7 px-2.5 text-xs",
-    default: "h-8 px-3 text-sm",
-    lg: "h-9 px-4 text-sm",
-  };
-
   return (
-    <button
-      onClick={handleClick}
-      disabled={status === "loading"}
-      className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        "disabled:pointer-events-none disabled:opacity-50",
-        variantClasses[variant],
-        sizeClasses[size],
-        className,
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={!current || status === "loading"}
+        data-state={current ? undefined : "superseded"}
+        className={className}
+      >
+        {label || query}
+      </Button>
+      {status === "error" && (
+        <span className="text-[11px] text-muted-foreground">Could not send that. Try again.</span>
       )}
-    >
-      {status === "loading" ? (
-        <Loader2 className="h-3 w-3 animate-spin" />
-      ) : status === "sent" ? (
-        <Check className="h-3 w-3 text-green-500" />
-      ) : (
-        <MessageSquare className="h-3 w-3" />
-      )}
-      {label || query}
-    </button>
+    </span>
+  );
+}
+
+// ============================================================
+// InertButton — a bare <Button> the model wrote, bound to nothing
+// ============================================================
+
+/**
+ * The registry used to hand the model the raw shadcn Button. Nothing can be
+ * wired to it from markup, so every one it wrote was a button that did
+ * nothing when pressed: the dead-control defect. It still renders, so an
+ * answer that leaned on it keeps its words and its shape, but it is disabled,
+ * and it never takes a click. The working buttons are QueryButton, OpenButton
+ * and CopyButton.
+ *
+ * It takes only `children` and `className`. A `variant`, `size` or `onClick`
+ * the model wrote is dropped on purpose: a disabled control has one look, and
+ * a handler from markup was never real.
+ */
+export function InertButton({
+  children,
+  className,
+}: {
+  children?: React.ReactNode;
+  className?: string;
+  [prop: string]: unknown;
+}) {
+  return (
+    <Button type="button" size="card" variant="secondary" disabled data-state="inert" className={className}>
+      {children}
+    </Button>
   );
 }
 
@@ -274,7 +191,7 @@ export function QueryButton({
 // OpenButton — open a URL or file path
 // ============================================================
 
-interface OpenButtonProps {
+interface OpenButtonProps extends ButtonCommonProps {
   /** URL to open in default browser */
   url?: string;
   /** File path to open — converted to file:// URL */
@@ -283,23 +200,9 @@ interface OpenButtonProps {
   app?: string;
   /** Button label */
   label?: string;
-  /** Visual variant */
-  variant?: "default" | "outline" | "ghost";
-  /** Size */
-  size?: "sm" | "default" | "lg";
-  /** Additional CSS classes */
-  className?: string;
 }
 
-export function OpenButton({
-  url,
-  path,
-  app,
-  label,
-  variant = "outline",
-  size = "sm",
-  className,
-}: OpenButtonProps) {
+export function OpenButton({ url, path, app, label, primary, className }: OpenButtonProps) {
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
 
   const handleClick = useCallback(async () => {
@@ -330,40 +233,194 @@ export function OpenButton({
   const target = app || path || url || "";
   const displayLabel = label || (app ? app : path ? path.split("/").pop() : target);
 
-  const variantClasses = {
-    default: "bg-primary text-primary-foreground hover:bg-primary/90",
-    outline: "border border-input bg-background hover:bg-accent hover:text-accent-foreground",
-    ghost: "hover:bg-accent hover:text-accent-foreground",
-  };
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "loading"}
+        className={className}
+      >
+        {displayLabel}
+      </Button>
+      {status === "error" && (
+        <span className="text-[11px] text-muted-foreground">Could not open that.</span>
+      )}
+    </span>
+  );
+}
 
-  const sizeClasses = {
-    sm: "h-7 px-2.5 text-xs",
-    default: "h-8 px-3 text-sm",
-    lg: "h-9 px-4 text-sm",
-  };
+// ============================================================
+// CliSetupButton — sign in to, or install, the AI tool (LAC-9324)
+// ============================================================
+
+interface CliSetupButtonProps extends ButtonCommonProps {
+  /** Which tool: "claude" or "codex" */
+  tool: string;
+  /**
+   * Accepted so model-authored JSX still parses, and ignored: a model can write
+   * any value here. The text comes from the tool's state, read in Rust (LAC-10048).
+   */
+  problem?: string;
+  /** Accepted so model-authored JSX still parses, and ignored, like `problem`. */
+  label?: string;
+  /** Id of the refused message to send again. Without a known one nothing is sent. */
+  retry?: string;
+}
+
+type CliSetupOutcome =
+  | { ready: { retry: string | null; conversation: string | null } }
+  | "still_signed_out"
+  | "install_failed"
+  | "busy";
+
+/**
+ * What `cli_setup_status` reads from the tool itself. `busy`: another card is
+ * setting the tool up. `unknown`: the sign-in check stalled, so the card says
+ * the neutral "Set up" and stays pressable; a press signs in and re-verifies
+ * (LAC-10166).
+ */
+type CliStatus = "missing" | "signed_out" | "ready" | "busy" | "unknown";
+
+const CLI_STATUSES: readonly string[] = ["missing", "signed_out", "ready", "busy", "unknown"];
+
+/** How often a card waiting on another card's setup asks again. */
+const BUSY_RECHECK_MS = 2000;
+
+/**
+ * Display only: Rust installs the tool or runs its sign-in, waits for the
+ * browser, reads the sign-in state from the tool, and hands back the message
+ * to send again. This button just asks and sends it.
+ *
+ * The text comes from the tool's state as Rust reads it (`cli_setup_status`),
+ * never from the `problem` or `label` props. A model-authored reply can render
+ * this component and write any props, and must not be able to call an install
+ * button "Sign in" or "Continue" (LAC-9836, LAC-10048). Until the state is
+ * known, or if it cannot be read, the button says the neutral "Set up".
+ */
+export function CliSetupButton({ tool, retry, primary, className }: CliSetupButtonProps) {
+  const [status, setStatus] = useState<"idle" | "working" | "retry">("idle");
+  const [hint, setHint] = useState("");
+  const [cliStatus, setCliStatus] = useState<CliStatus | null>(null);
+
+  // Only the newest probe may set the state: a slow mount probe must not
+  // overwrite the post-press one, and nothing in flight lands after unmount (LAC-10065).
+  const probeSeq = useRef(0);
+  // A press can end after the card unmounts; its follow-up probe and state
+  // updates must not run then (LAC-10076).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // `fresh` skips the shared read cards take on mount (LAC-10071): after a
+  // press the label must reflect what the press changed.
+  const probe = useCallback(async (fresh: boolean) => {
+    if (!mounted.current) return;
+    const seq = ++probeSeq.current;
+    let next: CliStatus | null = null;
+    try {
+      const read = await invoke<unknown>(COMMANDS.AGENT_CLI_SETUP_STATUS, { tool, fresh });
+      next = typeof read === "string" && CLI_STATUSES.includes(read) ? (read as CliStatus) : null;
+    } catch {
+      next = null;
+    }
+    if (mounted.current && seq === probeSeq.current) setCliStatus(next);
+  }, [tool]);
+
+  useEffect(() => {
+    void probe(false);
+    return () => {
+      probeSeq.current++;
+    };
+  }, [probe]);
+
+  const missing = cliStatus === "missing";
+  const signedOut = cliStatus === "signed_out";
+  // Another card is setting this tool up. Wait for it instead of offering a
+  // press that could only answer "Already working on it."
+  const busy = cliStatus === "busy";
+
+  // An interval, not a timeout: a re-read that answers `busy` again sets the
+  // same value, which does not re-render, so a timeout would never re-arm
+  // (LAC-10166). Only `busy` polls; `unknown` waits for a press.
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => void probe(false), BUSY_RECHECK_MS);
+    return () => clearInterval(timer);
+  }, [busy, probe]);
+
+  const handleClick = useCallback(async () => {
+    setStatus("working");
+    try {
+      const outcome = await invoke<CliSetupOutcome>(COMMANDS.AGENT_CLI_SETUP_RUN, {
+        tool,
+        retry: retry ?? null,
+      });
+      if (!mounted.current) return;
+      if (typeof outcome === "object" && "ready" in outcome) {
+        setStatus("idle");
+        if (outcome.ready.retry) {
+          try {
+            await dispatchQuery(outcome.ready.retry, outcome.ready.conversation, retry);
+          } catch (err) {
+            if (!mounted.current) return;
+            // The backend kept the message; the same card can send it again.
+            // Length only: the error text can quote the message.
+            console.warn("CliSetupButton: send failed", shapeOf(err));
+            // Matches `CONVERSATION_GONE` in conversations.rs.
+            setHint(
+              err === "conversation_gone"
+                ? "That conversation is gone."
+                : "Couldn't send your message. Try again.",
+            );
+            setStatus("retry");
+          }
+        }
+        return;
+      }
+      setHint(
+        outcome === "install_failed"
+          ? "That didn't install. Try again."
+          : outcome === "busy"
+            ? "Already working on it."
+            : "Not signed in yet. Try again.",
+      );
+      setStatus("retry");
+    } catch (err) {
+      console.warn("CliSetupButton: setup failed", shapeOf(err));
+      if (!mounted.current) return;
+      setHint("That didn't finish. Try again.");
+      setStatus("retry");
+    } finally {
+      // The press may have installed without signing in: say what is left.
+      void probe(true);
+    }
+  }, [tool, retry, probe]);
 
   return (
-    <button
-      onClick={handleClick}
-      disabled={status === "loading"}
-      className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        "disabled:pointer-events-none disabled:opacity-50",
-        variantClasses[variant],
-        sizeClasses[size],
-        className,
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "working" || busy}
+        className={className}
+      >
+        {status === "working" || busy
+          ? missing ? "Installing…" : signedOut ? "Waiting for sign in…" : "Setting up…"
+          : missing ? "Install" : signedOut ? "Sign in" : "Set up"}
+      </Button>
+      {status === "retry" && (
+        <span className="text-[11px] text-muted-foreground">{hint}</span>
       )}
-    >
-      {status === "loading" ? (
-        <Loader2 className="h-3 w-3 animate-spin" />
-      ) : path ? (
-        <FolderOpen className="h-3 w-3" />
-      ) : (
-        <ExternalLink className="h-3 w-3" />
-      )}
-      {displayLabel}
-    </button>
+    </span>
   );
 }
 
@@ -371,67 +428,49 @@ export function OpenButton({
 // CopyButton — copy text to clipboard
 // ============================================================
 
-interface CopyButtonProps {
+interface CopyButtonProps extends ButtonCommonProps {
   /** Text to copy */
   text: string;
   /** Button label */
   label?: string;
-  /** Visual variant */
-  variant?: "default" | "outline" | "ghost";
-  /** Size */
-  size?: "sm" | "default" | "lg";
-  /** Additional CSS classes */
-  className?: string;
 }
 
-export function CopyButton({
-  text,
-  label = "Copy",
-  variant = "outline",
-  size = "sm",
-  className,
-}: CopyButtonProps) {
+export function CopyButton({ text, label = "Copy", primary, className }: CopyButtonProps) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleClick = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1500);
     } catch (err) {
       console.error("CopyButton: Failed to copy:", err);
     }
   }, [text]);
 
-  const variantClasses = {
-    default: "bg-primary text-primary-foreground hover:bg-primary/90",
-    outline: "border border-input bg-background hover:bg-accent hover:text-accent-foreground",
-    ghost: "hover:bg-accent hover:text-accent-foreground",
-  };
-
-  const sizeClasses = {
-    sm: "h-7 px-2.5 text-xs",
-    default: "h-8 px-3 text-sm",
-    lg: "h-9 px-4 text-sm",
-  };
-
+  // Both words are laid out in one cell, so the button keeps the wider width.
   return (
-    <button
+    <Button
+      type="button"
+      size="card"
+      variant={primary ? "default" : "secondary"}
       onClick={handleClick}
-      className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        variantClasses[variant],
-        sizeClasses[size],
-        className,
-      )}
+      className={className}
     >
-      {copied ? (
-        <Check className="h-3 w-3 text-green-500" />
-      ) : (
-        <Copy className="h-3 w-3" />
-      )}
-      {copied ? "Copied!" : label}
-    </button>
+      <span className="grid">
+        <span className={cn("col-start-1 row-start-1", copied && "invisible")}>{label}</span>
+        <span className={cn("col-start-1 row-start-1", !copied && "invisible")} aria-hidden={!copied}>
+          Copied
+        </span>
+      </span>
+    </Button>
   );
 }

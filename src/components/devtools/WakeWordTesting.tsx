@@ -68,6 +68,20 @@ const sliderStyle = {
   cursor: "pointer",
 };
 
+/** What `debug_always_listening_status` returns, as far as this panel reads it. */
+interface AlwaysListeningDebugInfo {
+  app_state: { is_active: boolean; sensitivity: number; wake_words: string[] };
+  plugin_state: { plugin_available: boolean; plugin_active?: boolean };
+}
+
+/** What `test_whisper_model` returns, as far as this panel reads it. */
+interface WhisperModelTestResult {
+  engine_name: string;
+  engine_initialized: boolean;
+  model_exists: boolean;
+  transcription_test: string;
+}
+
 interface WakeWordTestingProps {
   loadingStates: LoadingStates;
   setLoadingStates: React.Dispatch<React.SetStateAction<LoadingStates>>;
@@ -339,8 +353,17 @@ const WakeWordTesting: React.FC<WakeWordTestingProps> = ({
     setLoadingStates((prev) => ({ ...prev, debugAlwaysListening: true }));
 
     try {
-      const debugInfo = await invoke(COMMANDS.ALWAYS_LISTENING_DEBUG_ALWAYS_LISTENING_STATUS);
-      console.log("Always Listening Debug Info:", debugInfo);
+      const debugInfo = await invoke<AlwaysListeningDebugInfo>(
+        COMMANDS.ALWAYS_LISTENING_DEBUG_ALWAYS_LISTENING_STATUS,
+      );
+      // Console lines are written to disk, and wake words are the person's own.
+      console.log("Always Listening Debug Info:", {
+        isActive: debugInfo.app_state.is_active,
+        sensitivity: debugInfo.app_state.sensitivity,
+        wakeWordCount: debugInfo.app_state.wake_words.length,
+        pluginAvailable: debugInfo.plugin_state.plugin_available,
+        pluginActive: debugInfo.plugin_state.plugin_active,
+      });
       addEvent(`🔍 Debug info retrieved (check console)`);
       toast.success("Debug information logged to console");
     } catch (error) {
@@ -390,8 +413,16 @@ const WakeWordTesting: React.FC<WakeWordTestingProps> = ({
     setLoadingStates((prev) => ({ ...prev, debugAlwaysListening: true }));
 
     try {
-      const testResult = await invoke(COMMANDS.ALWAYS_LISTENING_TEST_WHISPER_MODEL);
-      console.log("Whisper Model Test Result:", testResult);
+      const testResult = await invoke<WhisperModelTestResult>(
+        COMMANDS.ALWAYS_LISTENING_TEST_WHISPER_MODEL,
+      );
+      // Not the whole result: it carries a transcript, wake words and a home path.
+      console.log("Whisper Model Test Result:", {
+        engine: testResult.engine_name,
+        engineInitialized: testResult.engine_initialized,
+        modelExists: testResult.model_exists,
+        transcribed: testResult.transcription_test.startsWith("SUCCESS"),
+      });
       addEvent(`🧠 Whisper model test completed (check console)`);
       toast.success("Whisper model test completed - check console for details");
     } catch (error) {
@@ -406,8 +437,10 @@ const WakeWordTesting: React.FC<WakeWordTestingProps> = ({
     setLoadingStates((prev) => ({ ...prev, debugAlwaysListening: true }));
 
     try {
-      const result = await invoke(COMMANDS.ALWAYS_LISTENING_FORCE_TRANSCRIPTION_TEST);
-      console.log("Force Transcription Test Result:", result);
+      const result = await invoke<{ status: string }>(
+        COMMANDS.ALWAYS_LISTENING_FORCE_TRANSCRIPTION_TEST,
+      );
+      console.log("Force Transcription Test Result:", result.status);
       addEvent(`🎤 Force transcription test completed (check console)`);
       toast.success(
         "Force transcription test completed - check console for details"
@@ -559,8 +592,8 @@ const WakeWordTesting: React.FC<WakeWordTestingProps> = ({
                       <span
                         className={
                           transcription.transcription
-                            ? "text-green-600"
-                            : "text-red-600"
+                            ? "text-green-600 dark:text-green-400"
+                            : "text-red-600 dark:text-red-400"
                         }
                       >
                         "{transcription.transcription || "(empty)"}"

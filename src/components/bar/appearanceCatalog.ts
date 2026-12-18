@@ -16,9 +16,16 @@ export interface AppearanceEntry {
 
 const ALL_APPEARANCES: readonly AppearanceEntry[] = [
   {
+    value: UI.BAR_APPEARANCES_DYNAMIC,
+    name: "Dynamic",
+    descriptor: "One small shape that grows to hold the answer, then settles back. The default.",
+  },
+  // Retired: hidden from every picker (`bar_appearances::HIDDEN`), and anyone
+  // saved on it is shown the Dynamic look.
+  {
     value: UI.BAR_APPEARANCES_FLOATING,
     name: "Pill",
-    descriptor: "A small pill that opens when you speak. The default.",
+    descriptor: "A small pill that opens when you speak.",
   },
   {
     value: UI.BAR_APPEARANCES_PERSONA,
@@ -26,9 +33,9 @@ const ALL_APPEARANCES: readonly AppearanceEntry[] = [
     descriptor: "A character you talk to. It leans in, thinks, and talks back with its mouth moving.",
   },
   {
-    value: UI.BAR_APPEARANCES_DYNAMIC,
-    name: "Island",
-    descriptor: "One small shape that grows to hold the answer, then settles back.",
+    value: UI.BAR_APPEARANCES_NOTCH,
+    name: "Notch",
+    descriptor: "Lives in the notch, or on any edge of the screen. In a corner it peels back like a page.",
   },
   {
     value: UI.BAR_APPEARANCES_APP,
@@ -84,6 +91,20 @@ export function appearancePreviewUrl(
   const params = new URLSearchParams({ appearance: value });
   if (options.reducedMotion) params.set("motion", "reduced");
   return `${APPEARANCE_PREVIEW_PATH}?${params.toString()}`;
+}
+
+/**
+ * True for a look offered only while Beta features is on (the Rust list
+ * `bar_appearances::BETA`). Rust also draws the default look in its place
+ * while beta is off, so a saved beta look comes back when beta does.
+ */
+export function isBetaAppearance(value: string): boolean {
+  return (UI.BAR_APPEARANCES_BETA as readonly string[]).includes(value);
+}
+
+/** What the picker offers: the finished looks, plus the beta ones when beta is on. */
+export function offeredAppearances(betaOn: boolean): readonly AppearanceEntry[] {
+  return betaOn ? APPEARANCE_CATALOG : APPEARANCE_CATALOG.filter((e) => !isBetaAppearance(e.value));
 }
 
 /** Every look, hidden ones included, for the dev harness and tests. */

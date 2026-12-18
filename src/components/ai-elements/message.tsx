@@ -31,7 +31,7 @@ import {
 } from "react";
 import { Streamdown } from "streamdown";
 
-import { junoLinkSafety, junoUrlTransform } from "@/lib/junoLinks";
+import { junoLinkSafety, junoRehypePlugins } from "@/lib/junoLinks";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"];
@@ -57,8 +57,10 @@ export const MessageContent = ({
 }: MessageContentProps) => (
   <div
     className={cn(
-      "is-user:dark flex w-fit min-w-0 max-w-full flex-col gap-2 overflow-hidden text-sm",
-      "group-[.is-user]:ml-auto group-[.is-user]:rounded-lg group-[.is-user]:bg-secondary group-[.is-user]:px-4 group-[.is-user]:py-3 group-[.is-user]:text-foreground",
+      "is-user:dark flex w-full min-w-0 max-w-full flex-col gap-2 overflow-hidden text-sm",
+      // Assistant content fills the column so cards share one width; only the
+      // user bubble hugs its text.
+      "group-[.is-user]:ml-auto group-[.is-user]:w-fit group-[.is-user]:rounded-lg group-[.is-user]:bg-secondary group-[.is-user]:px-4 group-[.is-user]:py-3 group-[.is-user]:text-foreground",
       "group-[.is-assistant]:text-foreground",
       className
     )}
@@ -334,7 +336,7 @@ export const MessageResponse = memo(
         className
       )}
       plugins={streamdownPlugins}
-      urlTransform={junoUrlTransform}
+      rehypePlugins={junoRehypePlugins}
       linkSafety={junoLinkSafety}
       {...props}
     />

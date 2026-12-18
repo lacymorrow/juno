@@ -88,6 +88,7 @@ vi.mock("motion/react", async () => {
 });
 
 import { AppBar } from "../../app-bar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -462,4 +463,11 @@ describe("AppBar", () => {
     expect(screen.getByTestId("bar-driving")).toHaveTextContent("using the mouse in Safari");
     expect(screen.getByTestId("bar-dot").getAttribute("data-motion")).toBe("orbit");
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<AppBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

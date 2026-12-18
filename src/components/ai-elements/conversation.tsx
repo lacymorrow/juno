@@ -47,6 +47,10 @@ interface ConversationContextValue {
   isAtBottom: boolean;
   /** Jump to the newest message and re-arm autoscroll. */
   scrollToBottom: () => void;
+  /** Scroll the "New" line to the top and stop following new content. */
+  scrollToNew: () => void;
+  /** Bring one element to the middle and stop pulling the view down. */
+  scrollToElement: (el: Element) => void;
   /** Callback ref for the element that actually scrolls. */
   scrollRef: (el: HTMLDivElement | null) => void;
   /** Callback ref for the message list inside the scroller. */
@@ -107,6 +111,26 @@ function useConversationAutoScroll(): ConversationContextValue {
     selfScrollAt.current = performance.now();
     el.scrollTop = el.scrollHeight;
     setIsAtBottom(true);
+  }, []);
+
+  const scrollToNew = useCallback(() => {
+    const el = scrollElement.current;
+    const line = el?.querySelector("[data-new-marker]");
+    if (!el || !line) return;
+    // The reader now starts at the line, so new content must stop pulling the
+    // view down. Marked as our own write so the scroll event does not re-pin.
+    pinned.current = false;
+    selfScrollAt.current = performance.now();
+    line.scrollIntoView({ block: "start" });
+    setIsAtBottom(distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX);
+  }, []);
+
+  const scrollToElement = useCallback((el: Element) => {
+    // Unpin first: a pinned list answers the next resize by jumping back down.
+    pinned.current = false;
+    selfScrollAt.current = performance.now();
+    el.scrollIntoView({ block: "center" });
+    setIsAtBottom(false);
   }, []);
 
   /** Run after layout, whenever the scroller or the list changes size. */
@@ -193,8 +217,15 @@ function useConversationAutoScroll(): ConversationContextValue {
   );
 
   return useMemo(
-    () => ({ isAtBottom, scrollToBottom, scrollRef, contentRef }),
-    [isAtBottom, scrollToBottom, scrollRef, contentRef],
+    () => ({
+      isAtBottom,
+      scrollToBottom,
+      scrollToNew,
+      scrollToElement,
+      scrollRef,
+      contentRef,
+    }),
+    [isAtBottom, scrollToBottom, scrollToNew, scrollToElement, scrollRef, contentRef],
   );
 }
 
@@ -250,6 +281,75 @@ export const ConversationScrollOnSend = ({
     seen.current = signal;
     scrollToBottom();
   }, [signal, scrollToBottom]);
+
+  return null;
+};
+
+/**
+ * The "New" line: everything below it arrived while the person was away.
+ * `ConversationScrollToNew` finds it by the data attribute.
+ */
+export const ConversationNewMarker = () => (
+  <div
+    data-new-marker=""
+    role="separator"
+    aria-label="New messages"
+    className="flex items-center gap-3 text-[11px] font-medium text-primary"
+  >
+    <span className="h-px flex-1 bg-primary/40" />
+    <span>New</span>
+    <span className="h-px flex-1 bg-primary/40" />
+  </div>
+);
+
+/**
+ * Bring the "New" line into view when it appears, but only for a reader who
+ * was at the end. Someone scrolled up reading keeps their place; autoscroll
+ * would otherwise have pulled a pinned reader past everything that arrived.
+ */
+export const ConversationScrollToNew = ({ marker }: { marker: number | null }) => {
+  const { isAtBottom, scrollToNew } = useConversationContext();
+  const wasAtBottom = useRef(isAtBottom);
+  wasAtBottom.current = isAtBottom;
+
+  useEffect(() => {
+    if (marker !== null && wasAtBottom.current) scrollToNew();
+  }, [marker, scrollToNew]);
+
+  return null;
+};
+
+/**
+ * Opens the conversation on one message instead of the newest. A search hit is
+ * the reason: the backend names the row it matched (`data-message-index`) and
+ * this centres it. `target.nonce` changes per request, so asking for the same
+ * row twice still scrolls. Place it after `ConversationScrollOnSend` so its
+ * jump to the bottom has already happened when this one runs.
+ */
+export type ConversationScrollToMessageProps = {
+  target: { index: number; nonce: number } | null;
+  /** Fired after the row was scrolled to (or could not be found), once per target. */
+  onConsumed?: () => void;
+};
+
+export const ConversationScrollToMessage = ({
+  target,
+  onConsumed,
+}: ConversationScrollToMessageProps) => {
+  const { scrollToElement } = useConversationContext();
+  const onConsumedRef = useRef(onConsumed);
+  onConsumedRef.current = onConsumed;
+
+  useEffect(() => {
+    if (!target) return;
+    // After layout: the rows of a just-loaded conversation are not measured yet.
+    const frame = requestAnimationFrame(() => {
+      const row = document.querySelector(`[data-message-index="${target.index}"]`);
+      if (row) scrollToElement(row);
+      onConsumedRef.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [target, scrollToElement]);
 
   return null;
 };

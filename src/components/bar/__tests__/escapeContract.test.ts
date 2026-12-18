@@ -34,6 +34,7 @@ const COMPONENT_FOR_APPEARANCE: Record<string, string> = {
   orb: "src/components/bar/elevenlabs-orb-bar.tsx",
   react_orb: "src/components/bar/halo/HaloBar.tsx",
   persona: "src/components/bar/persona-bar.tsx",
+  notch: "src/components/bar/notch/NotchBar.tsx",
 };
 
 /** Every field one appearance has to hand the hook. */
@@ -45,6 +46,7 @@ const REQUIRED_FIELDS = [
   "popupOpen",
   "collapse",
   "report",
+  "climb",
 ] as const;
 
 /**
@@ -120,8 +122,35 @@ describe("every bar appearance shares one Escape", () => {
   });
 });
 
+describe("the Island's own rungs", () => {
+  it("counts the chat face as a layer it opened, and steps down through one rule", () => {
+    // The chat face is the Island's floating chat: Escape takes it one rung
+    // down (to the answer, or the composer), never straight to the capsule,
+    // and the decision is the pure `islandEscapeStep`, not a branch in the view.
+    const call = escapeCall(read(COMPONENT_FOR_APPEARANCE.dynamic)) ?? "";
+    expect(call).toMatch(/overlayOpen:[^,]*face === "chat"/);
+    const source = read(COMPONENT_FOR_APPEARANCE.dynamic);
+    const collapse = source.slice(source.indexOf("const collapseOneRung"), source.indexOf("useEscapeToIdle({"));
+    expect(collapse).toContain("islandEscapeStep(");
+    expect(collapse).toContain("leaveChat(");
+  });
+});
+
 describe("Rust's half of the one Escape", () => {
   const rust = read("src-tauri/src/commands/ui_commands.rs");
+
+  it("ends an open dictation before Settings can take the press", () => {
+    // Settings took every press while it was focused, and when something in
+    // it held Escape the window stayed up too: a dictation could not be
+    // stopped with Escape at all. The microphone is the newest layer.
+    const monitor = read("src-tauri/src/events/shortcuts.rs");
+    const handler = monitor.slice(monitor.indexOf("pub fn handle_stop_key_event"));
+    const dictation = handler.indexOf("escape_spent_on_dictation(");
+    const settings = handler.indexOf("Settings is in front");
+    expect(dictation).toBeGreaterThan(-1);
+    expect(settings).toBeGreaterThan(-1);
+    expect(dictation).toBeLessThan(settings);
+  });
 
   it("runs the reported Escape outside the UI manager lock", () => {
     // The press every look reports (`ui_handle_interaction(escape)`) used to

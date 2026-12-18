@@ -65,6 +65,31 @@ pub fn is_send_phrase(text: &str) -> bool {
     matches!(core, "send it" | "send")
 }
 
+/// Drop trailing clauses that are themselves the approval phrase (LAC-9596).
+///
+/// The card reads the model-written body aloud, then the person says "send
+/// it". A body ending in "...send it" would put the approval phrase in Juno's
+/// own voice, which the mic can pick up. Clause breaks are `.`, `!`, `,`, `;`
+/// and newlines (`?` is never an approval, see [`is_send_phrase`]).
+pub fn strip_trailing_send_phrase(body: &str) -> String {
+    let mut rest = body.trim();
+    loop {
+        let trimmed = rest.trim_end_matches(|c: char| c.is_whitespace() || ".!,;".contains(c));
+        let cut = trimmed
+            .rfind(['.', '!', ',', ';', '\n'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if cut < trimmed.len() && is_send_phrase(&trimmed[cut..]) {
+            rest = &trimmed[..cut];
+            if rest.trim().is_empty() {
+                return "a message".to_string();
+            }
+        } else {
+            return rest.trim().to_string();
+        }
+    }
+}
+
 /// What the person's words mean while a send is waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendReply {
@@ -167,6 +192,16 @@ pub struct SendDraft {
     pub recipient: Recipient,
     pub subject: Option<String>,
     pub body: String,
+    /// Absolute paths of files to attach (email only), already checked to exist.
+    pub attachments: Vec<String>,
+}
+
+/// The file name a person recognises: "quote.pdf" for "/Users/x/quote.pdf".
+pub fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// The fields the card draws.
@@ -180,6 +215,9 @@ pub struct CardData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     pub body: String,
+    /// Attached file names, in order. Empty for most messages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     /// The line Juno says while the card waits.
     pub prompt: String,
 }
@@ -205,8 +243,16 @@ impl SendDraft {
     /// What Juno says while the card waits: "To Doug: I'm running late. Say send it."
     pub fn prompt(&self) -> String {
         let to = first_name(&self.recipient.name);
-        let body = clip(self.body.trim(), 240);
+        let body = strip_trailing_send_phrase(&self.body);
+        let body = clip(&body, 240);
         let body = body.trim_end_matches(['.', '!', '?']);
+        let files = match self.attachments.len() {
+            0 => String::new(),
+            1 => format!(" With {} attached.", file_name(&self.attachments[0])),
+            n => format!(" With {n} files attached."),
+        };
+        let body = format!("{body}.{files}");
+        let body = body.trim_end_matches('.');
         match (&self.kind, &self.subject) {
             (SendKind::Email, Some(subject)) if !subject.trim().is_empty() => format!(
                 "Email to {to}, {}: {body}. {SAY_SEND_IT}",
@@ -225,6 +271,7 @@ impl SendDraft {
             service: self.recipient.service.map(|s| s.as_str().to_string()),
             subject: self.subject.clone(),
             body: self.body.clone(),
+            attachments: self.attachments.iter().map(|p| file_name(p)).collect(),
             prompt: self.prompt(),
         }
     }
@@ -250,6 +297,11 @@ impl SendDraft {
         );
         if let Some(subject) = &data.subject {
             tag.push_str(&format!(" subject={{{}}}", attr(subject)));
+        }
+        if !data.attachments.is_empty() {
+            let names =
+                serde_json::to_string(&data.attachments).unwrap_or_else(|_| "[]".to_string());
+            tag.push_str(&format!(" attachments={{{names}}}"));
         }
         tag.push_str(&format!(" body={{{}}} />", attr(&data.body)));
         tag
@@ -349,6 +401,18 @@ pub fn sent_result(draft: &SendDraft, evidence: &Evidence) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trailing_send_phrase_is_stripped_from_the_spoken_body() {
+        use super::strip_trailing_send_phrase as strip;
+        assert_eq!(strip("Running late. Send it"), "Running late.");
+        assert_eq!(strip("Running late, please send it!"), "Running late,");
+        assert_eq!(strip("ok. send it. send"), "ok.");
+        assert_eq!(strip("Running late"), "Running late");
+        // Not the whole clause, so it stays.
+        assert_eq!(strip("Please send it to Katie"), "Please send it to Katie");
+        assert_eq!(strip("send it"), "a message");
+    }
+
     use super::*;
     use crate::agent::tools::mac_apps::recipients::Service;
 
@@ -371,6 +435,7 @@ mod tests {
             },
             subject: None,
             body: "I'm running ten minutes late".to_string(),
+            attachments: Vec::new(),
         }
     }
 

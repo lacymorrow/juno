@@ -105,14 +105,13 @@ pub mod tool_names {
     pub const TEXT_EDITOR_EDIT: &str = "text_editor_edit";
     pub const EXECUTE_SHELL_COMMAND: &str = "execute_shell_command";
 
-    // Timer tools standardized names
+    // Monitor tools. `list_timers` and `cancel_timer` keep their names: they
+    // list and stop whatever watch is armed, and renaming a tool the model
+    // has been taught buys nothing.
     pub const LIST_TIMERS: &str = "list_timers";
     pub const CANCEL_TIMER: &str = "cancel_timer";
-    pub const TIMER_STATUS: &str = "timer_status";
-    pub const SET_TIMER: &str = "set_timer";
     pub const SET_SCREEN_MONITOR: &str = "set_screen_monitor";
     pub const SET_FILE_MONITOR: &str = "set_file_monitor";
-    pub const CHECK_EXPIRED_TIMERS: &str = "check_expired_timers";
 
     // Juno's own Settings window: list, read, change, open and highlight
     pub const SETTINGS: &str = "settings";
@@ -151,16 +150,9 @@ pub mod tool_names {
     pub const LIST_SCHEDULED_AUTOMATIONS: &str = "list_scheduled_automations";
     pub const DELETE_SCHEDULED_AUTOMATION: &str = "delete_scheduled_automation";
 
-    // Timer tools
-    pub const TIMER_CREATE: &str = "timer_create";
-    pub const TIMER_START: &str = "timer_start";
-    pub const TIMER_STOP: &str = "timer_stop";
-    pub const TIMER_PAUSE: &str = "timer_pause";
-    pub const TIMER_RESUME: &str = "timer_resume";
-    pub const TIMER_GET_STATUS: &str = "timer_get_status";
-    pub const TIMER_LIST: &str = "timer_list";
-    pub const TIMER_DELETE: &str = "timer_delete";
-    pub const CREATE_TIMER: &str = "create_timer";
+    // Image tools (LAC-4206). The pair LAC-4204 extends.
+    pub const GENERATE_IMAGE: &str = "generate_image";
+    pub const EDIT_IMAGE: &str = "edit_image";
 
     // Computer use actions
     pub const ACTION_SCREENSHOT: &str = "screenshot";
@@ -304,19 +296,18 @@ pub mod monitor_sessions {
     /// deliberate hold and a quick tap separate cleanly on hardware; 300 ms
     /// cancelled short holds that people meant.
     pub const HOLD_DURATION_MS: u64 = 400;
-    pub const IMMEDIATE_START_MS: u64 = 15;
+    /// How long a press must last before the microphone opens: none. The
+    /// first word is usually said as the key goes down, so recording starts on
+    /// the press itself; a tap is sorted out on release by `HOLD_DURATION_MS`.
+    pub const IMMEDIATE_START_MS: u64 = 0;
 
-    // Max durations
-    pub const MAX_TRANSCRIPTION_DURATION_MS: u64 = 30_000; // 30 seconds
-    pub const MAX_AGENT_DURATION_MS: u64 = 180_000; // 2 minutes
+    /// How often a hold asks the hardware whether its key is still down
+    /// (`platform::held_input`). Held, it keeps recording for as long as it
+    /// is held; up, its release was lost and it is stopped. No hold is ended
+    /// for its length.
+    pub const KEY_CHECK_INTERVAL_MS: u64 = 30_000;
 
-    // Cleanup timeouts
-    pub const FORCE_CLEANUP_TIMEOUT_MS: u64 = 5_000; // 5 seconds
     pub const COOLDOWN_AFTER_CANCEL_MS: u64 = 150; // 150ms
-
-    // Monitor intervals
-    pub const AGENT_MONITOR_INTERVAL_MS: u64 = 100;
-    pub const DICTATION_MONITOR_INTERVAL_MS: u64 = 50;
 }
 
 // Computer action constants (for documentation and consistency)

@@ -1,6 +1,7 @@
 import { AlertCircle, Bell, Check, Loader2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { AgentSessionInfo, AgentSessionStatus } from "@/hooks/useAgentSessions";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
 interface AgentSessionRowsProps {
 	sessions: AgentSessionInfo[];
@@ -44,7 +45,7 @@ function StatusIcon({ status }: { status: AgentSessionStatus }) {
  * roster dot — without pausing any background session. Renders nothing
  * when no sessions are live.
  */
-export function AgentSessionRows({ sessions, onFocus, className }: AgentSessionRowsProps) {
+function AgentSessionRowsView({ sessions, onFocus, className }: AgentSessionRowsProps) {
 	if (sessions.length === 0) return null;
 
 	const active = sessions.filter(
@@ -93,5 +94,13 @@ export function AgentSessionRows({ sessions, onFocus, className }: AgentSessionR
 				{done} done
 			</div>
 		</div>
+	);
+}
+
+export function AgentSessionRows(props: AgentSessionRowsProps) {
+	return (
+		<RecoverableBoundary surface="agent sessions" resetKeys={[props.sessions]}>
+			<AgentSessionRowsView {...props} />
+		</RecoverableBoundary>
 	);
 }

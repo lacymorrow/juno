@@ -1,3 +1,4 @@
+use crate::agent::local_intents::QueryOrigin;
 use crate::constants::{events, timeouts, ui};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -348,27 +349,22 @@ impl UIManager {
         let settings_manager = SettingsManager::new(self.app_handle.clone())
             .map_err(|e| format!("Failed to create settings manager: {}", e))?;
 
-        // Preserve fields this config view does not own (read-modify-write):
-        // follow_cursor_display and agent_cursor_color are set only from
-        // Settings.
-        let saved = settings_manager
-            .get_floating_bar_settings()
-            .await
-            .unwrap_or_default();
-        let settings = FloatingBarSettings {
-            show_voice_indicator: self.bar_config.show_voice_indicator,
-            enable_animations: self.bar_config.enable_animations,
-            auto_hide: self.bar_config.auto_hide,
-            auto_hide_delay: self.bar_config.auto_hide_delay,
-            opacity: self.bar_config.opacity,
-            bar_appearance: self.bar_config.bar_appearance.clone(),
-            follow_cursor_display: saved.follow_cursor_display,
-            show_glow_border: self.bar_config.show_glow_border,
-            agent_cursor_color: saved.agent_cursor_color,
-        };
-
+        // Write only the fields this config view owns. follow_cursor_display
+        // and agent_cursor_color are set from Settings, so they stay as stored.
+        // The merge happens in the settings writer's turn: reading them first
+        // and writing the whole section after let a change to either, made at
+        // the same moment, be put back to its old value.
+        let config = self.bar_config.clone();
         settings_manager
-            .set_floating_bar_settings(&settings)
+            .update_floating_bar_settings(move |saved| {
+                saved.show_voice_indicator = config.show_voice_indicator;
+                saved.enable_animations = config.enable_animations;
+                saved.auto_hide = config.auto_hide;
+                saved.auto_hide_delay = config.auto_hide_delay;
+                saved.opacity = config.opacity;
+                saved.bar_appearance = config.bar_appearance;
+                saved.show_glow_border = config.show_glow_border;
+            })
             .await
             .map_err(|e| format!("Failed to save floating bar settings: {}", e))?;
 
@@ -406,6 +402,9 @@ impl UIManager {
         );
         self.bar_state = new_state;
         self.emit_bar_state_update().await;
+        if self.bar_state == BarState::Default {
+            crate::bar_presence::bar_at_rest(&self.app_handle);
+        }
     }
 
     /// The agent's run asks the bar for `state`. Remembered always, shown only
@@ -546,8 +545,15 @@ impl UIManager {
         Ok(())
     }
 
-    pub async fn handle_bar_submit(&mut self, query: String) -> Result<(), String> {
-        debug!("UI Manager: Handling submit with query: '{}'", query);
+    pub async fn handle_bar_submit(
+        &mut self,
+        query: String,
+        origin: crate::agent::local_intents::QueryOrigin,
+    ) -> Result<(), String> {
+        debug!(
+            "UI Manager: Handling submit ({} chars)",
+            query.chars().count()
+        );
 
         if query.trim().is_empty() {
             return Ok(());
@@ -560,8 +566,8 @@ impl UIManager {
         {
             if last_query == &query && now.duration_since(*last_time).as_millis() < 1000 {
                 warn!(
-                    "Duplicate submission detected within 1 second, ignoring: '{}'",
-                    query
+                    "Duplicate submission detected within 1 second, ignoring ({} chars)",
+                    query.chars().count()
                 );
                 return Ok(());
             }
@@ -570,6 +576,20 @@ impl UIManager {
         // Update deduplication tracking
         self.last_submission_time = Some(now);
         self.last_submission_query = Some(query.clone());
+
+        // Juno is working: this message will wait its turn, so the bar keeps
+        // showing the run that is going rather than a new one starting.
+        let waits = self
+            .app_handle
+            .try_state::<crate::state::AppState>()
+            .is_some_and(|state| state.message_queue.is_busy());
+        if waits {
+            self.input_value.clear();
+            return self
+                .app_handle
+                .emit(events::agent::QUERY_READY, query_payload(&query, origin))
+                .map_err(|e| format!("Failed to submit query: {}", e));
+        }
 
         // Set immediate submitting state for UI feedback
         self.last_submitted_value = query.clone();
@@ -581,7 +601,7 @@ impl UIManager {
         self.show_agent_view(BarState::Submitting).await;
 
         // Emit unified agent query submission event
-        let query_payload = serde_json::json!({ "query": query });
+        let query_payload = query_payload(&query, origin);
         if let Err(e) = self
             .app_handle
             .emit(events::agent::QUERY_READY, query_payload)
@@ -630,14 +650,17 @@ impl UIManager {
                     let _ = app_handle.emit(events::bar::COMPLETE_TRANSITION, transition_id_clone);
                 });
             }
-            ui::agent_status::FAILED | ui::agent_status::CANCELLED | ui::agent_status::OFFLINE => {
-                self.current_error = Some(if agent_state == ui::agent_status::CANCELLED {
-                    "Agent execution was cancelled".to_string()
-                } else if agent_state == ui::agent_status::OFFLINE {
-                    "Connection unavailable".to_string()
-                } else {
-                    format!("Agent failed: {}", response_text.unwrap_or_default())
-                });
+            // A cancel was asked for and an offline turn already answered in
+            // words; neither is an error. They fall through to rest below.
+            ui::agent_status::FAILED => {
+                // The caller's own line, already written for a person (see
+                // `FAILED_REPLY` in anthropic.rs). Never wrapped in "Agent
+                // failed:", which put raw provider errors on the bar.
+                self.current_error = Some(
+                    response_text
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "Something went wrong. Try again.".to_string()),
+                );
                 self.set_bar_state(BarState::Error).await;
 
                 let app_handle = self.app_handle.clone();
@@ -668,10 +691,7 @@ impl UIManager {
             query
         );
 
-        if query.trim().is_empty() {
-            return Ok(());
-        }
-
+        // An empty query is a picture sent on its own: it starts a run too.
         if self.bar_state == BarState::Submitting && self.last_submitted_value == query {
             return Ok(());
         }
@@ -801,6 +821,10 @@ impl UIManager {
         if is_active {
             self.voice_mode = ui::voice_modes::ALWAYS_LISTENING.to_string();
             self.set_bar_state(BarState::AlwaysListening).await;
+        } else if self.is_dictation_mode {
+            // A dictation paused the wake-phrase engine, and it does so after
+            // its own microphone went live, so this can land on a dictation
+            // already drawn. The mode and the meter are the dictation's.
         } else {
             self.voice_mode = ui::voice_modes::IDLE.to_string();
             self.audio_level = 0.0;
@@ -924,8 +948,8 @@ impl UIManager {
 
     pub async fn handle_dictation_finished(&mut self, query: Option<String>) -> Result<(), String> {
         debug!(
-            "UI Manager: Handling dictation finished with query: {:?}",
-            query
+            "UI Manager: Handling dictation finished ({} chars)",
+            query.as_ref().map_or(0, |q| q.chars().count())
         );
 
         // Recording has stopped; the state update below carries a flat level.
@@ -934,7 +958,8 @@ impl UIManager {
         if let Some(query_text) = query {
             if !query_text.trim().is_empty() {
                 // Submit the dictated query
-                self.handle_bar_submit(query_text).await?;
+                self.handle_bar_submit(query_text, QueryOrigin::Person)
+                    .await?;
             } else {
                 // Empty result, return to appropriate state
                 if self.is_dictation_mode {
@@ -1308,6 +1333,19 @@ pub async fn get_ui_manager() -> Option<Arc<TokioMutex<UIManager>>> {
     UI_MANAGER.get().cloned()
 }
 
+/// Whether the bar is at rest with nothing going on: no state of its own, no
+/// run, no dictation. What `bar_presence` waits for before it hides a bar it
+/// showed.
+pub async fn bar_is_resting() -> bool {
+    let Some(manager) = get_ui_manager().await else {
+        return true;
+    };
+    let manager = manager.lock().await;
+    manager.bar_state == BarState::Default
+        && !manager.is_agent_working
+        && !manager.is_dictation_mode
+}
+
 // === EVENT LISTENERS ===
 
 async fn setup_ui_event_listeners(app_handle: AppHandle, manager: Arc<TokioMutex<UIManager>>) {
@@ -1500,7 +1538,9 @@ pub async fn ui_handle_interaction(
                 ui::interaction_types::SUBMIT => {
                     if let Some(data) = &interaction.data {
                         if let Some(value) = data.get("value").and_then(|v| v.as_str()) {
-                            manager.handle_bar_submit(value.to_string()).await
+                            manager
+                                .handle_bar_submit(value.to_string(), QueryOrigin::Person)
+                                .await
                         } else {
                             Err("Submit interaction missing value".to_string())
                         }
@@ -1535,16 +1575,6 @@ pub async fn ui_handle_interaction(
                     // Handle initialization specially - just acknowledge receipt
                     debug!("Initialized bar component: {}", element_id);
                     Ok(())
-                }
-                ui::interaction_types::ENTER => {
-                    // Handle enter key - submit current input if any
-                    debug!("Enter key pressed on bar component: {}", element_id);
-                    if manager.input_value.trim().is_empty() {
-                        Ok(())
-                    } else {
-                        let input_value = manager.input_value.clone();
-                        manager.handle_bar_submit(input_value).await
-                    }
                 }
                 _ => {
                     warn!(
@@ -1651,10 +1681,51 @@ pub async fn bar_escape_to_idle(app_handle: &AppHandle, reason: &str) {
 /// needed the manager could fail and draw the default look over a saved one.
 /// Unreadable settings give the defaults, as the manager's own load does.
 pub fn bar_config_now(app_handle: &AppHandle) -> FloatingBarConfig {
-    crate::settings::manager::SettingsManager::new(app_handle.clone())
+    let config = crate::settings::manager::SettingsManager::new(app_handle.clone())
         .and_then(|manager| manager.floating_bar_settings_now())
         .map(|settings| UIManager::convert_settings_to_config(&settings))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    as_drawn(app_handle, config)
+}
+
+/// The config as the bar should draw it: a beta look while beta features are
+/// off (or a hidden one) becomes the default look. Applied wherever the config
+/// leaves Rust, never to what is saved, so turning beta back on restores the
+/// look the person picked.
+pub fn as_drawn(app_handle: &AppHandle, mut config: FloatingBarConfig) -> FloatingBarConfig {
+    let beta_on = crate::settings::beta_features_active(app_handle);
+    config.bar_appearance =
+        ui::bar_appearances::effective(&config.bar_appearance, beta_on).to_string();
+    config
+}
+
+/// Tell the bar (and Settings) the config to draw now. Beta features changed,
+/// so a beta look may have to give way to the default, or come back.
+pub fn announce_bar_config(app_handle: &AppHandle) {
+    let config = bar_config_now(app_handle);
+    if let Err(e) = app_handle.emit(events::bar::CONFIG_CHANGED, &config) {
+        warn!("Failed to emit config change event: {}", e);
+    }
+}
+
+/// Take the bar's config from settings again, and tell the bar.
+///
+/// The UI manager keeps its own copy of the config, loaded at launch, and
+/// answers `ui_get_bar_config` from it. A write to the settings store that
+/// does not go through `ui_set_bar_config` (a reset to defaults) left that
+/// copy as it was: the bar kept its old look, Settings kept offering it, and
+/// the next appearance change wrote the old copy's other fields back over the
+/// reset.
+pub async fn reload_bar_config(app_handle: &AppHandle) {
+    match UIManager::load_bar_config(app_handle).await {
+        Ok(fresh) => {
+            if let Some(manager) = get_ui_manager().await {
+                manager.lock().await.bar_config = fresh;
+            }
+        }
+        Err(e) => warn!("Could not reload the bar's config: {}", e),
+    }
+    announce_bar_config(app_handle);
 }
 
 #[tauri::command]
@@ -1663,7 +1734,7 @@ pub async fn ui_get_bar_config(app_handle: AppHandle) -> Result<FloatingBarConfi
 
     if let Some(manager) = get_ui_manager().await {
         let manager = manager.lock().await;
-        Ok(manager.bar_config.clone())
+        Ok(as_drawn(&app_handle, manager.bar_config.clone()))
     } else {
         // Not up yet at launch: the settings are the same source it loads from.
         Ok(bar_config_now(&app_handle))
@@ -1671,24 +1742,39 @@ pub async fn ui_get_bar_config(app_handle: AppHandle) -> Result<FloatingBarConfi
 }
 
 #[tauri::command]
-pub async fn ui_set_bar_config(config: FloatingBarConfig) -> Result<(), String> {
+pub async fn ui_set_bar_config(
+    app_handle: AppHandle,
+    config: FloatingBarConfig,
+) -> Result<(), String> {
     debug!("Setting floating bar configuration: {:?}", config);
 
     if let Some(manager) = get_ui_manager().await {
         let mut manager = manager.lock().await;
         manager.bar_config = config.clone();
         manager.save_bar_config().await?;
+        let drawn = as_drawn(&app_handle, config);
 
         // The bar window is not navigated on an appearance change. Every bar
         // route renders `BarHost`, which swaps the component when this event
         // arrives; a navigation only reloaded the page (a blank window, a cold
         // fetch of the orb and avatar chunks, and a second settings load whose
         // failure toast surfaced in the settings window).
-        if let Err(e) = manager
-            .app_handle
-            .emit(events::bar::CONFIG_CHANGED, &config)
-        {
+        if let Err(e) = manager.app_handle.emit(events::bar::CONFIG_CHANGED, &drawn) {
             warn!("Failed to emit config change event: {}", e);
+        }
+        drop(manager);
+
+        // Switching to a look that holds the big chat itself puts the chat
+        // window away, so the same conversation is not on screen twice.
+        if ui::bar_appearances::owns_full_chat(&drawn.bar_appearance)
+            && crate::window_management::WindowManager::is_window_visible(
+                &app_handle,
+                crate::constants::ui::window_labels::MAIN,
+            )
+        {
+            if let Err(e) = crate::window_management::close_main_window(app_handle.clone()).await {
+                warn!("Could not put the chat window away for the Island: {}", e);
+            }
         }
 
         Ok(())
@@ -1797,12 +1883,12 @@ pub async fn handle_always_listening_change(_app_handle: &AppHandle, is_active: 
     }
 }
 
-pub async fn handle_query_submitted(_app_handle: &AppHandle, query: String) {
-    if let Some(manager) = get_ui_manager().await {
-        let mut manager = manager.lock().await;
-        if let Err(e) = manager.handle_bar_submit(query).await {
-            error!("Failed to handle query submitted: {}", e);
-        }
+/// The `agent-query-ready` payload. The origin rides along so the listener
+/// knows whether the person wrote this message.
+fn query_payload(query: &str, origin: QueryOrigin) -> serde_json::Value {
+    match origin {
+        QueryOrigin::Person => serde_json::json!({ "query": query, "origin": "person" }),
+        QueryOrigin::Other => serde_json::json!({ "query": query }),
     }
 }
 
@@ -1842,12 +1928,92 @@ pub async fn handle_query_accepted(_app_handle: &AppHandle, query: String) {
 /// window and executes the agent. Resolves as soon as the query is accepted,
 /// not when the run finishes. Without a UI manager the event is emitted
 /// directly so the query is never dropped.
+///
+/// Trust boundary: `origin` is asserted by the caller. The webview is Juno's
+/// own bundled UI, so a `"person"` claim is trusted the way every other
+/// `invoke()` from it is; there is no stronger signal available to a command.
+/// What bounds the damage is that the only thing `person` unlocks is a
+/// length-capped line in Memory that the person can see and delete.
 #[tauri::command]
 pub async fn dispatch_query(
     query: String,
     // Pictures pasted into the composer, as base64 data URLs.
     images: Option<Vec<String>>,
+    // The conversation the message belongs to. A card pressed in one
+    // conversation while another is on screen names its own; with none, the
+    // message goes to the conversation on screen as before (LAC-9837).
+    conversation: Option<String>,
+    // The id of a CLI setup card's saved message. Spent only once the send is
+    // accepted, so a failed switch leaves it for the next press (LAC-9849).
+    retry_id: Option<String>,
+    // Who is sending: `"person"` from the composer, nothing from a rendered
+    // component. Only the person's own message may write to Juno's memory.
+    origin: Option<String>,
     app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let origin = QueryOrigin::from_payload(origin.as_deref());
+    dispatch_in_order(
+        conversation,
+        retry_id,
+        |id| {
+            let app_handle = app_handle.clone();
+            async move {
+                // Never fall through on failure: sending A's message into B is
+                // the bug this parameter exists to prevent.
+                let state = app_handle
+                    .try_state::<crate::state::AppState>()
+                    .ok_or("Juno is not ready yet")?;
+                crate::commands::conversations::ensure_live(&app_handle, &state, id).await
+            }
+        },
+        || send_accepted_query(query, images, origin, &app_handle),
+        |retry_id| crate::agent::providers::cli_setup::finish_retry(&retry_id),
+    )
+    .await
+}
+
+/// The order `dispatch_query` guarantees: switch, then send, then spend the
+/// saved message. A failure stops the chain, so a refused switch sends nothing
+/// and a refused send keeps the message for the next press.
+async fn dispatch_in_order<S, SFut, M, MFut, F>(
+    conversation: Option<String>,
+    retry_id: Option<String>,
+    switch: S,
+    send: M,
+    finish: F,
+) -> Result<(), String>
+where
+    S: FnOnce(String) -> SFut,
+    SFut: std::future::Future<Output = Result<(), String>>,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), String>>,
+    F: FnOnce(String),
+{
+    if let Some(id) = conversation.filter(|id| !id.is_empty()) {
+        if let Err(e) = switch(id).await {
+            // A deleted conversation can never be retried: spend the saved
+            // message so the card does not say "gone" on every press.
+            if e == crate::commands::conversations::CONVERSATION_GONE {
+                if let Some(retry_id) = retry_id {
+                    finish(retry_id);
+                }
+            }
+            return Err(e);
+        }
+    }
+    send().await?;
+    if let Some(retry_id) = retry_id {
+        finish(retry_id);
+    }
+    Ok(())
+}
+
+async fn send_accepted_query(
+    query: String,
+    images: Option<Vec<String>>,
+    origin: QueryOrigin,
+    app_handle: &tauri::AppHandle,
 ) -> Result<(), String> {
     // An image on its own is a perfectly good message: "what is this?".
     let has_images = images.as_ref().is_some_and(|i| !i.is_empty());
@@ -1861,14 +2027,15 @@ pub async fn dispatch_query(
     if !has_images {
         if let Some(manager) = get_ui_manager().await {
             let mut manager = manager.lock().await;
-            return manager.handle_bar_submit(query).await;
+            return manager.handle_bar_submit(query, origin).await;
         }
     }
     app_handle
-        .emit(
-            events::agent::QUERY_READY,
-            serde_json::json!({ "query": query, "images": images }),
-        )
+        .emit(events::agent::QUERY_READY, {
+            let mut payload = query_payload(&query, origin);
+            payload["images"] = serde_json::json!(images);
+            payload
+        })
         .map_err(|e| format!("Failed to dispatch query: {}", e))
 }
 
@@ -2167,5 +2334,93 @@ mod tests {
             folder.fold(-0.5, true, 1.0, t0 + Duration::from_millis(60)),
             Some(0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_order_tests {
+    use super::dispatch_in_order;
+    use std::sync::Mutex;
+
+    fn log() -> Mutex<Vec<&'static str>> {
+        Mutex::new(Vec::new())
+    }
+
+    #[tokio::test]
+    async fn switch_then_send_then_finish() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async {
+                calls.lock().unwrap().push("switch");
+                Ok(())
+            },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(*calls.lock().unwrap(), vec!["switch", "send", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_switch_sends_nothing_and_keeps_the_message() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async { Err("gone".to_string()) },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Err("gone".to_string()));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_conversation_spends_the_message_and_sends_nothing() {
+        let calls = log();
+        let result = dispatch_in_order(
+            Some("a".into()),
+            Some("r".into()),
+            |_| async { Err(crate::commands::conversations::CONVERSATION_GONE.to_string()) },
+            || async {
+                calls.lock().unwrap().push("send");
+                Ok(())
+            },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(crate::commands::conversations::CONVERSATION_GONE.to_string())
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_keeps_the_message() {
+        let calls = log();
+        let result = dispatch_in_order(
+            None,
+            Some("r".into()),
+            |_| async {
+                calls.lock().unwrap().push("switch");
+                Ok(())
+            },
+            || async { Err("no".to_string()) },
+            |_| calls.lock().unwrap().push("finish"),
+        )
+        .await;
+        assert_eq!(result, Err("no".to_string()));
+        assert!(calls.lock().unwrap().is_empty());
     }
 }

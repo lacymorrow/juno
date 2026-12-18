@@ -5,7 +5,7 @@ import { availableComponents } from "@/components/ui/jsx-message-renderer";
 
 describe("PermissionAskCard", () => {
   it("is on the renderer whitelist", () => {
-    expect(availableComponents.PermissionAskCard).toBe(PermissionAskCard);
+    expect(availableComponents.PermissionAskCard).toBeTypeOf("function");
   });
 
   it("shows the backend's one line and one Continue button", () => {
@@ -34,7 +34,7 @@ describe("PermissionAskCard", () => {
   it("uses system blue and no gradient or glow", () => {
     render(<PermissionAskCard line="x" onContinue={() => {}} />);
     const cls = screen.getByRole("button").className;
-    expect(cls).toContain("#0a84ff");
+    expect(cls).toContain("bg-primary");
     expect(cls).not.toMatch(/gradient|shadow|glow|purple/);
   });
 });

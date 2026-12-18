@@ -3,6 +3,12 @@
 //! This module provides a cross-platform API for automating desktop applications
 //! through accessibility APIs, inspired by Playwright's web automation model.
 
+// "Zero `.unwrap()` in production Rust" (CLAUDE.md) is a gate (LAC-8449, after
+// LAC-8436 did the same for src-tauri). `not(test)` leaves `#[cfg(test)]` code
+// alone. Do not add `#[allow]` to land a branch: use `?`, `ok_or`, or
+// `unwrap_or_else`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use crate::platforms::AccessibilityEngine;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -19,9 +25,12 @@ use tracing::{error, info};
 
 // Make element module public
 pub mod ax_elements;
+pub mod ax_reach;
 pub mod ax_text;
 pub mod background;
+pub mod click_verify;
 pub mod element;
+pub mod element_snapshots;
 mod errors;
 pub mod input_tier;
 mod locator;

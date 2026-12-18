@@ -23,6 +23,14 @@ export interface SttModelInfo {
 	recommended: boolean;
 	speed: number;
 	accuracy: number;
+	/**
+	 * The name of the model that becomes active if this row is removed, on the
+	 * active row only; null everywhere else. The confirmation says it, so
+	 * removing the model you dictate on is never a silent downgrade.
+	 */
+	removal_activates: string | null;
+	/** Downloads even on a network that blocks Hugging Face. */
+	mirrored: boolean;
 }
 
 export interface SttDownloadProgress {
@@ -48,12 +56,32 @@ export const DOWNLOAD_DID_NOT_START = "The download didn't start. Try again.";
 /** Shown while a download waits out a lost connection. */
 export const DOWNLOAD_WAITING_FOR_NETWORK = "No internet connection. Juno will try again.";
 
+/**
+ * Whether model weights can be fetched from Hugging Face on this network.
+ * Rust owns this (`src-tauri/src/model_host.rs`); the page prints it and
+ * decides nothing. `blocked` is the work-laptop case: the internet works,
+ * Hugging Face does not reach the Mac, and no number of retries changes that.
+ */
+export type ModelHostStatus = "unknown" | "reachable" | "offline" | "blocked";
+
 export interface SttModelsStatus {
 	arch: string;
 	models: SttModelInfo[];
 	active_id: string;
 	download: SttDownloadProgress | null;
 	offer_recommended: boolean;
+	/**
+	 * One plain line about a dictation model that has been below this Mac's
+	 * Recommended row for more than a day, or null. The backend owns the
+	 * wording and the threshold; print it verbatim and never as a popup.
+	 */
+	quality_notice: string | null;
+	network: ModelHostStatus;
+	/**
+	 * The one line that goes with `network`, or null. Rust owns the
+	 * wording; print it verbatim.
+	 */
+	network_note: string | null;
 }
 
 export interface SttDownloadError {
@@ -144,16 +172,32 @@ export function useSttModels() {
 		reload();
 	});
 
+	// The backend re-probes on a network change and after a failed fetch.
+	// Nothing here polls; this only redraws when the answer moves.
+	useEventListener<ModelHostStatus>(EVENTS.MODEL_HOST_CHANGED, () => {
+		reload();
+	});
+
+	/**
+	 * Start a download. `activate` asks for the model to become the active one
+	 * the moment it lands, which is what the one button on a suggested row
+	 * promises ("Download and use"). The plain Download button sends `false`,
+	 * as it did before this parameter existed, and that is not a vote against
+	 * activating: `download_activates` is `requested || id == recommended_id`,
+	 * so Rust still promotes the Recommended row on its own.
+	 */
 	const download = useCallback(
-		async (modelId: string) => {
+		async (modelId: string, activate = false): Promise<boolean> => {
 			setDownloadError(null);
 			setActionError(null);
 			try {
-				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate: false });
+				await invoke(COMMANDS.STT_MODELS_DOWNLOAD, { modelId, activate });
 				await reload();
+				return true;
 			} catch (error) {
 				console.warn("Speech-to-text model download did not start:", error);
 				setDownloadError({ modelId, error: DOWNLOAD_DID_NOT_START, cancelled: false });
+				return false;
 			}
 		},
 		[reload],
@@ -167,15 +211,19 @@ export function useSttModels() {
 		}
 	}, []);
 
+	/** Returns whether the switch happened, so a caller can tell. The error
+	 * itself stays in `actionError`, which is what the rows render. */
 	const use = useCallback(
-		async (modelId: string) => {
+		async (modelId: string): Promise<boolean> => {
 			setActionError(null);
 			try {
 				await invoke(COMMANDS.STT_MODELS_USE, { modelId });
 				setLastChange(null);
 				await reload();
+				return true;
 			} catch (error) {
 				setActionError({ modelId, error: String(error) });
+				return false;
 			}
 		},
 		[reload],
@@ -194,6 +242,20 @@ export function useSttModels() {
 		[reload],
 	);
 
+	/**
+	 * Ask the network again. Besides the machine changing network this is
+	 * the only thing that re-checks: there is deliberately no timer.
+	 */
+	const retryNetwork = useCallback(async () => {
+		setDownloadError(null);
+		try {
+			await invoke(COMMANDS.MODEL_HOST_RECHECK);
+		} catch (error) {
+			console.warn("Could not re-check the model host:", error);
+		}
+		await reload();
+	}, [reload]);
+
 	const dismissChange = useCallback(() => setLastChange(null), []);
 
 	return {
@@ -204,6 +266,14 @@ export function useSttModels() {
 		actionError,
 		lastChange,
 		online,
+		/**
+		 * `blocked` means Hugging Face cannot be reached though the internet
+		 * works. `offline` is already covered by `online` above, which is why
+		 * only the blocked line is printed from `networkNote`.
+		 */
+		network: status?.network ?? "unknown",
+		networkNote: status?.network_note ?? null,
+		retryNetwork,
 		reload,
 		download,
 		cancelDownload,

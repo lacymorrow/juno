@@ -17,8 +17,9 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { SettingsSectionProps } from "../types";
 import { SettingsGroup, SettingsRow } from "../ui";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { COMMANDS } from "@/lib/constants.generated";
-import { cn } from "@/lib/utils";
+import { useBetaFeatures } from "@/hooks/useBetaFeatures";
 import type { MouseControlMode } from "@/lib/inputControl";
 import { AgentModeGroup } from "../AgentModeGroup";
 import { BuildGroup } from "../BuildGroup";
@@ -45,35 +46,29 @@ function SegmentedChoice<T extends string>({
   onChange: (next: T) => void;
 }) {
   return (
-    <div
+    <ToggleGroup
       id={id}
-      role="radiogroup"
+      type="single"
+      variant="outline"
+      size="sm"
       aria-label={label}
-      className="inline-flex items-center gap-0.5 rounded-[7px] border border-border bg-muted/40 p-0.5"
+      value={value}
+      disabled={disabled}
+      // A segmented control always has one choice; ignore the deselect.
+      onValueChange={(next) => {
+        if (next) onChange(next as T);
+      }}
     >
-      {options.map((option) => {
-        const selected = option.value === value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            disabled={disabled}
-            onClick={() => onChange(option.value)}
-            className={cn(
-              "rounded-[5px] px-3 py-1 text-[12px] leading-tight transition-opacity duration-150",
-              "disabled:opacity-50",
-              selected
-                ? "bg-background font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {option.label}
-          </button>
-        );
-      })}
-    </div>
+      {options.map((option) => (
+        <ToggleGroupItem
+          key={option.value}
+          value={option.value}
+          className="h-7 flex-none px-3 text-[12px]"
+        >
+          {option.label}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
   );
 }
 
@@ -99,6 +94,7 @@ export default function AdvancedSettings({
   settings,
   onNavigateToPermissions,
 }: AdvancedSettingsProps) {
+  const { enabled: betaFeatures, setEnabled: setBetaFeatures } = useBetaFeatures();
   const [debugMode, setDebugMode] = useState(false);
 
   // Background operation. Loaded together so the group has one loading state
@@ -341,13 +337,65 @@ export default function AdvancedSettings({
         </SettingsRow>
       </SettingsGroup>
 
+      <SettingsGroup title="Claude CLI">
+        <SettingsRow
+          htmlFor="cli-persistent-session"
+          label="Persistent Claude session"
+          description="Faster follow-up replies with the Claude CLI."
+          info="Keeps one Claude CLI process alive per conversation, so follow-up replies start 1.6–3.1s faster. If that process hangs, a reply can stall before Juno falls back to the standard path; nothing is lost either way. Applies to the Claude CLI provider, from your next message."
+        >
+          <Switch
+            id="cli-persistent-session"
+            checked={persistentSession}
+            onCheckedChange={handlePersistentSessionChange}
+            disabled={persistentSessionLoading}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup title="Beta">
+        <SettingsRow
+          htmlFor="beta-features"
+          label="Beta features"
+          description="Try features that are still being finished. Each one is marked Beta."
+        >
+          <Switch
+            id="beta-features"
+            checked={betaFeatures}
+            onCheckedChange={(checked) => void setBetaFeatures(checked)}
+          />
+        </SettingsRow>
+        {betaFeatures && (
+          <SettingsRow
+            htmlFor="smart-routing"
+            label="Smart routing"
+            beta
+            description="Picks the model for each request."
+            info="Picks a model for each request and decides whether Juno needs to use your computer. Applies to the Anthropic API provider, from your next message."
+          >
+            <Switch
+              id="smart-routing"
+              checked={smartRouting}
+              onCheckedChange={handleSmartRoutingChange}
+              disabled={smartRoutingLoading}
+            />
+          </SettingsRow>
+        )}
+      </SettingsGroup>
+
+      <AgentModeGroup settings={settings} />
+
+      <OnboardingGroup />
+
       <SettingsGroup
         title="Developer Options"
+        collapsible
+        summary={debugMode ? "Debug Mode is on" : undefined}
       >
         <SettingsRow
           htmlFor="debug-mode"
           label="Debug Mode"
-          description="Enable verbose logging and debug features"
+          description="Extra logging and a window outline, for troubleshooting."
         >
           <Switch
             id="debug-mode"
@@ -365,60 +413,9 @@ export default function AdvancedSettings({
             }}
           />
         </SettingsRow>
-
-        <SettingsRow
-          htmlFor="performance-monitoring"
-          label="Performance Monitoring"
-          description="Monitor system resource usage"
-        >
-          <Switch
-            id="performance-monitoring"
-            checked={settings.performanceMonitoringEnabled}
-            onCheckedChange={settings.handlePerformanceMonitoringChange}
-          />
-        </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup title="Claude CLI">
-        <SettingsRow
-          htmlFor="cli-persistent-session"
-          label="Persistent Claude session"
-          description="Faster follow-up replies with the Claude CLI."
-          info="Keeps one Claude CLI process alive per conversation, so follow-up replies start 1.6–3.1s faster. If that process hangs, a reply can stall before Juno falls back to the standard path; nothing is lost either way. Applies to the Claude CLI provider, from your next message."
-        >
-          <Switch
-            id="cli-persistent-session"
-            checked={persistentSession}
-            onCheckedChange={handlePersistentSessionChange}
-            disabled={persistentSessionLoading}
-          />
-        </SettingsRow>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Beta"
-        footer="Beta features can be turned off any time."
-      >
-        <SettingsRow
-          htmlFor="smart-routing"
-          label="Smart routing"
-          description="Picks the model for each request."
-          info="Picks a model for each request and decides whether Juno needs to use your computer. Applies to the Anthropic API provider, from your next message."
-        >
-          <Switch
-            id="smart-routing"
-            checked={smartRouting}
-            onCheckedChange={handleSmartRoutingChange}
-            disabled={smartRoutingLoading}
-          />
-        </SettingsRow>
-      </SettingsGroup>
-
-      <AgentModeGroup settings={settings} />
-
-      <OnboardingGroup />
-
-      <SettingsGroup title="Reset Settings">
+      <SettingsGroup title="Reset Settings" collapsible>
         <SettingsRow
           id="reset-all-settings"
           label="Reset all settings"

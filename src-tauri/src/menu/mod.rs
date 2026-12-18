@@ -8,6 +8,7 @@ use tauri::AppHandle;
 use tracing::info;
 
 pub mod app_menu;
+mod destinations;
 
 pub mod tray_menu;
 
@@ -64,7 +65,7 @@ fn handle_menu_event(app_handle: AppHandle, event_id: &str) {
 }
 
 /// Check if an event ID belongs to the app menu
-fn is_app_menu_event(event_id: &str) -> bool {
+pub(crate) fn is_app_menu_event(event_id: &str) -> bool {
     matches!(
         event_id,
         constants::app_menu_ids::CHECK_FOR_UPDATES
@@ -77,13 +78,9 @@ fn is_app_menu_event(event_id: &str) -> bool {
             | constants::app_menu_ids::TOGGLE_DEV_PANEL
             | constants::app_menu_ids::SHOW_DEVTOOLS
             | constants::app_menu_ids::SHOW_PERMISSIONS
-            | constants::app_menu_ids::TOGGLE_FULLSCREEN
             | constants::app_menu_ids::ZOOM_IN
             | constants::app_menu_ids::ZOOM_OUT
             | constants::app_menu_ids::ACTUAL_SIZE
-            | constants::app_menu_ids::MINIMIZE
-            | constants::app_menu_ids::ZOOM
-            | constants::app_menu_ids::BRING_ALL_TO_FRONT
             | constants::app_menu_ids::HELP
             | constants::app_menu_ids::KEYBOARD_SHORTCUTS
             | constants::app_menu_ids::SEND_FEEDBACK
@@ -105,6 +102,7 @@ pub fn is_tray_menu_event(event_id: &str) -> bool {
     matches!(
         event_id,
         constants::tray_menu_ids::SHOW_HIDE
+            | constants::tray_menu_ids::BAR_CHAT
             | constants::tray_menu_ids::NEW_CHAT
             | constants::tray_menu_ids::SHOW_HIDE_FLOATING_BAR
             | constants::tray_menu_ids::CENTER_FLOATING_BAR

@@ -84,11 +84,33 @@ impl BarStacking {
         }
     }
 
+    /// The level the bar is put at for this intent, given whether the look in
+    /// it lives over the menu bar (the Notch).
+    ///
+    /// A look that sits flush with the top of the display has to be above
+    /// `NSMainMenuWindowLevel`: AppKit keeps every window from the normal level
+    /// up to (not including) the menu bar's level out of the menu bar on every
+    /// frame change, so at the floating level the notch would be pushed down
+    /// under it. `NSMainMenuWindowLevel + 3` is what NotchNook, Boring Notch and
+    /// Sentient use. Only the resting intent is lifted: when the bar steps aside
+    /// for a system prompt or a Juno window it goes to the normal level like
+    /// every other look, so a prompt is never covered by it.
+    pub const fn bar_level(self, over_menu_bar: bool) -> i64 {
+        match (self, over_menu_bar) {
+            (BarStacking::Floating, true) => OVER_MENU_BAR_LEVEL,
+            _ => self.ns_window_level(),
+        }
+    }
+
     /// Whether this intent needs the bar ordered below the front Juno window.
     pub const fn orders_below_front(self) -> bool {
         matches!(self, BarStacking::BelowFront)
     }
 }
+
+/// `NSMainMenuWindowLevel` (24) + 3: above the menu bar, below pop-up menus
+/// (101) so the menu bar's own menus still open over the notch.
+pub const OVER_MENU_BAR_LEVEL: i64 = 27;
 
 /// Which of Juno's own windows the person is currently working in.
 ///
@@ -137,6 +159,12 @@ pub struct BarSituation {
     /// is the state readout and the brake, so it stays where it can be seen
     /// and pressed.
     pub agent_driving: bool,
+    /// The bar itself is holding the conversation: the Pill's chat pane, the
+    /// Island's chat face. It is then a chat window in its own right, and a
+    /// chat window has to be one a screen share can pick. Every picker (the
+    /// macOS one, Zoom, Chrome's WebRTC window list) only offers windows at the
+    /// normal level, so a floating bar was shaded on hover and never offered.
+    pub bar_chat_open: bool,
 }
 
 /// Decide where the bar belongs. The whole rule, in one pure function.
@@ -149,6 +177,7 @@ pub struct BarSituation {
 /// | the chat window is in front and the agent is idle | `BelowFront` |
 /// | the chat window is in front and the agent is driving | `Floating` |
 /// | the agent is driving, no Juno window in front | `Floating` |
+/// | the bar's own chat is open and the agent is idle | `Normal` |
 /// | nothing in particular | `Floating` |
 ///
 /// The two rows worth defending: settings is `BelowFront` whatever else is
@@ -156,11 +185,13 @@ pub struct BarSituation {
 /// to kill; and the chat window is the one front window the agent can
 /// override, because while the agent is driving another app the bar is the only
 /// place the work shows and the only place it can be stopped, and the chat
-/// window is already showing the same conversation underneath.
+/// window is already showing the same conversation underneath. The bar's own
+/// chat gives way to the agent for the same reason.
 pub fn stacking_for(situation: BarSituation) -> BarStacking {
     let step_aside = situation.system_prompt_expected
         || situation.front == FrontWindow::Reading
-        || (situation.front == FrontWindow::Chat && !situation.agent_driving);
+        || (situation.front == FrontWindow::Chat && !situation.agent_driving)
+        || (situation.bar_chat_open && !situation.agent_driving);
 
     if !step_aside {
         return BarStacking::Floating;
@@ -184,15 +215,22 @@ struct Observed {
     /// The person-facing Juno window that holds the keyboard.
     front: Option<&'static str>,
     agent_driving: bool,
+    /// The look in the bar sits flush with the top of the display, over the
+    /// menu bar (the Notch). Reported by the look itself as it mounts.
+    over_menu_bar: bool,
+    /// The bar is showing its own chat (see [`BarSituation::bar_chat_open`]).
+    bar_chat_open: bool,
     /// What was last handed to AppKit, so repeated reports cost nothing. The
     /// agent-driving fact arrives on every mouse action during computer use.
-    applied: Option<(BarStacking, Option<&'static str>)>,
+    applied: Option<(BarStacking, Option<&'static str>, bool)>,
 }
 
 static OBSERVED: Mutex<Observed> = Mutex::new(Observed {
     prompt_holds: 0,
     front: None,
     agent_driving: false,
+    over_menu_bar: false,
+    bar_chat_open: false,
     applied: None,
 });
 
@@ -202,6 +240,7 @@ impl Observed {
             system_prompt_expected: self.prompt_holds > 0,
             front: self.front.map(front_window_for).unwrap_or_default(),
             agent_driving: self.agent_driving,
+            bar_chat_open: self.bar_chat_open,
         }
     }
 }
@@ -287,6 +326,45 @@ pub fn note_agent_driving(app: &AppHandle, driving: bool) {
     apply(app);
 }
 
+/// Whether the agent is driving another application right now. The bar's
+/// press-outside watch reads it: the presses then are Juno's, not the person's.
+pub fn agent_driving() -> bool {
+    OBSERVED
+        .lock()
+        .map(|observed| observed.agent_driving)
+        .unwrap_or(false)
+}
+
+/// Record whether the look in the bar lives over the menu bar. The Notch says
+/// yes as it mounts and no as it unmounts; every other look never says.
+pub fn note_over_menu_bar(app: &AppHandle, over: bool) {
+    {
+        let Ok(mut observed) = OBSERVED.lock() else {
+            return;
+        };
+        if observed.over_menu_bar == over {
+            return;
+        }
+        observed.over_menu_bar = over;
+    }
+    apply(app);
+}
+
+/// Record whether the bar is showing its own chat. The Pill reports its chat
+/// pane and the Island its chat face, as they open and close.
+pub fn note_bar_chat_open(app: &AppHandle, open: bool) {
+    {
+        let Ok(mut observed) = OBSERVED.lock() else {
+            return;
+        };
+        if observed.bar_chat_open == open {
+            return;
+        }
+        observed.bar_chat_open = open;
+    }
+    apply(app);
+}
+
 /// Stand down while macOS is expected to raise a dialog on Juno's behalf.
 ///
 /// Balanced by [`release_system_prompt_hold`] (one prompt answered or timed
@@ -349,31 +427,34 @@ pub fn apply(app: &AppHandle) {
         let situation = observed.situation();
         let stacking = stacking_for(situation);
         let front = observed.front;
-        if observed.applied == Some((stacking, front)) {
+        let over = observed.over_menu_bar;
+        if observed.applied == Some((stacking, front, over)) {
             None
         } else {
-            observed.applied = Some((stacking, front));
-            Some((stacking, front, situation))
+            observed.applied = Some((stacking, front, over));
+            Some((stacking, front, situation, over))
         }
     };
 
-    let Some((stacking, front, situation)) = decided else {
+    let Some((stacking, front, situation, over_menu_bar)) = decided else {
         return;
     };
 
     info!(
-        "Floating bar stacking: {:?} (prompt expected: {}, front window: {}, agent driving: {})",
+        "Floating bar stacking: {:?} (prompt expected: {}, front window: {}, agent driving: {}, bar chat open: {}, over menu bar: {})",
         stacking,
         situation.system_prompt_expected,
         front.unwrap_or("none"),
-        situation.agent_driving
+        situation.agent_driving,
+        situation.bar_chat_open,
+        over_menu_bar
     );
 
     // Only macOS has a window stack to argue with; elsewhere the decision is
     // made and logged and there is nothing to apply it to. Every value above is
     // used on both paths, so nothing needs silencing here.
     #[cfg(target_os = "macos")]
-    crate::platform::macos::apply_bar_stacking(app, stacking, front);
+    crate::platform::macos::apply_bar_stacking(app, stacking, front, over_menu_bar);
 }
 
 /// Whether the bar should be ordered above a drop overlay, given the stacking
@@ -393,7 +474,7 @@ pub fn bar_goes_over_overlay(applied: Option<BarStacking>) -> bool {
 /// with every other one.
 pub fn raise_over_overlay(app: &AppHandle, overlay_label: &str) {
     let applied = match OBSERVED.lock() {
-        Ok(observed) => observed.applied.map(|(stacking, _)| stacking),
+        Ok(observed) => observed.applied.map(|(stacking, _, _)| stacking),
         Err(_) => return,
     };
     if !bar_goes_over_overlay(applied) {
@@ -438,6 +519,7 @@ mod tests {
                     system_prompt_expected,
                     front: FrontWindow::Reading,
                     agent_driving,
+                    ..situation()
                 });
                 assert_eq!(
                     decided,
@@ -473,6 +555,31 @@ mod tests {
     }
 
     #[test]
+    fn the_bars_own_chat_sits_at_the_normal_level_so_a_screen_share_can_pick_it() {
+        let decided = stacking_for(BarSituation {
+            bar_chat_open: true,
+            ..situation()
+        });
+        assert_eq!(decided, BarStacking::Normal);
+        assert_eq!(decided.ns_window_level(), 0);
+        // Nothing of Juno's to duck under: it is the window the person is in.
+        assert!(!decided.orders_below_front());
+    }
+
+    #[test]
+    fn the_bars_own_chat_floats_while_the_agent_drives() {
+        // The bar is the readout and the brake while another app is driven.
+        assert_eq!(
+            stacking_for(BarSituation {
+                bar_chat_open: true,
+                agent_driving: true,
+                ..situation()
+            }),
+            BarStacking::Floating
+        );
+    }
+
+    #[test]
     fn driving_another_app_keeps_the_bar_on_top() {
         assert_eq!(
             stacking_for(BarSituation {
@@ -491,6 +598,7 @@ mod tests {
             system_prompt_expected: true,
             front: FrontWindow::None,
             agent_driving: true,
+            ..situation()
         });
         assert_eq!(decided, BarStacking::Normal);
         assert_eq!(decided.ns_window_level(), 0);
@@ -503,6 +611,18 @@ mod tests {
         // is where a system permission prompt came up behind the bar.
         assert_eq!(BarStacking::Floating.ns_window_level(), 3);
         assert!(BarStacking::Floating.ns_window_level() < 8);
+    }
+
+    #[test]
+    fn only_a_resting_notch_is_lifted_over_the_menu_bar() {
+        assert_eq!(BarStacking::Floating.bar_level(true), OVER_MENU_BAR_LEVEL);
+        assert_eq!(BarStacking::Floating.bar_level(false), 3);
+        // Stepping aside for a prompt or a Juno window drops the notch to the
+        // normal level like any other look.
+        assert_eq!(BarStacking::Normal.bar_level(true), 0);
+        assert_eq!(BarStacking::BelowFront.bar_level(true), 0);
+        // Above the menu bar (24), below pop-up menus (101).
+        const { assert!(OVER_MENU_BAR_LEVEL > 24 && OVER_MENU_BAR_LEVEL < 101) };
     }
 
     #[test]

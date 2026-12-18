@@ -18,6 +18,10 @@ use tokio::{
     time::sleep,
 };
 
+/// Temp file counter shared by both writers below, so two saves in flight can
+/// never pick the same temp name.
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Juno patch: replace `path` so that it holds either its old bytes or `bytes`,
 /// never a mix and never a truncated file.
 ///
@@ -27,8 +31,7 @@ use tokio::{
 /// Kept identical to `atomic_write` in Juno's `src-tauri/src/settings/persist.rs`,
 /// which is where it is tested.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
 
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -66,6 +69,50 @@ fn replace_with_temp(tmp: &Path, path: &Path, dir: &Path, bytes: &[u8]) -> std::
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Juno patch: [`write_atomically`] without the two flushes to disk.
+///
+/// Same temp file and rename, so the file is still the old bytes or the new
+/// ones, never a mix. What is skipped is the wait for the disk: a full flush
+/// costs about 40 ms on an Intel Mac, twice per save. Without it the bytes are
+/// already with the kernel when this returns, so they survive the app being
+/// killed or crashing; only a power cut or kernel panic before the OS writes
+/// them out can lose them (the file may then be empty). For data typed one key
+/// at a time and flushed with [`Store::save`] on quit.
+fn write_atomically_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{}.{}-{}.tmp",
+        name,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = write_then_rename(&tmp, path, bytes);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
+    file.write_all(bytes)?;
+    drop(file);
+    fs::rename(tmp, path)
 }
 
 pub type SerializeFn =
@@ -349,6 +396,17 @@ impl<R: Runtime> StoreInner<R> {
         Ok(())
     }
 
+    /// Juno patch: [`Self::save`] without waiting for the disk. See
+    /// [`write_atomically_unsynced`].
+    pub fn save_unsynced(&self) -> crate::Result<()> {
+        fs::create_dir_all(self.path.parent().expect("invalid store path"))?;
+
+        let bytes = (self.serialize_fn)(&self.cache).map_err(crate::Error::Serialize)?;
+        write_atomically_unsynced(&self.path, &bytes)?;
+
+        Ok(())
+    }
+
     /// Update the store from the on-disk state
     ///
     /// Note: This method loads the data and merges it with the current store
@@ -598,6 +656,17 @@ impl<R: Runtime> Store<R> {
             let _ = sender.send(AutoSaveMessage::Cancel);
         }
         self.store.lock().unwrap().save()
+    }
+
+    /// Juno patch: [`Self::save`] without waiting for the disk, for data written
+    /// on every key. A pending auto save is cancelled like `save` does: it is
+    /// a full flush that holds the store for ~80 ms, which would block the next
+    /// key. Call [`Self::save`] when the data should be on disk for certain.
+    pub fn save_unsynced(&self) -> crate::Result<()> {
+        if let Some(sender) = self.auto_save_debounce_sender.lock().unwrap().take() {
+            let _ = sender.send(AutoSaveMessage::Cancel);
+        }
+        self.store.lock().unwrap().save_unsynced()
     }
 
     /// Removes the store from the resource table

@@ -296,6 +296,8 @@ calling the gate.
 | Per-operation policy | read size ceiling, list is a directory, write may create | `path_gate.rs` |
 | Tool-level policy | extension allow and block lists for model-driven tool calls | `agent/tools/basic_tools.rs`, `agent/tools/anthropic_computer_use.rs` |
 
+**A background click the app ignores is not a success.** A click posted to a process (`process_targeted`) returns success whether or not the app acts on it; Music and other SwiftUI/Catalyst apps drop them, double clicks most. `run_verified_click` (`agent/tools/anthropic_computer_use.rs`, used by element and coordinate left/double clicks, so the API tool and the MCP `computer` tool share it) fingerprints the target window's AX state before and after (`ax_elements::window_fingerprint`, self-updating sliders excluded) with a short bounded read-back. Unchanged means the app ignored it: the click retries once in the foreground behind the same ask-before-taking-the-mouse request (`input_control::request_physical_cursor`), activating the app and sending real HID events (`window_target::force_physical`). If the person declines, or the app still does nothing, the result is `success:false`, `ignored_in_background`, and a one-line `hint`. Element double clicks try an AX open action (`AXOpen`/`AXShowDefaultUI`) on the element or its nearest ancestor first. Decisions live in `mcp-server-os-level/src/click_verify.rs` (unit tested).
+
 The blocklist and the boundary apply to **every** operation, `list_files`
 included. Enumerating `~/.ssh` is a disclosure even when the file bodies are
 refused: it tells an agent exactly what to go after.
@@ -557,7 +559,7 @@ constraint and crashed Juno on the first drag (`EXC_BAD_ACCESS at 0x8` in
 
 ### Escape Key Management
 - Register escape key ONLY during agent execution
-- Register at start of `submit_query`, which is the only agent entry point
+- The run registers it in `execute_agent_internal` (`anthropic.rs`). Every run gets there through `run_turn`, whether it came from `submit_query`, `submit_person_message` or the message queue, so do not register in an entry point
 - Always unregister on **every** exit path — completion, error, cancellation, AND early returns
 
 ### Deadlock Prevention
@@ -589,6 +591,8 @@ let client = Client::builder()
 3. Write back the merged result
 
 Never construct a fresh `ToolSettings` and save it — this clobbers fields owned by other subsystems. See `ToolConfigManager::save_to_centralized_settings()` for the correct pattern.
+
+The same rule holds for every section, and `get_x_settings()` then `set_x_settings()` is not enough: the writer's turn only wraps the second call, so two callers that each change one field both start from the old copy and the later write undoes the earlier. Use `SettingsManager::update_agent_settings` / `update_audio_settings` / `update_floating_bar_settings` / `update_onboarding_settings` (`|section| section.field = value`), which read inside the turn. Anything that rewrites settings behind the running app's back (a reset) must also hand the new values to what cached them at launch; see `settings::reset::refresh_running_app`.
 
 ### Code Deduplication
 - `parse_shortcut_string` lives in `src/shortcuts.rs` — do not duplicate in `lib.rs`

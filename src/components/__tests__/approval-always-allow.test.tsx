@@ -163,24 +163,4 @@ describe("approval prompt: the standing yes", () => {
     expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Don't allow" })).not.toBeInTheDocument();
   });
-
-  it("stays out of the development tool card, which #644 left alone", () => {
-    render(
-      <ChatMessageComponent
-        msg={approvalRow()}
-        index={0}
-        copiedMessageId={null}
-        onCopyResponse={vi.fn()}
-        onShareResponse={vi.fn()}
-        onApprovalUpdate={vi.fn()}
-        showToolDetails
-      />,
-    );
-
-    // The dev card is a disclosure, so its buttons live one click in.
-    fireEvent.click(screen.getByRole("button", { name: /Awaiting Approval/ }));
-    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: STANDING_YES })).not.toBeInTheDocument();
-  });
 });

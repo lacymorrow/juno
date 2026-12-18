@@ -4,7 +4,10 @@ import { UI } from "@/lib/constants.generated";
  * # Escape, decided once
  *
  * Escape is the universal cancel key (`settings.rs`: fixed, not configurable).
- * Whatever the bar is showing, one press puts it back to the tiny idle bar.
+ * It walks Juno down a ladder one rung per press: big chat, floating chat,
+ * idle bar, hidden. Running work comes off first, newest first (Rust decides
+ * that). Whatever the bar is showing, one press puts it back to the tiny idle
+ * bar, and one more takes the bar off the screen.
  *
  * Every appearance used to hand-roll that for itself: a three-rung ladder of
  * `working` / `some overlay` / `composer`, with each look naming a different
@@ -122,9 +125,105 @@ export function escapeOutcome(state: BarEscapeState): EscapeOutcome {
   };
 }
 
+/**
+ * How long after a press that did something the next one still counts as the
+ * same walk down the ladder. Only inside it does a press on the idle bar take
+ * the bar off the screen: the stop-key monitor sees every Escape typed in any
+ * app, and an Escape meant for Vim must never make Juno vanish.
+ */
+export const LADDER_CHAIN_MS = 1500;
+
+/**
+ * How long after Juno comes onto the screen by herself (launch, setup ending:
+ * `bar-presented`) an Escape is taken as aimed at her. She appeared unasked
+ * and unfocused, so without this the first Escape at launch did nothing. A
+ * press elsewhere ends it sooner.
+ */
+export const PRESENTED_MS = 10_000;
+
+/**
+ * Whether a press the bar had nothing else to do with takes the bar off the
+ * screen: the last rung. Only on the idle bar, only when no popup owns the
+ * key, and only when the press was aimed at Juno: typed into the bar itself
+ * (`focused`), continuing a walk down the ladder (`chained`), or just after
+ * she came onto the screen by herself (`presented`).
+ */
+export function escapeHidesBar(
+  state: BarEscapeState,
+  { focused, chained, presented = false }: { focused: boolean; chained: boolean; presented?: boolean },
+): boolean {
+  if (state.popupOpen || barIsExpanded(state)) return false;
+  return focused || chained || presented;
+}
+
+/** Where the bar is asked to climb to (`ui::ladder_steps` in Rust). */
+export type LadderStep = "composer" | "floating" | "next" | "full";
+
+/** What a look does when asked to climb: open its text input or its chat. */
+export type ClimbTarget = "composer" | "floating";
+
+/**
+ * One rung up, for a look in `state`. `next` from an open floating chat is
+ * the big chat, as is `full`, which Rust sends to a look that holds the big
+ * chat itself. Everything below the big chat is the look's own.
+ */
+export function climbTarget(step: LadderStep, state: BarEscapeState): ClimbTarget | "full" {
+  if (step === UI.LADDER_STEPS_COMPOSER) return "composer";
+  if (step === UI.LADDER_STEPS_FULL) return "full";
+  if (step === UI.LADDER_STEPS_NEXT && state.overlayOpen) return "full";
+  return "floating";
+}
+
 /** Whether a press did anything at all. */
 export function escapeHandled(outcome: EscapeOutcome): boolean {
   return outcome.closeLocally || outcome.report;
+}
+
+/**
+ * What one press of the mouse outside the bar does: the top of the ladder
+ * Escape walks (chat, idle bar), except that a click never stops Juno's work
+ * and never takes the bar off the screen. A click outside is mostly someone
+ * switching to another app, which is not a request for Juno to vanish; that
+ * made the idle bar disappear on nearly every app switch. Hiding stays a
+ * deliberate act: Escape on the idle bar, or the tray.
+ *
+ * - `spare`: nothing yet. Someone typing a draft who clicks away (to copy
+ *   something, to look) keeps the chat open for that first click.
+ * - `collapse`: the idle bar, draft kept out of sight.
+ * - `nothing`: the bar is already idle, a popup owns the moment, Juno is
+ *   busy at the idle bar, or a microphone is open (`CAPTURE_STATES`).
+ */
+export type OutsidePressStep = "spare" | "collapse" | "nothing";
+
+/**
+ * Bar states in which a microphone is open and the person is talking. A click
+ * in another app is then where the words are meant to go: it must never be
+ * read as a dismissal. It used to be: the looks draw the open mic as their
+ * text box, so the click collapsed that "composer" and reported it to Rust as
+ * an Escape, and Rust cancelled the dictation and threw the audio away.
+ */
+export const CAPTURE_STATES: readonly string[] = [
+  UI.BAR_STATES_LISTENING,
+  UI.BAR_STATES_DICTATING,
+  UI.BAR_STATES_TRANSCRIBING,
+  UI.BAR_STATES_FINISHING,
+];
+
+/** Whether a voice capture is open, or its words are still on their way. */
+export function isCaptureState(state: string): boolean {
+  return CAPTURE_STATES.includes(state);
+}
+
+export function outsidePressStep(
+  state: BarEscapeState,
+  { draftPresent, spared }: { draftPresent: boolean; spared: boolean },
+): OutsidePressStep {
+  if (state.popupOpen) return "nothing";
+  if (isCaptureState(state.barState)) return "nothing";
+  if (state.overlayOpen || state.composerOpen) {
+    return draftPresent && !spared ? "spare" : "collapse";
+  }
+  return "nothing";
 }
 
 /**

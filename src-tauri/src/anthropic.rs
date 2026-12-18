@@ -11,6 +11,7 @@ use crate::agent::implementations::{
 };
 use crate::agent::prompts::PromptManager;
 // use crate::agent::providers::anthropic::ToolChoice;
+use crate::agent::local_intents::QueryOrigin;
 use crate::agent::providers::config::AgentMode;
 use crate::agent::providers::factory::BrainFactory;
 use crate::agent::tools::{
@@ -19,29 +20,40 @@ use crate::agent::tools::{
 };
 use crate::agent::traits::{AgentRunnable, MemoryManager, ToolProvider};
 use crate::constants::{agent, events};
+use crate::message_queue::{self, Admission, Message, Turn};
 use crate::persistent_memory::PersistentMemoryStore;
 use crate::state::AppState;
-use crate::utils::atomic_state::{AtomicExecutionCoordinator, AtomicQueue};
+use crate::utils::atomic_state::{AtomicExecutionCoordinator, StartOutcome};
 use crate::utils::{format_system_context_for_agent, gather_system_context};
 // TARS Integration: Import event types
 // TODO: Implement event system - currently disabled due to incomplete implementation
 // use crate::agent::events::JunoAgentEvent;
 
-/// Agent execution queue system to prevent concurrent execution
+/// How long a new query waits for the run before it to stop.
+///
+/// Every wait inside a run honours the cancel it was sent, so a run normally
+/// hands over within moments. This is a backstop for one wedged somewhere
+/// that does not, so the new query reports a failure instead of waiting
+/// forever. It is not a pace: the wait ends the moment the run does.
+const TURN_HANDOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One agent run at a time, and the newest query wins.
+///
+/// A query that arrives while a run is going cancels that run and waits for
+/// it to end. A query that is itself replaced by a newer one while waiting
+/// never runs.
 struct AgentExecutionQueue {
-    /// Atomic execution coordinator to prevent race conditions
     coordinator: Arc<AtomicExecutionCoordinator>,
-    /// Thread-safe queue of pending queries
-    pending_queries: Arc<AtomicQueue<QueuedQuery>>,
 }
 
 #[derive(Debug, Clone)]
 struct QueuedQuery {
     id: String,
+    /// Its place in line; only the newest ticket may start.
+    ticket: u64,
     query: String,
     /// Images attached to this query, as data URLs.
     images: Option<Vec<String>>,
-    _queued_at: std::time::Instant,
     app_handle: tauri::AppHandle,
     /// The smart-routing decision for this query, if the router ran.
     route: Option<crate::agent::router::RoutePlan>,
@@ -51,87 +63,65 @@ impl AgentExecutionQueue {
     fn new() -> Self {
         Self {
             coordinator: Arc::new(AtomicExecutionCoordinator::new()),
-            pending_queries: Arc::new(AtomicQueue::new(10)), // Max 10 pending queries
         }
     }
 
-    /// Queue a new query for execution, cancelling any existing execution
+    /// Take this query's place in line and ask the running agent, if any, to
+    /// stop. Taking a place also replaces any query still waiting.
     async fn queue_query(
         &self,
         query: String,
         images: Option<Vec<String>>,
         route: Option<crate::agent::router::RoutePlan>,
         app_handle: tauri::AppHandle,
-        state: tauri::State<'_, AppState>,
-    ) -> Result<String, String> {
-        let query_id = uuid::Uuid::new_v4().to_string();
-        let queued_query = QueuedQuery {
-            id: query_id.clone(),
-            query,
-            images,
-            _queued_at: std::time::Instant::now(),
-            app_handle,
-            route,
-        };
-
-        // Cancel current execution if any
-        self.cancel_current_execution(state).await;
-
-        // Clear pending queue and add new query atomically
-        self.pending_queries.clear().await;
-        self.pending_queries.push(queued_query).await?;
-
-        info!("Queued new agent query with ID: {}", query_id);
-        Ok(query_id)
-    }
-
-    /// Cancel the currently executing agent
-    async fn cancel_current_execution(&self, state: tauri::State<'_, AppState>) {
+        state: &tauri::State<'_, AppState>,
+    ) -> QueuedQuery {
+        let ticket = self.coordinator.claim_latest();
         if let Some(execution_id) = self.coordinator.get_current_execution_id().await {
             info!("Cancelling current agent execution: {}", execution_id);
             state.signal_cancel();
-            info!("Signalled cancellation for existing agent execution");
-
-            // Wait for the agent to honour the cancel signal. 500ms was too short for
-            // slow tools (browser navigation, network requests). 3s covers the common
-            // case while still being responsive; tool executors use select! so they
-            // should exit well within this window.
-            const CANCEL_TIMEOUT_MS: u128 = 3000;
-            let start = std::time::Instant::now();
-            while self.coordinator.is_executing().await
-                && start.elapsed().as_millis() < CANCEL_TIMEOUT_MS
-            {
-                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-            }
-
-            if self.coordinator.is_executing().await {
-                warn!(
-                    "Agent execution '{}' did not stop within {}ms after cancel signal — proceeding with next execution anyway",
-                    execution_id, CANCEL_TIMEOUT_MS
-                );
-            } else {
-                info!(
-                    "Agent execution '{}' stopped after {}ms",
-                    execution_id,
-                    start.elapsed().as_millis()
-                );
-            }
         }
+        let queued = QueuedQuery {
+            id: uuid::Uuid::new_v4().to_string(),
+            ticket,
+            query,
+            images,
+            app_handle,
+            route,
+        };
+        info!("Queued new agent query with ID: {}", queued.id);
+        queued
     }
 
-    /// Execute the next queued query atomically
-    async fn execute_next_query(&self, state: tauri::State<'_, AppState>) -> Option<QueuedQuery> {
-        // Get next query from queue
-        let query = self.pending_queries.pop().await?;
-
-        // Try to start execution atomically
-        let guard = match self.coordinator.try_start_execution(query.id.clone()).await {
-            Ok(guard) => guard,
-            Err(e) => {
-                warn!("Failed to start execution: {}", e);
-                // Re-queue the query
-                let _ = self.pending_queries.push(query).await;
-                return None;
+    /// Run the query once the run before it has ended, unless a newer query
+    /// replaced it while it waited.
+    ///
+    /// `Err` means the run never got its turn. A run that started and failed is
+    /// `Ok(QueryOutcome::Failed)`: it has already told the person.
+    async fn execute_query(
+        &self,
+        query: QueuedQuery,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<QueryOutcome, String> {
+        let guard = match self
+            .coordinator
+            .start_latest(query.ticket, query.id.clone(), TURN_HANDOVER_WAIT)
+            .await
+        {
+            StartOutcome::Started(guard) => guard,
+            StartOutcome::Superseded => {
+                info!(
+                    "Query {} was replaced by a newer one before it started",
+                    query.id
+                );
+                return Ok(QueryOutcome::Cancelled);
+            }
+            StartOutcome::TimedOut => {
+                warn!(
+                    "Query {} gave up: the previous agent run did not stop within {:?}",
+                    query.id, TURN_HANDOVER_WAIT
+                );
+                return Err("The previous task did not stop in time".to_string());
             }
         };
         info!("Starting atomic agent execution for query ID: {}", query.id);
@@ -141,6 +131,7 @@ impl AgentExecutionQueue {
             query.query.clone(),
             query.images.clone(),
             query.route.clone(),
+            query.ticket,
             state,
             query.app_handle.clone(),
         )
@@ -155,18 +146,16 @@ impl AgentExecutionQueue {
 
         // Handle execution result
         match result {
-            Ok(()) => {
-                info!(
-                    "Agent execution completed successfully for query ID: {}",
-                    query.id
-                );
+            Ok(outcome) => {
+                info!("Agent execution ended for query ID: {}", query.id);
+                Ok(outcome)
             }
+            // Setup failed before the agent loop could start.
             Err(e) => {
                 error!("Agent execution failed for query {}: {}", query.id, e);
+                Ok(QueryOutcome::Failed(FAILED_REPLY.to_string()))
             }
         }
-
-        Some(query)
     }
 }
 
@@ -185,10 +174,93 @@ fn get_agent_execution_queue() -> &'static AgentExecutionQueue {
 pub struct SubmitQueryResult {
     pub text: String,
     pub spoken_text: Option<String>, // Optional separate content for TTS
-    // No audio field: playback is an `afplay` child process this module spawns
-    // and owns, so audio bytes never travel back out with the text.
+    // No audio field: `crate::tts` plays speech in the backend, so audio bytes
+    // never travel back out with the text.
     pub agent_state: String, // Send final state to frontend
     pub screenshot_data: Option<serde_json::Value>, // Optional screenshot data from the session
+}
+
+/// How an accepted query ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryOutcome {
+    /// Answered by the agent or locally, or there was nothing to run.
+    Completed,
+    /// Stopped, or replaced by a newer query. Not a failure.
+    Cancelled,
+    /// The request was not carried out. Holds the reply the person was given,
+    /// never the raw error (headless runs excepted, where the error is the reply).
+    Failed(String),
+}
+
+impl QueryOutcome {
+    /// Classifies a finished agent run. Read from the agent's result and not
+    /// from the reply's `agent_state`: a lost connection or a signed-out
+    /// account ends the chat turn as "Finished", yet nothing was done.
+    fn of_run(result: &Result<String, AgentError>, reply: &str) -> Self {
+        match result {
+            Ok(_) => Self::Completed,
+            Err(AgentError::Terminated) => Self::Cancelled,
+            Err(_) => Self::Failed(reply.to_string()),
+        }
+    }
+}
+
+/// The setup card for a `CliSetup` error, or `None` for any other error, an id
+/// this build does not know, or a headless caller (scripts read the error
+/// itself, never a button). The one decision, called by both brain init and the
+/// run-time arm, so a missing tool and a signed-out one reach the person the
+/// same way and deleting either call site reddens a test.
+fn cli_setup_card(
+    error: &AgentError,
+    query: &str,
+    conversation: Option<&str>,
+    headless: bool,
+) -> Option<crate::agent::local_intents::Reply> {
+    if headless {
+        return None;
+    }
+    match error {
+        AgentError::CliSetup { tool, problem, .. } => {
+            crate::agent::providers::cli_setup::refusal_card(tool, problem, query, conversation)
+        }
+        _ => None,
+    }
+}
+
+/// The status and notification text a finished run ends with. One function so
+/// the terminal-state block's wiring is testable.
+fn terminal_outcome(
+    result: &Result<String, AgentError>,
+    headless: bool,
+) -> (crate::agents::AgentSessionStatus, String) {
+    use crate::agents::AgentSessionStatus;
+    let status = match result {
+        Ok(_) => AgentSessionStatus::Finished,
+        Err(AgentError::Terminated) => AgentSessionStatus::Cancelled,
+        Err(_) => AgentSessionStatus::Failed,
+    };
+    (status, run_outcome_text(result, headless))
+}
+
+/// The text the unfocused-session notification carries for a finished run.
+/// A `CliSetup` refusal says what the card says, never the "install it from
+/// <URL>" error text; every other outcome is unchanged. A card-less refusal
+/// (an id this build does not know) gets the plain failure line, the same text
+/// the run-time arm returns; a headless caller reads the error itself. Built
+/// without `cli_setup_card`: no button reads this text, so it must not leave a
+/// pending retry behind.
+fn run_outcome_text(result: &Result<String, AgentError>, headless: bool) -> String {
+    match result {
+        Ok(message) => message.clone(),
+        Err(e @ AgentError::CliSetup { tool, problem, .. }) => {
+            if headless {
+                return e.to_string();
+            }
+            crate::agent::providers::cli_setup::refusal_text(tool, problem)
+                .unwrap_or_else(|| FAILED_REPLY.to_string())
+        }
+        Err(e) => e.to_string(),
+    }
 }
 
 // --- Helper Functions ---
@@ -343,6 +415,16 @@ fn is_substantial_user_communication(content: &str) -> bool {
 
 // --- Submit Query Function (Refactored with Orchestrator-Based Architecture) ---
 
+/// What a submission does when Juno is already working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenBusy {
+    /// The person's own message: it waits its turn (`crate::message_queue`).
+    Wait,
+    /// Automations, timers, the cloud and the CLI: the newest query replaces
+    /// the running one.
+    Replace,
+}
+
 #[tauri::command]
 pub async fn submit_query(
     query: String,
@@ -351,40 +433,73 @@ pub async fn submit_query(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    info!("Received query for event-driven processing: {}", query);
+    submit(
+        query,
+        images,
+        QueryOrigin::Other,
+        state,
+        app_handle,
+        WhenBusy::Replace,
+    )
+    .await
+    .map(|_| ())
+}
 
-    // --- Rate limiting check for AI operations ---
-    if let Err(e) = state
-        .rate_limiters
-        .ai_operations
-        .check("default_user")
+/// [`submit_query`], also reporting how the run ended, for callers that have
+/// nobody watching the chat (scheduled automations).
+pub(crate) async fn run_query(
+    query: String,
+    images: Option<Vec<String>>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
+    submit(
+        query,
+        images,
+        QueryOrigin::Other,
+        state,
+        app_handle,
+        WhenBusy::Replace,
+    )
+    .await
+}
+
+/// A message the person typed or spoke. While Juno is working it is queued
+/// and sent when the turn ends; nothing is injected into the running turn.
+pub async fn submit_person_message(
+    query: String,
+    images: Option<Vec<String>>,
+    origin: QueryOrigin,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    submit(query, images, origin, state, app_handle, WhenBusy::Wait)
         .await
-    {
-        warn!("Rate limit exceeded for AI operations");
-        let message = e.to_user_message();
-        if !crate::cli::headless::is_headless_mode() {
-            report_submission_failure(&app_handle, query.trim(), &message).await;
-        }
-        return Err(message);
-    }
+        .map(|_| ())
+}
 
-    // --- Validate query text ---
-    let trimmed_query = query.trim();
-    if trimmed_query.is_empty() {
-        warn!("Received empty or whitespace-only query, ignoring");
-        return Ok(());
-    }
-
-    // Time a typed query like a voice turn, from the submit. A spoken query
-    // arrives here too, and the voice turn already open keeps it.
-    crate::turn_timing::begin_typed();
-
-    // A new task starts on the whole screen: the last task's working window,
-    // element ids and window picture must not steer this one. Sessions with
-    // their own id start fresh by construction; this clears the shared one.
-    crate::agent::tools::ax_targeting::reset_for_new_turn(
-        crate::utils::coordinates::DEFAULT_AGENT_KEY,
+async fn submit(
+    query: String,
+    images: Option<Vec<String>>,
+    origin: QueryOrigin,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+    when_busy: WhenBusy,
+) -> Result<QueryOutcome, String> {
+    // Length only: a query can be the person's own words for Juno's memory.
+    info!(
+        "Received query for event-driven processing ({} chars)",
+        query.chars().count()
     );
+
+    // --- Validate the message ---
+    let trimmed_query = query.trim();
+    // A picture on its own is a message ("what is this?").
+    let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
+    if trimmed_query.is_empty() && !has_images {
+        warn!("Received empty or whitespace-only query, ignoring");
+        return Ok(QueryOutcome::Completed);
+    }
 
     // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
     // Every query source funnels through here, including the push-to-talk /
@@ -399,14 +514,12 @@ pub async fn submit_query(
     // the Send button. A bare yes leaves it waiting and Juno says the phrase;
     // anything else said here is a correction the waiting gate hands back to
     // the agent, so nothing is sent and the message is redone.
-    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
-    match cli_approval::answer_pending_approval(&state, trimmed_query, AnswerSource::Deliberate)
-        .await
-    {
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    match approval_answer(&state, trimmed_query, has_images).await {
         PendingAnswer::NotAnAnswer => {}
         PendingAnswer::Answered => {
             info!("Query answered a pending tool approval: {}", trimmed_query);
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
         PendingAnswer::SayThePhrase(line) => {
             info!("A bare yes to a waiting send; asking for the phrase");
@@ -415,9 +528,174 @@ pub async fn submit_query(
                 let state = app.state::<AppState>();
                 let _ = crate::tts::invoke_tts(line, state, app.clone()).await;
             });
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
+
+    // A bare stop never waits: it must reach the run it is ending.
+    let waits = when_busy == WhenBusy::Wait
+        && !crate::agent::local_intents::acts_on_the_running_turn(trimmed_query);
+
+    // --- Rate limiting check for AI operations ---
+    // Here, as the message is sent: one that waits in the queue has already
+    // passed, so it cannot be refused (and lost) when its turn comes.
+    if let Err(e) = state
+        .rate_limiters
+        .ai_operations
+        .check("default_user")
+        .await
+    {
+        warn!("Rate limit exceeded for AI operations");
+        let reason = e.to_user_message();
+        // A message that would have waited in line goes back to its text box.
+        // Reporting a failure here would end the turn that is still running.
+        if waits && !crate::cli::headless::is_headless_mode() && state.message_queue.is_busy() {
+            state.take_pending_ptt_screenshot().await;
+            message_queue::return_message(
+                &app_handle,
+                Message::new(trimmed_query.to_string(), images),
+            );
+            crate::commands::ui_commands::handle_dictation_finished(&app_handle, None).await;
+            return Ok(QueryOutcome::Completed);
+        }
+        if !crate::cli::headless::is_headless_mode() {
+            report_submission_failure(&app_handle, trimmed_query, &reason).await;
+        }
+        return Err(reason);
+    }
+
+    // --- Wait in line, or start now ---
+    // After the approval answers above: they belong to the running turn.
+    let message = Message::new(trimmed_query.to_string(), images).from_origin(origin);
+    let (turn, message) = if waits {
+        match state.message_queue.admit(message) {
+            Admission::Run(turn, next) => (turn, next),
+            Admission::Queued => {
+                info!("Juno is working; the message waits its turn");
+                // A picture of the screen taken as the words were spoken
+                // would be stale by the time this runs.
+                state.take_pending_ptt_screenshot().await;
+                message_queue::publish(&app_handle);
+                if !crate::cli::headless::is_headless_mode() {
+                    // A spoken follow-up leaves the bar showing the capture;
+                    // put it back on the run that is going.
+                    crate::commands::ui_commands::handle_dictation_finished(&app_handle, None)
+                        .await;
+                }
+                return Ok(QueryOutcome::Completed);
+            }
+        }
+    } else {
+        (state.message_queue.claim(), message)
+    };
+    message_queue::publish(&app_handle);
+
+    let result = run_turn(message, state, app_handle.clone()).await;
+    hand_on(turn, app_handle);
+    result
+}
+
+/// Whether this message answers a waiting approval. Only words do: a message
+/// carrying a picture is a message of its own, and answering with it would
+/// throw the picture away.
+async fn approval_answer(
+    state: &AppState,
+    text: &str,
+    has_images: bool,
+) -> crate::agent::providers::cli_approval::PendingAnswer {
+    use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
+    if has_images {
+        return PendingAnswer::NotAnAnswer;
+    }
+    cli_approval::answer_pending_approval(state, text, AnswerSource::Deliberate).await
+}
+
+/// The longest a queued message waits for Juno to stop speaking. The wait
+/// normally ends with the speech; this only stops a wedged player from holding
+/// the queue forever.
+const SPEECH_WAIT_CEILING: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn wait_for_speech_to_end() {
+    if tokio::time::timeout(SPEECH_WAIT_CEILING, crate::tts::wait_until_quiet())
+        .await
+        .is_err()
+    {
+        warn!("Speech did not end; sending the queued message anyway");
+    }
+}
+
+/// End a turn and start the next queued message, if one waits. A queued
+/// message is sent once Juno has finished speaking, so it never cuts the
+/// reply off.
+fn hand_on(turn: Turn, app_handle: tauri::AppHandle) {
+    let Some(turn) = turn.finish_unless_next() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        wait_for_speech_to_end().await;
+        // A stop while she was speaking has emptied the queue by now.
+        if let Some((turn, message)) = turn.finish() {
+            spawn_queued_turns(app_handle, turn, message);
+        }
+    });
+}
+
+/// Run `message`, then whatever is queued behind it, off the caller's task.
+pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, message: Message) {
+    tauri::async_runtime::spawn(async move {
+        let mut next = Some((turn, message));
+        while let Some((turn, message)) = next {
+            message_queue::publish(&app_handle);
+            let state = app_handle.state::<AppState>();
+            // The failure has already been shown by `run_turn`.
+            if let Err(e) = run_turn(message, state, app_handle.clone()).await {
+                warn!("A queued message could not run: {}", e);
+            }
+            next = match turn.finish_unless_next() {
+                Some(turn) => {
+                    wait_for_speech_to_end().await;
+                    turn.finish()
+                }
+                None => None,
+            };
+        }
+    });
+}
+
+/// Whether a query served as a local intent may announce that the run is over.
+/// Only when no agent run is executing: a Replace submission lands beside a
+/// live run, and closing the announcement then ends that run's reply.
+fn local_intent_may_close_announcement(state: &AppState) -> bool {
+    !state.is_agent_executing()
+}
+
+/// One submission, from the checks before a run to the end of the run.
+async fn run_turn(
+    message: Message,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<QueryOutcome, String> {
+    let trimmed_query = message.text.as_str();
+    let images = (!message.images.is_empty()).then_some(message.images);
+
+    // One task, however many model requests its tool loop takes. Opened after
+    // the empty-query return so a no-op submit does not start a run, and
+    // deliberately not closed on the way out: the last turn of a task can land
+    // after this function returns, and a turn with no run still records under
+    // a run of its own.
+    crate::cost_log::begin_run(uuid::Uuid::new_v4().to_string());
+
+    // Time a typed query like a voice turn, from the submit. A spoken query
+    // arrives here too, and the voice turn already open keeps it.
+    crate::turn_timing::begin_typed();
+
+    // A new task starts on the whole screen: the last task's working window,
+    // element ids and window picture must not steer this one. Sessions with
+    // their own id start fresh by construction; this clears the shared one.
+    crate::agent::tools::ax_targeting::forget_listing_baselines();
+    crate::agent::tools::ax_targeting::reset_for_new_turn(
+        crate::utils::coordinates::DEFAULT_AGENT_KEY,
+    );
 
     // Phase D analytics: fire `onboarding_first_query` exactly once per process
     // once the user has reached OnboardingPhase::Complete. The helper is a
@@ -443,7 +721,7 @@ pub async fn submit_query(
     // scheduled automation): chat windows append the user message and enter
     // their processing state, and the floating bar shows "submitting".
     if !crate::cli::headless::is_headless_mode() {
-        announce_query_submission(&app_handle, trimmed_query).await;
+        announce_query_submission(&app_handle, trimmed_query, images.as_deref()).await;
 
         // A new query opens a new turn for speech, so a local intent's answer
         // is not mistaken for the tail of a turn that was stopped.
@@ -455,28 +733,46 @@ pub async fn submit_query(
         // agent would spend seconds of model time arriving at that same card,
         // so serve it here and only fall through when the request needs
         // interpretation.
-        if crate::agent::local_intents::try_handle_local_intent(&app_handle, trimmed_query).await {
-            info!("Query handled locally as a local intent: {}", trimmed_query);
-            // No agent run will start, so nothing further will ever say this
-            // ended, and every surface that switched to a working state when
-            // the query was accepted would sit there. The flag is already
-            // false here, so this only closes the announcement. Capture closes
-            // itself when the microphone shuts, which has already happened by
-            // the time a spoken command reaches this line.
-            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-                &app_handle,
-                false,
-                None,
-                None,
-            )
-            .await
-            {
-                warn!(
-                    "Failed to announce that a locally handled query is done: {}",
-                    e
-                );
+        if crate::agent::local_intents::try_handle_local_intent(
+            &app_handle,
+            trimmed_query,
+            message.origin,
+            images.as_ref().is_some_and(|v| !v.is_empty()),
+        )
+        .await
+        {
+            info!(
+                "Query handled locally as a local intent ({} chars)",
+                trimmed_query.chars().count()
+            );
+            // No agent run will start for this query, so nothing further will
+            // ever say it ended, and every surface that switched to a working
+            // state when it was accepted would sit there. Close that here, but
+            // only when no run is executing: a Replace submission (automation,
+            // timer, cloud, CLI) arrives without stopping the live run, and
+            // announcing `false` then would clear that run's flag and end its
+            // reply mid-stream (LAC-10163). The live run's own end closes the
+            // announcement instead. Capture closes itself when the microphone
+            // shuts, which has already happened by the time a spoken command
+            // reaches this line.
+            if local_intent_may_close_announcement(&state) {
+                if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
+                    &app_handle,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    warn!(
+                        "Failed to announce that a locally handled query is done: {}",
+                        e
+                    );
+                }
+            } else {
+                info!("Local intent served during a live run; leaving the run's state alone");
             }
-            return Ok(());
+            return Ok(QueryOutcome::Completed);
         }
     }
 
@@ -492,8 +788,9 @@ pub async fn submit_query(
         if crate::cli::headless::is_headless_mode() {
             return Err(reply.spoken);
         }
+        let spoken = reply.spoken.clone();
         crate::agent::local_intents::emit_reply(&app_handle, reply).await;
-        return Ok(());
+        return Ok(QueryOutcome::Failed(spoken));
     }
 
     // --- Smart routing (beta, off by default) ---
@@ -508,32 +805,27 @@ pub async fn submit_query(
 
     // Use the queue system to ensure only one agent runs at a time
     let queue = get_agent_execution_queue();
-    let _query_id = match queue
+    let queued = queue
         .queue_query(
             trimmed_query.to_string(),
             images,
             route,
             app_handle.clone(),
-            state.clone(),
+            &state,
         )
-        .await
-    {
-        Ok(id) => id,
+        .await;
+
+    // Runs once the previous run (if any) has stopped, or not at all when a
+    // newer query replaced this one while it waited.
+    match queue.execute_query(queued, state.clone()).await {
+        Ok(outcome) => Ok(outcome),
         Err(e) => {
-            let message = format!("Failed to queue query: {}", e);
             if !crate::cli::headless::is_headless_mode() {
-                report_submission_failure(&app_handle, trimmed_query, &message).await;
+                report_submission_failure(&app_handle, trimmed_query, &e).await;
             }
-            return Err(message);
+            Err(e)
         }
-    };
-
-    // Execute the next queued query (will be the one we just queued)
-    if queue.execute_next_query(state.clone()).await.is_none() {
-        warn!("execute_next_query returned None despite having a queued query - execution may have been blocked by a concurrent run");
     }
-
-    Ok(())
 }
 
 /// Broadcast that a query has been accepted for execution.
@@ -541,12 +833,22 @@ pub async fn submit_query(
 /// Emits `user-message-submitted` so every chat surface appends the message and
 /// enters its processing state, and moves the floating bar into `Submitting`.
 /// Only `submit_query` calls this, so every query source shares one announcement.
-async fn announce_query_submission(app_handle: &tauri::AppHandle, query: &str) {
+async fn announce_query_submission(
+    app_handle: &tauri::AppHandle,
+    query: &str,
+    images: Option<&[String]>,
+) {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let payload = serde_json::json!({ "content": query, "timestamp": timestamp });
+    // The attached pictures ride along as data URLs so the person's own
+    // bubble can show what they sent, not just their words.
+    let payload = serde_json::json!({
+        "content": query,
+        "timestamp": timestamp,
+        "images": images,
+    });
     if let Err(e) = app_handle.emit(events::messages::USER_MESSAGE_SUBMITTED, payload) {
         warn!("Failed to emit user-message-submitted event: {}", e);
     }
@@ -555,6 +857,25 @@ async fn announce_query_submission(app_handle: &tauri::AppHandle, query: &str) {
 
 /// Surface a submission that failed before the agent could run.
 ///
+/// What a person sees when a run fails for a reason of Juno's own. The error
+/// itself is logged; its text never reaches the bar or the chat.
+const FAILED_REPLY: &str = "Something went wrong, so I stopped. Try again.";
+
+/// What the chat shows when the brain could not be built. A `NoProvider` error
+/// is already written for the person, so it is shown as is; anything else is
+/// Juno's own fault and gets `FAILED_REPLY`. The error chain only reaches the
+/// log (LAC-10112).
+fn brain_init_failure_reply(error: &AgentError) -> String {
+    match error {
+        AgentError::NoProvider(message) => message.clone(),
+        _ => FAILED_REPLY.to_string(),
+    }
+}
+
+/// What a person sees when a run hit Juno's step limit.
+const MAX_STEPS_REPLY: &str =
+    "I stopped before finishing because it was taking too many steps. Ask me to keep going.";
+
 /// Emits `agent-error` so chat surfaces show the failure and clear their
 /// processing state, and returns the floating bar to a non-working state.
 async fn report_submission_failure(app_handle: &tauri::AppHandle, query: &str, message: &str) {
@@ -639,6 +960,12 @@ async fn finish_session_terminal_state(
             level: level.to_string(),
             important: Some(matches!(terminal_status, AgentSessionStatus::Failed)),
             timeout: None,
+            // Nobody was watching this session, which is the only reason to
+            // notify about it, so a click goes back to the conversation that
+            // ended rather than wherever Juno happened to be left.
+            action: crate::commands::notifications::ClickAction::ShowSession {
+                session_id: handle.session().id().as_str().to_string(),
+            },
         };
         if let Err(e) = crate::commands::notifications::send_notification(
             app_handle.clone(),
@@ -657,11 +984,16 @@ async fn execute_agent_internal(
     query: String,
     images: Option<Vec<String>>,
     route: Option<crate::agent::router::RoutePlan>,
+    // This run's place in `AgentExecutionQueue`.
+    ticket: u64,
     state: tauri::State<'_, AppState>,
     app_handle: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<QueryOutcome, String> {
     // Generate a unique execution ID for this agent run
     let execution_id = uuid::Uuid::new_v4().to_string();
+    // Read before the run so its end can tell whether any `settings` call
+    // backed a reply that claims a change (LAC-10138).
+    let settings_calls_before = crate::agent::tools::settings_claim::calls();
     // Whether "Send again" can resend the whole request, should a lost
     // connection end the turn: only the words can be sent again.
     let had_images = images.as_ref().is_some_and(|v| !v.is_empty());
@@ -1088,7 +1420,7 @@ async fn execute_agent_internal(
                     .get_prompt(prompt_type, Some(prompt_context))
                     .unwrap_or_else(|_| prompt_manager.get_default_system_prompt());
 
-                let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+                let system_prompt = append_persistent_memory(system_prompt, &app_handle);
                 let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
                 // Smart routing may run this one query on another model.
                 let model_override = route
@@ -1103,10 +1435,56 @@ async fn execute_agent_internal(
             let brain = match brain_result {
                 Ok(brain) => brain,
                 Err(e) => {
-                    let err_msg = format!("Failed to initialize single agent brain: {}", e);
-                    error!("{}", err_msg);
+                    // The AI tool is missing: the brain cannot even be built.
+                    // That is the same fixable setup problem the run-time arm
+                    // answers with a card, so it gets the card too, never the
+                    // raw "not found" text (LAC-9860).
+                    {
+                        if let AgentError::CliSetup { message, .. } = &e {
+                            warn!("Brain init refused, the CLI needs setup: {}", message);
+                            let conversation =
+                                crate::agent::providers::cli_setup::conversation_of_turn(
+                                    &app_handle,
+                                )
+                                .await;
+                            if let Some(reply) = cli_setup_card(
+                                &e,
+                                &query,
+                                conversation.as_deref(),
+                                crate::cli::headless::is_headless_mode(),
+                            ) {
+                                let spoken = reply.spoken.clone();
+                                crate::agent::local_intents::emit_reply_message(
+                                    &app_handle,
+                                    reply,
+                                    crate::constants::ui::agent_status::FINISHED,
+                                );
+                                let coordinator =
+                                    crate::commands::escape_key_coordinator::get_escape_key_coordinator();
+                                let _ = coordinator
+                                    .unregister_escape_user(&app_handle, "agent_execution")
+                                    .await;
+                                // Deliberate split: the chat reply is FINISHED (a
+                                // card, nothing to alarm on) while the session
+                                // is Failed (the run did no work). The roster
+                                // notification gets the words the person heard.
+                                finish_session_terminal_state(
+                                    session_handle.as_ref(),
+                                    &app_handle,
+                                    &state,
+                                    crate::agents::AgentSessionStatus::Failed,
+                                    &spoken,
+                                )
+                                .await;
+                                return Ok(QueryOutcome::Failed(spoken));
+                            }
+                        }
+                    }
+                    // The chain goes to the log; the chat gets one sentence
+                    // written for the person (LAC-10112).
+                    error!("Failed to initialize single agent brain: {}", e);
+                    let reply = brain_init_failure_reply(&e);
 
-                    // Emit error via streaming events
                     let error_message_id = uuid::Uuid::new_v4().to_string();
                     crate::agent::tool_logger::emit_stream_start(
                         &app_handle,
@@ -1114,14 +1492,14 @@ async fn execute_agent_internal(
                     );
                     crate::agent::tool_logger::emit_streaming_text_chunk(
                         &app_handle,
-                        err_msg.clone(),
+                        reply.clone(),
                         Some(error_message_id.clone()),
                         None,
                     );
                     crate::agent::tool_logger::emit_stream_end(
                         &app_handle,
                         error_message_id,
-                        err_msg.clone(),
+                        reply.clone(),
                     );
                     let coordinator =
                         crate::commands::escape_key_coordinator::get_escape_key_coordinator();
@@ -1133,10 +1511,10 @@ async fn execute_agent_internal(
                         &app_handle,
                         &state,
                         crate::agents::AgentSessionStatus::Failed,
-                        &err_msg,
+                        &reply,
                     )
                     .await;
-                    return Err(err_msg);
+                    return Ok(QueryOutcome::Failed(reply));
                 }
             };
             info!("✅ Single agent brain initialized with enriched system prompt");
@@ -1171,8 +1549,13 @@ async fn execute_agent_internal(
             // Whatever was pasted into the composer rides along with the
             // message that started this run.
             single_agent_runner.set_pending_images(images.clone());
-            let result = single_agent_runner.run(contextual_query, cancel_rx).await;
-            result
+            let run = single_agent_runner.run(contextual_query, cancel_rx);
+            match session_handle.as_ref() {
+                Some(handle) => {
+                    crate::agent::tool_logger::scope_session(handle.session().clone(), run).await
+                }
+                None => run.await,
+            }
         }
         AgentMode::Multi => {
             info!("🔧 Setting up MULTI-AGENT mode with orchestrator delegation");
@@ -1383,7 +1766,7 @@ async fn execute_agent_internal(
                     .get_prompt(prompt_type, Some(prompt_context))
                     .unwrap_or_else(|_| prompt_manager.get_orchestrator_personality_prompt());
 
-                let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+                let system_prompt = append_persistent_memory(system_prompt, &app_handle);
                 let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
                 BrainFactory::create_brain_with_system_prompt(system_prompt, Some(&app_handle))
             };
@@ -1467,8 +1850,13 @@ async fn execute_agent_internal(
             // Whatever was pasted into the composer rides along with the
             // message that started this run.
             orchestrator_runner.set_pending_images(images.clone());
-            let result = orchestrator_runner.run(contextual_query, cancel_rx).await;
-            result
+            let run = orchestrator_runner.run(contextual_query, cancel_rx);
+            match session_handle.as_ref() {
+                Some(handle) => {
+                    crate::agent::tool_logger::scope_session(handle.session().clone(), run).await
+                }
+                None => run.await,
+            }
         }
     };
 
@@ -1488,16 +1876,8 @@ async fn execute_agent_internal(
     // BACKGROUND session ends. Setup-failure early returns above call the
     // same helper, so every exit path emits a terminal event.
     {
-        use crate::agents::AgentSessionStatus;
-        let terminal_status = match &agent_result {
-            Ok(_) => AgentSessionStatus::Finished,
-            Err(AgentError::Terminated) => AgentSessionStatus::Cancelled,
-            Err(_) => AgentSessionStatus::Failed,
-        };
-        let outcome_message = match &agent_result {
-            Ok(message) => message.clone(),
-            Err(e) => e.to_string(),
-        };
+        let (terminal_status, outcome_message) =
+            terminal_outcome(&agent_result, crate::cli::headless::is_headless_mode());
         finish_session_terminal_state(
             session_handle.as_ref(),
             &app_handle,
@@ -1541,9 +1921,14 @@ async fn execute_agent_internal(
     }
 
     // --- Process Agent Result ---
-    let final_response = match agent_result {
+    let final_response = match &agent_result {
         Ok(message) => {
             crate::connectivity::record_provider_answer();
+            crate::agent::tools::settings_claim::warn_if_unbacked(
+                &execution_id,
+                message,
+                settings_calls_before,
+            );
             // Note: Success sound will be played after TTS completes (or immediately if TTS is disabled)
 
             // TODO: TARS Integration disabled - event system not yet implemented
@@ -1603,40 +1988,51 @@ async fn execute_agent_internal(
 
             let (state_str, msg) = match e {
                 AgentError::Terminated => {
-                    // Play agent attention sound for cancellation (less intrusive than error)
-                    if !crate::cli::headless::is_headless_mode() {
-                        if let Err(e) = crate::commands::sound::play_agent_attention_sound(
-                            app_handle.clone(),
-                            state.clone(),
-                        )
-                        .await
-                        {
-                            warn!(
-                                "{}",
-                                format!("{}: {}", "Failed to play cancellation sound", e)
-                            );
-                        }
-                    }
+                    // Silent: the person stopped it, and a stop they asked for
+                    // is not an alert.
                     (
                         "Cancelled".to_string(),
                         "Agent execution was cancelled.".to_string(),
                     )
                 }
                 AgentError::MaxStepsReached => {
-                    // Play agent error sound for failure
                     if !crate::cli::headless::is_headless_mode() {
-                        if let Err(e) = crate::commands::sound::play_agent_error_sound(
-                            app_handle.clone(),
-                            state.clone(),
-                        )
-                        .await
-                        {
-                            warn!("{}", format!("{}: {}", "Failed to play error sound", e));
-                        }
+                        crate::commands::sound::play_cue(
+                            &app_handle,
+                            crate::commands::sound::Cue::Failed,
+                        );
                     }
+                    ("Failed".to_string(), MAX_STEPS_REPLY.to_string())
+                }
+                AgentError::UsageLimit(limit) if !crate::cli::headless::is_headless_mode() => {
+                    // The plan ran out: not a failure. One plain line, when it
+                    // comes back, and a button that asks again. Silent: the
+                    // line is spoken once, by the reply itself.
+                    warn!("Agent run ended on a usage limit: {:?}", limit);
+                    let reply = crate::agent::usage_limit::reply(
+                        limit,
+                        crate::connectivity::current().answerer(),
+                        &query,
+                        had_images,
+                    );
+                    let spoken = reply.spoken.clone();
+                    crate::agent::local_intents::emit_reply_message(
+                        &app_handle,
+                        reply,
+                        crate::constants::ui::agent_status::FINISHED,
+                    );
                     (
-                        "Failed".to_string(),
-                        "Agent reached maximum steps.".to_string(),
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        spoken,
+                    )
+                }
+                AgentError::UsageLimit(limit) => {
+                    // Headless: no bubble or button, but the same plain line
+                    // the app shows, not "Usage limit reached".
+                    warn!("Agent run ended on a usage limit: {:?}", limit);
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        limit.plain_line(crate::connectivity::current().answerer()),
                     )
                 }
                 AgentError::LlmError(_) if is_network_error => {
@@ -1645,20 +2041,7 @@ async fn execute_agent_internal(
                     // voice works offline, with a button to send it again.
                     warn!("LLM error appears to be network-related: {}", error_message);
 
-                    if !crate::cli::headless::is_headless_mode() {
-                        if let Err(e) = crate::commands::sound::play_agent_attention_sound(
-                            app_handle.clone(),
-                            state.clone(),
-                        )
-                        .await
-                        {
-                            warn!(
-                                "{}",
-                                format!("{}: {}", "Failed to play network error sound", e)
-                            );
-                        }
-                    }
-
+                    // Silent: the reply says what happened, out loud.
                     let reply = crate::connectivity::lost_mid_turn_reply(
                         &crate::connectivity::current(),
                         &query,
@@ -1677,19 +2060,69 @@ async fn execute_agent_internal(
                         spoken,
                     )
                 }
-                _ => {
-                    // Play agent error sound for other failures
-                    if !crate::cli::headless::is_headless_mode() {
-                        if let Err(e) = crate::commands::sound::play_agent_error_sound(
-                            app_handle.clone(),
-                            state.clone(),
-                        )
-                        .await
-                        {
-                            warn!("{}", format!("{}: {}", "Failed to play error sound", e));
-                        }
-                    }
+                // Headless callers (the CLI, scripts) read the error itself.
+                _ if crate::cli::headless::is_headless_mode() => {
                     ("Failed".to_string(), format!("Agent error: {}", e))
+                }
+                // The AI tool is missing or signed out: a button fixes it, so
+                // the person gets that, never a command to type (LAC-9324).
+                AgentError::CliSetup { message, .. } => {
+                    warn!("Agent run refused, the CLI needs setup: {}", message);
+                    // The conversation that owns this turn, which is not always
+                    // the one on screen by the time the card is pressed.
+                    let conversation =
+                        crate::agent::providers::cli_setup::conversation_of_turn(&app_handle).await;
+                    match cli_setup_card(
+                        e,
+                        &query,
+                        conversation.as_deref(),
+                        crate::cli::headless::is_headless_mode(),
+                    ) {
+                        Some(reply) => {
+                            let spoken = reply.spoken.clone();
+                            crate::agent::local_intents::emit_reply_message(
+                                &app_handle,
+                                reply,
+                                crate::constants::ui::agent_status::FINISHED,
+                            );
+                            (
+                                crate::constants::ui::agent_status::FINISHED.to_string(),
+                                spoken,
+                            )
+                        }
+                        // Headless never reaches this arm (the arm above returns
+                        // the raw error), so no card means an id this build
+                        // does not know.
+                        None => ("Failed".to_string(), FAILED_REPLY.to_string()),
+                    }
+                }
+                _ if crate::connectivity::signed_out() => {
+                    // Not a failure either: the person isn't signed in, which
+                    // they can fix. Say so plainly, with the button, no alarm.
+                    warn!("Agent run refused while signed out: {}", e);
+                    let reply =
+                        crate::connectivity::signed_out_reply(&crate::connectivity::current());
+                    let spoken = reply.spoken.clone();
+                    crate::agent::local_intents::emit_reply_message(
+                        &app_handle,
+                        reply,
+                        crate::constants::ui::agent_status::FINISHED,
+                    );
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        spoken,
+                    )
+                }
+                _ => {
+                    // Juno's own failure. The error goes to the log; the person
+                    // gets one plain line and the one sound, never the error's
+                    // text (a provider status, a stack of causes).
+                    error!("Agent run failed: {}", e);
+                    crate::commands::sound::play_cue(
+                        &app_handle,
+                        crate::commands::sound::Cue::Failed,
+                    );
+                    ("Failed".to_string(), FAILED_REPLY.to_string())
                 }
             };
 
@@ -1709,10 +2142,8 @@ async fn execute_agent_internal(
 
     let _tts_enabled = false; // TTS is now handled entirely via immediate processing during streaming
 
-    // Success sound will be played after TTS completion via handle_tts_completion()
-    // Skip immediate sound to prevent double-playing
     if final_response.agent_state == "Finished" {
-        info!("Agent completed successfully. Success sound will play after TTS completion.");
+        info!("Agent completed successfully.");
     }
 
     info!(
@@ -1743,7 +2174,8 @@ async fn execute_agent_internal(
     }
 
     // --- Emit agent error event for main chat interface ---
-    if final_response.agent_state == "Failed" || final_response.agent_state == "Cancelled" {
+    let replaced = get_agent_execution_queue().coordinator.is_replaced(ticket);
+    if ends_with_a_notice(&final_response.agent_state, replaced) {
         let error_event_handle = app_handle.clone();
         let error_state = final_response.agent_state.clone();
         let error_text = final_response.text.clone();
@@ -1768,39 +2200,20 @@ async fn execute_agent_internal(
     // The frontend reconstructs the complete response from the streaming events
     info!("Final response text: \"{}\"", final_response.text);
 
-    Ok(())
+    Ok(QueryOutcome::of_run(&agent_result, &final_response.text))
 }
 
-/// Handle TTS completion and play success sound
-#[tauri::command]
-pub async fn handle_tts_completion(
-    app_handle: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    info!("TTS completion event received from frontend");
-
-    // Update floating bar manager for TTS finish — skip in headless mode
-    if !crate::cli::headless::is_headless_mode() {
-        crate::commands::ui_commands::handle_tts_finished(&app_handle).await;
+/// Whether a run that just ended adds a notice to the chat.
+///
+/// A run cancelled to make way for a newer query ("Stop and send now") adds
+/// none: that query's message is already in the chat, so the notice would land
+/// under it and read as its answer. The cancelled reply is marked on its own.
+fn ends_with_a_notice(agent_state: &str, replaced: bool) -> bool {
+    match agent_state {
+        "Failed" => true,
+        "Cancelled" => !replaced,
+        _ => false,
     }
-
-    // Play agent success sound now that TTS has finished — skip in headless mode
-    if !crate::cli::headless::is_headless_mode() {
-        if let Err(e) =
-            crate::commands::sound::play_agent_success_sound(app_handle.clone(), state.clone())
-                .await
-        {
-            warn!(
-                "{}",
-                format!(
-                    "{}: {}",
-                    "Failed to play success sound after TTS completion", e
-                )
-            );
-        }
-    }
-
-    Ok(())
 }
 
 /// Register delegation tools that allow the orchestrator to communicate with specialized agents
@@ -2021,6 +2434,8 @@ async fn execute_specialized_agent_task(
             tool_call_id: None,
             name: None,
             images: None,
+            success: None,
+            stopped: None,
         };
 
         if let Err(e) = fresh_memory.add_message(user_message).await {
@@ -2033,7 +2448,7 @@ async fn execute_specialized_agent_task(
 
     // Create appropriate brain for the specialist agent with focused system prompt
     let system_prompt = get_specialist_system_prompt(agent_type, &app_handle).await;
-    let system_prompt = inject_persistent_memory(system_prompt, &app_handle);
+    let system_prompt = append_persistent_memory(system_prompt, &app_handle);
     let system_prompt = inject_chat_only_notice(system_prompt, &app_handle);
     let specialist_brain =
         match BrainFactory::create_brain_with_system_prompt(system_prompt, Some(&app_handle)) {
@@ -2124,30 +2539,89 @@ async fn get_specialist_system_prompt(agent_type: &str, app_handle: &tauri::AppH
     prompt_manager.get_specialist_prompt(agent_type)
 }
 
+// --- Prompt For The Next Turn ---
+
+/// The system prompt the next agent turn will run with in the configured mode,
+/// built without running one.
+///
+/// The Claude CLI warm spare is started with it at launch, so the first
+/// conversation adopts a booted process instead of paying the cold boot. It is
+/// built as [`process_agent_query`] builds it, except that the tool lists hold
+/// only the MCP tools: the full lists exist only inside a running turn, and the
+/// default prompts do not use them. A turn whose prompt still comes out
+/// different (a custom prompt that lists tools, a query sent to the other
+/// agent mode) does not match the spare's fingerprint and starts cold, as it
+/// would have with no spare.
+pub(crate) async fn next_turn_system_prompt(app_handle: &tauri::AppHandle) -> String {
+    use crate::agent::prompts::types::{PromptContext, PromptType};
+
+    let companion_mode = match app_handle.try_state::<crate::settings::manager::SettingsManager>() {
+        Some(mgr) => mgr
+            .get_agent_settings()
+            .await
+            .map(|s| s.companion_mode)
+            .unwrap_or(false),
+        None => false,
+    };
+    let multi_agent = !companion_mode
+        && BrainFactory::get_agent_mode_with_app_handle(app_handle).await == AgentMode::Multi;
+
+    let prompt_manager = match crate::settings::manager::SettingsManager::new(app_handle.clone()) {
+        Ok(sm) => PromptManager::load_from_centralized_settings(&sm)
+            .await
+            .unwrap_or_else(|_| PromptManager::new()),
+        Err(_) => PromptManager::new(),
+    };
+
+    let mcp_tools: Vec<String> = match app_handle.try_state::<AppState>() {
+        Some(state) if !companion_mode => {
+            let mcp_manager = state.get_mcp_manager().await;
+            let guard = mcp_manager.lock().await;
+            guard
+                .get_all_tools()
+                .await
+                .into_iter()
+                .map(|t| t.tool_definition.name)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let prompt_context = PromptContext {
+        user_preferences: None,
+        task_context: None,
+        available_tools: mcp_tools.clone(),
+        available_mcp_tools: mcp_tools,
+        provider_constraints: None,
+        custom_variables: std::collections::HashMap::new(),
+    };
+
+    let system_prompt = if companion_mode {
+        prompt_manager
+            .get_prompt(PromptType::SystemCompanion, Some(prompt_context))
+            .unwrap_or_else(|_| prompt_manager.get_default_system_prompt())
+    } else if multi_agent {
+        prompt_manager
+            .get_prompt(PromptType::OrchestratorPersonality, Some(prompt_context))
+            .unwrap_or_else(|_| prompt_manager.get_orchestrator_personality_prompt())
+    } else {
+        prompt_manager
+            .get_prompt(PromptType::SystemDefault, Some(prompt_context))
+            .unwrap_or_else(|_| prompt_manager.get_default_system_prompt())
+    };
+
+    let system_prompt = append_persistent_memory(system_prompt, app_handle);
+    inject_chat_only_notice(system_prompt, app_handle)
+}
+
 // --- Persistent Memory Injection ---
 
-/// Appends the user's persistent memory block to a system prompt.
-/// Silently skips injection on any error so agent execution is never blocked.
-fn inject_persistent_memory(system_prompt: String, app_handle: &tauri::AppHandle) -> String {
+/// Appends Juno's memory section to a system prompt: the rule that only the
+/// person writes to it, then every line they asked Juno to remember.
+/// Skips injection on any error so agent execution is never blocked.
+fn append_persistent_memory(system_prompt: String, app_handle: &tauri::AppHandle) -> String {
     let store = PersistentMemoryStore::new(app_handle.clone());
-    match store.build_injection_block() {
-        Ok(Some((block, ids))) => {
-            let entry_count = ids.len();
-            // Record access in a background task so we don't block the agent start path
-            let app_handle_bg = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let store = PersistentMemoryStore::new(app_handle_bg);
-                if let Err(e) = store.record_access(&ids) {
-                    warn!("Failed to record persistent memory access: {}", e);
-                }
-            });
-            info!(
-                "Injecting {} persistent memory entries into system prompt",
-                entry_count
-            );
-            format!("{}{}", system_prompt, block)
-        }
-        Ok(None) => system_prompt,
+    match store.injection_block() {
+        Ok(block) => format!("{}{}", system_prompt, block),
         Err(e) => {
             warn!("Failed to load persistent memory for injection: {}", e);
             system_prompt
@@ -2242,7 +2716,75 @@ pub async fn clear_conversation_history(state: State<'_, AppState>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::is_jsx_content;
+    use super::{brain_init_failure_reply, is_jsx_content, AgentError, QueryOutcome, FAILED_REPLY};
+
+    /// LAC-10112: with no AI set up the chat showed "Failed to initialize
+    /// single agent brain: Juno has no AI...". The person sees only the
+    /// sentence written for them.
+    #[test]
+    fn brain_init_failure_shows_the_person_facing_sentence_only() {
+        let message = crate::agent::providers::factory::NO_PROVIDER_MESSAGE;
+        let shown = brain_init_failure_reply(&AgentError::NoProvider(message.to_string()));
+        assert_eq!(shown, message);
+        assert!(!shown.contains("single agent brain"));
+        assert!(!shown.contains("Advanced on"));
+
+        // Anything else is Juno's own fault: the plain failure line, no chain.
+        let shown = brain_init_failure_reply(&AgentError::ConfigurationError(
+            "Unknown provider: 'x'".into(),
+        ));
+        assert_eq!(shown, FAILED_REPLY);
+    }
+
+    /// LAC-9465: a run that failed inside the agent loop reached its caller as
+    /// a plain success.
+    #[test]
+    fn a_failed_run_is_reported_as_failed_with_the_reply_not_the_error() {
+        for error in [
+            AgentError::LlmError("401 Unauthorized".into()),
+            AgentError::ToolError("boom".into()),
+            AgentError::MaxStepsReached,
+        ] {
+            assert_eq!(
+                QueryOutcome::of_run(&Err(error), FAILED_REPLY),
+                QueryOutcome::Failed(FAILED_REPLY.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_is_cancelled_and_an_answer_is_completed() {
+        assert_eq!(
+            QueryOutcome::of_run(&Err(AgentError::Terminated), "cancelled"),
+            QueryOutcome::Cancelled
+        );
+        assert_eq!(
+            QueryOutcome::of_run(&Ok("done".into()), "done"),
+            QueryOutcome::Completed
+        );
+    }
+
+    /// `next_turn_system_prompt` builds the prompt the warm spare is started
+    /// with before any turn has listed its tools. That only matches the turn's
+    /// prompt while the default prompts leave the tool lists out.
+    #[test]
+    fn the_default_prompts_do_not_list_tools() {
+        use crate::agent::prompts::DefaultPrompts;
+        for template in [
+            DefaultPrompts::system_default(),
+            DefaultPrompts::system_default_development(),
+            DefaultPrompts::system_companion(),
+            DefaultPrompts::orchestrator_personality(),
+        ] {
+            for placeholder in ["{{available_tools}}", "{{available_mcp_tools}}"] {
+                assert!(
+                    !template.content.contains(placeholder),
+                    "{} uses {placeholder}",
+                    template.id
+                );
+            }
+        }
+    }
 
     #[test]
     fn jsx_detection_accepts_any_capitalized_component_tag() {
@@ -2299,5 +2841,192 @@ mod tests {
         assert!(is_substantial_user_communication("This is a longer message that provides detailed information about the task that was completed and what the user should know about the results."));
         assert!(!is_substantial_user_communication("Task completed. Done."));
         assert!(is_substantial_user_communication("Task completed. Here are the detailed results of the operation including all the files that were processed."));
+    }
+}
+
+#[cfg(test)]
+mod end_notice_tests {
+    use super::ends_with_a_notice;
+
+    #[test]
+    fn only_a_run_nothing_replaced_says_it_was_cancelled() {
+        assert!(ends_with_a_notice("Cancelled", false));
+        assert!(!ends_with_a_notice("Cancelled", true));
+        assert!(ends_with_a_notice("Failed", false));
+        assert!(ends_with_a_notice("Failed", true));
+        assert!(!ends_with_a_notice("Finished", false));
+    }
+}
+
+#[cfg(test)]
+mod approval_answer_tests {
+    use super::approval_answer;
+    use crate::agent::providers::cli_approval::PendingAnswer;
+    use crate::state::{AppState, ToolApprovalRequest};
+    use serde_json::json;
+
+    /// Empty words read as a correction to a waiting send, which denies it. A
+    /// picture sent while one waits must leave it alone (LAC-9339).
+    #[tokio::test]
+    async fn a_message_with_a_picture_never_answers_a_waiting_send() {
+        let state = AppState::new(None);
+        state
+            .add_pending_tool_approval(
+                ToolApprovalRequest::new(
+                    "send-picture".to_string(),
+                    "messages_send".to_string(),
+                    json!({ "to": "Doug", "body": "running late" }),
+                    "Text Doug Keesler: running late".to_string(),
+                )
+                .with_message(json!({ "to": "Doug Keesler", "body": "running late" })),
+            )
+            .await;
+
+        for text in ["", "send it", "make it twenty minutes"] {
+            assert_eq!(
+                approval_answer(&state, text, true).await,
+                PendingAnswer::NotAnAnswer,
+                "{text:?}"
+            );
+            assert_eq!(state.get_tool_approval_status("send-picture").await, None);
+        }
+
+        // The same words alone still answer it.
+        assert_eq!(
+            approval_answer(&state, "send it", false).await,
+            PendingAnswer::Answered
+        );
+    }
+}
+
+#[cfg(test)]
+mod cli_setup_card_tests {
+    use super::{cli_setup_card, run_outcome_text, terminal_outcome, AgentError, FAILED_REPLY};
+    use crate::agent::providers::cli_setup::retries_registered_here;
+    use crate::agents::AgentSessionStatus;
+
+    fn setup(tool: &str, problem: &str) -> AgentError {
+        AgentError::CliSetup {
+            tool: tool.to_string(),
+            problem: problem.to_string(),
+            message: "Claude CLI (claude) not found. Install it from https://claude.ai/code"
+                .to_string(),
+        }
+    }
+
+    /// LAC-9860: a missing tool at brain init answers with the card, never the
+    /// raw "Failed to initialize" text.
+    #[test]
+    fn a_missing_tool_at_brain_init_is_a_card() {
+        for tool in ["claude", "codex"] {
+            let reply = cli_setup_card(
+                &setup(tool, "missing"),
+                "What is two plus two?",
+                None,
+                false,
+            )
+            .expect("a card");
+            assert!(reply.display.contains("<CliSetupButton"), "{tool}");
+            assert!(!reply.display.contains("Failed to initialize"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn other_errors_get_no_card() {
+        assert!(cli_setup_card(
+            &AgentError::ConfigurationError("x".into()),
+            "q",
+            None,
+            false
+        )
+        .is_none());
+        assert!(cli_setup_card(&setup("nope", "missing"), "q", None, false).is_none());
+    }
+
+    /// LAC-9866: the notification says what the card says, not the install URL.
+    #[test]
+    fn notification_text_is_the_spoken_card_text() {
+        let e: Result<String, AgentError> = Err(setup("claude", "missing"));
+        let text = run_outcome_text(&e, false);
+        assert!(!text.contains("https://"), "{text}");
+        assert!(!text.is_empty());
+        let other: Result<String, AgentError> = Err(AgentError::ConfigurationError("x".into()));
+        assert_eq!(
+            run_outcome_text(&other, false),
+            AgentError::ConfigurationError("x".into()).to_string()
+        );
+        // No card: a person gets the plain line, a script the error itself.
+        let unknown: Result<String, AgentError> = Err(setup("nope", "missing"));
+        assert_eq!(run_outcome_text(&unknown, false), FAILED_REPLY);
+        assert!(run_outcome_text(&unknown, true).contains("Install it from"));
+    }
+
+    /// LAC-9981: no button reads the notification, so building it must not
+    /// register a retry that would evict a real card's.
+    #[test]
+    fn notification_text_leaves_no_pending_retry() {
+        let before = retries_registered_here();
+        let _ = run_outcome_text(&Err(setup("claude", "missing")), false);
+        let _ = run_outcome_text(&Err(setup("codex", "signed_out")), false);
+        assert_eq!(retries_registered_here(), before);
+        // The card sites still register one each.
+        let _ = cli_setup_card(&setup("claude", "missing"), "q", None, false);
+        assert_eq!(retries_registered_here(), before + 1);
+    }
+
+    /// The `Ok` arm carries the run's message, not an empty string.
+    #[test]
+    fn a_finished_run_notifies_with_its_message() {
+        assert_eq!(
+            run_outcome_text(&Ok("It is four.".to_string()), false),
+            "It is four."
+        );
+    }
+
+    /// The terminal-state block uses `terminal_outcome`: status and text.
+    #[test]
+    fn terminal_outcome_pairs_status_with_text() {
+        let (s, t) = terminal_outcome(&Ok("done".to_string()), false);
+        assert_eq!((s, t.as_str()), (AgentSessionStatus::Finished, "done"));
+        let (s, t) = terminal_outcome(&Err(setup("claude", "missing")), false);
+        assert_eq!(s, AgentSessionStatus::Failed);
+        assert!(!t.contains("https://") && !t.is_empty());
+        let (s, _) = terminal_outcome(&Err(AgentError::Terminated), false);
+        assert_eq!(s, AgentSessionStatus::Cancelled);
+    }
+
+    /// Scripts read the error, never a button.
+    #[test]
+    fn headless_gets_no_card() {
+        assert!(cli_setup_card(&setup("claude", "missing"), "q", None, true).is_none());
+        assert!(cli_setup_card(&setup("claude", "signed_out"), "q", None, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod local_intent_announcement_tests {
+    use super::local_intent_may_close_announcement;
+    use crate::state::AppState;
+
+    /// LAC-10163: an automation saying "pause Spotify" while a reply is
+    /// streaming must not announce the run is over. That cleared the live
+    /// run's flag and settled its bubble, dropping the rest of the reply.
+    #[test]
+    fn a_local_intent_during_a_live_run_leaves_the_run_alone() {
+        let state = AppState::new(None);
+        state
+            .mark_agent_execution_started("live-run".to_string())
+            .unwrap();
+
+        assert!(!local_intent_may_close_announcement(&state));
+        assert!(state.is_agent_executing());
+    }
+
+    /// With nothing running, the local intent is the whole turn, and only it
+    /// can close the working state its submission opened.
+    #[test]
+    fn a_local_intent_with_nothing_running_closes_the_announcement() {
+        let state = AppState::new(None);
+        assert!(local_intent_may_close_announcement(&state));
     }
 }

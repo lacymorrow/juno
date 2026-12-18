@@ -36,15 +36,29 @@ pub async fn check_for_updates_now(app_handle: AppHandle) -> Result<(), String> 
     Ok(())
 }
 
-/// Relaunch into a version already installed on disk.
+/// Install the downloaded update, then relaunch into it.
 ///
-/// Only meaningful once the status reads `readyToRestart`. `restart` does not
-/// return, so nothing after it runs.
+/// Only meaningful once the status reads `readyToRestart`. The install happens
+/// here, with the person's explicit press, so a failure is reported to them.
+/// The relaunch goes through `request_restart`, which always delivers
+/// `RunEvent::Exit` (exit cleanup and `crash_marker::clean_exit`). Plain
+/// `restart()` skips the exit events when called on the main thread, and a
+/// restart that skips them is reported as a crash on the next launch. The
+/// command resolves just before the app exits.
 #[tauri::command]
 pub async fn restart_to_update(app_handle: AppHandle) -> Result<(), String> {
-    info!("[Updater] restarting into the installed version");
-    // `restart` diverges, so the Ok arm below is unreachable by construction.
-    app_handle.restart()
+    info!("[Updater] installing, then restarting into the new version");
+    let installed = tauri::async_runtime::spawn_blocking(updater::install_pending)
+        .await
+        .map_err(|e| format!("the install did not finish: {e}"))?;
+    if !installed {
+        return Err("There is no downloaded update to install.".to_string());
+    }
+    // A launch landing before the exit must wait, not be accepted (LAC-9538).
+    // After the early return above, so a failed install leaves the flag unset.
+    crate::single_instance::quitting();
+    app_handle.request_restart();
+    Ok(())
 }
 
 #[tauri::command]

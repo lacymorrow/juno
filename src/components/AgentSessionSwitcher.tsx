@@ -1,6 +1,7 @@
 import { cn } from "@/lib/utils";
 import { X } from "lucide-react";
 import type { AgentSessionInfo, AgentSessionStatus } from "@/hooks/useAgentSessions";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 
 interface AgentSessionSwitcherProps {
 	sessions: AgentSessionInfo[];
@@ -29,7 +30,7 @@ const cancellableStatuses: AgentSessionStatus[] = ["starting", "running", "needs
  * cursor overlay highlights); the X cancels just that session while the
  * others keep running. Renders nothing when no sessions are live.
  */
-export function AgentSessionSwitcher({
+function AgentSessionSwitcherView({
 	sessions,
 	onFocus,
 	onCancel,
@@ -88,5 +89,13 @@ export function AgentSessionSwitcher({
 				);
 			})}
 		</div>
+	);
+}
+
+export function AgentSessionSwitcher(props: AgentSessionSwitcherProps) {
+	return (
+		<RecoverableBoundary surface="agent sessions" resetKeys={[props.sessions]}>
+			<AgentSessionSwitcherView {...props} />
+		</RecoverableBoundary>
 	);
 }

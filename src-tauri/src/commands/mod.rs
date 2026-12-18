@@ -14,6 +14,7 @@ pub mod core;
 pub mod debug_utils;
 pub mod dev;
 pub mod dictation;
+pub mod frontend_log;
 pub mod safari_tools;
 pub mod starters;
 // Removed deprecated dictation_reset module
@@ -28,6 +29,7 @@ pub mod cloud_test;
 pub mod collaborative_ai_commands;
 pub mod config_file;
 pub mod conversations; // Conversation history: list/load/delete/new past chats
+pub mod cost_log; // Per-turn cost logging switch and CSV export (LAC-4127)
 pub mod debug_tools;
 pub mod dictation_state_manager;
 pub mod dock_icon; // Dock icon visibility and menu-bar-only mode recovery
@@ -36,8 +38,10 @@ pub mod enhanced_visual_reasoning_commands;
 pub mod error_recovery;
 pub mod escape_key_coordinator;
 pub mod filesystem;
+pub mod message_queue;
 // floating_bar and floating_panel modules removed - functionality migrated to ui_commands
 pub mod integrations; // Connected apps: connect card, Connected apps group, BYO Composio toggle
+pub mod issue_report; // "Report Issue...": the prefilled GitHub issue form (LAC-5069)
 pub mod keyboard;
 pub mod mcp;
 pub mod media; // Live player state/control for <NowPlayingCard> (no fake state)
@@ -56,6 +60,7 @@ pub mod providers;
 pub mod scheduled_tasks; // User-facing scheduled automations (LAC-1431)
                          // pub mod self_improvement; // TODO: Fix module not found
 
+pub mod mac_access; // Full Disk Access re-check for the Mac app cards
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
@@ -201,7 +206,7 @@ pub async fn load_audio_settings_from_centralized_settings(
     let settings_manager = SettingsManager::new(app_handle.clone())
         .map_err(|e| format!("Failed to create settings manager: {}", e))?;
 
-    let audio_settings = settings_manager
+    let mut audio_settings = settings_manager
         .get_audio_settings()
         .await
         .map_err(|e| format!("Failed to get audio settings: {}", e))?;
@@ -259,10 +264,23 @@ pub async fn load_audio_settings_from_centralized_settings(
     // so the microphone choice is handed to it here. This is the only place it
     // is told, which is why a device picked in Audio settings also calls
     // `set_preferred_input_device` directly.
+    crate::commands::audio_devices::convert_legacy_device_names_at_startup(
+        app_handle,
+        &mut audio_settings,
+    )
+    .await;
     tauri_plugin_voice_transcription::set_preferred_input_device(
-        audio_settings.input_device.clone(),
+        crate::commands::audio_devices::input_choice(&audio_settings),
     );
-    let _ = state.set_output_device(audio_settings.output_device.clone());
+    let _ = state.set_output_device(crate::commands::audio_devices::output_choice(
+        &audio_settings,
+    ));
+
+    // From here on, a microphone or speaker coming or going reaches the
+    // windows showing the lists. Unconditional: the plugin's own watch waits
+    // for microphone permission because it rebuilds a stream, and a list of
+    // devices should not wait for permission it does not need.
+    crate::commands::audio_devices::watch_audio_hardware(app_handle);
 
     // Juno's voice, resolved and in force before anything can speak in it,
     // and the local model warming in the background if Kokoro is the engine.
@@ -306,8 +324,9 @@ pub async fn save_audio_settings_to_centralized_settings(
         audio_settings.always_listening_active = always_listening_active;
     }
 
-    if let Ok(output_device) = state.get_output_device() {
-        audio_settings.output_device = output_device;
+    if let Ok(output_choice) = state.get_output_device() {
+        audio_settings.output_device = output_choice.as_ref().map(|c| c.name.clone());
+        audio_settings.output_device_uid = output_choice.and_then(|c| c.uid);
     }
 
     if let Ok(always_listening_sensitivity) = state.get_always_listening_sensitivity() {

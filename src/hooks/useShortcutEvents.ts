@@ -33,7 +33,9 @@ export function useShortcutEvents({
           EVENTS.SHORTCUTS_AGENT_MODE,
           (event) => {
             if (mounted) {
-              console.log("[Shortcut Event] Agent mode:", event.payload);
+              console.log(
+                `[Shortcut Event] Agent mode: ${event.payload.state} ${event.payload.shortcut}`,
+              );
               onAgentModeShortcut(event.payload);
             }
           }
@@ -48,7 +50,9 @@ export function useShortcutEvents({
           EVENTS.SHORTCUTS_DICTATION_INPUT,
           (event) => {
             if (mounted) {
-              console.log("[Shortcut Event] Dictation input:", event.payload);
+              console.log(
+                `[Shortcut Event] Dictation input: ${event.payload.state} ${event.payload.shortcut}`,
+              );
               onDictationInputShortcut(event.payload);
             }
           }

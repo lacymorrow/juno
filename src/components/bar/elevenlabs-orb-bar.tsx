@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useStepLine } from "@/hooks/useStepLine";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -15,7 +16,10 @@ import { EVENTS, UI, COMMANDS, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
-import { useEscapeToIdle } from "@/hooks/useEscapeToIdle";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
+import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useReturnedText } from "@/hooks/useReturnedText";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { MixedContentRenderer } from "@/components/ui/mixed-content-renderer";
 import { InputControlNotices } from "@/components/input-control/InputControlNotices";
@@ -183,6 +187,7 @@ export function ElevenLabsOrbBar(_props: ElevenLabsOrbBarProps) {
 
   // ── The current turn ──
   const turn = useMemo(() => latestTurn(chat.messages), [chat.messages]);
+  const stepText = useStepLine(turn);
   const key = answerKey(turn);
   const answer = turn.answer;
   const visibleText = answer?.content.trim() ?? "";
@@ -267,13 +272,12 @@ export function ElevenLabsOrbBar(_props: ElevenLabsOrbBarProps) {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
+  useReturnedText(setInput);
   const inputRef = useRef("");
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const lineOpen = isInputState(bar.barState);
-  useEffect(() => {
-    if (bar.inputValue === "" && isRestState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -324,17 +328,20 @@ export function ElevenLabsOrbBar(_props: ElevenLabsOrbBarProps) {
     popupOpen: false,
     collapse: settle,
     report: reportEscape,
+    // The Dock or tray icon. Floating is this look's last answer; with none
+    // yet, the text input. Called after render, so it may name what is
+    // declared below.
+    climb: (to: ClimbTarget) => {
+      if (to === "floating" && hasSheetContent(answer)) {
+        setLingering(true);
+          setPinned(true);
+        return;
+      }
+      openComposerThroughRust(() => void sendInteraction(UI.INTERACTION_TYPES_CLICK));
+    },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(composerRef));
 
   const idle = isRestState(bar.barState) && !lingering && !noticeOpen;
   const onOrbClick = useCallback(() => {
@@ -377,7 +384,7 @@ export function ElevenLabsOrbBar(_props: ElevenLabsOrbBarProps) {
     currentError: bar.currentError,
     question,
     answer: answer ? { spokenParts, visibleText, streaming } : null,
-    runningTool: turn.runningTool,
+    runningTool: stepText,
     approval: approvalPending ? turn.approval?.content || turn.approval?.tool_name || "do this" : null,
     drivingLabel: isDriving && driving ? drivingLabel(driving) : null,
     lingering,

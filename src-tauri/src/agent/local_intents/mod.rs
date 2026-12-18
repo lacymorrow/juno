@@ -31,7 +31,8 @@
 //! - [`media`]: play, pause, skip, "what's playing?" (Spotify, Apple Music)
 //! - [`system`]: volume, dark mode, lock, display and Mac sleep, battery,
 //!   time, date
-//! - [`timer`]: start, check, cancel countdown timers (backend-owned)
+//! - [`timer`]: "set a timer" opens Clock on its Timers tab (Clock owns
+//!   timers; Juno's own are gone)
 //! - [`apps`]: open or quit an installed app, open a website
 //! - [`agenda`]: "what's on my calendar today", "read my reminders", "what's
 //!   my next meeting", "turn on do not disturb" (only once already allowed)
@@ -47,6 +48,7 @@ pub mod agenda;
 pub mod apps;
 pub mod media;
 pub mod quit;
+pub mod remember;
 pub mod settings_follow;
 pub mod stop;
 pub mod system;
@@ -58,6 +60,33 @@ use std::time::Duration;
 use tauri::AppHandle;
 
 use media::{parse_media_intent, MediaIntent};
+
+/// Where a submitted query came from. Only the person's own typed or spoken
+/// message may write to Juno's memory ([`remember`]); everything else (scheduled
+/// automations, timers, cloud commands, rendered-component buttons, headless)
+/// is `Other` and falls through to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryOrigin {
+    Person,
+    #[default]
+    Other,
+}
+
+impl QueryOrigin {
+    /// Read from a `agent-query-ready` payload. Absent or unknown is `Other`.
+    pub fn from_payload(value: Option<&str>) -> Self {
+        match value {
+            Some("person") => Self::Person,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether this message may write to Juno's memory: only the person's own
+/// words, and only without pictures.
+pub fn may_remember(origin: QueryOrigin, has_images: bool) -> bool {
+    origin == QueryOrigin::Person && !has_images
+}
 
 /// How long any single native call may take before the reply gives up.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -225,13 +254,24 @@ pub(crate) async fn osascript_for(
     run_for("osascript", args, timeout).await
 }
 
+/// Words that act on the running turn itself, so they never wait behind it:
+/// a bare stop, and quitting Juno.
+pub fn acts_on_the_running_turn(query: &str) -> bool {
+    stop::is_bare_stop(query) || quit::is_quit_juno(query)
+}
+
 /// Try to serve `query` locally. Returns `true` when it was handled and the
 /// caller must not run the agent.
 ///
 /// Emits exactly the events a normal run does (stream start, chunk with
 /// spoken text, stream end, plus the floating-bar lifecycle) so every window
 /// renders the reply identically to an agent reply.
-pub async fn try_handle_local_intent(app_handle: &AppHandle, query: &str) -> bool {
+pub async fn try_handle_local_intent(
+    app_handle: &AppHandle,
+    query: &str,
+    origin: QueryOrigin,
+    has_images: bool,
+) -> bool {
     // First, because a bare "stop" while a run is in flight is the Escape key
     // in words and must not queue behind the run it is trying to end. It only
     // fires on a whole-utterance stop with something running, so every other
@@ -258,6 +298,17 @@ pub async fn try_handle_local_intent(app_handle: &AppHandle, query: &str) -> boo
     // Anything else is an unrelated turn: the chance to correct has passed.
     settings_follow::forget(app_handle);
 
+    // "Remember that ..." writes to memory, so it needs the person's own words:
+    // not an automation, a button, or a message carrying pictures. The reply is
+    // emitted here, not logged: the line is the person's own text.
+    if may_remember(origin, has_images) {
+        if let Some(request) = remember::parse(query) {
+            let reply = remember::handle(app_handle, request);
+            emit_reply(app_handle, reply).await;
+            return true;
+        }
+    }
+
     if let Some(intent) = parse_media_intent(query) {
         if let Some(reply) = media::handle(app_handle, intent).await {
             emit_reply(app_handle, reply).await;
@@ -274,7 +325,7 @@ pub async fn try_handle_local_intent(app_handle: &AppHandle, query: &str) -> boo
     };
     let reply = match intent.clone() {
         LocalIntent::System(i) => system::handle(app_handle, i).await,
-        LocalIntent::Timer(i) => timer::handle(app_handle, i),
+        LocalIntent::Timer(i) => timer::handle(app_handle, i).await,
         LocalIntent::App(i) => apps::handle(app_handle, i).await,
         LocalIntent::Settings(i) => settings_follow::handle(app_handle, i).await,
         LocalIntent::Agenda(i) => agenda::handle(app_handle, i).await,
@@ -391,7 +442,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_local_intent("set a timer for 5 minutes"),
-            Some(LocalIntent::Timer(timer::TimerIntent::Start { secs: 300 }))
+            Some(LocalIntent::Timer(timer::TimerIntent::OpenTimers))
         ));
         assert!(matches!(
             parse_local_intent("open Spotify"),
@@ -404,7 +455,7 @@ mod tests {
         // "stop the timer" is a timer command, not media and not an app.
         assert_eq!(
             parse_local_intent("stop the timer"),
-            Some(LocalIntent::Timer(timer::TimerIntent::Cancel))
+            Some(LocalIntent::Timer(timer::TimerIntent::OpenTimers))
         );
         // "turn off the display" is a system command, not "open ...".
         assert_eq!(
@@ -437,6 +488,27 @@ mod tests {
                 parsed
             );
         }
+    }
+
+    #[test]
+    fn only_the_persons_own_text_message_may_write_to_memory() {
+        assert!(may_remember(QueryOrigin::Person, false));
+        // Automations, timers, cloud commands, component buttons, headless.
+        assert!(!may_remember(QueryOrigin::Other, false));
+        // A message carrying pictures goes to the agent.
+        assert!(!may_remember(QueryOrigin::Person, true));
+    }
+
+    #[test]
+    fn an_unmarked_or_unknown_origin_is_never_the_person() {
+        assert_eq!(QueryOrigin::default(), QueryOrigin::Other);
+        assert_eq!(QueryOrigin::from_payload(None), QueryOrigin::Other);
+        assert_eq!(QueryOrigin::from_payload(Some("")), QueryOrigin::Other);
+        assert_eq!(QueryOrigin::from_payload(Some("cloud")), QueryOrigin::Other);
+        assert_eq!(
+            QueryOrigin::from_payload(Some("person")),
+            QueryOrigin::Person
+        );
     }
 
     #[test]

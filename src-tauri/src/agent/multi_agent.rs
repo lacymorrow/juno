@@ -283,6 +283,8 @@ impl MultiAgentOrchestrator {
                 tool_call_id: None,
                 name: None,
                 images: None,
+                success: None,
+                stopped: None,
             }];
             expert_messages.extend_from_slice(messages);
 

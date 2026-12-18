@@ -1,3 +1,5 @@
+#[cfg(feature = "screencapturekit-backend")]
+use super::capture_backend::{capture_backend, CaptureBackend};
 use super::element::MacOSUIElement; // Added for the new function
 use crate::element::UIElementImpl; // Import the trait providing .attributes()
 use crate::AutomationError;
@@ -234,6 +236,18 @@ pub fn capture_screenshot_buffer() -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, Aut
     debug!("Captured screenshot for display ID: {}", target_display_id);
 
     Ok(buffer)
+}
+
+/// Captures one display, chosen by the caller, as a raw image buffer.
+///
+/// For callers that have already decided which display a picture is of (and
+/// record its size and origin for the coordinates sent against it): capturing
+/// "the display under the cursor" a second time could pick another display
+/// if the pointer crossed over in between.
+pub fn capture_display_screenshot_buffer(
+    display_id: CGDirectDisplayID,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
+    capture_display_buffer(Some(display_id))
 }
 
 /// Captures a screenshot of the main display and encodes it as base64 PNG.
@@ -576,9 +590,123 @@ pub fn encode_imagebuffer_to_base64_jpeg(
     Ok(base64_string)
 }
 
+/// How long one ScreenCaptureKit capture may take before the caller gives up
+/// on it and uses CoreGraphics instead. A healthy capture takes well under a
+/// second, content enumeration included.
+#[cfg(feature = "screencapturekit-backend")]
+const SCREENCAPTUREKIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// ScreenCaptureKit captures that timed out and have still not returned.
+#[cfg(feature = "screencapturekit-backend")]
+static STALLED_SCREENCAPTUREKIT_CAPTURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs one ScreenCaptureKit capture with a deadline.
+///
+/// The crate's synchronous calls (`SCShareableContent::get`,
+/// `SCScreenshotManager::capture_image`) wait on a completion handler with no
+/// timeout, and ScreenCaptureKit does not promise to call it: on macOS 26 a
+/// capture has been seen to never return while `screencapture` and
+/// CoreGraphics worked, which left `juno-cua screenshot` and the MCP
+/// `captureScreenshot` tool hanging for good. So the capture runs on its own
+/// thread and the caller waits at most `timeout`, then gets an error, which
+/// every caller already degrades to CoreGraphics.
+///
+/// A timed-out capture cannot be cancelled; its thread stays parked until
+/// ScreenCaptureKit answers. While one is parked, `stalled` is non-zero and
+/// further captures are refused at once rather than each parking another
+/// thread and costing another `timeout`. When it does finish, ScreenCaptureKit
+/// is used again.
+#[cfg(feature = "screencapturekit-backend")]
+fn run_screencapturekit_bounded<T, F>(
+    what: &str,
+    timeout: std::time::Duration,
+    stalled: &'static std::sync::atomic::AtomicUsize,
+    capture: F,
+) -> Result<T, AutomationError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AutomationError> + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    use std::sync::{mpsc, Arc, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct Progress {
+        finished: bool,
+        abandoned: bool,
+    }
+
+    let parked = stalled.load(Ordering::SeqCst);
+    if parked > 0 {
+        return Err(AutomationError::PlatformError(format!(
+            "{what}: an earlier ScreenCaptureKit capture has not returned ({parked} parked)"
+        )));
+    }
+
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let worker_progress = Arc::clone(&progress);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("screencapturekit-capture".to_string())
+        .spawn(move || {
+            let result = capture();
+            let mut state = worker_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.abandoned {
+                stalled.fetch_sub(1, Ordering::SeqCst);
+            }
+            state.finished = true;
+            drop(state);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| {
+            AutomationError::PlatformError(format!("{what}: could not start capture thread: {e}"))
+        })?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut state = progress.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.finished {
+                // It finished between the timeout and the lock; the result is
+                // already on its way.
+                drop(state);
+                return rx.recv().map_err(|_| {
+                    AutomationError::PlatformError(format!("{what}: capture thread vanished"))
+                })?;
+            }
+            state.abandoned = true;
+            stalled.fetch_add(1, Ordering::SeqCst);
+            Err(AutomationError::PlatformError(format!(
+                "{what}: ScreenCaptureKit did not answer within {timeout:?}"
+            )))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(AutomationError::PlatformError(format!(
+            "{what}: capture thread ended without a result"
+        ))),
+    }
+}
+
+/// Captures a screenshot of the specified display using ScreenCaptureKit (macOS 14.0+),
+/// giving up after `SCREENCAPTUREKIT_TIMEOUT` (see `run_screencapturekit_bounded`).
+#[cfg(feature = "screencapturekit-backend")]
+fn capture_via_screencapturekit(
+    display_id: Option<CGDirectDisplayID>,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
+    run_screencapturekit_bounded(
+        "Display capture",
+        SCREENCAPTUREKIT_TIMEOUT,
+        &STALLED_SCREENCAPTUREKIT_CAPTURES,
+        move || capture_via_screencapturekit_unbounded(display_id),
+    )
+}
+
 /// Captures a screenshot of the specified display using ScreenCaptureKit (macOS 14.0+).
 /// Returns raw RGBA pixel data as an ImageBuffer, which is faster and more efficient
-/// than the legacy CGDisplay::screenshot() path.
+/// than the legacy CGDisplay::screenshot() path. Blocks until ScreenCaptureKit
+/// answers, which may be never: call it through `capture_via_screencapturekit`.
 ///
 /// # Self-exclusion
 /// All windows belonging to the current process are excluded from the capture so the AI
@@ -586,13 +714,25 @@ pub fn encode_imagebuffer_to_base64_jpeg(
 /// confused by its own interface elements (main window, floating panel, floating bar,
 /// desktop cursor overlay, onboarding, and settings windows).
 #[cfg(feature = "screencapturekit-backend")]
-fn capture_via_screencapturekit(
+fn capture_via_screencapturekit_unbounded(
     display_id: Option<CGDirectDisplayID>,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
     use screencapturekit::shareable_content::SCShareableContent;
     use screencapturekit::stream::configuration::SCStreamConfiguration;
     use screencapturekit::stream::content_filter::SCContentFilter;
+
+    // The gate lives here as well as at the call site, on purpose. Below
+    // macOS 14 the class reference is NULL and the call never returns, so a
+    // caller that forgets the check does not get an error, it gets a thread
+    // parked forever (LAC-7986). Refusing here turns that back into an
+    // ordinary error, which every caller already degrades to CoreGraphics.
+    if capture_backend() != CaptureBackend::ScreenCaptureKit {
+        return Err(AutomationError::PlatformError(
+            "ScreenCaptureKit display capture needs macOS 14; this host must use CoreGraphics"
+                .to_string(),
+        ));
+    }
 
     // Get shareable content (enumerates displays/windows)
     let content = SCShareableContent::get().map_err(|e| {
@@ -652,8 +792,19 @@ fn capture_via_screencapturekit(
         .with_excluding_windows(&own_windows)
         .build();
 
-    // Use default configuration — captures at native resolution
-    let config = SCStreamConfiguration::new();
+    // SCStreamConfiguration::new() outputs 1920x1080 whatever the display is,
+    // so a 3024x1964 panel came back resampled and distorted (LAC-10185).
+    // Ask for the display's native pixel size. SCDisplay reports points, so
+    // the pixel size comes from the current display mode.
+    let (px_w, px_h) = native_pixel_size(
+        target_display.display_id(),
+        target_display.width(),
+        target_display.height(),
+    );
+    debug!("ScreenCaptureKit: requesting native {}x{}", px_w, px_h);
+    let config = SCStreamConfiguration::new()
+        .with_width(px_w)
+        .with_height(px_h);
 
     // Capture single screenshot (synchronous — blocks until complete)
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| {
@@ -679,6 +830,28 @@ fn capture_via_screencapturekit(
         ))
 }
 
+/// Native pixel size of a display. The current mode's pixel size is the
+/// truth; if CoreGraphics gives none (or zero), fall back to the point size
+/// SCK reported so the request is never 0x0.
+#[cfg(feature = "screencapturekit-backend")]
+fn native_pixel_size(display_id: CGDirectDisplayID, points_w: u32, points_h: u32) -> (u32, u32) {
+    let mode = core_graphics::display::CGDisplay::new(display_id).display_mode();
+    let mode_px = mode.map(|m| (m.pixel_width(), m.pixel_height()));
+    pick_pixel_size(mode_px, points_w, points_h)
+}
+
+/// Pure choice behind `native_pixel_size`, so it is testable off-device.
+#[cfg(feature = "screencapturekit-backend")]
+fn pick_pixel_size(mode_px: Option<(u64, u64)>, points_w: u32, points_h: u32) -> (u32, u32) {
+    match mode_px {
+        Some((w, h)) if w > 0 && h > 0 => (
+            u32::try_from(w).unwrap_or(points_w),
+            u32::try_from(h).unwrap_or(points_h),
+        ),
+        _ => (points_w.max(1), points_h.max(1)),
+    }
+}
+
 /// A window's pixels and its frame (x, y, width, height) in screen points.
 pub type WindowCapture = (ImageBuffer<Rgba<u8>, Vec<u8>>, (f64, f64, f64, f64));
 
@@ -689,12 +862,63 @@ pub type WindowCapture = (ImageBuffer<Rgba<u8>, Vec<u8>>, (f64, f64, f64, f64));
 /// display, so a window that is behind others still comes out whole. That is
 /// what lets an agent work in a window the person is not looking at. A
 /// minimized window is not on screen and cannot be captured.
-#[cfg(feature = "screencapturekit-backend")]
 pub fn capture_window_buffer(window_id: u32) -> Result<WindowCapture, AutomationError> {
+    #[cfg(feature = "screencapturekit-backend")]
+    {
+        if capture_backend() == CaptureBackend::ScreenCaptureKit {
+            match capture_window_via_screencapturekit(window_id) {
+                Ok(capture) => return Ok(capture),
+                Err(e) => warn!(
+                    "ScreenCaptureKit window capture failed, falling back to CoreGraphics: {}",
+                    e
+                ),
+            }
+        } else {
+            debug!("ScreenCaptureKit window capture needs macOS 14; using CoreGraphics");
+        }
+    }
+
+    capture_window_via_coregraphics(window_id)
+}
+
+/// One window, captured by ScreenCaptureKit.
+///
+/// macOS 14+ only. The check cannot live inside `SCScreenshotManager`'s own
+/// call — Swift's availability model expects the caller to have made it, and
+/// Rust has none (see `capture_backend`) — so it is made twice on the way in:
+/// once by the caller to choose a backend, and once at the top of this
+/// function so that forgetting the first is an error rather than a hang.
+#[cfg(feature = "screencapturekit-backend")]
+fn capture_window_via_screencapturekit(window_id: u32) -> Result<WindowCapture, AutomationError> {
+    run_screencapturekit_bounded(
+        "Window capture",
+        SCREENCAPTUREKIT_TIMEOUT,
+        &STALLED_SCREENCAPTUREKIT_CAPTURES,
+        move || capture_window_via_screencapturekit_unbounded(window_id),
+    )
+}
+
+/// The body of `capture_window_via_screencapturekit`, without its deadline.
+#[cfg(feature = "screencapturekit-backend")]
+fn capture_window_via_screencapturekit_unbounded(
+    window_id: u32,
+) -> Result<WindowCapture, AutomationError> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
     use screencapturekit::shareable_content::SCShareableContent;
     use screencapturekit::stream::configuration::SCStreamConfiguration;
     use screencapturekit::stream::content_filter::SCContentFilter;
+
+    // The gate lives here as well as at the call site, on purpose. Below
+    // macOS 14 the class reference is NULL and the call never returns, so a
+    // caller that forgets the check does not get an error, it gets a thread
+    // parked forever (LAC-7986). Refusing here turns that back into an
+    // ordinary error, which every caller already degrades to CoreGraphics.
+    if capture_backend() != CaptureBackend::ScreenCaptureKit {
+        return Err(AutomationError::PlatformError(
+            "ScreenCaptureKit window capture needs macOS 14; this host must use CoreGraphics"
+                .to_string(),
+        ));
+    }
 
     let content = SCShareableContent::get().map_err(|e| {
         AutomationError::PlatformError(format!("SCShareableContent::get failed: {}", e))
@@ -741,41 +965,186 @@ pub fn capture_window_buffer(window_id: u32) -> Result<WindowCapture, Automation
     Ok((buffer, (frame.x, frame.y, frame.width, frame.height)))
 }
 
-#[cfg(not(feature = "screencapturekit-backend"))]
-pub fn capture_window_buffer(window_id: u32) -> Result<WindowCapture, AutomationError> {
-    Err(AutomationError::PlatformError(format!(
-        "Capturing window {} on its own needs ScreenCaptureKit",
-        window_id
-    )))
+/// One window, captured with `CGWindowListCreateImage` at one pixel per point.
+///
+/// `kCGWindowListOptionIncludingWindow` composites this window alone, so the
+/// result is not a crop of the screen and does not contain whatever is in
+/// front. What it cannot promise is freshness: it draws from the window
+/// server's backing store, which an occluded or fully off-screen window is not
+/// guaranteed to keep current, whereas ScreenCaptureKit re-renders the window
+/// on demand. So the ScreenCaptureKit path above stays preferred wherever it
+/// exists, and this one is the answer below macOS 14 (see `capture_backend`),
+/// where nothing else exists at all.
+///
+/// Deprecated in macOS 15.0, and deliberately still here: a deprecation on 15
+/// does not reach back to the hosts that have no alternative.
+///
+/// The frame is returned in points alongside the pixels. Callers derive the
+/// scale from the two (`ax_targeting::capture_window` divides frame width by
+/// image width) rather than assuming they are equal, so
+/// `kCGWindowImageNominalResolution` keeps the payload small and matches the
+/// ScreenCaptureKit path's one-pixel-per-point output without being load
+/// bearing for coordinates.
+pub fn capture_window_via_coregraphics(window_id: u32) -> Result<WindowCapture, AutomationError> {
+    use core_graphics::display::CGRectNull;
+    use core_graphics::window::{
+        create_image, kCGWindowImageBoundsIgnoreFraming, kCGWindowImageNominalResolution,
+        kCGWindowListOptionIncludingWindow,
+    };
+
+    // The frame comes from the same window list the rest of the targeting code
+    // reads, so a window this path cannot capture reports the same way it does
+    // on the ScreenCaptureKit path: not on screen.
+    let frame = super::display::list_window_records()
+        .into_iter()
+        .find(|record| record.id == window_id)
+        .map(|record| record.bounds)
+        .ok_or_else(|| {
+            AutomationError::PlatformError(format!(
+                "Window {} is not on screen (it may be minimized or closed)",
+                window_id
+            ))
+        })?;
+
+    let (_, _, width, height) = frame;
+    if width < 1.0 || height < 1.0 {
+        return Err(AutomationError::PlatformError(format!(
+            "Window {} has no area to capture",
+            window_id
+        )));
+    }
+
+    // `CGRectNull` is the documented way to say "the bounds of the windows in
+    // the list" rather than a screen crop, and nominal resolution gives one
+    // pixel per point — the same scale the ScreenCaptureKit path produces with
+    // `with_scales_to_fit`, so callers see one contract either way.
+    // SAFETY: `CGRectNull` is an immutable `extern static CGRect` exported by
+    // CoreGraphics, which is linked unconditionally. Reading it copies a
+    // plain `#[repr(C)]` value and touches no pointer.
+    let null_rect = unsafe { CGRectNull };
+
+    let cg_image = create_image(
+        null_rect,
+        kCGWindowListOptionIncludingWindow,
+        window_id,
+        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution,
+    )
+    .ok_or_else(|| {
+        AutomationError::PlatformError(format!(
+            "CoreGraphics returned no image for window {} \
+             (Screen Recording permission may be missing, or the window just closed)",
+            window_id
+        ))
+    })?;
+
+    let buffer = cgimage_to_imagebuffer(cg_image)?;
+    Ok((buffer, frame))
 }
 
 /// Captures a screenshot of the specified display and returns it as an ImageBuffer.
 ///
-/// Uses ScreenCaptureKit (macOS 14.0+) when available for better performance,
-/// falling back to the legacy CGDisplay::screenshot() path on older macOS versions.
+/// Uses ScreenCaptureKit on macOS 14.0+ for the performance, and
+/// `CGDisplay::screenshot()` below that. Which one runs is decided by
+/// `capture_backend()` *before* the call: the error arm below is only for a
+/// ScreenCaptureKit failure on a host that has it, never for an old host.
 fn capture_display_buffer(
     display_id: Option<CGDirectDisplayID>,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, AutomationError> {
-    // Try ScreenCaptureKit first (macOS 14.0+, 8x faster, 50% less CPU)
+    // Try ScreenCaptureKit first (macOS 14.0+, 8x faster, 50% less CPU).
+    // The version check is not an optimisation: below macOS 14 the call does
+    // not fail, it never returns. See `capture_backend`.
     #[cfg(feature = "screencapturekit-backend")]
     {
-        match capture_via_screencapturekit(display_id) {
-            Ok(buffer) => {
-                debug!("Screenshot captured via ScreenCaptureKit");
-                return Ok(buffer);
+        if capture_backend() == CaptureBackend::ScreenCaptureKit
+            && super::capture_backend::force_coregraphics_screenshot()
+        {
+            // QA switch (LAC-10181): behave as if ScreenCaptureKit had errored.
+            warn!(
+                "{} is set: skipping ScreenCaptureKit, using the CoreGraphics fallback",
+                super::capture_backend::FORCE_COREGRAPHICS_ENV
+            );
+        } else if capture_backend() == CaptureBackend::ScreenCaptureKit {
+            match capture_via_screencapturekit(display_id) {
+                Ok(buffer) => {
+                    debug!("Screenshot captured via ScreenCaptureKit");
+                    return Ok(buffer);
+                }
+                Err(e) => {
+                    warn!(
+                        "ScreenCaptureKit capture failed, falling back to CoreGraphics: {}",
+                        e
+                    );
+                }
             }
-            Err(e) => {
-                warn!(
-                    "ScreenCaptureKit capture failed, falling back to CoreGraphics: {}",
-                    e
-                );
-            }
+        } else {
+            debug!("ScreenCaptureKit screenshots need macOS 14; using CoreGraphics");
         }
     }
 
-    // Legacy fallback: CGDisplay::screenshot (deprecated in macOS 15.0)
+    // CoreGraphics, still without Juno's own windows. This runs on every host
+    // below macOS 14 and whenever ScreenCaptureKit errors above it.
+    match capture_screenshot_cgimage_excluding_self(display_id) {
+        Ok(cg_image) => return cgimage_to_imagebuffer(cg_image),
+        Err(e) => warn!(
+            "CoreGraphics capture without Juno's windows failed, capturing the whole display: {}",
+            e
+        ),
+    }
+
+    // Last resort: CGDisplay::screenshot (deprecated in macOS 15.0). This one
+    // shows Juno's own windows, which is still better than no screenshot.
     let cg_image = capture_screenshot_cgimage_legacy(display_id)?;
     cgimage_to_imagebuffer(cg_image)
+}
+
+/// The display, composited by CoreGraphics from every on-screen window except
+/// this process's own.
+///
+/// The CoreGraphics counterpart of the self-exclusion in
+/// `capture_via_screencapturekit`. `CGDisplay::screenshot` has no way to leave
+/// a window out, so the cursor overlay (with the session tag naming the
+/// person's request), the floating bar and the panel all reached the model
+/// (LAC-10124). Juno's windows are filtered out of the window list instead of
+/// being marked `NSWindowSharingNone`, which would also hide them from screen
+/// sharing and QA recordings.
+fn capture_screenshot_cgimage_excluding_self(
+    display_id: Option<CGDirectDisplayID>,
+) -> Result<CGImage, AutomationError> {
+    use core_foundation::array::CFArray;
+    use core_graphics::window::{create_image_from_array, kCGWindowImageDefault};
+    use std::os::raw::c_void;
+
+    let records = super::display::list_screen_window_records();
+    if records.is_empty() {
+        return Err(AutomationError::PlatformError(
+            "The window list is empty, so there is nothing to composite".to_string(),
+        ));
+    }
+    let own_pid = i32::try_from(std::process::id()).map_err(|_| {
+        AutomationError::PlatformError("This process id does not fit in i32".to_string())
+    })?;
+    let ids = crate::window_target::window_ids_excluding_pid(&records, own_pid);
+    debug!(
+        "CoreGraphics: compositing {} of {} on-screen window(s), leaving out Juno's own",
+        ids.len(),
+        records.len()
+    );
+
+    // The array holds bare CGWindowIDs cast to pointers, with no retain
+    // callbacks: the layout `CGWindowListCreateImageFromArray` documents.
+    let pointers: Vec<*const c_void> = ids.iter().map(|&id| id as usize as *const c_void).collect();
+    let window_array = CFArray::from_copyable(&pointers);
+
+    let target_display_id = display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() });
+    let bounds = unsafe { CGDisplayBounds(target_display_id) };
+
+    create_image_from_array(bounds, window_array, kCGWindowImageDefault).ok_or_else(|| {
+        AutomationError::PlatformError(format!(
+            "CoreGraphics returned no image for display {} \
+             (Screen Recording permission may be missing)",
+            target_display_id
+        ))
+    })
 }
 
 /// Legacy screenshot capture using CGDisplay::screenshot.
@@ -935,6 +1304,21 @@ pub fn window_to_global_coordinates(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn pixel_size_prefers_native_mode_over_points() {
+        // MBP 14": 1512x982 points, 3024x1964 pixels (LAC-10185).
+        assert_eq!(pick_pixel_size(Some((3024, 1964)), 1512, 982), (3024, 1964));
+    }
+
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn pixel_size_falls_back_to_points_and_never_zero() {
+        assert_eq!(pick_pixel_size(None, 1440, 900), (1440, 900));
+        assert_eq!(pick_pixel_size(Some((0, 0)), 1440, 900), (1440, 900));
+        assert_eq!(pick_pixel_size(None, 0, 0), (1, 1));
+    }
+
     #[test]
     fn test_macos_role_to_generic_role_known() {
         assert_eq!(macos_role_to_generic_role("AXWindow"), vec!["window"]);
@@ -990,6 +1374,43 @@ mod tests {
         assert_eq!(macos_role_to_generic_role("AXGroup"), expected);
         assert_eq!(macos_role_to_generic_role("AXGenericElement"), expected);
         assert_eq!(macos_role_to_generic_role("AXWebArea"), expected);
+    }
+
+    /// A ScreenCaptureKit capture that never answers must not hang the caller:
+    /// it times out, later captures are refused at once while it is parked,
+    /// and ScreenCaptureKit is used again once it finally returns.
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn test_screencapturekit_capture_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        static STALLED: AtomicUsize = AtomicUsize::new(0);
+        let timeout = Duration::from_millis(50);
+        let (release, parked) = mpsc::channel::<()>();
+
+        let started = Instant::now();
+        let stuck = run_screencapturekit_bounded("test", timeout, &STALLED, move || {
+            let _ = parked.recv();
+            Ok(1)
+        });
+        assert!(stuck.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(STALLED.load(Ordering::SeqCst), 1);
+
+        let refused = run_screencapturekit_bounded("test", timeout, &STALLED, || Ok(2));
+        assert!(refused.is_err(), "a parked capture must refuse new ones");
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while STALLED.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(STALLED.load(Ordering::SeqCst), 0);
+
+        let recovered = run_screencapturekit_bounded("test", timeout, &STALLED, || Ok(3));
+        assert_eq!(recovered.unwrap(), 3);
     }
 
     /// Verifies that the current-process PID is a valid positive integer.

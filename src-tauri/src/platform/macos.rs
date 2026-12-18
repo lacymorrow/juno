@@ -53,6 +53,10 @@ pub fn apply_macos_setup(app_handle: &AppHandle) {
         // the layout can be learned.
         computer_use_ai_sdk::prime_cmd_v_keycode();
 
+        // Load the interface sounds now, on the main thread AppKit needs, so
+        // the first key press of the session sounds as quickly as any other.
+        crate::commands::sound::prime(app_handle);
+
         // The bar's level is set above as part of building it. Deriving it once
         // more from the situation means even the resting state comes from the
         // one function that owns the decision, rather than from a line of
@@ -85,6 +89,7 @@ pub fn apply_bar_stacking(
     app_handle: &AppHandle,
     stacking: BarStacking,
     front_label: Option<&'static str>,
+    over_menu_bar: bool,
 ) {
     let Some(bar) = app_handle.get_webview_window(constants::window_labels::FLOATING_BAR) else {
         return;
@@ -105,7 +110,7 @@ pub fn apply_bar_stacking(
         None
     };
 
-    let level = stacking.ns_window_level();
+    let level = stacking.bar_level(over_menu_bar);
     let bar_addr = bar_ptr as usize;
     let front_addr = front_ptr.map(|ptr| ptr as usize);
 
@@ -115,7 +120,29 @@ pub fn apply_bar_stacking(
     // the re-order being corrected.
     if let Err(e) = app_handle.run_on_main_thread(move || unsafe {
         let bar = bar_addr as cocoa_id;
+        #[allow(unexpected_cfgs)]
+        let was: i64 = msg_send![bar, level];
+        let frame: NSRect = msg_send![bar, frame];
+        if was == crate::bar_stacking::OVER_MENU_BAR_LEVEL && level < was {
+            // Stepping down from over the menu bar: AppKit may push the window
+            // under the menu bar. Remember where it was to put it back.
+            if let Ok(mut held) = HELD_OVER_MENU_BAR.lock() {
+                *held = Some(frame);
+            }
+        }
         bar.setLevel_(level);
+        if level == crate::bar_stacking::OVER_MENU_BAR_LEVEL {
+            let held = HELD_OVER_MENU_BAR
+                .lock()
+                .ok()
+                .and_then(|mut held| held.take());
+            if let Some(held) = held {
+                if pushed_under_menu_bar(held, frame) {
+                    #[allow(unexpected_cfgs)]
+                    let _: () = msg_send![bar, setFrame: held display: YES];
+                }
+            }
+        }
         if let Some(front_addr) = front_addr {
             let front = front_addr as cocoa_id;
             #[allow(unexpected_cfgs)]
@@ -128,11 +155,30 @@ pub fn apply_bar_stacking(
     }
 }
 
+/// Where the bar was the last time it stepped down from over the menu bar.
+#[cfg(target_os = "macos")]
+static HELD_OVER_MENU_BAR: Mutex<Option<NSRect>> = Mutex::new(None);
+
+/// True when `now` is `held` moved straight down by no more than a menu bar:
+/// what AppKit does to a window below the menu bar's level that sat over it.
+/// Anything else (a drag, a resize, another display) is the person's or the
+/// page's doing and is left alone.
+#[cfg(target_os = "macos")]
+fn pushed_under_menu_bar(held: NSRect, now: NSRect) -> bool {
+    let dropped = held.origin.y - now.origin.y;
+    (held.origin.x - now.origin.x).abs() < 0.5
+        && (held.size.width - now.size.width).abs() < 0.5
+        && (held.size.height - now.size.height).abs() < 0.5
+        && dropped > 0.5
+        && dropped <= 64.0
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn apply_bar_stacking(
     _app_handle: &AppHandle,
     _stacking: BarStacking,
     _front_label: Option<&'static str>,
+    _over_menu_bar: bool,
 ) {
 }
 
@@ -330,6 +376,42 @@ pub fn set_bar_frame_atomic(
             primary_h,
         );
         Ok(BarFramePlaced { x, y, cursor })
+    }
+}
+
+/// Move and resize any Juno window in a single `NSWindow setFrame:`, and say
+/// where it is afterwards: `(x, y, width, height)` in global points, top-left
+/// origin. The drop overlays are placed this way (see
+/// `commands::bar_position::place_snap_wells_overlay` for what separate size
+/// and position calls did to them). Same space and same flip as
+/// `set_bar_frame_atomic`. Main thread only.
+#[cfg(target_os = "macos")]
+pub fn set_window_frame_atomic(
+    window: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    w_pt: f64,
+    h_pt: f64,
+) -> Result<(f64, f64, f64, f64), String> {
+    use crate::platform::desktop_points::cocoa_frame_top_left;
+    let ns_window = window.ns_window().map_err(|e| e.to_string())? as cocoa_id;
+
+    // SAFETY: `frame` and `setFrame:` are standard AppKit selectors on a live
+    // window handle from Tauri; the caller dispatches this to the main thread.
+    unsafe {
+        let primary_h = primary_screen_height()?;
+        let new_frame = NSRect::new(
+            NSPoint::new(x, primary_h - y - h_pt),
+            NSSize::new(w_pt, h_pt),
+        );
+        let _: () = msg_send![ns_window, setFrame: new_frame display: YES animate: NO];
+        let placed: NSRect = msg_send![ns_window, frame];
+        let (x, y) = cocoa_frame_top_left(
+            (placed.origin.x, placed.origin.y),
+            placed.size.height,
+            primary_h,
+        );
+        Ok((x, y, placed.size.width, placed.size.height))
     }
 }
 

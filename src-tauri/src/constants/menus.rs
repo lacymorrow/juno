@@ -10,16 +10,23 @@ pub mod tray_menu_ids {
     pub const SHOW_DEVTOOLS: &str = "show-devtools";
     pub const SHOW_MAIN_WINDOW: &str = "show-main-window";
     pub const HIDE_MAIN_WINDOW: &str = "hide-main-window";
-    pub const NEW_CHAT: &str = "new-chat";
+    /// Not "new-chat": that is the app menu's File > New Chat, and the app
+    /// menu is matched first, so a shared id never reached the tray handler.
+    pub const NEW_CHAT: &str = "tray-new-chat";
     pub const SETTINGS: &str = "tray-settings";
 
     // Additional menu constants
+    /// Show or hide Juno: the floating bar, or the chat window when that is
+    /// what is on screen. One row, labelled for what it will do.
     pub const SHOW_HIDE: &str = "show-hide";
+    /// The bar's right-click menu: open or close the bar's own chat.
+    pub const BAR_CHAT: &str = "bar-chat";
     pub const SHOW_HIDE_FLOATING_BAR: &str = "show-hide-floating-bar";
     pub const DEVELOPER_TOOLS: &str = "developer-tools";
     /// Disabled first row showing the state word
     pub const STATUS: &str = "tray-status";
-    /// Start talking to Juno (same action as the bar's mic)
+    /// Talk to Juno while she is idle, Cancel while she is busy: one row
+    /// whose text and action follow her state.
     pub const TALK: &str = "tray-talk";
     /// Cancel the current turn
     pub const CANCEL: &str = "tray-cancel";
@@ -45,15 +52,9 @@ pub mod app_menu_ids {
     pub const TOGGLE_DEV_PANEL: &str = "toggle-dev-panel";
     pub const SHOW_DEVTOOLS: &str = "show-devtools";
     pub const SHOW_PERMISSIONS: &str = "show-permissions";
-    pub const TOGGLE_FULLSCREEN: &str = "toggle-fullscreen";
     pub const ZOOM_IN: &str = "zoom-in";
     pub const ZOOM_OUT: &str = "zoom-out";
     pub const ACTUAL_SIZE: &str = "actual-size";
-
-    // Window Menu
-    pub const MINIMIZE: &str = "minimize";
-    pub const ZOOM: &str = "zoom";
-    pub const BRING_ALL_TO_FRONT: &str = "bring-all-to-front";
 
     // Help Menu
     pub const HELP: &str = "help";

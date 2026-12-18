@@ -203,6 +203,14 @@ pub fn handle_reopen(app: &AppHandle) {
         // The floating bar counts as a visible window, so the main window was
         // left alone above. Bring it up: opening the app is the person asking
         // to see Juno, and the notice they need is in that window.
+        // The Island holds the big chat itself: open that instead.
+        if crate::window_management::bar_owns_full_chat(&app) {
+            if let Err(e) = crate::window_management::open_main_window(app.clone()).await {
+                warn!("[DockIcon] Could not open the Island's chat: {}", e);
+            }
+            announce_reopen_attempt(&app, count);
+            return;
+        }
         if let Some(window) = app.get_webview_window(window_labels::MAIN) {
             let _ = window.show();
             let _ = window.unminimize();
@@ -230,9 +238,9 @@ pub async fn set_dock_icon_visible(
     settings_manager: State<'_, SettingsManager>,
     visible: bool,
 ) -> Result<(), String> {
-    let mut agent_settings = settings_manager.get_agent_settings().await?;
-    agent_settings.dock_icon_visible = visible;
-    settings_manager.set_agent_settings(&agent_settings).await?;
+    settings_manager
+        .update_agent_settings(|agent| agent.dock_icon_visible = visible)
+        .await?;
 
     apply_dock_icon_policy(&app, visible);
     // Back in the Dock means the user is found again; the panic counter goes.

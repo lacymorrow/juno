@@ -1,3 +1,4 @@
+use crate::cli::output::outln;
 use crate::cli::Cli;
 use crate::error_handling::JunoError;
 use crate::settings::{manager::SettingsManager, CLISettings};
@@ -32,9 +33,10 @@ pub(crate) fn handle_cli_commands(
             .tts_text
             .clone()
             .unwrap_or_else(|| "This is a test of the text to speech system.".to_string());
-        println!(
+        outln!(
             "[CLI] Requesting TTS test for provider '{}' with text: '{}'",
-            provider, text
+            provider,
+            text
         );
 
         // Reuse the global runtime provided by Tauri
@@ -64,14 +66,14 @@ pub(crate) fn handle_cli_commands(
 
                                 #[cfg(target_os = "macos")]
                                 {
-                                    println!("[CLI Playback] Playing audio using afplay...");
+                                    outln!("[CLI Playback] Playing audio using afplay...");
                                     let afplay_status = Command::new("afplay")
                                         .arg(&temp_path) // Borrow temp_path
                                         .status();
 
                                     match afplay_status {
                                         Ok(status) if status.success() => {
-                                            println!(
+                                            outln!(
                                                 "[CLI Playback] Playback finished successfully."
                                             );
                                         }
@@ -85,7 +87,7 @@ pub(crate) fn handle_cli_commands(
                                 }
                                 #[cfg(not(target_os = "macos"))]
                                 {
-                                    println!("[CLI Playback] Playback command not implemented for this OS.");
+                                    outln!("[CLI Playback] Playback command not implemented for this OS.");
                                 }
                                 // Temp file is automatically deleted when `temp_file` goes out of scope
                             }
@@ -118,7 +120,9 @@ pub(crate) fn handle_cli_commands(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            eprintln!("Error: --test-focused-element-ns is only supported on macOS.");
+            crate::cli::output::errln!(
+                "Error: --test-focused-element-ns is only supported on macOS."
+            );
             test_result = Err("Unsupported platform".to_string());
             ran_test = true;
         }
@@ -133,7 +137,7 @@ pub(crate) fn handle_cli_commands(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            println!("Warning: --check-accessibility is macOS-specific. Skipping check.");
+            outln!("Warning: --check-accessibility is macOS-specific. Skipping check.");
             ran_test = true; /* Treat as success on other platforms for now */
         }
     }
@@ -141,7 +145,7 @@ pub(crate) fn handle_cli_commands(
     if ran_test {
         match test_result {
             Ok(_) => {
-                println!("[CLI Test] Test completed successfully.");
+                outln!("[CLI Test] Test completed successfully.");
                 return Ok(true); // Indicate that we handled a CLI command and should exit
             }
             Err(e) => {
@@ -251,31 +255,31 @@ async fn show_config_from_centralized_settings() -> Result<(), String> {
     // Create a temporary app handle for CLI operations
     // In a real CLI environment, we'd need to create a minimal Tauri app
     // For now, we'll show a simple configuration display
-    println!("CLI Configuration (from centralized settings):");
-    println!("═══════════════════════════════════════");
+    outln!("CLI Configuration (from centralized settings):");
+    outln!("═══════════════════════════════════════");
 
     let default_cli_settings = CLISettings::default();
-    println!(
+    outln!(
         "• Logging Enabled: {}",
         default_cli_settings.logging_enabled
     );
-    println!("• Log Level: {}", default_cli_settings.log_level);
-    println!(
+    outln!("• Log Level: {}", default_cli_settings.log_level);
+    outln!(
         "• Max History Entries: {}",
         default_cli_settings.max_history_entries
     );
-    println!("• Colored Output: {}", default_cli_settings.colored_output);
-    println!(
+    outln!("• Colored Output: {}", default_cli_settings.colored_output);
+    outln!(
         "• Command Timeout: {}s",
         default_cli_settings.command_timeout
     );
-    println!(
+    outln!(
         "• Autocomplete Enabled: {}",
         default_cli_settings.autocomplete_enabled
     );
-    println!();
-    println!("Note: CLI configuration is now managed through the centralized settings system.");
-    println!("Use the main application settings to modify these values.");
+    outln!();
+    outln!("Note: CLI configuration is now managed through the centralized settings system.");
+    outln!("Use the main application settings to modify these values.");
 
     Ok(())
 }

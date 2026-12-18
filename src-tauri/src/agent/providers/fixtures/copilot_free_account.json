@@ -1,0 +1,87 @@
+{
+  "user": {
+    "copilot_plan": "individual",
+    "access_type_sku": "free_limited_copilot",
+    "chat_enabled": true,
+    "endpoints": {
+      "api": "https://api.individual.githubcopilot.com"
+    }
+  },
+  "models": {
+    "data": [
+      {
+        "id": "claude-haiku-5.5",
+        "policy": {
+          "state": "disabled"
+        },
+        "supported_endpoints": [
+          "/v1/messages",
+          "/chat/completions"
+        ]
+      },
+      {
+        "id": "claude-opus-5.5",
+        "policy": {
+          "state": "disabled"
+        },
+        "supported_endpoints": [
+          "/v1/messages",
+          "/chat/completions"
+        ]
+      },
+      {
+        "id": "claude-opus-5",
+        "policy": {
+          "state": "disabled"
+        },
+        "supported_endpoints": [
+          "/v1/messages",
+          "/chat/completions"
+        ]
+      },
+      {
+        "id": "claude-sonnet-5.5",
+        "policy": {
+          "state": "disabled"
+        },
+        "supported_endpoints": [
+          "/v1/messages",
+          "/chat/completions"
+        ]
+      },
+      {
+        "id": "claude-sonnet-5",
+        "policy": {
+          "state": "disabled"
+        },
+        "supported_endpoints": [
+          "/v1/messages",
+          "/chat/completions"
+        ]
+      },
+      {
+        "id": "gpt-6-luna",
+        "policy": {
+          "state": "enabled"
+        },
+        "supported_endpoints": [
+          "/responses",
+          "ws:/responses"
+        ]
+      },
+      {
+        "id": "claude-haiku-4.5",
+        "policy": {
+          "state": "enabled"
+        },
+        "supported_endpoints": [
+          "/chat/completions",
+          "/v1/messages"
+        ]
+      },
+      {
+        "id": "gpt-4o"
+      }
+    ]
+  }
+}

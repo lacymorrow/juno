@@ -178,12 +178,12 @@ describe("your bubble", () => {
 describe("Juno's bubble", () => {
   it("is a thought while working, with the running tool named inside", () => {
     expect(junoBubbleFor(at(UI.BAR_STATES_SUBMITTING))).toEqual({ kind: "thought", text: "Thinking" });
-    expect(junoBubbleFor(at(UI.BAR_STATES_LOADING))).toEqual({ kind: "thought", text: "Working" });
+    expect(junoBubbleFor(at(UI.BAR_STATES_LOADING))).toEqual({ kind: "thought", text: "Thinking…" });
     expect(junoBubbleFor(at(UI.BAR_STATES_LOADING, { runningTool: "Reading the page" }))).toEqual({
       kind: "thought",
       text: "Reading the page",
     });
-    expect(junoBubbleFor(at(UI.BAR_STATES_AGENT_RESPONDING))).toEqual({ kind: "thought", text: "Working" });
+    expect(junoBubbleFor(at(UI.BAR_STATES_AGENT_RESPONDING))).toEqual({ kind: "thought", text: "Thinking…" });
     expect(junoBubbleFor(at(UI.BAR_STATES_STOPPING))).toEqual({ kind: "thought", text: "Stopping" });
   });
 
@@ -197,7 +197,7 @@ describe("Juno's bubble", () => {
     // Open but empty (the first chunk has not landed): still a thought.
     expect(junoBubbleFor(at(UI.BAR_STATES_AGENT_RESPONDING, { answerOpen: true }))).toEqual({
       kind: "thought",
-      text: "Working",
+      text: "Thinking…",
     });
   });
 

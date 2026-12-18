@@ -215,7 +215,15 @@ pub mod utils {
     pub fn handle_window_error(app_handle: &AppHandle, error: &str) {
         log_and_emit_error(app_handle, "WindowSystem", "management", error, false);
 
-        // Attempt to restore main window if needed
+        // Attempt to restore main window if needed. The Island holds the big
+        // chat itself, so it opens that instead (`open_main_window` decides).
+        if crate::window_management::bar_owns_full_chat(app_handle) {
+            let app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::window_management::open_main_window(app).await;
+            });
+            return;
+        }
         if let Some(main_window) =
             app_handle.get_webview_window(crate::constants::window_labels::MAIN)
         {
@@ -311,13 +319,14 @@ pub mod utils {
     }
 }
 
-/// Test utilities for error handling validation
 #[cfg(test)]
-pub mod test_utils {
+mod tests {
     use super::*;
 
-    /// Test that all error types can be created and displayed
-    pub fn test_error_types() {
+    /// Every error type displays something. These helpers were `pub fn`s that
+    /// no `#[test]` called, so they never ran.
+    #[test]
+    fn test_error_types() {
         let errors = vec![
             JunoError::PermissionError("Test permission error".to_string()),
             JunoError::VoiceError("Test voice error".to_string()),
@@ -336,8 +345,9 @@ pub mod test_utils {
         }
     }
 
-    /// Test error message formatting
-    pub fn test_error_formatting() {
+    /// Error message formatting
+    #[test]
+    fn test_error_formatting() {
         let formatted =
             utils::format_error_message("TestComponent", "test_operation", "test error");
         assert_eq!(formatted, "[TestComponent] test_operation: test error");

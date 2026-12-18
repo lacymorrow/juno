@@ -52,6 +52,10 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn(async () => {}),
 }));
 
+// Drafts have their own tests. The fake below keeps one listener per event, so
+// the draft hook's listener would replace the chat's.
+vi.mock("@/hooks/useDraft", () => ({ useDraft: () => {} }));
+
 vi.mock("@/hooks/useEventListener", () => ({
   useEventListener: (event: string, handler: (payload: unknown) => void) => {
     eventHandlers.set(event, handler);

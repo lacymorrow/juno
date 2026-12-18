@@ -288,7 +288,7 @@ export function junoBubbleFor(input: SceneInput): JunoBubble | null {
       return { kind: "thought", text: "Thinking" };
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return { kind: "thought", text: input.runningTool || "Working" };
+      return { kind: "thought", text: input.runningTool || "Thinking…" };
     case UI.BAR_STATES_SPEAKING:
       return input.spokenText ? { kind: "speech", text: input.spokenText } : null;
     default:

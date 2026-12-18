@@ -23,6 +23,8 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
   const [followCursorLoading, setFollowCursorLoading] = useState(false);
   const [cursorColor, setCursorColor] = useState<string>(UI.AGENT_CURSOR_COLORS_DEFAULT);
   const [cursorColorSaving, setCursorColorSaving] = useState(false);
+  const [launchGreeting, setLaunchGreeting] = useState(true);
+  const [launchGreetingSaving, setLaunchGreetingSaving] = useState(false);
 
   // Load auto-launch status on component mount
   useEffect(() => {
@@ -42,6 +44,19 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         }
         if (typeof barSettings?.agent_cursor_color === "string") {
           setCursorColor(barSettings.agent_cursor_color);
+        }
+        // Its own try, so a failure reading audio settings cannot reach the
+        // catch below and switch "Open at login" off on a person who has it on.
+        // Unreadable leaves the greeting on, the answer the backend also gives.
+        try {
+          const audio = await invoke<{ launch_greeting?: boolean }>(
+            COMMANDS.SETTINGS_GET_AUDIO_SETTINGS,
+          );
+          if (typeof audio?.launch_greeting === "boolean") {
+            setLaunchGreeting(audio.launch_greeting);
+          }
+        } catch (greetingError) {
+          console.error("Failed to load the launch greeting setting:", greetingError);
         }
       } catch (error) {
         console.error("Failed to load initial data:", error);
@@ -127,6 +142,24 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
     }
   };
 
+  const handleLaunchGreetingChange = async (enabled: boolean) => {
+    if (launchGreetingSaving) return;
+    const previous = launchGreeting;
+    setLaunchGreeting(enabled);
+    setLaunchGreetingSaving(true);
+    try {
+      await invoke(COMMANDS.GREETING_SET_LAUNCH_GREETING, { enabled });
+    } catch (error) {
+      console.error("Failed to update launch greeting:", error);
+      setLaunchGreeting(previous);
+      toast.error("Failed to update setting", {
+        description: error as string,
+      });
+    } finally {
+      setLaunchGreetingSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <SettingsGroup
@@ -180,6 +213,18 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             checked={autoLaunchEnabled}
             onCheckedChange={handleAutoLaunchChange}
             disabled={autoLaunchLoading}
+          />
+        </SettingsRow>
+        <SettingsRow
+          htmlFor="launch-greeting"
+          label="Say hello at launch"
+          description="Juno says a quick hello each time she starts."
+        >
+          <Switch
+            id="launch-greeting"
+            checked={launchGreeting}
+            onCheckedChange={handleLaunchGreetingChange}
+            disabled={launchGreetingSaving}
           />
         </SettingsRow>
       </SettingsGroup>

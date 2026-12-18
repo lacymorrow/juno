@@ -1,28 +1,37 @@
 import { useSettingsContext } from "@/contexts/SettingsContext";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { Input } from "@/components/ui/input";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
-import { useSystemTheme } from "@/hooks/useSystemTheme";
+import { useDocumentTheme } from "@/hooks/useSystemTheme";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
+  Brain,
   Cpu,
   CalendarClock,
   Mic,
   Network,
   Search,
+  X,
   Settings,
   Shield,
   Terminal,
   Wrench,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { COMMANDS, SETTINGS } from "@/lib/constants.generated";
 import { useEventListener } from "@/hooks/useEventListener";
+import { useEscapeStepsDown } from "@/hooks/useEscapeStepsDown";
 import { revealRow } from "./revealRow";
+import { RecoverableBoundary } from "@/components/RecoverableBoundary";
 import {
   GeneralSettings,
   VoiceSettings,
@@ -31,6 +40,7 @@ import {
   SecuritySettings,
   AdvancedSettings,
   AutomationsSettings,
+  MemorySettings,
   NetworkSettings,
   ToolsSettings,
   TriggersSettings,
@@ -51,6 +61,13 @@ export interface SettingsNavigation {
   pane: string | null;
   row: string | null;
   reload: boolean;
+  /**
+   * One option a `juno://settings/<pane>?suggest=` link offered for `row`'s
+   * setting. Display state: the pane draws a single button for it and nothing
+   * changes until the person presses it. Rust only ever sends a string from
+   * that setting's own allowlist, never one from the URL.
+   */
+  suggest: string | null;
 }
 
 /**
@@ -103,6 +120,9 @@ export const settingsCategories: MacCategory[] = [
     icon: <Cpu className="h-3.5 w-3.5" />,
     tile: "bg-[#64D2FF]",
     description: "Which services Juno uses",
+    // Every group in this pane is advanced-only, so with the toggle off the
+    // pane would open empty. Providers sit behind Advanced (LAC-7682).
+    advanced: true,
     keywords:
       "model anthropic openai gemini api key provider claude llm tts text to speech voice engine elevenlabs kokoro supertonic chatterbox",
   },
@@ -113,6 +133,14 @@ export const settingsCategories: MacCategory[] = [
     tile: "bg-[#5856D6]",
     description: "Dictation models",
     keywords: "dictation whisper parakeet stt speech model fast balanced accurate download on device",
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    icon: <Brain className="h-3.5 w-3.5" />,
+    tile: "bg-[#AF52DE]",
+    description: "What Juno remembers about you",
+    keywords: "memory memories remember remembers remembered forget delete clear about you privacy",
   },
   {
     id: "tools",
@@ -198,15 +226,20 @@ export interface SettingsRowEntry {
 export const settingsRowIndex: SettingsRowEntry[] = [
   // General
   { sectionId: "general", rowId: "auto-launch", label: "Open at login", keywords: "startup login boot autostart launch" },
+  { sectionId: "general", rowId: "launch-greeting", label: "Say hello at launch", keywords: "greeting hello welcome back startup launch voice quiet" },
   { sectionId: "general", rowId: "big-cursor-enabled", label: "Enable big cursor", keywords: "cursor pointer magnify enlarge big" },
   { sectionId: "general", rowId: "cursor-color", label: "Cursor color", keywords: "cursor color colour glow agent pointer accent blue pink green orange purple" },
   { sectionId: "general", rowId: "bar-appearance", label: "Bar appearance", keywords: "bar appearance look style pill island orb halo avatar persona floating preview" },
   { sectionId: "general", rowId: "show-notifications", label: "Show notifications", keywords: "notifications alerts banners notify push test" },
+  { sectionId: "advanced", rowId: "beta-features", label: "Beta features", keywords: "beta experimental unfinished preview early features speaking speed dictation cleanup", advanced: true },
   { sectionId: "advanced", rowId: "restart-onboarding", label: "Restart onboarding", keywords: "onboarding welcome guide tutorial restart setup", advanced: true },
   // Triggers
   { sectionId: "triggers", rowId: "add-trigger", label: "Add shortcut", keywords: "trigger shortcut activation summon hotkey shortcut mouse button voice push to talk toggle wake word phrase" },
   // Models
-  { sectionId: "models", rowId: "model-row-parakeet-ctc", label: "Balanced dictation model", keywords: "parakeet balanced recommended dictation model download" },
+  { sectionId: "models", rowId: "dictation-model", label: "Dictation model", keywords: "dictation model speech to text transcription whisper parakeet which model" },
+  { sectionId: "models", rowId: "model-row-parakeet-tdt", label: "Balanced dictation model", keywords: "parakeet tdt balanced recommended dictation model download capitals punctuation" },
+  { sectionId: "models", rowId: "model-row-parakeet-ctc", label: "Parakeet CTC dictation model", keywords: "parakeet ctc dictation model lowercase", advanced: true },
+  { sectionId: "voice", rowId: "dictation-dictionary", label: "Words to spell right", keywords: "dictionary vocabulary names spelling dictation words misspelled juno custom" },
   { sectionId: "models", rowId: "model-row-tiny-en", label: "Fast dictation model", keywords: "whisper tiny fast dictation model" },
   { sectionId: "models", rowId: "model-row-large-v3", label: "Most accurate dictation model", keywords: "whisper large accurate dictation model download" },
   // Audio
@@ -225,6 +258,8 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   // terms, so searching "approval" still lands on the control that works.
   { sectionId: "security", rowId: "permission-mode", label: "When Juno needs permission", keywords: "permission permissions approval approve approvals confirm ask autonomy allow always risky safe tools bash terminal don't ask" },
   { sectionId: "security", rowId: "cli-ask-before-send", label: "Ask before Juno sends", keywords: "approvals approval ask confirm send email message calendar sends", advanced: true },
+  // Memory
+  { sectionId: "memory", rowId: "memory-list", label: "What Juno remembers", keywords: "memory memories remember forget delete clear all about you" },
   // Tools
   { sectionId: "tools", rowId: "smooth-mouse-movement", label: "Enable Smooth Mouse Movement", keywords: "smooth mouse movement animation cursor" },
   // Network
@@ -235,7 +270,6 @@ export const settingsRowIndex: SettingsRowEntry[] = [
   { sectionId: "advanced", rowId: "show-juno-in", label: "Show Juno in", keywords: "dock icon menu bar menubar tray hide accessory app switcher missing disappeared" },
   { sectionId: "advanced", rowId: "cli-persistent-session", label: "Persistent Claude session", keywords: "claude cli persistent session process faster follow-ups" },
   { sectionId: "advanced", rowId: "debug-mode", label: "Debug Mode", keywords: "debug logs verbose developer" },
-  { sectionId: "advanced", rowId: "performance-monitoring", label: "Performance Monitoring", keywords: "performance monitoring metrics profiling" },
   { sectionId: "advanced", rowId: "reset-all-settings", label: "Reset all settings", keywords: "reset factory defaults erase wipe" },
 ];
 
@@ -260,6 +294,14 @@ export function searchRows(query: string, showAdvanced = true): SettingsRowEntry
   });
 }
 
+/**
+ * Calls the section's render inside the boundary, so a throw while building
+ * its element is contained like a throw inside it.
+ */
+function SettingsPane({ render }: { render: () => ReactNode }) {
+  return <>{render()}</>;
+}
+
 export default function ModularSettingsWindow() {
   return (
     <AdvancedSettingsProvider>
@@ -276,12 +318,25 @@ function SettingsWindowContent() {
   const [navigation, setNavigation] = useState<SettingsNavigation | null>(null);
   // The row to point at. Its own state, so clearing `navigation` does not
   // cancel the wait for a section that is still loading.
-  const [revealTarget, setRevealTarget] = useState<{ row: string } | null>(null);
+  const [revealTarget, setRevealTarget] = useState<{ row: string; retried?: boolean } | null>(null);
+  // An option a link offered, held with the pane it belongs to so leaving
+  // that pane drops the offer. Nothing is written from here: the pane draws a
+  // button and its own write path runs when the person presses it.
+  const [offer, setOffer] = useState<{ pane: string; option: string } | null>(null);
   // Bumped when the agent changes a setting: the pane remounts and reads
   // every value back from Rust, as if it had just been opened.
   const [paneVersion, setPaneVersion] = useState(0);
   const settings = useSettingsContext();
-  const theme = useSystemTheme();
+  // Open and in front of the person, Settings is the top of the Escape stack:
+  // the first press closes it, and nothing else (the stop key stands aside
+  // while this window is focused; see `handle_stop_key_event`).
+  useEscapeStepsDown(() => {
+    void getCurrentWindow()
+      .close()
+      .catch((error) => console.error("Settings: could not close:", error));
+  });
+  const theme = useDocumentTheme();
+
   const contentRef = useRef<HTMLDivElement>(null);
   const { advanced, loading: advancedLoading, setAdvanced } =
     useAdvancedSettings();
@@ -363,13 +418,32 @@ function SettingsWindowContent() {
     if (!categories.some((c) => c.id === navigation.pane)) return;
     setSelectedCategory(navigation.pane);
     if (navigation.row) setRevealTarget({ row: navigation.row });
+    // Lands with the pane, so a cold-launched link (where the request waits in
+    // Rust until the window mounts) offers exactly what a link to the running
+    // app does.
+    setOffer(navigation.suggest ? { pane: navigation.pane, option: navigation.suggest } : null);
     setNavigation(null);
   }, [navigation, categories, advancedLoading]);
 
+  // Leaving the pane drops the offer, whether the person clicked away in the
+  // sidebar or a search moved the selection.
+  useEffect(() => {
+    if (offer && offer.pane !== selectedCategory) setOffer(null);
+  }, [offer, selectedCategory]);
+
+  // A row Juno points at that never shows up is behind the advanced toggle
+  // the registry did not know about: turn it on and look again, once. The
+  // person asked to be shown the setting, and it is not there to show.
+  const advancedRef = useRef(advanced);
+  advancedRef.current = advanced;
   useEffect(() => {
     if (!revealTarget) return;
-    return revealRow(revealTarget.row);
-  }, [revealTarget]);
+    return revealRow(revealTarget.row, undefined, () => {
+      if (advancedRef.current || revealTarget.retried) return;
+      void setAdvanced(true);
+      setRevealTarget({ row: revealTarget.row, retried: true });
+    });
+  }, [revealTarget, setAdvanced]);
 
   // Scroll the content pane back to the top whenever the section changes.
   // Skip when a row is deep-linked — that effect scrolls to the row instead.
@@ -393,7 +467,14 @@ function SettingsWindowContent() {
       case "ai":
         return <AIProviderSettings settings={settings} />;
       case "models":
-        return <ModelsSettings />;
+        return (
+          <ModelsSettings
+            suggestedTier={offer?.pane === "models" ? offer.option : null}
+            onOfferSettled={() => setOffer(null)}
+          />
+        );
+      case "memory":
+        return <MemorySettings />;
       case "tools":
         return <ToolsSettings settings={settings} />;
       case "automations":
@@ -426,23 +507,45 @@ function SettingsWindowContent() {
         <aside className="flex w-[220px] shrink-0 flex-col border-r border-border bg-sidebar/70">
           {/* Drag region + traffic-light clearance */}
           <div
+            // eslint-disable-next-line no-restricted-syntax -- Boundary debt, LAC-4502: replace with useDragWindow.
             data-tauri-drag-region
             className="h-9 shrink-0"
           />
 
           {/* Search */}
           <div className="px-3 pb-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
+            <InputGroup className="h-7 rounded-[7px] border-transparent bg-black/[0.04] shadow-none dark:bg-white/[0.06]">
+              <InputGroupAddon className="pl-2.5">
+                <Search className="size-3.5" />
+              </InputGroupAddon>
+              <InputGroupInput
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  // Escape clears first, like a macOS search field.
+                  if (e.key === "Escape" && query) {
+                    e.stopPropagation();
+                    setQuery("");
+                  }
+                }}
                 placeholder="Search"
                 aria-label="Search settings"
-                className="h-7 rounded-[7px] bg-black/[0.04] pl-8 text-[13px] shadow-none dark:bg-white/[0.06]"
+                className="h-7 text-[13px]"
               />
-            </div>
+              {query && (
+                <InputGroupAddon align="inline-end" className="pr-1.5">
+                  <InputGroupButton
+                    size="icon-xs"
+                    aria-label="Clear search"
+                    className="size-4 rounded-full bg-muted-foreground/40 text-background hover:bg-muted-foreground/60 hover:text-background"
+                    onClick={() => setQuery("")}
+                  >
+                    <X className="size-2.5" strokeWidth={3} />
+                  </InputGroupButton>
+                </InputGroupAddon>
+              )}
+            </InputGroup>
           </div>
 
           {/* Category list */}
@@ -507,6 +610,7 @@ function SettingsWindowContent() {
         {/* Content */}
         <main className="flex min-w-0 flex-1 flex-col bg-background">
           <div
+            // eslint-disable-next-line no-restricted-syntax -- Boundary debt, LAC-4502: replace with useDragWindow.
             data-tauri-drag-region
             className="flex h-9 shrink-0 items-center"
           />
@@ -515,7 +619,15 @@ function SettingsWindowContent() {
               <h1 className="pb-4 pt-1 text-[22px] font-bold tracking-tight">
                 {current?.name}
               </h1>
-              <Fragment key={paneVersion}>{renderCategoryContent()}</Fragment>
+              {/* Keyed by section, so leaving a broken one and coming back
+                  starts it fresh; new values from Rust try it again too. */}
+              <RecoverableBoundary
+                key={selectedCategory}
+                surface={`settings ${selectedCategory}`}
+                resetKeys={[paneVersion, settings]}
+              >
+                <SettingsPane key={paneVersion} render={renderCategoryContent} />
+              </RecoverableBoundary>
             </div>
           </div>
         </main>

@@ -19,6 +19,8 @@
 //!    with the tail of the text already committed.
 //! 3. No pause, no cut. Someone who talks straight through gets exactly the
 //!    old whole-utterance decode. A failed segment decode does the same.
+//! 4. A segment holds speech. Quiet before the first word is never committed
+//!    on its own; it stays with the words that follow it.
 //!
 //! Everything here except [`SegmentCommitter`] is pure, so the cut and join
 //! rules are tested without a microphone or a model.
@@ -56,6 +58,10 @@ pub const NEAR_SILENT_RMS: f32 = 0.003;
 pub const PROMPT_TAIL_CHARS: usize = 200;
 /// Re-evaluate for a cut at most once per this many new frames (100 ms).
 const EVAL_EVERY_FRAMES: usize = 5;
+/// Speech is a run of at least this many frames at or above
+/// [`NEAR_SILENT_RMS`] (100 ms). A click, tap or cough is one or two frames
+/// and loud, so a level test alone cannot tell it from a word (LAC-10169).
+const SPEECH_RUN_FRAMES: usize = 5;
 
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -74,6 +80,39 @@ pub fn is_near_silent(audio: &[f32], sample_rate: u32) -> bool {
     audio
         .chunks(frame_len(sample_rate))
         .all(|frame| rms(frame) < NEAR_SILENT_RMS)
+}
+
+/// Quiet kept on each side of the speech by [`trim_quiet_edges`].
+pub const EDGE_PAD_MS: u32 = 300;
+
+/// `audio` without the near-silence before its first sound and after its
+/// last, keeping [`EDGE_PAD_MS`] of it on each side.
+///
+/// For Parakeet. Its front end scales each mel band by that band's mean and
+/// spread over the **whole** input, so a long quiet lead-in sets the scale and
+/// a quiet word after it lands far outside what the model was trained on. The
+/// CTC model then writes blank on every frame: 3.2 s of room noise before a
+/// "thank you" at -40 dBFS came back empty, the same word after 0.2 s came
+/// back whole, and trimming the 3.2 s to any pad from 0.1 to 1 s brought it
+/// back at -40, -30 and -20 dBFS (LAC-10128). "Sound" is a [`FRAME_MS`] frame
+/// at [`NEAR_SILENT_RMS`] or over, the level [`decode_segment`] gates on, so
+/// nothing that gate would decode is cut away. Audio with no such frame is
+/// returned whole; the gate is what skips it.
+pub fn trim_quiet_edges(audio: &[f32], sample_rate: u32) -> &[f32] {
+    let frame = frame_len(sample_rate);
+    let mut loud = audio
+        .chunks(frame)
+        .enumerate()
+        .filter(|(_, f)| rms(f) >= NEAR_SILENT_RMS)
+        .map(|(i, _)| i);
+    let Some(first) = loud.next() else {
+        return audio;
+    };
+    let last = loud.next_back().unwrap_or(first);
+    let pad = (sample_rate as u64 * EDGE_PAD_MS as u64 / 1000) as usize;
+    let start = (first * frame).saturating_sub(pad);
+    let end = ((last + 1) * frame).saturating_add(pad).min(audio.len());
+    &audio[start..end]
 }
 
 /// Finds safe cut points in a growing recording.
@@ -101,6 +140,17 @@ impl CommitPlanner {
             evaluated_at: 0,
             min_segment_frames: (MIN_SEGMENT_MS / FRAME_MS) as usize,
             half_pause_frames: (MIN_PAUSE_MS / FRAME_MS / 2) as usize,
+        }
+    }
+
+    /// A planner that never finds a cut, so the whole recording is decoded
+    /// at once. What the accuracy score compares the cuts against.
+    pub fn disabled(sample_rate: u32) -> Self {
+        Self {
+            // Longer than any recording; halved so adding a pause to it
+            // cannot overflow.
+            min_segment_frames: usize::MAX / 2,
+            ..Self::new(sample_rate)
         }
     }
 
@@ -146,8 +196,18 @@ impl CommitPlanner {
 
         let threshold = pause_threshold(frames);
         let mut run_start: Option<usize> = None;
+        let mut loud_start: Option<usize> = None;
+        let mut first_speech: Option<usize> = None;
         let mut cut = None;
         for (i, &level) in frames.iter().enumerate() {
+            if level >= NEAR_SILENT_RMS {
+                let s = *loud_start.get_or_insert(i);
+                if first_speech.is_none() && i + 1 - s >= SPEECH_RUN_FRAMES {
+                    first_speech = Some(s);
+                }
+            } else {
+                loud_start = None;
+            }
             if level >= threshold {
                 run_start = None;
                 continue;
@@ -157,7 +217,14 @@ impl CommitPlanner {
             // and makes the segment long enough; it also needs half a pause
             // of already-heard quiet on its right.
             let candidate = (start + half).max(self.min_segment_frames);
-            if candidate + half <= i + 1 {
+            // The segment must hold speech: one the decode gate would skip as
+            // near-silent buys nothing, and it leaves the decoder a tail of
+            // only what followed it. Quiet held before the first word is not a
+            // pause in what was said; it belongs with that word. Cut there and
+            // a short quiet word after a long lead-in is all the tail holds,
+            // under the 1 s whisper.cpp decodes nothing for (LAC-10091).
+            let has_speech = first_speech.is_some_and(|s| s < candidate);
+            if has_speech && candidate + half <= i + 1 {
                 cut = Some(candidate);
                 break;
             }
@@ -200,13 +267,211 @@ fn strip_trailing_ellipsis(s: &mut String) {
     }
 }
 
+/// Words a segment may open with that cannot open an English sentence.
+///
+/// A cut lands in any pause over [`MIN_PAUSE_MS`], so most seams are a
+/// hesitation, not a sentence end. The decoder cannot tell: it sees each
+/// segment alone and punctuates it as a whole utterance, so it writes a
+/// leading capital and a closing full stop either way. Whisper does it even
+/// when prompted with the text before the segment, and Parakeet TDT writes
+/// its own capitals and punctuation with no way to be prompted at all (see
+/// `TranscriptionSession::transcribe_final_segment`, whose default drops the
+/// context). So at a seam the capital carries no information and the full
+/// stop before it is an artefact, and the repair has to be here, in text.
+///
+/// Only this class is repaired, and the reason is narrow: these words bind
+/// syntactically to the phrase before them, so joining needs no punctuation
+/// of its own. `control.` + `Of my agenda.` is "control of my agenda", never
+/// "control, of my agenda". A seam whose truth might be a comma (a dropped
+/// list item, an appositive) is left exactly as the decoder wrote it,
+/// because a run-on reads worse than a stray full stop.
+const BINDING_WORDS: &[&str] = &["of", "into", "than", "unto", "atop", "versus", "vs"];
+
+/// Fixed phrases that open with a [binding word](BINDING_WORDS) and are a
+/// sentence of their own. `Of course.` is one of the commonest things anyone
+/// dictates, and binding it would turn `He is coming. Of course.` into
+/// `He is coming of course.`, which says something else.
+const NON_BINDING_PHRASES: &[(&str, &str)] = &[("of", "course"), ("of", "late"), ("of", "all")];
+
+/// Auxiliaries that bind only as the head of a subjectless passive: `Should
+/// be filed.` has no subject, so it continues the segment before it.
+///
+/// The auxiliary alone is not enough. `Should be fine.`, `Would love to.`,
+/// `Was great.` and `Could be.` are whole fragments, and binding one says
+/// something else (`Let's deploy. Should be fine.` -> `Let's deploy should be
+/// fine.`). So [a participle](is_participle) has to follow.
+///
+/// Known limits, both ways: an irregular participle (`was sent`) keeps its
+/// stop, and a fragment that is itself a participle (`Was tired.`) still
+/// binds. Text cannot settle the second; it needs the audio.
+const PASSIVE_AUXILIARIES: &[&str] = &[
+    "should", "would", "shall", "ought", "is", "are", "was", "were", "has",
+];
+
+/// Words that may sit between the auxiliary and its participle.
+const PASSIVE_LINKS: &[&str] = &["to", "be", "been", "being", "have"];
+
+/// The words of `text`, in order, as written.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether the first word of `text` is entirely lowercase.
+///
+/// A mixed-case opener is a brand or an identifier the decoder wrote
+/// deliberately (`iPhone`, `eBay`, `macOS`), not a carry-on, so the full stop
+/// before it is the speaker's and stays.
+fn opens_with_an_all_lowercase_word(text: &str) -> bool {
+    words(text)
+        .next()
+        .is_some_and(|w| !w.chars().any(char::is_uppercase))
+}
+
+/// The `index`-th word of `text`, lowercased, or `""` past the end.
+fn word_at(text: &str, index: usize) -> String {
+    words(text).nth(index).unwrap_or("").to_lowercase()
+}
+
+/// Whether `text` opens with a word that binds to whatever came before it,
+/// making the seam's full stop and capital the decoder's invention.
+fn binds_to_previous(text: &str) -> bool {
+    // Anything not starting on a letter is punctuation the caller already
+    // handles, never a binding word.
+    if !matches!(text.chars().next(), Some(c) if c.is_alphabetic()) {
+        return false;
+    }
+    let first = word_at(text, 0);
+    let second = word_at(text, 1);
+    if NON_BINDING_PHRASES.contains(&(first.as_str(), second.as_str())) {
+        return false;
+    }
+    if BINDING_WORDS.contains(&first.as_str()) {
+        return true;
+    }
+    PASSIVE_AUXILIARIES.contains(&first.as_str())
+        && !ends_a_question_or_exclamation(text)
+        && words(text)
+            .skip(1)
+            .find(|w| !PASSIVE_LINKS.contains(w))
+            .is_some_and(is_participle)
+}
+
+/// Whether `word` reads as a regular past participle (`filed`, `used`).
+///
+/// It must be all lowercase, so a name (`Fred`) is not one.
+fn is_participle(word: &str) -> bool {
+    word.len() >= 4 && word.ends_with("ed") && !word.chars().any(char::is_uppercase)
+}
+
+/// `s` with any closing quotes and brackets at its end looked past.
+fn without_closers(s: &str) -> &str {
+    s.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}'])
+}
+
+/// A question mark or an exclamation ends the sentence for real, whatever
+/// opens the next segment. Closing quotes and brackets are looked past, so
+/// `he asked, "why?"` and `(stop!)` count.
+fn ends_a_question_or_exclamation(s: &str) -> bool {
+    let end = without_closers(s);
+    matches!(end.trim_end().chars().last(), Some('?') | Some('!'))
+}
+
+/// Whether the text already joined ends in a way no seam repair may touch.
+///
+/// A bare full stop is not one: that is the artefact this repair is about. A
+/// question mark, an exclamation, a colon or a semicolon are, and none of the
+/// three decoders writes them to end a mid-sentence pause. So is any full
+/// stop the repair will not drop, inside a closing quote or bracket
+/// (`"stop."`) or [part of its word](trailing_full_stop_is_part_of_the_word)
+/// (`Dr.`): lowercasing the word after a stop that stays would be worse than
+/// leaving the seam alone. An ellipsis is not such a stop; the seam strips
+/// it.
+fn ends_the_sentence_outright(s: &str) -> bool {
+    if ends_a_question_or_exclamation(s) {
+        return true;
+    }
+    let end = without_closers(s);
+    let enclosed = end.len() < s.len();
+    match end.trim_end().chars().last() {
+        Some(':') | Some(';') => true,
+        Some('.') => {
+            enclosed || (!s.trim_end().ends_with("..") && trailing_full_stop_is_part_of_the_word(s))
+        }
+        _ => false,
+    }
+}
+
+/// Abbreviations whose full stop is part of the word. Dictation produces
+/// these often enough to matter, and the old join never touched their period.
+const ABBREVIATIONS: &[&str] = &[
+    "al", "approx", "dept", "dr", "est", "etc", "fig", "inc", "jr", "ltd", "max", "min", "mr",
+    "mrs", "ms", "prof", "sr", "st", "vol", "vs",
+];
+
+/// Whether the full stop ending `s` belongs to the word in front of it rather
+/// than to the sentence.
+///
+/// Three shapes: a dotted abbreviation, where the dots are the word's own
+/// (`U.S.`, `e.g.`, `Ph.D.`); a single letter, which is an initial (`J.`);
+/// and the plain [abbreviations](ABBREVIATIONS) (`etc.`, `Dr.`). Dropping any
+/// of these damages the word -- `See Dr.` + `smith said` must not become
+/// `See Dr smith said` -- and a kept full stop is the conservative error
+/// everywhere else in this module, so an unknown abbreviation costs nothing
+/// worse than the artefact this repair exists to remove.
+fn trailing_full_stop_is_part_of_the_word(s: &str) -> bool {
+    let Some(before) = s.trim_end().strip_suffix('.') else {
+        return false;
+    };
+    let token = before.split_whitespace().next_back().unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    if token.contains('.') {
+        return true;
+    }
+    let mut chars = token.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_alphabetic() {
+            return true;
+        }
+    }
+    ABBREVIATIONS.contains(&token.to_lowercase().as_str())
+}
+
+/// Drops one trailing full stop, leaving an ellipsis (handled separately),
+/// an [abbreviation's own period](trailing_full_stop_is_part_of_the_word) and
+/// every other mark alone.
+fn drop_trailing_full_stop(s: &mut String) {
+    if trailing_full_stop_is_part_of_the_word(s) {
+        return;
+    }
+    let trimmed = s.trim_end();
+    let keep = match trimmed.strip_suffix('.') {
+        Some(rest) if !rest.ends_with('.') => rest.len(),
+        _ => trimmed.len(),
+    };
+    s.truncate(keep);
+}
+
 /// Joins segment texts into one transcript.
 ///
 /// Each part is trimmed and empty parts are skipped. Parts are separated by
 /// one space, except that leading punctuation attaches to the previous word.
 /// Whisper marks a segment that "trails off" with an ellipsis; when the next
-/// segment carries on mid-sentence (starts lowercase or with an ellipsis of
-/// its own), those seam ellipses are dropped. Case is never changed.
+/// segment carries on mid-sentence (starts lowercase, with an ellipsis of its
+/// own, or with a [binding word](BINDING_WORDS)), those seam ellipses are
+/// dropped, along with the full stop the decoder wrote before the seam.
+///
+/// Case is changed in exactly one place: the leading word of a binding seam
+/// is lowercased. Every word in [`BINDING_WORDS`] and
+/// [`PASSIVE_AUXILIARIES`] is a closed-class function word, never a
+/// proper noun, so that is safe by construction.
+///
+/// The word lists assume English, which is all either engine writes here:
+/// Whisper is never told a language and defaults to `en`, and Parakeet TDT v2
+/// is English only. A language setting has to gate the binding repair (`was`
+/// and `of` are ordinary sentence openers in German and Dutch).
 pub fn join_segments<S: AsRef<str>>(parts: &[S]) -> String {
     let mut out = String::new();
     for part in parts {
@@ -235,13 +500,31 @@ pub fn join_segments<S: AsRef<str>>(parts: &[S]) -> String {
             continue;
         }
         let first = text.chars().next().unwrap_or(' ');
-        if continues || first.is_lowercase() {
+        let binds = !ends_the_sentence_outright(&out) && binds_to_previous(text);
+        let carries_on = continues || first.is_lowercase() || binds;
+        if carries_on {
             strip_trailing_ellipsis(&mut out);
+        }
+        // A full stop before a seam the speaker did not end is the decoder's,
+        // not theirs. An all-lowercase carry-on says so as plainly as a
+        // binding word does: no decoder writes a lowercase word after a real
+        // stop. A mixed-case one does (`iPhone`, `eBay`, `macOS`), so that
+        // full stop is the speaker's and stays.
+        if binds || (first.is_lowercase() && opens_with_an_all_lowercase_word(text)) {
+            drop_trailing_full_stop(&mut out);
         }
         if !out.is_empty() && !is_attaching_punctuation(first) {
             out.push(' ');
         }
-        out.push_str(text);
+        if binds {
+            let mut chars = text.chars();
+            if let Some(c) = chars.next() {
+                out.extend(c.to_lowercase());
+                out.push_str(chars.as_str());
+            }
+        } else {
+            out.push_str(text);
+        }
     }
     out
 }
@@ -290,6 +573,21 @@ pub fn decode_segment(
 
 /// Converts captured audio to the 16 kHz the engines take.
 pub type Resample = fn(&[f32], u32) -> Result<Vec<f32>, String>;
+
+/// Which path produced a finished recording's transcript.
+///
+/// A fallback reads exactly like a whole-utterance decode, so the text alone
+/// cannot show that the cut path broke. The accuracy score asks for this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Nothing was cut: the whole recording was decoded at once.
+    Whole,
+    /// This many segments were decoded at pauses, then the tail.
+    Committed(usize),
+    /// A cut was made but a segment could not be decoded, so the whole
+    /// recording was decoded instead.
+    FellBack,
+}
 
 /// Background worker that decodes committed segments while recording goes on.
 ///
@@ -415,6 +713,15 @@ mod tests {
         parts.concat()
     }
 
+    #[test]
+    fn a_disabled_planner_never_cuts_where_a_normal_one_does() {
+        let audio = cat(&[speech(4_000, RATE), quiet(1_000, RATE), speech(4_000, RATE)]);
+        assert!(!feed(&mut CommitPlanner::new(RATE), &audio, 160).is_empty());
+        let mut off = CommitPlanner::disabled(RATE);
+        assert!(feed(&mut off, &audio, 160).is_empty());
+        assert_eq!(off.committed_samples(), 0);
+    }
+
     /// Feeds `audio` in `chunk`-sized pieces, collecting every commit.
     fn feed(planner: &mut CommitPlanner, audio: &[f32], chunk: usize) -> Vec<Range<usize>> {
         let mut commits = Vec::new();
@@ -524,6 +831,76 @@ mod tests {
         }
     }
 
+    /// `quiet-2` in the accuracy fixtures: 3.2 s of quiet, then one short
+    /// quiet "thank you". Cutting at 3.0 s committed a segment of room noise
+    /// and left Whisper about a second of tail, so all three Whisper models
+    /// returned nothing on the cut path (LAC-10091).
+    #[test]
+    fn quiet_before_the_first_word_is_never_committed_alone() {
+        let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
+        let audio = cat(&[quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// One tap or click in the lead-in is a single loud frame, not a word.
+    /// Taking it for speech brought the lead-in cut back: 3 s of room noise
+    /// committed as a segment, the soft word left in a 1 s tail (LAC-10169).
+    #[test]
+    fn a_tap_in_the_lead_in_is_not_speech() {
+        let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
+        let audio = cat(&[speech(20, RATE), quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// Speech that starts at the cut point is not speech before it. A breath
+    /// (above [`NEAR_SILENT_RMS`], under the pause threshold the loud words
+    /// later set) starts exactly at the earliest cut, frame 150. A segment
+    /// ending there holds nothing to decode, so no cut. Pins `s < candidate`
+    /// against `s <= candidate`, `s < i` and plain `is_some()`.
+    #[test]
+    fn a_breath_at_the_cut_point_does_not_make_the_lead_in_speech() {
+        let breath: Vec<f32> = speech(100, RATE).iter().map(|s| s * 0.057).collect();
+        assert!((rms(&breath) - 0.004).abs() < 0.0002, "{}", rms(&breath));
+        let audio = cat(&[
+            quiet(MIN_SEGMENT_MS, RATE),
+            breath,
+            quiet(300, RATE),
+            speech(2_000, RATE),
+        ]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// The lead-in is not lost to the rule above: it goes out with the first
+    /// words, and the cut still lands in the first real pause after them.
+    #[test]
+    fn a_long_lead_in_rides_with_the_first_words_to_the_first_pause() {
+        let audio = cat(&[
+            quiet(5_000, RATE),
+            speech(2_000, RATE),
+            quiet(600, RATE),
+            speech(2_000, RATE),
+        ]);
+        let commits = feed(&mut CommitPlanner::new(RATE), &audio, 160);
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].start, 0);
+        let cut = commits[0].end;
+        let half = ms_to_samples(MIN_PAUSE_MS / 2, RATE);
+        assert!(cut >= ms_to_samples(7_000, RATE) + half, "cut {cut}");
+        assert!(cut + half <= ms_to_samples(7_600, RATE), "cut {cut}");
+    }
+
     #[test]
     fn quiet_speech_is_not_mistaken_for_a_pause() {
         // A stretch spoken 10 dB softer than the rest, longer than a pause.
@@ -532,6 +909,36 @@ mod tests {
         let soft: Vec<f32> = speech(800, RATE).iter().map(|s| s * 0.3).collect();
         let audio = cat(&[speech(4_000, RATE), soft, speech(2_000, RATE)]);
         assert!(feed(&mut CommitPlanner::new(RATE), &audio, 160).is_empty());
+    }
+
+    #[test]
+    fn quiet_edges_are_trimmed_to_the_pad() {
+        // quiet-2's shape: a long quiet lead-in, a short word, a quiet tail.
+        let audio = cat(&[quiet(3_200, RATE), speech(500, RATE), quiet(1_000, RATE)]);
+        let ms = |ms: usize| ms * RATE as usize / 1000;
+        assert_eq!(
+            trim_quiet_edges(&audio, RATE),
+            &audio[ms(3_200 - 300)..ms(3_200 + 500 + 300)]
+        );
+        // At the microphone's rate too.
+        let rate = 48_000;
+        let audio = cat(&[quiet(3_000, rate), speech(500, rate)]);
+        assert_eq!(trim_quiet_edges(&audio, rate), &audio[2_700 * 48..]);
+    }
+
+    #[test]
+    fn edges_shorter_than_the_pad_and_pauses_inside_are_kept() {
+        let short = cat(&[quiet(200, RATE), speech(500, RATE), quiet(100, RATE)]);
+        assert_eq!(trim_quiet_edges(&short, RATE), &short[..]);
+        let paused = cat(&[speech(300, RATE), quiet(2_000, RATE), speech(300, RATE)]);
+        assert_eq!(trim_quiet_edges(&paused, RATE), &paused[..]);
+    }
+
+    #[test]
+    fn audio_with_nothing_to_hear_is_returned_whole() {
+        let silent = quiet(2_000, RATE);
+        assert_eq!(trim_quiet_edges(&silent, RATE), &silent[..]);
+        assert!(trim_quiet_edges(&[], RATE).is_empty());
     }
 
     #[test]
@@ -578,12 +985,342 @@ mod tests {
     }
 
     #[test]
-    fn join_keeps_an_ellipsis_before_a_new_sentence_and_never_changes_case() {
+    fn join_keeps_an_ellipsis_and_the_case_before_a_new_sentence() {
         assert_eq!(
             join_segments(&["Let me think...", "Okay, yes."]),
             "Let me think... Okay, yes."
         );
         assert_eq!(join_segments(&["Hello.", "World."]), "Hello. World.");
+    }
+
+    #[test]
+    fn join_binds_a_segment_that_opens_with_a_word_that_cannot_open_a_sentence() {
+        assert_eq!(
+            join_segments(&["you've got complete control.", "Of my agenda."]),
+            "you've got complete control of my agenda."
+        );
+        assert_eq!(
+            join_segments(&["It should be filed.", "Into the Juno."]),
+            "It should be filed into the Juno."
+        );
+        assert_eq!(
+            join_segments(&["It cost more.", "Than I expected."]),
+            "It cost more than I expected."
+        );
+    }
+
+    #[test]
+    fn join_binds_a_subjectless_auxiliary_that_is_not_a_question() {
+        assert_eq!(
+            join_segments(&["the issues with dictation.", "Should be filed."]),
+            "the issues with dictation should be filed."
+        );
+        assert_eq!(
+            join_segments(&["The report.", "Was filed late."]),
+            "The report was filed late."
+        );
+    }
+
+    #[test]
+    fn join_drops_a_full_stop_the_decoder_wrote_before_a_lowercase_carry_on() {
+        assert_eq!(
+            join_segments(&["I went to the store.", "and bought milk."]),
+            "I went to the store and bought milk."
+        );
+    }
+
+    #[test]
+    fn join_keeps_the_full_stop_at_a_real_sentence_boundary() {
+        assert_eq!(join_segments(&["Hello.", "World."]), "Hello. World.");
+        // A question or an exclamation before the seam ended the sentence,
+        // whatever opens the next segment.
+        assert_eq!(
+            join_segments(&["Did you see it?", "Of course."]),
+            "Did you see it? Of course."
+        );
+        assert_eq!(
+            join_segments(&["Stop that!", "Of course."]),
+            "Stop that! Of course."
+        );
+        // An auxiliary that opens a real question keeps its own sentence.
+        assert_eq!(
+            join_segments(&["I filed it.", "Should I close it?"]),
+            "I filed it. Should I close it?"
+        );
+        // An inversion is a sentence, not a subjectless carry-on: no
+        // participle follows the auxiliary.
+        assert_eq!(
+            join_segments(&["I never asked.", "Were I to guess, I would say yes."]),
+            "I never asked. Were I to guess, I would say yes."
+        );
+        assert_eq!(
+            join_segments(&["I never asked.", "Had I known, I would have."]),
+            "I never asked. Had I known, I would have."
+        );
+        // The mark still ends the sentence behind a closing quote, curly or
+        // straight.
+        assert_eq!(
+            join_segments(&["She asked, \u{201c}why?\u{201d}", "Of my agenda."]),
+            "She asked, \u{201c}why?\u{201d} Of my agenda."
+        );
+        assert_eq!(
+            join_segments(&["He asked, \"why?\"", "Of my agenda."]),
+            "He asked, \"why?\" Of my agenda."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_seam_whose_full_stop_is_inside_a_quote_or_bracket() {
+        // That stop cannot be dropped without reaching into the quote, so
+        // the next word must not be lowercased behind it either.
+        assert_eq!(
+            join_segments(&["He said \"stop.\"", "Of the two, pick one."]),
+            "He said \"stop.\" Of the two, pick one."
+        );
+        assert_eq!(
+            join_segments(&["(See above.)", "Should be filed."]),
+            "(See above.) Should be filed."
+        );
+    }
+
+    #[test]
+    fn join_treats_a_number_before_a_lowercase_carry_on_as_mid_sentence() {
+        // A digit is not an initial: the carry-on outweighs it.
+        assert_eq!(
+            join_segments(&["I have 3.", "and a spare."]),
+            "I have 3 and a spare."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_sentence_that_merely_opens_like_a_binding_word() {
+        // "Of course." is one of the commonest things anyone dictates.
+        // Binding it would say something else.
+        assert_eq!(
+            join_segments(&["He is coming.", "Of course."]),
+            "He is coming. Of course."
+        );
+        assert_eq!(
+            join_segments(&["It is rare.", "Of late, anyway."]),
+            "It is rare. Of late, anyway."
+        );
+        // The word on its own still binds.
+        assert_eq!(
+            join_segments(&["He is coming.", "Of his own accord."]),
+            "He is coming of his own accord."
+        );
+    }
+
+    #[test]
+    fn join_keeps_a_full_stop_before_a_mixed_case_word() {
+        // A decoder writes `iPhone` lowercase-first on purpose, so the stop
+        // before it is the speaker's. An all-lowercase word is a carry-on.
+        assert_eq!(
+            join_segments(&["Use it.", "iPhone is great."]),
+            "Use it. iPhone is great."
+        );
+        assert_eq!(
+            join_segments(&["I went to the store.", "and bought milk."]),
+            "I went to the store and bought milk."
+        );
+    }
+
+    #[test]
+    fn join_keeps_an_abbreviations_own_full_stop() {
+        // The period is part of the word, so the carry-on repair must not
+        // take it. The join before this change never touched these.
+        assert_eq!(
+            join_segments(&["See Dr.", "smith said so."]),
+            "See Dr. smith said so."
+        );
+        assert_eq!(
+            join_segments(&["I bought milk, eggs, etc.", "and then left."]),
+            "I bought milk, eggs, etc. and then left."
+        );
+        // A dotted abbreviation: the dots are its own.
+        assert_eq!(
+            join_segments(&["He lives in the U.S.", "and visits often."]),
+            "He lives in the U.S. and visits often."
+        );
+        // A single letter is an initial.
+        assert_eq!(
+            join_segments(&["The memo from J.", "smith arrived."]),
+            "The memo from J. smith arrived."
+        );
+        // A plain word still loses the decoder's full stop.
+        assert_eq!(
+            join_segments(&["I went to the store.", "and bought milk."]),
+            "I went to the store and bought milk."
+        );
+    }
+
+    #[test]
+    fn join_never_lowercases_a_word_after_a_full_stop_that_stays() {
+        for (before, after) in [
+            ("I asked Dr.", "Of the clinic."),
+            ("She takes vitamin C.", "Of course not daily."),
+            ("She takes vitamin C.", "Of my diet."),
+            ("So do I.", "Than you."),
+            ("I upgraded to 2.0.", "Into the beta."),
+            // The same, with plural and indefinite subjects.
+            ("He left.", "Is everything fine."),
+            ("Look here.", "Are those ready."),
+        ] {
+            assert_eq!(join_segments(&[before, after]), format!("{before} {after}"));
+        }
+    }
+
+    #[test]
+    fn join_binds_an_auxiliary_only_when_a_participle_follows() {
+        // `Should be filed.` needs the subject before the seam. These are
+        // whole fragments, and joining them says something else.
+        for (before, fragment) in [
+            ("Let's deploy.", "Should be fine."),
+            ("Thanks for the invite.", "Would love to."),
+            ("It works.", "Is what it is."),
+            ("We shipped.", "Was great."),
+            ("Hello again.", "Has been a while."),
+            ("He asked.", "Whose turn."),
+            ("I looked.", "Was Fred."),
+            ("Check it.", "Is red."),
+        ] {
+            assert_eq!(
+                join_segments(&[before, fragment]),
+                format!("{before} {fragment}")
+            );
+        }
+        assert_eq!(
+            join_segments(&["The report.", "Has been filed late."]),
+            "The report has been filed late."
+        );
+        assert_eq!(
+            join_segments(&["The form.", "Ought to be used."]),
+            "The form ought to be used."
+        );
+    }
+
+    #[test]
+    fn join_leaves_an_auxiliary_fragment_that_is_its_own_sentence() {
+        // No participle follows, so none of these continues the segment
+        // before it. Same class as `Of course.`
+        assert_eq!(
+            join_segments(&["I tried.", "Had enough."]),
+            "I tried. Had enough."
+        );
+        assert_eq!(
+            join_segments(&["He asked for help.", "Did nothing."]),
+            "He asked for help. Did nothing."
+        );
+        assert_eq!(
+            join_segments(&["It is broken.", "Does nothing."]),
+            "It is broken. Does nothing."
+        );
+        // A subjectless passive still binds.
+        assert_eq!(
+            join_segments(&["the issues with dictation.", "Should be filed."]),
+            "the issues with dictation should be filed."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_hedge_or_a_that_question_as_its_own_sentence() {
+        for (before, fragment) in [
+            ("It is the router.", "Could be."),
+            ("He may call.", "Might be."),
+            ("I got a raise.", "Must be nice."),
+            // The decoder dropped the question mark.
+            ("He quit.", "Is that so."),
+            ("Look here.", "Was this it."),
+        ] {
+            assert_eq!(
+                join_segments(&[before, fragment]),
+                format!("{before} {fragment}")
+            );
+        }
+    }
+
+    #[test]
+    fn join_keeps_a_sentence_the_speaker_ended_with_a_colon_or_semicolon() {
+        // A colon is as deliberate an ending as a question mark. No decoder
+        // writes one to end a mid-sentence pause.
+        assert_eq!(
+            join_segments(&["The list was:", "Of the three options."]),
+            "The list was: Of the three options."
+        );
+        assert_eq!(
+            join_segments(&["He paid the price;", "Of his own accord."]),
+            "He paid the price; Of his own accord."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_first_segment_that_opens_with_a_binding_word() {
+        // Nothing precedes it, so there is no seam and nothing to repair.
+        assert_eq!(join_segments(&["Of my agenda."]), "Of my agenda.");
+        assert_eq!(
+            join_segments(&["", "   ", "Of my agenda."]),
+            "Of my agenda."
+        );
+    }
+
+    #[test]
+    fn join_binds_across_a_seam_ellipsis() {
+        assert_eq!(
+            join_segments(&["Let me think...", "Of the options."]),
+            "Let me think of the options."
+        );
+    }
+
+    #[test]
+    fn join_leaves_a_seam_alone_when_the_repair_would_need_its_own_punctuation() {
+        // "Engineering" may be a list item or a new sentence. Either way the
+        // join would need a comma this function cannot know about, and a
+        // run-on reads worse than the stray full stop. Left as the decoder
+        // wrote it, on purpose.
+        //
+        // This pins today's output, not a contract: a later rule that settles
+        // these seams correctly is an improvement, not a regression.
+        assert_eq!(
+            join_segments(&["Of my agenda.", "Engineering."]),
+            "Of my agenda. Engineering."
+        );
+        assert_eq!(
+            join_segments(&["for better helping.", "Apps to have access."]),
+            "for better helping. Apps to have access."
+        );
+    }
+
+    // The two transcripts from Lacy's 2026-11-02 log (LAC-6492), as the
+    // segments the decoder produced. Every seam repaired below is one where
+    // the next segment opens with a word that binds to the text before it;
+    // the seams left standing are the ones no text-only rule can settle.
+    #[test]
+    fn the_logged_transcript_loses_its_stray_full_stops_at_binding_seams() {
+        assert_eq!(
+            join_segments(&[
+                "Alright Commander, you've got complete control.",
+                "Of my agenda.",
+                "Engineering.",
+                "Job.",
+                "I want to be clear, professional.",
+                "And sing.",
+            ]),
+            "Alright Commander, you've got complete control of my agenda. \
+             Engineering. Job. I want to be clear, professional. And sing."
+        );
+
+        assert_eq!(
+            join_segments(&[
+                "the issues with dictation.",
+                "Should be filed.",
+                "Into the Juno.",
+                "Project as they are related so that we can create a process for better helping.",
+                "Apps to have access moving forward.",
+            ]),
+            "the issues with dictation should be filed into the Juno. \
+             Project as they are related so that we can create a process for better helping. \
+             Apps to have access moving forward."
+        );
     }
 
     #[test]
@@ -670,7 +1407,9 @@ mod tests {
         assert_eq!(calls.len(), 3, "the silent segment was never decoded");
         assert_eq!(calls[0], (48_000, None));
         assert_eq!(calls[1], (49_600, Some("seg0.".to_string())));
-        assert_eq!(calls[2], (51_200, Some("seg0. seg1.".to_string())));
+        // The context is the joined transcript, seam repair included: `seg1.`
+        // opens lowercase, so the full stop before it is dropped.
+        assert_eq!(calls[2], (51_200, Some("seg0 seg1.".to_string())));
     }
 
     #[test]

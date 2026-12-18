@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-import { splitMixedContent, hasMixedContent } from "@/components/ui/mixed-content-renderer";
+import { splitMixedContent, hasMixedContent, splitHeroContent } from "@/components/ui/mixed-content-renderer";
 
 describe("mixed-content JSX detection (no allowlist)", () => {
   it("segments the exact NowPlayingCard response the agent emits", () => {
@@ -20,11 +20,11 @@ The card above is live-bound to the player.`;
     expect(jsx[0].content.trim()).toBe('<NowPlayingCard app="Spotify" />');
   });
 
-  it("hands a well-formed tag it has never heard of to the renderer instead of stripping it", () => {
+  it("turns a well-formed tag nothing registers into its words, never a blank line", () => {
     const content = "Here you go:\n<BrandNewThing tone=\"warm\">hello</BrandNewThing>\nDone.";
     const segments = splitMixedContent(content);
-    expect(segments.map((s) => s.type)).toEqual(["text", "jsx", "text"]);
-    expect(segments[1].content).toBe('<BrandNewThing tone="warm">hello</BrandNewThing>');
+    expect(segments.map((s) => s.type)).toEqual(["text", "text", "text"]);
+    expect(segments[1].content).toBe("hello");
   });
 
   it("never treats the spoken channel as a component", () => {
@@ -81,5 +81,56 @@ The card above is live-bound.`;
     const content = "**Why it failed:** the folder is read-only.\n\nFix the permissions first.";
     expect(splitMixedContent(content).map((s) => s.type)).toEqual(["text"]);
     expect(hasMixedContent(content)).toBe(false);
+  });
+});
+
+describe("splitHeroContent (the Island's component face)", () => {
+  const CARD = '<TaskSummaryCard title="Sent" />';
+
+  it("lifts the component out and puts its one-paragraph caption on one line", () => {
+    const hero = splitHeroContent(`Done. The draft is\nwith **Maya**.\n\n${CARD}`);
+    expect(hero?.components).toBe(CARD);
+    expect(hero?.prose).toBe("Done. The draft is with **Maya**.");
+  });
+
+  it("keeps a component with no prose as the hero", () => {
+    expect(splitHeroContent(CARD)).toEqual({ components: CARD, prose: "" });
+  });
+
+  it.each([
+    ["a table", "| Day | Route |\n|---|---|\n| 1 | Highway 1 |"],
+    ["a table without outer pipes", "Day | Route\n--- | ---\n1 | Highway 1"],
+    ["a table still arriving", "| Day | Route |"],
+    ["a bulleted list", "Pack these:\n- Passport\n- Charger"],
+    ["a numbered list", "1. Passport\n2. Charger"],
+    ["a heading", "## The plan"],
+    ["a quote", "> Book early."],
+    ["a code fence", "```sh\nls\n```"],
+    ["two paragraphs", "Here is the plan.\n\nBook early."],
+  ])("has no hero when the prose is %s: that is the answer", (_, prose) => {
+    expect(splitHeroContent(`${prose}\n\n${CARD}`)).toBeNull();
+  });
+
+  it("has no hero when there is prose on both sides of the component", () => {
+    expect(splitHeroContent(`Done.\n\n${CARD}\n\nI will let you know.`)).toBeNull();
+  });
+
+  it.each([
+    "**Done.** The draft is with Maya.",
+    "*Done*: -5 degrees, | as a pipe, and C# too.",
+    "#1 on the list is Maya.",
+  ])("still reads %s as a caption", (prose) => {
+    expect(splitHeroContent(`${prose} ${CARD}`)).not.toBeNull();
+  });
+
+  it("is null for an answer with no component", () => {
+    expect(splitHeroContent("Sunny, 72.")).toBeNull();
+    expect(splitHeroContent("Use Vec<String> here.")).toBeNull();
+  });
+
+  it("keeps a component that is still arriving, so its skeleton shows", () => {
+    const hero = splitHeroContent('Here:\n<TaskSummaryCard title="Se', true);
+    expect(hero?.components.startsWith("<TaskSummaryCard")).toBe(true);
+    expect(hero?.prose).toBe("Here:");
   });
 });

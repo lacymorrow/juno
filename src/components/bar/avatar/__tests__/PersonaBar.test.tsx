@@ -95,6 +95,7 @@ vi.mock("@/components/ai-elements/persona", () => ({
 vi.mock("motion/react", () => ({ useReducedMotion: () => true }));
 
 import { PersonaBar } from "../../persona-bar";
+import { describeCommandEnter } from "@/test/commandEnterContract";
 
 const frame = (barState: string, extra: Record<string, unknown> = {}) => ({
   barState,
@@ -634,4 +635,11 @@ describe("PersonaBar hover, drag and the way back", () => {
     expect(screen.queryByTestId("avatar-controls")).toBeNull();
     expect(gesture()).toBe("calm");
   });
+});
+
+describeCommandEnter({
+  mount: () => render(<PersonaBar />),
+  open: () => send(UI.BAR_STATES_INPUT),
+  invoke,
+  eventHandlers,
 });

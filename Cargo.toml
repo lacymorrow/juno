@@ -5,9 +5,10 @@ members = [
 	"src-tauri/mcp-server-os-level",    # Binary disabled, library still available
 	"tauri-plugin-voice-transcription",
 	"crates/juno-cua",                  # Headless CUA CLI — no Tauri/GUI required
+	"crates/audio-start-probe",         # Measurement only — never shipped, see its Cargo.toml
 ]
 # Vendored upstream code is patched in, not linted as ours.
-exclude = ["vendor/tauri-plugin-store"]
+exclude = ["vendor/tauri-plugin-store", "vendor/cpal", "vendor/any-tts"]
 
 # Shared workspace dependencies to reduce duplication
 [workspace.dependencies]
@@ -55,7 +56,9 @@ codegen-units = 1
 # nothing in the builds people actually run. `tool_logger.rs` now fails the
 # build if this is changed back.
 panic = "unwind"
-strip = true
+# Debug info only. `true` also drops function names, and then every frame of the
+# backtrace the panic hook logs (`crash_marker.rs`) reads `<unknown>`.
+strip = "debuginfo"
 
 # `block` 0.1.6 (unmaintained, pulled in by cocoa/objc) trips the
 # `uninhabited_static` future-incompat lint that will become a hard error
@@ -67,3 +70,12 @@ block = { path = "vendor/block" }
 # settings file and the next launch silently starts from nothing. The vendored
 # copy writes a temp file and renames it over the original. See its Cargo.toml.
 tauri-plugin-store = { path = "vendor/tauri-plugin-store" }
+# cpal 0.15.3 starts an input stream the moment it is built, which lights the
+# microphone indicator. Juno builds the dictation input before the key is
+# pressed, so the vendored copy builds it stopped (`play()` starts it) and
+# exposes the CoreAudio device id. Both changes are marked JUNO PATCH.
+cpal = { path = "vendor/cpal" }
+# candle's CPU backend falls into a naive loop for any padded transposed
+# convolution, which is most of Kokoro's time on an Intel Mac. The vendored
+# copy convolves unpadded and trims. See vendor/any-tts/JUNO_PATCH.md.
+any-tts = { path = "vendor/any-tts" }

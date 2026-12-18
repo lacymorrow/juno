@@ -64,11 +64,12 @@ export function useConversation() {
         });
     }, [pruneConversationIfNeeded]);
 
-    // Function to start a new chat (clear conversation and reset input)
+    // Function to start a new chat. The message box is left alone: Rust hands
+    // it the new conversation's draft (`useDraft`), and emptying it here would
+    // delete the draft of the conversation being left.
     const startNewChat = useCallback(() => {
-        console.log("Starting new chat - clearing conversation and input");
+        console.log("Starting new chat - clearing conversation");
         setConversation([]); // Clear conversation
-        setQuery(""); // Clear input field
     }, []);
 
     // Add a system message to conversation

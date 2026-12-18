@@ -33,7 +33,7 @@
  * Everything is in global desktop points, as in `snapWells.ts`.
  */
 
-import { screenInsets, type MonitorRect, type Well, type WellSlot } from "./snapWells";
+import { menuBarDepth, screenInsets, type MonitorRect, type Well, type WellSlot } from "./snapWells";
 import { dockAnchorX, dockGrowsUp, type WindowAnchorX } from "./barDock";
 
 /** A size in logical pixels. */
@@ -57,10 +57,28 @@ export interface SteadySpec {
   /** The largest footprint any state can reach. The window is this size. */
   max: Size;
   /**
+   * The largest footprint on one display, when it depends on the display
+   * (the Island's chat face is a share of the screen). Takes the display and
+   * wins over `max`; `max` stays as the size for a typical display.
+   */
+  maxFor?: (monitor: MonitorRect) => Size;
+  /**
    * The region the appearance preview frames: the shape's own extent at its
    * widest, without panes. Anchored at the same docked edges as `rest`.
    */
   stage: Size;
+  /**
+   * Which wells the look lands in. "grid" (the default) is every look's
+   * inset grid with the centre; "notch" is the Notch's own five, flush with
+   * the display's edges (`src/lib/notchWells.ts`).
+   */
+  wells?: "grid" | "notch";
+  /**
+   * Room to keep in the window above the resting footprint, where a look draws
+   * something past its own padding (the Island's flame). The footprint stays on
+   * its well; the window's top moves up, as far as the menu bar allows.
+   */
+  headroom?: number;
 }
 
 /** Where a look's window sits for one well, and where its content goes inside it. */
@@ -77,6 +95,12 @@ export interface SteadyLayout {
   anchorX: WindowAnchorX;
   /** Content grows up from the anchor's bottom edge instead of down from its top. */
   growUp: boolean;
+  /**
+   * Content is centred on the anchor's middle row and grows both ways. Only
+   * the Notch on a side edge: it grows straight out of the edge, centred on
+   * its tab, the way a panel opened from that edge would. `growUp` is false.
+   */
+  centerY: boolean;
 }
 
 /**
@@ -104,26 +128,39 @@ export function steadyLayout(
 ): SteadyLayout {
   const slot = { fx: well.fx, fy: well.fy };
   const anchorX = dockAnchorX(slot);
-  const growUp = dockGrowsUp(slot);
-  const rw = spec.rest.width;
-  const rh = spec.rest.height;
+  // A flush well on a side edge (not a corner, not the top or bottom) grows
+  // out of the edge centred on itself; everything else keeps its row.
+  const centerY = spec.wells === "notch" && well.fy > 0 && well.fy < 1;
+  const growUp = !centerY && dockGrowsUp(slot);
+  // The well is sized for the resting footprint. Every grid well is
+  // `spec.rest`; the Notch's differ per well (a wide notch, small corners).
+  const rw = well.width || spec.rest.width;
+  const rh = well.height || spec.rest.height;
   // One pixel wider when the room either side of a centred footprint would
   // otherwise be uneven: a centre column then sits on a whole pixel, and so
   // does every edge that grows symmetrically around it.
-  const W = spec.max.width + ((spec.max.width - rw) % 2);
-  const H = spec.max.height;
+  const max = spec.maxFor ? spec.maxFor(monitor) : spec.max;
+  // Only a block that grows down has its window's top edge right at the well.
+  // The menu bar stops the window, not the wells' gap under it.
+  const menuBarLine = monitor.position.y + menuBarDepth(monitor);
+  const headroom =
+    spec.headroom && !centerY && !growUp ? Math.max(0, Math.min(spec.headroom, well.y - menuBarLine)) : 0;
+  const W = max.width + ((max.width - rw) % 2);
+  const H = max.height + (centerY ? (max.height - rh) % 2 : 0);
 
   // Ideal offset of the resting footprint inside the window.
   const idealX = anchorX === "start" ? 0 : anchorX === "end" ? W - rw : Math.floor((W - rw) / 2);
-  const idealY = growUp ? H - rh : 0;
+  const idealY = centerY ? Math.floor((H - rh) / 2) : growUp ? H - rh : headroom;
 
   // The window's ideal top-left, then clamped inside the inset area: the
   // display's real work area, so the top edge sits under this display's own
   // menu bar and the window stays clear of the Dock.
-  const inset = screenInsets(monitor, insets);
+  // Flush wells (the Notch) may use the whole display, menu bar included.
+  const inset =
+    spec.wells === "notch" ? { top: 0, right: 0, bottom: 0, left: 0 } : screenInsets(monitor, insets);
   const minX = monitor.position.x + inset.left;
   const maxX = monitor.position.x + monitor.size.width - inset.right - W;
-  const minY = monitor.position.y + inset.top;
+  const minY = headroom > 0 ? Math.min(monitor.position.y + inset.top, well.y - headroom) : monitor.position.y + inset.top;
   const maxY = monitor.position.y + monitor.size.height - inset.bottom - H;
   const clamp = (v: number, lo: number, hi: number) => (hi < lo ? lo : Math.min(hi, Math.max(lo, v)));
 
@@ -142,6 +179,7 @@ export function steadyLayout(
     anchor: { x: ax, y: ay, width: rw, height: rh },
     anchorX,
     growUp,
+    centerY,
   };
 }
 
@@ -205,14 +243,19 @@ export function contentRect(layout: SteadyLayout, size: Size): Rect {
       : layout.anchorX === "end"
         ? anchor.x + anchor.width - size.width
         : anchor.x + anchor.width / 2 - size.width / 2;
-  const y = layout.growUp ? anchor.y + anchor.height - size.height : anchor.y;
+  const y = layout.centerY
+    ? anchor.y + anchor.height / 2 - size.height / 2
+    : layout.growUp
+      ? anchor.y + anchor.height - size.height
+      : anchor.y;
   return { x, y, width: size.width, height: size.height };
 }
 
 /**
  * CSS placement for the content block: the docked edges as absolute offsets,
  * so the browser holds those edges still while width and height animate.
- * A centred column is pinned at its centre line with a -50% translate.
+ * A centred column is pinned at its centre line with a -50% translate, and a
+ * centred row (`centerY`) the same way vertically.
  */
 export function contentPlacement(layout: SteadyLayout): {
   left?: number;
@@ -220,6 +263,7 @@ export function contentPlacement(layout: SteadyLayout): {
   top?: number;
   bottom?: number;
   translateX: boolean;
+  translateY: boolean;
 } {
   const { anchor, size } = layout;
   const horizontal =
@@ -228,9 +272,11 @@ export function contentPlacement(layout: SteadyLayout): {
       : layout.anchorX === "end"
         ? { right: size.width - (anchor.x + anchor.width), translateX: false }
         : { left: anchor.x + anchor.width / 2, translateX: true };
-  const vertical = layout.growUp
-    ? { bottom: size.height - (anchor.y + anchor.height) }
-    : { top: anchor.y };
+  const vertical = layout.centerY
+    ? { top: anchor.y + anchor.height / 2, translateY: true }
+    : layout.growUp
+      ? { bottom: size.height - (anchor.y + anchor.height), translateY: false }
+      : { top: anchor.y, translateY: false };
   return { ...horizontal, ...vertical };
 }
 
@@ -240,6 +286,10 @@ export function contentPlacement(layout: SteadyLayout): {
  * pane) to this, so a window clamped by a small display never clips.
  */
 export function roomForContent(layout: SteadyLayout): number {
+  if (layout.centerY) {
+    const mid = layout.anchor.y + layout.anchor.height / 2;
+    return 2 * Math.min(mid, layout.size.height - mid);
+  }
   return layout.growUp
     ? layout.anchor.y + layout.anchor.height
     : layout.size.height - layout.anchor.y;
@@ -264,7 +314,7 @@ export function dockedEdges(layout: SteadyLayout, size: Size): { x: number; y: n
   const r = toScreen(layout, contentRect(layout, size));
   const x =
     layout.anchorX === "start" ? r.x : layout.anchorX === "end" ? r.x + r.width : r.x + r.width / 2;
-  const y = layout.growUp ? r.y + r.height : r.y;
+  const y = layout.centerY ? r.y + r.height / 2 : layout.growUp ? r.y + r.height : r.y;
   return { x, y };
 }
 
@@ -287,7 +337,8 @@ export function sameLayout(a: SteadyLayout | null, b: SteadyLayout | null): bool
     a.anchor.x === b.anchor.x &&
     a.anchor.y === b.anchor.y &&
     a.anchorX === b.anchorX &&
-    a.growUp === b.growUp
+    a.growUp === b.growUp &&
+    a.centerY === b.centerY
   );
 }
 
@@ -299,7 +350,8 @@ export function sameDrawing(a: SteadyLayout, b: SteadyLayout): boolean {
     a.anchor.x === b.anchor.x &&
     a.anchor.y === b.anchor.y &&
     a.anchorX === b.anchorX &&
-    a.growUp === b.growUp
+    a.growUp === b.growUp &&
+    a.centerY === b.centerY
   );
 }
 
@@ -403,14 +455,39 @@ export function resetSteady(): void {
   swapTails.clear();
 }
 
-/** Two animation frames: long enough for a committed style to reach the screen. */
+/**
+ * The longest `afterPaint` waits for its two frames. Two frames are about
+ * 33ms; a window that is drawing delivers them well inside this.
+ */
+export const AFTER_PAINT_MAX_MS = 120;
+
+/**
+ * Two animation frames: long enough for a committed style to reach the screen.
+ *
+ * Never longer than `AFTER_PAINT_MAX_MS`. WebKit stops delivering animation
+ * frames to a window it is not drawing: one on a display that has just been
+ * unplugged, one that is covered or off every screen, one mid-way between two
+ * displays. A swap waits here with the shape hidden, and swaps queue behind
+ * one another, so a frame that never comes leaves the bar invisible and every
+ * later move stuck behind it. That fits the report of a bar gone after
+ * switching displays until the tray's "Center Floating Bar" brought it back;
+ * it was not reproduced on a desk, so the wait is bounded rather than trusted.
+ */
 export function afterPaint(): Promise<void> {
   return new Promise((resolve) => {
     if (typeof requestAnimationFrame !== "function") {
       setTimeout(resolve, 32);
       return;
     }
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, AFTER_PAINT_MAX_MS);
+    requestAnimationFrame(() => requestAnimationFrame(finish));
   });
 }
 

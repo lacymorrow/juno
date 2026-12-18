@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::info;
 
+use crate::cli::output::{errln, outln};
 use crate::cli::{Cli, OutputFormat};
 use crate::constants::cli;
 use crate::error_handling::JunoError;
@@ -81,31 +82,12 @@ impl HeadlessRuntime {
             ));
         };
 
+        // Printing is the caller's job (`startup::handle_headless_cli_async`), once.
         let execution_time = start_time.elapsed();
-
-        match result {
-            Ok(mut res) => {
-                res.execution_time = execution_time;
-                if self.verbosity >= 1 && !matches!(self.output_format, OutputFormat::Quiet) {
-                    self.output_result(&res);
-                }
-                Ok(res)
-            }
-            Err(e) => {
-                let error_result = HeadlessResult {
-                    success: false,
-                    output: String::new(),
-                    error: Some(e.to_string()),
-                    execution_time,
-                    agent_state: None,
-                    screenshot: None,
-                };
-                if self.verbosity >= 1 && !matches!(self.output_format, OutputFormat::Quiet) {
-                    self.output_result(&error_result);
-                }
-                Err(e)
-            }
-        }
+        result.map(|mut res| {
+            res.execution_time = execution_time;
+            res
+        })
     }
 
     /// Execute legacy CLI commands
@@ -524,6 +506,14 @@ impl HeadlessRuntime {
                         )))
                     }
                 };
+                // The keys saved for the section go with it, before the
+                // provider rule runs, so it sees what is left.
+                for secret in crate::settings::reset::secrets_in_section(section.as_deref()) {
+                    crate::secrets::delete(secret).await.map_err(|e| {
+                        JunoError::ApplicationError(format!("Failed to delete a saved key: {}", e))
+                    })?;
+                }
+
                 // Reset to defaults by getting default settings and saving them
                 let defaults = crate::settings::AppSettings::default();
                 let to_save = if let Some(section_name) = section {
@@ -938,13 +928,8 @@ impl HeadlessRuntime {
                 performance: _,
             } => {
                 let state = self.app_handle.state::<AppState>();
-                // Check config + env var for API key presence
-                let config =
-                    crate::agent::providers::config::load_provider_config(Some(&self.app_handle));
-                let api_key_present = config
-                    .resolve_provider(Provider::Anthropic)
-                    .and_then(|c| c.api_key)
-                    .is_some()
+                // A saved key or the environment's
+                let api_key_present = crate::secrets::provider_key(&Provider::Anthropic).is_some()
                     || std::env::var("ANTHROPIC_API_KEY").is_ok();
 
                 let output = json!({
@@ -970,13 +955,8 @@ impl HeadlessRuntime {
                 benchmark: _,
             } => {
                 let state = self.app_handle.state::<AppState>();
-                // Check config + env var for API key presence
-                let config =
-                    crate::agent::providers::config::load_provider_config(Some(&self.app_handle));
-                let api_key_present = config
-                    .resolve_provider(Provider::Anthropic)
-                    .and_then(|c| c.api_key)
-                    .is_some()
+                // A saved key or the environment's
+                let api_key_present = crate::secrets::provider_key(&Provider::Anthropic).is_some()
                     || std::env::var("ANTHROPIC_API_KEY").is_ok();
                 let desktop_available = state.is_desktop_available();
 
@@ -1457,7 +1437,7 @@ impl HeadlessRuntime {
         let _voice_controller_ref = voice_controller;
 
         if self.verbosity >= 1 {
-            println!("🎤 Listening... (speak now, will auto-stop or press Ctrl+C to cancel)");
+            errln!("🎤 Listening... (speak now, will auto-stop or press Ctrl+C to cancel)");
         }
 
         // Wait for result with timeout
@@ -1501,8 +1481,8 @@ impl HeadlessRuntime {
         let voice_input = dictation_result.output;
 
         if self.verbosity >= 1 {
-            println!("🎤 Transcribed: {}", voice_input);
-            println!("🤖 Processing with agent...");
+            errln!("🎤 Transcribed: {}", voice_input);
+            errln!("🤖 Processing with agent...");
         }
 
         // Then, process it with the agent
@@ -1614,7 +1594,7 @@ impl HeadlessRuntime {
 
         for i in 0..iterations {
             if self.verbosity >= 1 {
-                println!("🔄 Iteration {}/{}", i + 1, iterations);
+                errln!("🔄 Iteration {}/{}", i + 1, iterations);
             }
 
             // Execute query with current context
@@ -1745,8 +1725,8 @@ impl HeadlessRuntime {
     /// Execute daemon mode (continuous operation)
     pub async fn execute_daemon_mode(&self, _cli: &Cli) -> Result<HeadlessResult, JunoError> {
         if self.verbosity >= cli::verbosity::NORMAL {
-            println!("🔄 Starting daemon mode - listening for commands...");
-            println!("Press Ctrl+C to stop");
+            errln!("🔄 Starting daemon mode - listening for commands...");
+            errln!("Press Ctrl+C to stop");
         }
 
         let mut iteration_count = 0u64;
@@ -1769,7 +1749,7 @@ impl HeadlessRuntime {
                     "Perform a system health check and report any issues or recommendations";
                 if let Ok(health_result) = self.execute_query(system_query.to_string()).await {
                     if self.verbosity >= cli::verbosity::NORMAL {
-                        println!(
+                        errln!(
                             "🏥 System Health Check: {}",
                             health_result.output.chars().take(100).collect::<String>()
                         );
@@ -1845,7 +1825,7 @@ impl HeadlessRuntime {
 
         for (i, command) in commands.into_iter().enumerate() {
             if self.verbosity >= cli::verbosity::NORMAL {
-                println!(
+                errln!(
                     "📝 Executing batch command {}/{}: {}",
                     i + 1,
                     total_commands,
@@ -1860,7 +1840,7 @@ impl HeadlessRuntime {
                 Err(e) => {
                     results.push(format!("Command {}: ERROR - {}", i + 1, e));
                     if self.verbosity >= cli::verbosity::NORMAL {
-                        eprintln!("❌ Command {} failed: {}", i + 1, e);
+                        errln!("❌ Command {} failed: {}", i + 1, e);
                     }
                 }
             }
@@ -1887,12 +1867,12 @@ impl HeadlessRuntime {
     /// Execute interactive mode
     async fn execute_interactive_mode(&self) -> Result<HeadlessResult, JunoError> {
         if self.verbosity >= cli::verbosity::NORMAL {
-            println!("🎯 Interactive Mode - Type your queries (press Ctrl+C to exit)");
-            println!("Available commands:");
-            println!("  - Any text: Submit as query to agent");
-            println!("  - :status: Check agent status");
-            println!("  - :voice: Start voice input");
-            println!("  - :exit: Exit interactive mode");
+            outln!("🎯 Interactive Mode - Type your queries (press Ctrl+C to exit)");
+            outln!("Available commands:");
+            outln!("  - Any text: Submit as query to agent");
+            outln!("  - :status: Check agent status");
+            outln!("  - :voice: Start voice input");
+            outln!("  - :exit: Exit interactive mode");
         }
 
         use std::io::{self, Write};
@@ -1900,11 +1880,14 @@ impl HeadlessRuntime {
         let mut command_count = 0u32;
 
         loop {
-            // Display prompt
-            print!("juno> ");
-            io::stdout().flush().map_err(|e| {
-                JunoError::ApplicationError(format!("Failed to flush stdout: {}", e))
-            })?;
+            // Display prompt. With nobody left to read it, the session is over.
+            let mut prompt = io::stdout();
+            match write!(prompt, "juno> ").and_then(|()| prompt.flush()) {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+                shown => shown.map_err(|e| {
+                    JunoError::ApplicationError(format!("Failed to write prompt: {}", e))
+                })?,
+            }
 
             // Read user input
             let mut input = String::new();
@@ -1920,31 +1903,31 @@ impl HeadlessRuntime {
                     match input {
                         ":exit" | ":quit" | ":q" => {
                             if self.verbosity >= cli::verbosity::NORMAL {
-                                println!("👋 Exiting interactive mode");
+                                outln!("👋 Exiting interactive mode");
                             }
                             break;
                         }
                         ":status" => match self.execute_status().await {
                             Ok(result) => {
-                                println!("📊 Status: {}", result.output);
+                                outln!("📊 Status: {}", result.output);
                                 results
                                     .push(format!("Command {}: status check", command_count + 1));
                             }
                             Err(e) => {
-                                eprintln!("❌ Status check failed: {}", e);
+                                errln!("❌ Status check failed: {}", e);
                             }
                         },
                         ":voice" => {
                             if self.verbosity >= cli::verbosity::NORMAL {
-                                println!("🎤 Starting voice input...");
+                                outln!("🎤 Starting voice input...");
                             }
                             match self.execute_dictation(60).await {
                                 Ok(result) => {
-                                    println!("🎤 Transcribed: {}", result.output);
+                                    outln!("🎤 Transcribed: {}", result.output);
                                     // Process the transcribed text as a query
                                     match self.execute_query(result.output.clone()).await {
                                         Ok(agent_result) => {
-                                            println!("🤖 Agent: {}", agent_result.output);
+                                            outln!("🤖 Agent: {}", agent_result.output);
                                             results.push(format!(
                                                 "Command {}: voice query - {}",
                                                 command_count + 1,
@@ -1952,12 +1935,12 @@ impl HeadlessRuntime {
                                             ));
                                         }
                                         Err(e) => {
-                                            eprintln!("❌ Agent query failed: {}", e);
+                                            errln!("❌ Agent query failed: {}", e);
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("❌ Voice input failed: {}", e);
+                                    errln!("❌ Voice input failed: {}", e);
                                 }
                             }
                         }
@@ -1965,12 +1948,12 @@ impl HeadlessRuntime {
                             // Regular query
                             command_count += 1;
                             if self.verbosity >= cli::verbosity::VERBOSE {
-                                println!("🤖 Processing query {}...", command_count);
+                                outln!("🤖 Processing query {}...", command_count);
                             }
 
                             match self.execute_query(input.to_string()).await {
                                 Ok(result) => {
-                                    println!("🤖 {}", result.output);
+                                    outln!("🤖 {}", result.output);
                                     results.push(format!(
                                         "Command {}: {}",
                                         command_count,
@@ -1978,7 +1961,7 @@ impl HeadlessRuntime {
                                     ));
                                 }
                                 Err(e) => {
-                                    eprintln!("❌ Query failed: {}", e);
+                                    errln!("❌ Query failed: {}", e);
                                     results
                                         .push(format!("Command {}: ERROR - {}", command_count, e));
                                 }
@@ -2022,7 +2005,7 @@ impl HeadlessRuntime {
         match self.output_format {
             OutputFormat::Quiet => {
                 if !result.success {
-                    eprintln!(
+                    errln!(
                         "Error: {}",
                         result.error.as_deref().unwrap_or("Unknown error")
                     );
@@ -2041,7 +2024,7 @@ impl HeadlessRuntime {
                     "agent_state": result.agent_state,
                     "screenshot": result.screenshot
                 });
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&json_output).unwrap_or_default()
                 );
@@ -2056,21 +2039,21 @@ impl HeadlessRuntime {
                     "screenshot": result.screenshot
                 }))
                 .unwrap_or_else(|_| "# Error: Failed to serialize to YAML".to_string());
-                println!("{}", yaml_output);
+                outln!("{}", yaml_output);
             }
             OutputFormat::Table => {
-                println!("┌─────────────────┬─────────────────────────────────────────────────────────────────┐");
-                println!("│ Field           │ Value                                                           │");
-                println!("├─────────────────┼─────────────────────────────────────────────────────────────────┤");
-                println!("│ Status          │ {}                                                           │",
+                outln!("┌─────────────────┬─────────────────────────────────────────────────────────────────┐");
+                outln!("│ Field           │ Value                                                           │");
+                outln!("├─────────────────┼─────────────────────────────────────────────────────────────────┤");
+                outln!("│ Status          │ {}                                                           │",
                          if result.success { "✅ Success" } else { "❌ Failed" });
                 if let Some(state) = &result.agent_state {
-                    println!(
+                    outln!(
                         "│ Agent State     │ {:<63} │",
                         state.chars().take(63).collect::<String>()
                     );
                 }
-                println!(
+                outln!(
                     "│ Execution Time  │ {:<63} │",
                     format!("{:?}", result.execution_time)
                 );
@@ -2084,7 +2067,7 @@ impl HeadlessRuntime {
                         } else {
                             val.to_string()
                         };
-                        println!(
+                        outln!(
                             "│ {:<15} │ {:<63} │",
                             key.chars().take(15).collect::<String>(),
                             val_str.chars().take(63).collect::<String>()
@@ -2094,7 +2077,7 @@ impl HeadlessRuntime {
                     let output_lines: Vec<&str> = result.output.lines().collect();
                     for (i, line) in output_lines.iter().enumerate() {
                         let field_name = if i == 0 { "Output" } else { "" };
-                        println!(
+                        outln!(
                             "│ {:<15} │ {:<63} │",
                             field_name,
                             line.chars().take(63).collect::<String>()
@@ -2103,16 +2086,16 @@ impl HeadlessRuntime {
                 }
 
                 if let Some(error) = &result.error {
-                    println!(
+                    outln!(
                         "│ Error           │ {:<63} │",
                         error.chars().take(63).collect::<String>()
                     );
                 }
-                println!("└─────────────────┴─────────────────────────────────────────────────────────────────┘");
+                outln!("└─────────────────┴─────────────────────────────────────────────────────────────────┘");
             }
             OutputFormat::Markdown => {
-                println!("# Agent Result\n");
-                println!(
+                outln!("# Agent Result\n");
+                outln!(
                     "**Status:** {}\n",
                     if result.success {
                         "✅ Success"
@@ -2121,79 +2104,33 @@ impl HeadlessRuntime {
                     }
                 );
                 if let Some(state) = &result.agent_state {
-                    println!("**Agent State:** {}\n", state);
+                    outln!("**Agent State:** {}\n", state);
                 }
-                println!("**Execution Time:** {:?}\n", result.execution_time);
+                outln!("**Execution Time:** {:?}\n", result.execution_time);
                 if !result.output.is_empty() {
-                    println!("## Output\n\n{}\n", result.output);
+                    outln!("## Output\n\n{}\n", result.output);
                 }
                 if let Some(error) = &result.error {
-                    println!("## Error\n\n{}\n", error);
+                    outln!("## Error\n\n{}\n", error);
                 }
             }
             OutputFormat::Text => {
                 if result.success {
                     if !result.output.is_empty() {
-                        println!("{}", result.output);
+                        outln!("{}", result.output);
                     }
                     if self.verbosity >= cli::verbosity::VERBOSE {
                         if let Some(state) = &result.agent_state {
-                            println!("\n[Agent State: {}]", state);
+                            outln!("\n[Agent State: {}]", state);
                         }
-                        println!("[Execution Time: {:?}]", result.execution_time);
+                        outln!("[Execution Time: {:?}]", result.execution_time);
                     }
                 } else {
-                    eprintln!(
+                    errln!(
                         "Error: {}",
                         result.error.as_deref().unwrap_or("Unknown error")
                     );
                 }
-            }
-        }
-    }
-
-    /// Output an error message in the appropriate format
-    pub fn output_error(&self, error: &str) {
-        match self.output_format {
-            OutputFormat::Quiet => {
-                eprintln!("{}", error);
-            }
-            OutputFormat::Json => {
-                let error_result = json!({
-                    "success": false,
-                    "error": error
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&error_result).unwrap_or_else(|_| {
-                        format!("{{\"success\":false,\"error\":\"{}\"}}", error)
-                    })
-                );
-            }
-            OutputFormat::Yaml => {
-                let yaml_output = serde_yaml::to_string(&json!({
-                    "success": false,
-                    "error": error
-                }))
-                .unwrap_or_else(|_| format!("# Error\n# Failed to serialize to YAML: {}", error));
-                println!("{}", yaml_output);
-            }
-            OutputFormat::Table => {
-                println!("┌─────────────────┬─────────────────────────────────────────────────────────────────┐");
-                println!("│ Field           │ Value                                                           │");
-                println!("├─────────────────┼─────────────────────────────────────────────────────────────────┤");
-                println!("│ Status          │ ❌ Failed                                                       │");
-                println!(
-                    "│ Error           │ {:<63} │",
-                    error.chars().take(63).collect::<String>()
-                );
-                println!("└─────────────────┴─────────────────────────────────────────────────────────────────┘");
-            }
-            OutputFormat::Markdown => {
-                println!("# Error\n\n{}", error);
-            }
-            OutputFormat::Text => {
-                eprintln!("Error: {}", error);
             }
         }
     }

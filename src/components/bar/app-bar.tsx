@@ -17,7 +17,9 @@ import { EVENTS, UI, COMMANDS, WINDOW_LABELS } from "@/lib/constants.generated";
 import { useWindowSize } from "@/hooks/useWindowSize";
 import { useBarDrag } from "@/hooks/useDragWindow";
 import { useEventListener } from "@/hooks/useEventListener";
-import { useEscapeToIdle } from "@/hooks/useEscapeToIdle";
+import { useDraft } from "@/hooks/useDraft";
+import { isOnScreen, useSendOnCommandEnter } from "@/hooks/useSendOnCommandEnter";
+import { openComposerThroughRust, useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
 import { useBarConversation } from "@/hooks/useBarConversation";
 import { useSkillAutocomplete } from "@/hooks/useSkillAutocomplete";
 import { useSystemTheme } from "@/hooks/useSystemTheme";
@@ -322,13 +324,11 @@ export function AppBar() {
 
   // ── Composer ──
   const [input, setInput] = useState("");
+  useDraft(input, setInput);
   inputRef.current = input;
   const composerRef = useRef<HTMLInputElement>(null);
   const composing = isInputState(bar.barState);
   const skill = useSkillAutocomplete({ value: input, onAccept: setInput, enabled: composing });
-  useEffect(() => {
-    if (bar.inputValue === "" && isIdleState(bar.barState)) setInput("");
-  }, [bar.inputValue, bar.barState]);
   const changeInput = useCallback((value: string) => {
     setInput(value);
     void sendInteraction(UI.INTERACTION_TYPES_INPUT_CHANGE, { value });
@@ -381,17 +381,19 @@ export function AppBar() {
     popupOpen: skill.open,
     collapse: collapse,
     report: reportEscape,
+    // The Dock or tray icon. Floating is this look's last answer; with none
+    // yet, the text input. Called after render, so it may name what is
+    // declared below.
+    climb: (to: ClimbTarget) => {
+      if (to === "floating" && hasAnswer) {
+        setSheetOpen(true);
+        return;
+      }
+      openComposerThroughRust(() => void sendInteraction(UI.INTERACTION_TYPES_CLICK));
+    },
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        void sendInteraction(UI.INTERACTION_TYPES_ENTER);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  useSendOnCommandEnter(submit, () => isOnScreen(composerRef));
 
   const idle = isIdleState(bar.barState);
   const onStripClick = useCallback(() => {

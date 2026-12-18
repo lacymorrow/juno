@@ -9,7 +9,7 @@
 //!
 //! Tokens, the client id and the token endpoint are stored together as one
 //! JSON blob in the macOS Keychain under the MCP server's id
-//! (`secrets::MCP_OAUTH_SERVICE`), so a refresh needs no re-discovery and no
+//! (`secrets::Secret::McpOAuth`), so a refresh needs no re-discovery and no
 //! secret ever sits in settings JSON.
 //!
 //! The agent never reaches this module. Connecting is a person pressing a
@@ -69,7 +69,7 @@ fn http_client() -> Result<reqwest::Client, String> {
 }
 
 async fn load(server_id: &str) -> Result<Option<StoredOAuth>, String> {
-    match secrets::get(secrets::MCP_OAUTH_SERVICE, server_id).await? {
+    match secrets::read(secrets::Secret::McpOAuth(server_id.to_string())).await? {
         None => Ok(None),
         Some(blob) => serde_json::from_str(&blob)
             .map(Some)
@@ -80,7 +80,7 @@ async fn load(server_id: &str) -> Result<Option<StoredOAuth>, String> {
 async fn store(server_id: &str, state: &StoredOAuth) -> Result<(), String> {
     let blob =
         serde_json::to_string(state).map_err(|e| format!("Failed to serialize tokens: {e}"))?;
-    secrets::set(secrets::MCP_OAUTH_SERVICE, server_id, &blob).await
+    secrets::save(secrets::Secret::McpOAuth(server_id.to_string()), blob).await
 }
 
 /// Whether this server has a stored token set at all.
@@ -90,7 +90,7 @@ pub async fn is_authorized(server_id: &str) -> bool {
 
 /// Forget a server's tokens. Used by disconnect and by "start over".
 pub async fn forget(server_id: &str) -> Result<(), String> {
-    secrets::delete(secrets::MCP_OAUTH_SERVICE, server_id).await
+    secrets::delete(secrets::Secret::McpOAuth(server_id.to_string())).await
 }
 
 /// The access token to send right now, refreshed first when it is at or past

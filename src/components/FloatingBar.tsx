@@ -37,10 +37,20 @@ import { cancelVoiceTurn, isRecordingTurn, sendVoiceTurn } from "@/lib/voiceTurn
 
 import { isSendKey, useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useAgentSessions } from "@/hooks/useAgentSessions";
+import { dispatchWithImages, usePastedImages } from "@/hooks/usePastedImages";
+import { useWakePhrase } from "@/hooks/useWakePhrase";
 import { useBarConversation } from "@/hooks/useBarConversation";
+import { useStepLine } from "@/hooks/useStepLine";
+import { conversationActivity } from "@/lib/stepActivity";
 import { useEventListener } from "@/hooks/useEventListener";
-import { useEscapeToIdle } from "@/hooks/useEscapeToIdle";
+import { useDraft } from "@/hooks/useDraft";
+import { useEscapeToIdle, type ClimbTarget } from "@/hooks/useEscapeToIdle";
+import { useBarChatOpen } from "@/hooks/useBarChatOpen";
 import { BarFlameBorder } from "@/components/bar/BarFlameBorder";
+import { flameForState, useShowGlowBorder } from "@/components/bar/barFlame";
+
+// Re-exported for existing tests and callers.
+export { flameForState };
 import { BAR_DEPTH_GLOW } from "@/components/bar/barAppearance";
 import { cn } from "@/lib/utils";
 import { COMMANDS, EVENTS, UI } from "@/lib/constants.generated";
@@ -72,8 +82,8 @@ import { useBarDrag } from "@/hooks/useDragWindow";
 import { AgentRosterStrip } from "./AgentRosterStrip";
 import { PillTooltip, PILL_TOOLTIP_DELAY_MS } from "@/components/bar/PillTooltip";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { shortcutCaps } from "@/components/settings/KeyCaps";
-import type { TriggerHints } from "@/components/onboarding/Onboarding";
+import { useTalkShortcut } from "@/components/bar/useTalkShortcut";
+export { hintDetail } from "@/components/bar/useTalkShortcut";
 import { useConnectivity } from "@/hooks/useConnectivity";
 import { useStartupReadiness } from "@/hooks/useStartupReadiness";
 import { takeBootBarPosition } from "@/lib/barBoot";
@@ -90,6 +100,7 @@ function warmChatPane() {
   void loadChatPane().catch((error) => console.debug("FloatingBar: pane preload failed:", error));
 }
 import type { BarAppearance } from "@/components/bar/barAppearance";
+import { shapeOf } from "@/lib/logShape";
 
 /**
  * UI State enumeration — values emitted by the backend UIManager in
@@ -130,6 +141,8 @@ interface BarStateData {
   isDictationMode: boolean;
   isAlwaysListening: boolean;
   agentState: string | null;
+  /** The step Juno is on, one line with its clock; falls back before "working". */
+  runningStep?: string | null;
 }
 
 /** Matches UIInteractionEvent in ui_commands.rs */
@@ -372,42 +385,6 @@ const WORKING_STATES: readonly string[] = [
   UI.BAR_STATES_STOPPING,
 ];
 
-/**
- * The activity-indicator flame for a bar state: which colour, how bright, and
- * whether it breathes. `null` means no flame (idle). The colour/intensity are a
- * small language:
- *   blue  = Juno's own listening / working    green = your dictation input
- *   red   = error                             dim   = ambient, bright = engaged
- *   pulse = ongoing work (thinking / processing / ambient wait)
- * Named states win over the generic working fallback, because TRANSCRIBING is
- * itself a working state but belongs to the your-input (green) family.
- */
-export function flameForState(
-  state: string,
-  isWorking: boolean,
-  sessionColor: string,
-): { color: string; intensity: number; pulse: boolean } | null {
-  switch (state) {
-    case UI.BAR_STATES_DICTATING:
-      return { color: "#30D158", intensity: 0.2, pulse: false }; // green: your speech -> text
-    case UI.BAR_STATES_TRANSCRIBING:
-      return { color: "#30D158", intensity: 0.13, pulse: true }; // green breathe: converting your speech
-    case UI.BAR_STATES_LISTENING:
-      return { color: "#0A84FF", intensity: 0.2, pulse: false }; // blue: listening to your request
-    case UI.BAR_STATES_ALWAYS_LISTENING:
-      return { color: "#0A84FF", intensity: 0.07, pulse: true }; // dim blue breathe: ambient wait
-    case UI.BAR_STATES_ERROR:
-      return { color: "#FF453A", intensity: 0.24, pulse: false }; // red: something failed
-    default:
-      break;
-  }
-  if (isWorking) {
-    // Agent working: the focused session's own colour, breathing.
-    return { color: sessionColor, intensity: 0.22, pulse: true };
-  }
-  return null;
-}
-
 /** Is a point within a rect? Exported for the hover hit-test tests. */
 export function pointInRect(
   x: number,
@@ -648,17 +625,6 @@ function AudioLevelBars({ audioLevel }: { audioLevel: number }) {
   );
 }
 
-/**
- * A trigger hint as tooltip detail: the gesture and the key caps, "Hold ⌃⌥".
- * Null when nothing keyboard-shaped is bound.
- */
-export function hintDetail(hint: { shortcut: string; gesture: string } | null): string | null {
-  if (!hint || !hint.shortcut.trim()) return null;
-  const caps = shortcutCaps(hint.shortcut);
-  if (caps.length === 0) return null;
-  return `${hint.gesture} ${caps.map((cap) => cap.glyph).join("")}`;
-}
-
 /** Lower-case status label for the non-input states; null when none applies. */
 function statusLabel(state: UIState, data: BarStateData): string | null {
   switch (state) {
@@ -680,7 +646,7 @@ function statusLabel(state: UIState, data: BarStateData): string | null {
       return "sending";
     case UI.BAR_STATES_LOADING:
     case UI.BAR_STATES_AGENT_RESPONDING:
-      return data.agentState || "working";
+      return data.runningStep || data.agentState || "thinking";
     case UI.BAR_STATES_FINISHING:
       return "finishing";
     case UI.BAR_STATES_STOPPING:
@@ -721,7 +687,7 @@ export function composerPlaceholder({
   }
   // Working, sending, speaking, done, stopping: the status row's word, said
   // the way a placeholder says it. Ongoing work gets the ellipsis.
-  const label = statusLabel(state, data) ?? "working";
+  const label = statusLabel(state, data) ?? "thinking";
   const said = `${label.charAt(0).toUpperCase()}${label.slice(1)}`;
   return working ? `${said}…` : said;
 }
@@ -819,7 +785,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       if (payload && typeof payload === "object" && "barState" in payload) {
         setBarState(payload);
       } else {
-        console.error("❌ FloatingBar: Invalid state data received:", payload);
+        // The shape is the diagnostic here; the value is unknown bar state and
+        // an error flushes to disk at once (LAC-9338).
+        console.error(
+          "❌ FloatingBar: Invalid state data received:",
+          shapeOf(payload),
+        );
       }
     };
 
@@ -987,6 +958,9 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // === CONVERSATION (same pipeline as the main window) ===
 
   const chat = useBarConversation();
+  const pillStep = useStepLine(
+    useMemo(() => conversationActivity(chat.messages), [chat.messages]),
+  );
 
   // Whether the pane is up is its own answer, not something inferred from the
   // message count. It used to be `messages.length > 0 && !dismissed`, which
@@ -1016,6 +990,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // the mic from the idle pill left that card with nowhere to render, so the
   // button did nothing visible at all. Open the pane so the question is where
   // the person is already looking.
+  //
+  // Opening the pane is half of it. The pane is lazy and conditional, so the
+  // card mounts a tick after this event was delivered and never heard it: for
+  // a while this showed an empty pane, which is the same bug wearing a pane
+  // (juno#946). The card now reads the standing ask from Rust on mount, so
+  // this listener only has to put a surface on screen.
   useEventListener(EVENTS.PERMISSIONS_NEEDED, () => setPaneShown(true));
 
   const dismissPane = useCallback(() => setPaneShown(false), []);
@@ -1082,18 +1062,18 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // bar used to clear the screen while the agent kept appending to the same
   // conversation and memory buffer.
   //
-  // Mid-answer it has to stop that answer first. Rotating under a live stream
-  // left the reply arriving into a conversation nobody could see any more.
-  // Stopping is what the person meant by starting again.
+  // Mid-answer Rust stops that answer first (rotating under a live stream left
+  // the reply arriving into a conversation nobody could see), and carries
+  // queued messages into the new chat's box (LAC-10151). Stopping here first
+  // would hand them to the old chat's box, which saves them there.
   const startNewChat = useCallback(() => {
     void (async () => {
-      if (isWorkingRef.current) await chat.stop();
       await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION).catch(() => {});
       chat.startNewChat();
       setPaneShown(true);
       setInputOpen(true);
     })();
-  }, [chat.startNewChat, chat.stop]);
+  }, [chat.startNewChat]);
 
   // "New Chat" from the tray or the bar's right-click menu: the same call the
   // pane's + makes. While the full-size window is up it owns the conversation
@@ -1205,8 +1185,10 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setComposerGrowth((prev) => (prev === grown ? prev : grown));
   }, [composer.height]);
 
+  // Rust emptying its copy as the bar shrinks is not the person clearing the
+  // box, so only text it holds is shown.
   useEffect(() => {
-    setLocalInputValue(barState.inputValue);
+    if (barState.inputValue) setLocalInputValue(barState.inputValue);
   }, [barState.inputValue]);
 
   /** The type button: open the input and make sure typing lands in it. */
@@ -1215,13 +1197,12 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     setInputOpen(true);
   }, [activateWindow]);
 
-  /** Escape / empty blur: back to the pill. */
+  /** Escape / empty blur: back to the pill. What was typed stays in the box. */
   const closeInput = useCallback(() => {
     setInputOpen(false);
-    setLocalInputValue("");
   }, []);
 
-  /** The X in the input: drop what was typed and go back to the idle pill. */
+  /** The X in the input: close it and go back to the idle pill. */
   const abandonInput = useCallback(() => {
     closeInput();
     // Without this the input reopens immediately, because an open pane keeps
@@ -1234,95 +1215,18 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // Whether Juno can answer is Rust's to say; the dot only shows it.
   const connectivity = useConnectivity();
   const warmingUp = useStartupReadiness();
-  // The talk shortcut, named in the mic's tooltip. Read from the live trigger
-  // registry, never written here, so the tooltip cannot teach a dead key.
-  const [triggerHints, setTriggerHints] = useState<TriggerHints | null>(null);
-  const readTriggerHints = useCallback(() => {
-    invoke<TriggerHints>(COMMANDS.TRIGGERS_GET_TRIGGER_HINTS)
-      .then((hints) => setTriggerHints(hints ?? null))
-      .catch((error) => console.debug("FloatingBar: no trigger hints:", error));
-  }, []);
-  useEffect(() => {
-    readTriggerHints();
-  }, [readTriggerHints]);
-  useEventListener(EVENTS.TRIGGERS_CHANGED, readTriggerHints);
-  const talkShortcut = hintDetail(triggerHints?.agent ?? null);
+  // The talk shortcut, named in the mic's tooltip.
+  const talkShortcut = useTalkShortcut();
 
   // === THE WAKE PHRASE ===
   //
-  // Two separate facts, both answered by Rust rather than inferred here.
-  // `voiceConfigured` is whether a voice trigger exists at all, which is the
-  // person's standing intent and lives in the triggers list. `voiceListening`
-  // is whether the engine is actually running right now, which is an outcome:
-  // it can be false with a trigger enabled because the engine failed to start,
-  // or because this bar paused it. A dot that claims Juno is listening when it
-  // is not is worse than no dot, so neither is ever guessed.
-  const [voiceConfigured, setVoiceConfigured] = useState(false);
-  const [voiceListening, setVoiceListening] = useState(false);
-
-  // The startup arming happens while this webview is still loading, so the
-  // first voice-trigger-listening event is usually gone before anyone is
-  // listening for it. Ask once on mount for the same two facts.
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const [listening, triggers] = await Promise.all([
-          invoke<boolean>(COMMANDS.ALWAYS_LISTENING_GET_ALWAYS_LISTENING_STATUS),
-          invoke<Array<{ gesture?: string; enabled?: boolean; phrase?: string | null }>>(
-            COMMANDS.TRIGGERS_GET_TRIGGERS,
-          ),
-        ]);
-        if (cancelled) return;
-        setVoiceListening(Boolean(listening));
-        setVoiceConfigured(
-          triggers.some(
-            (t) => t.gesture === "say" && t.enabled === true && Boolean(t.phrase?.trim()),
-          ),
-        );
-      } catch (error) {
-        console.debug("FloatingBar: could not read the wake phrase state:", error);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // The one signal for both. Rust emits it whenever it arms or disarms the
-  // engine: at startup, when the triggers change, when this bar pauses or
-  // resumes it, and after a coordinated stop re-arms. It carries the outcome,
-  // so an engine that failed to start reads as not listening even though the
-  // trigger is there, which is the honest thing to draw.
-  useEventListener<{ listening?: boolean; phrases?: string[] } | null>(
-    EVENTS.VOICE_TRIGGER_LISTENING,
-    (payload) => {
-      setVoiceListening(Boolean(payload?.listening));
-      setVoiceConfigured((payload?.phrases?.length ?? 0) > 0);
-    },
-  );
-
-  /**
-   * Pause or resume the wake phrase, from the bar.
-   *
-   * This controls the engine, never the trigger. The trigger is the standing
-   * intent, so pausing writes nothing to the triggers list: it stops the engine
-   * and leaves `always_listening_active` false, and the next launch arms it
-   * again from the stored triggers (`apply_stored_voice_triggers` clears that
-   * flag first and re-applies). Resuming restarts the same controller, which
-   * still holds the wake words it was given.
-   *
-   * The bar does not move the dot itself. Both commands report what actually
-   * happened through `always-listening-mode-changed`, and the dot follows that.
-   */
-  const toggleVoiceListening = useCallback(() => {
-    const command = voiceListening
-      ? COMMANDS.ALWAYS_LISTENING_STOP_ALWAYS_LISTENING
-      : COMMANDS.ALWAYS_LISTENING_START_ALWAYS_LISTENING;
-    void invoke(command).catch((error) =>
-      console.error("FloatingBar: could not change the wake phrase engine:", error),
-    );
-  }, [voiceListening]);
+  // Whether a wake phrase exists and whether its engine runs right now are
+  // Rust's answers (`useWakePhrase`, shared with the Island).
+  const {
+    configured: voiceConfigured,
+    listening: voiceListening,
+    toggle: toggleVoiceListening,
+  } = useWakePhrase("FloatingBar");
 
   /** The mic button: a spoken query to the agent (same path as the hotkey). */
   const startTalking = useCallback(async () => {
@@ -1359,7 +1263,16 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   );
 
   // Pictures pasted into the pill, as data URLs, alongside the typed text.
-  const [pastedImages, setPastedImages] = useState<string[]>([]);
+  const {
+    images: pastedImages,
+    onPaste: handlePaste,
+    replace: replacePastedImages,
+    clear: clearPastedImages,
+  } = usePastedImages();
+  useDraft(localInputValue, setLocalInputValue, {
+    images: pastedImages,
+    replace: replacePastedImages,
+  });
 
   /**
    * The one way a message leaves the bar. Typed follow-ups and the empty
@@ -1369,21 +1282,16 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   const sendMessage = useCallback(
     async (text: string, images: string[]) => {
       if (images.length > 0) {
-        // The bar-state interaction carries only a string, so an attachment
-        // goes straight to the agent rather than being quietly dropped.
-        await invoke(COMMANDS.AGENT_DISPATCH_QUERY, {
-          query: text,
-          images,
-        }).catch((error) => console.error("FloatingBar: submit failed:", error));
+        await dispatchWithImages(text, images, "FloatingBar");
       } else {
         await sendInteraction(
           createInteraction(UI.INTERACTION_TYPES_SUBMIT, { value: text }),
         );
       }
       setLocalInputValue("");
-      setPastedImages([]);
+      clearPastedImages();
     },
-    [sendInteraction, createInteraction],
+    [sendInteraction, createInteraction, clearPastedImages],
   );
 
   const handleSubmit = useCallback(
@@ -1417,24 +1325,6 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
     },
     [chat.serverStatus, pastedImages, sendMessage],
   );
-
-  /** Read pasted images off the clipboard as data URLs. */
-  const handlePaste = useCallback((event: React.ClipboardEvent) => {
-    const files = Array.from(event.clipboardData?.items ?? [])
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
-    if (files.length === 0) return;
-    event.preventDefault();
-    for (const file of files) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const url = reader.result;
-        if (typeof url === "string") setPastedImages((prev) => [...prev, url]);
-      };
-      reader.readAsDataURL(file);
-    }
-  }, []);
 
   const handleFocus = useCallback(async () => {
     await sendInteraction(createInteraction(UI.INTERACTION_TYPES_FOCUS, { isFocused: true }));
@@ -1537,35 +1427,14 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   // follows the focused session so parallel agents read apart.
   const focusedSessionColor =
     agentSessions.find((s) => s.focused)?.display_color ?? "#0A84FF";
-  const flame = flameForState(currentUiState, isWorking, focusedSessionColor);
-
-  // Whether the glowing border shows at all. Read from the same bar config the
-  // settings window writes, and kept current from the config-changed event so
-  // the toggle takes effect without a restart. On by default.
-  const [showGlowBorder, setShowGlowBorder] = useState(true);
-  useEffect(() => {
-    let cancelled = false;
-    void invoke<{ show_glow_border?: boolean }>(COMMANDS.BAR_UI_GET_BAR_CONFIG)
-      .then((config) => {
-        if (!cancelled && typeof config?.show_glow_border === "boolean") {
-          setShowGlowBorder(config.show_glow_border);
-        }
-      })
-      .catch((error) =>
-        console.debug("FloatingBar: could not read the glow-border setting:", error),
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  useEventListener<{ show_glow_border?: boolean } | null>(
-    EVENTS.BAR_CONFIG_CHANGED,
-    (payload) => {
-      if (typeof payload?.show_glow_border === "boolean") {
-        setShowGlowBorder(payload.show_glow_border);
-      }
-    },
+  const flame = flameForState(
+    currentUiState,
+    isWorking,
+    focusedSessionColor,
+    barState.isDictationMode,
   );
+
+  const showGlowBorder = useShowGlowBorder();
 
   const layout = pickLayout({
     state: currentUiState,
@@ -1660,8 +1529,8 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
       void chat.stop();
       return;
     }
-    // Nothing is running. The only thing left to put down is the draft, and
-    // the pane with it, because an open pane keeps the composer up.
+    // Nothing is running. Close the composer, and the pane with it, because
+    // an open pane keeps the composer up. The draft stays.
     abandonInput();
   }, [
     currentUiState,
@@ -1690,14 +1559,28 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
   const reportEscape = useCallback(() => {
     void sendInteraction(createInteraction(UI.INTERACTION_TYPES_ESCAPE));
   }, [sendInteraction, createInteraction]);
+  // The Dock or tray icon: the text input, or the floating chat with the
+  // caret in it (an open pane keeps the composer up).
+  const climbLadder = useCallback(
+    (to: ClimbTarget) => {
+      if (to === "floating") reopenPane();
+      openInput();
+    },
+    [reopenPane, openInput],
+  );
+  useBarChatOpen(paneOpen);
   useEscapeToIdle({
     barState: currentUiState,
     working: isWorking,
     overlayOpen: paneOpen,
     composerOpen: inputOpen,
     popupOpen: false,
+    draftPresent:
+      (inputOpen || paneOpen) &&
+      (localInputValue.trim() !== "" || pastedImages.length > 0),
     collapse: collapseToIdle,
     report: reportEscape,
+    climb: climbLadder,
   });
 
   // On launch the bar always lands in a well, never at an arbitrary spot.
@@ -2005,6 +1888,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
             driving: isDriving,
             voicePaused: voiceConfigured && !voiceListening,
             loading: warmingUp,
+            step: pillStep,
           })}
           forcedOpen={hoveredButton === "dot"}
           side={tooltipSide}
@@ -2156,7 +2040,7 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
               onBlur={handleInputBlur}
               placeholder={composerPlaceholder({
                 state: currentUiState,
-                data: barState,
+                data: { ...barState, runningStep: pillStep },
                 recording: isRecording,
                 working: isWorking,
                 paneOpen,

@@ -14,6 +14,8 @@ import {
 import { computeWells, screenInsets, type MonitorRect } from "../snapWells";
 import { monitorsInPoints, originUnderCursor, type TauriMonitorLike } from "../desktopPoints";
 import {
+  AFTER_PAINT_MAX_MS,
+  afterPaint,
   anchorScreenOrigin,
   contentPlacement,
   contentRect,
@@ -483,5 +485,20 @@ describe("swaps on one window never interleave", () => {
       hidden.push(getSteady("bar")!.hidden);
     });
     expect(hidden).toEqual([false]);
+  });
+});
+
+describe("afterPaint never waits on a window that is not being drawn", () => {
+  it("resolves on a timer when no animation frame ever comes", async () => {
+    const real = globalThis.requestAnimationFrame;
+    // A window on a display that has just gone: WebKit delivers no frames.
+    globalThis.requestAnimationFrame = (() => 0) as typeof requestAnimationFrame;
+    try {
+      const started = Date.now();
+      await afterPaint();
+      expect(Date.now() - started).toBeLessThan(AFTER_PAINT_MAX_MS + 400);
+    } finally {
+      globalThis.requestAnimationFrame = real;
+    }
   });
 });

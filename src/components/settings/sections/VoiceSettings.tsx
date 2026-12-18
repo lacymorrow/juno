@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -7,13 +8,13 @@ import {
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { useEventListener } from "@/hooks/useEventListener";
-import { COMMANDS, EVENTS } from "@/lib/constants.generated";
+import { useBetaFeatures } from "@/hooks/useBetaFeatures";
 import { SettingsSectionProps } from "../types";
 import { SettingsGroup, SettingsRow } from "../ui";
 import { VoicePicker } from "../VoicePicker";
+import { DictationCleanupRow } from "./DictationCleanupRow";
+import { DictationDictionaryRow } from "./DictationDictionaryRow";
 import TtsEngineGroup from "./TtsEngineGroup";
 
 // The insertion-mode row re-explains itself: its subtitle is the selected
@@ -59,6 +60,7 @@ function SpeedRow({
     <SettingsRow
       htmlFor="voice-speed"
       label="Speaking speed"
+      beta
       description="How fast Juno talks."
     >
       <div className="flex w-[210px] items-center gap-3">
@@ -81,29 +83,6 @@ function SpeedRow({
       </div>
     </SettingsRow>
   );
-}
-
-/**
- * Whether debug mode is on. Rust answers; this only displays it.
- *
- * The speaking speed row is shown only then: speed is broken for most voices
- * and providers, so it is not offered to anyone who has not asked for debug
- * features. The agent's `settings` tool hides it on the same condition
- * (`SettingSpec::debug_only`).
- */
-export function useDebugMode(): boolean {
-  const [debug, setDebug] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    invoke<boolean>(COMMANDS.CORE_GET_DEBUG_MODE)
-      .then((on) => alive && setDebug(Boolean(on)))
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-  useEventListener<boolean>(EVENTS.BAR_DEBUG_MODE_CHANGED, (on) => setDebug(Boolean(on)));
-  return debug;
 }
 
 /**
@@ -137,7 +116,7 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
     dismissCaptureFailure,
   } = settings;
 
-  const debugMode = useDebugMode();
+  const { enabled: betaFeatures } = useBetaFeatures();
 
   // The Mac's voice can be changed in System Settings while this window is
   // open. Coming back to it asks Rust to read the Mac again; Rust decides what
@@ -160,7 +139,7 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
   // person most needs to know: a choice that is not connected, then what is
   // actually being used.
   const microphoneNote = audioDevices?.missing_input
-    ? `${audioDevices.missing_input} is not connected. Juno is using ${audioDevices.effective_input ?? "nothing"} instead.`
+    ? `${audioDevices.missing_input.name} is not connected. Juno is using ${audioDevices.effective_input ?? "nothing"} instead.`
     : audioDevices?.effective_input
       ? `Juno hears you through ${audioDevices.effective_input}.`
       : "Juno cannot find a microphone.";
@@ -172,8 +151,19 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
     : undefined;
 
   const speakerNote = audioDevices?.missing_output
-    ? `${audioDevices.missing_output} is not connected. Juno is using your Mac's output instead.`
+    ? `${audioDevices.missing_output.name} is not connected. Juno is using your Mac's output instead.`
     : undefined;
+
+  const audioDevicesNeedAttention = Boolean(
+    captureFailure ||
+      audioDevices?.missing_input ||
+      audioDevices?.missing_output ||
+      (audioDevices && !audioDevices.effective_input),
+  );
+  const audioDevicesFooter = [microphoneNote, speakerNote]
+    .filter(Boolean)
+    .join(" ");
+  const audioDevicesSummary = audioDevices?.effective_input ?? undefined;
 
   return (
     <div className="space-y-6">
@@ -229,7 +219,7 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
           }
         />
 
-        {debugMode && junoVoices?.speed && (
+        {betaFeatures && junoVoices?.speed && (
           <SpeedRow
             speed={junoVoices.speed}
             onCommit={(rate) => void handleJunoVoiceRateChange(rate)}
@@ -253,94 +243,9 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup title="Microphone" footer={microphoneNote}>
-        {captureFailure && (
-          <SettingsRow
-            id="capture-failure"
-            label="Juno is not listening"
-            description={captureFailure.message}
-          >
-            <button
-              type="button"
-              onClick={dismissCaptureFailure}
-              className="text-[12px] text-muted-foreground hover:text-foreground"
-            >
-              Dismiss
-            </button>
-          </SettingsRow>
-        )}
-
-        <SettingsRow htmlFor="audio-input-device" label="Listen through">
-          <Select
-            value={audioDevices?.chosen_input ?? FOLLOW_SYSTEM}
-            onValueChange={(value) =>
-              void handleAudioInputDeviceChange(
-                value === FOLLOW_SYSTEM ? null : value,
-              )
-            }
-          >
-            <SelectTrigger id="audio-input-device" className="w-[250px]">
-              <SelectValue placeholder="Select a microphone" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={FOLLOW_SYSTEM}>
-                Default microphone
-              </SelectItem>
-              {inputs.map((device) => (
-                <SelectItem key={device.name} value={device.name}>
-                  {device.name}
-                </SelectItem>
-              ))}
-              {/* A choice that has been unplugged stays selectable, so the
-                  Select shows what was chosen rather than snapping to
-                  something the person never picked. That it is not connected
-                  is said once, underneath, not twice. */}
-              {audioDevices?.missing_input && (
-                <SelectItem value={audioDevices.missing_input}>
-                  {audioDevices.missing_input}
-                </SelectItem>
-              )}
-            </SelectContent>
-          </Select>
-        </SettingsRow>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Speaker"
-        footer={
-          speakerNote ??
-          "Juno's own voice plays here. Cloud voices play through your Mac's output."
-        }
-      >
-        <SettingsRow htmlFor="audio-output-device" label="Speak through">
-          <Select
-            value={audioDevices?.chosen_output ?? FOLLOW_SYSTEM}
-            onValueChange={(value) =>
-              void handleAudioOutputDeviceChange(
-                value === FOLLOW_SYSTEM ? null : value,
-              )
-            }
-          >
-            <SelectTrigger id="audio-output-device" className="w-[250px]">
-              <SelectValue placeholder="Select a speaker" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={FOLLOW_SYSTEM}>
-                Default speaker
-              </SelectItem>
-              {outputs.map((device) => (
-                <SelectItem key={device.name} value={device.name}>
-                  {device.name}
-                </SelectItem>
-              ))}
-              {audioDevices?.missing_output && (
-                <SelectItem value={audioDevices.missing_output}>
-                  {audioDevices.missing_output}
-                </SelectItem>
-              )}
-            </SelectContent>
-          </Select>
-        </SettingsRow>
+      <SettingsGroup title="Dictation">
+        <DictationDictionaryRow />
+        {betaFeatures && <DictationCleanupRow />}
       </SettingsGroup>
 
       <SettingsGroup
@@ -393,6 +298,97 @@ export default function VoiceSettings({ settings }: SettingsSectionProps) {
             checked={settings.livePartialTranscription}
             onCheckedChange={settings.handleLivePartialTranscriptionChange}
           />
+        </SettingsRow>
+      </SettingsGroup>
+
+      {/* Most people never leave the system defaults, so the two pickers fold
+          away. Anything wrong (capture failed, a chosen device unplugged, no
+          microphone at all) opens the group so it is never hidden. */}
+      <SettingsGroup
+        title="Microphone and speaker"
+        collapsible
+        defaultOpen={audioDevicesNeedAttention}
+        summary={audioDevicesSummary}
+        footer={audioDevicesFooter}
+      >
+        {captureFailure && (
+          <SettingsRow
+            id="capture-failure"
+            label="Juno is not listening"
+            description={captureFailure.message}
+          >
+            <Button variant="ghost" size="sm" onClick={dismissCaptureFailure}>
+              Dismiss
+            </Button>
+          </SettingsRow>
+        )}
+
+        <SettingsRow htmlFor="audio-input-device" label="Listen through">
+          <Select
+            value={audioDevices?.chosen_input ?? FOLLOW_SYSTEM}
+            onValueChange={(value) =>
+              void handleAudioInputDeviceChange(
+                value === FOLLOW_SYSTEM ? null : value,
+              )
+            }
+          >
+            <SelectTrigger id="audio-input-device" className="w-[250px]">
+              <SelectValue placeholder="Select a microphone" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={FOLLOW_SYSTEM}>
+                Default microphone
+              </SelectItem>
+              {inputs.map((device) => (
+                <SelectItem key={device.id} value={device.id}>
+                  {device.name}
+                </SelectItem>
+              ))}
+              {/* A choice that has been unplugged stays selectable, so the
+                  Select shows what was chosen rather than snapping to
+                  something the person never picked. That it is not connected
+                  is said once, underneath, not twice. */}
+              {audioDevices?.missing_input && (
+                <SelectItem value={audioDevices.missing_input.id}>
+                  {audioDevices.missing_input.name}
+                </SelectItem>
+              )}
+            </SelectContent>
+          </Select>
+        </SettingsRow>
+
+        <SettingsRow
+          htmlFor="audio-output-device"
+          label="Speak through"
+          description="Cloud voices use your Mac's output."
+        >
+          <Select
+            value={audioDevices?.chosen_output ?? FOLLOW_SYSTEM}
+            onValueChange={(value) =>
+              void handleAudioOutputDeviceChange(
+                value === FOLLOW_SYSTEM ? null : value,
+              )
+            }
+          >
+            <SelectTrigger id="audio-output-device" className="w-[250px]">
+              <SelectValue placeholder="Select a speaker" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={FOLLOW_SYSTEM}>
+                Default speaker
+              </SelectItem>
+              {outputs.map((device) => (
+                <SelectItem key={device.id} value={device.id}>
+                  {device.name}
+                </SelectItem>
+              ))}
+              {audioDevices?.missing_output && (
+                <SelectItem value={audioDevices.missing_output.id}>
+                  {audioDevices.missing_output.name}
+                </SelectItem>
+              )}
+            </SelectContent>
+          </Select>
         </SettingsRow>
       </SettingsGroup>
     </div>

@@ -194,7 +194,7 @@ impl Drop for CaptureGuard {
 fn open_capture_stream(
     audio_data_tx: Sender<Vec<f32>>,
 ) -> std::result::Result<OpenCapture, CaptureStartFailure> {
-    let resolved = devices::resolve_input_device(devices::preferred_input_device().as_deref())?;
+    let resolved = devices::resolve_input_device(devices::preferred_input_device().as_ref())?;
 
     let supported = resolved.device.default_input_config().map_err(|e| {
         CaptureStartFailure::DeviceConfigUnavailable {
@@ -214,7 +214,9 @@ fn open_capture_stream(
     )?;
 
     Ok(OpenCapture {
-        keepalive: Box::new((stream, resolved.device)),
+        // Dropped in order: the stream stops, then the waiting dictation
+        // stream is told the wake microphone is gone.
+        keepalive: Box::new((stream, resolved.device, devices::WakeMicHeld::new())),
         sample_rate,
         device_name: resolved.name,
         substituted_for: resolved.substituted_for,
@@ -405,6 +407,7 @@ impl AlwaysListeningController {
             Err(e) => {
                 capture_failure::report(
                     &app_handle,
+                    capture_failure::CaptureSource::Wake,
                     &CaptureStartFailure::EngineUnavailable {
                         detail: e.to_string(),
                     },
@@ -421,7 +424,11 @@ impl AlwaysListeningController {
         let opened = match capture_opener(audio_data_tx) {
             Ok(opened) => opened,
             Err(failure) => {
-                capture_failure::report(&app_handle, &failure);
+                capture_failure::report(
+                    &app_handle,
+                    capture_failure::CaptureSource::Wake,
+                    &failure,
+                );
                 return;
             }
         };

@@ -159,6 +159,134 @@ pub async fn toggle_chat_surface(app: &AppHandle, surface: ChatSurface) {
     }
 }
 
+/// One click on the Dock or tray icon: what it does to Juno's chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Climb {
+    /// The big chat is already in front of the person. It is the top rung.
+    Stay,
+    /// The big chat is on screen but behind something: bring it forward.
+    BringMainForward,
+    /// Juno is off the screen: put the bar back with its text input open.
+    ShowBarWithComposer,
+    /// The bar is up: one rung higher, which only the bar can work out (idle
+    /// bar or text input to floating chat, floating chat to big chat).
+    BarNext,
+}
+
+/// The visibility ladder, going up.
+///
+/// Escape takes Juno down one rung per press: big chat, floating chat, idle
+/// bar, hidden. The Dock and tray icons walk her back up the same ladder, one
+/// rung per click, except that from hidden she comes back ready to type,
+/// because someone reaching for a Juno they cannot see wants to ask something.
+pub fn climb_step(surface: ChatSurface, bar_visible: bool) -> Climb {
+    match surface {
+        ChatSurface::MainWindow { frontmost: true } => Climb::Stay,
+        ChatSurface::MainWindow { frontmost: false } => Climb::BringMainForward,
+        ChatSurface::BarPane if !bar_visible => Climb::ShowBarWithComposer,
+        ChatSurface::BarPane => Climb::BarNext,
+    }
+}
+
+/// Ask the bar to climb to `to`, one of `ui::ladder_steps`.
+fn emit_ladder(app: &AppHandle, to: &str) {
+    if let Err(e) = app.emit(
+        constants::events::bar::LADDER,
+        serde_json::json!({ "to": to }),
+    ) {
+        warn!("Could not ask the bar to climb to {}: {}", to, e);
+    }
+}
+
+/// Put the floating bar on screen without focusing it. It is a panel, and
+/// focusing it would pull the person out of the app they are in.
+pub(crate) fn show_bar(app: &AppHandle) {
+    if let Some(bar) = app.get_webview_window(window_labels::FLOATING_BAR) {
+        if !bar.is_visible().unwrap_or(false) {
+            if let Err(e) = bar.show() {
+                warn!("Could not put the floating bar on screen: {}", e);
+            }
+        }
+    }
+}
+
+/// One rung up the ladder: a click on the Dock icon or the tray icon.
+///
+/// The surface is passed in for the same reason as `toggle_chat_surface`: the
+/// tray reads it as the pointer arrives, before AppKit starts tracking a click.
+pub async fn climb_chat_ladder(app: &AppHandle, surface: ChatSurface) {
+    // During setup the only Juno to get back to is the setup window.
+    if onboarding_is_open(app) {
+        bring_onboarding_forward(app);
+        return;
+    }
+    let bar_visible = WindowManager::is_window_visible(app, window_labels::FLOATING_BAR);
+    match climb_step(surface, bar_visible) {
+        Climb::Stay => {}
+        Climb::BringMainForward => {
+            if let Err(e) = open_main_window(app.clone()).await {
+                warn!("Could not bring the chat window forward: {}", e);
+            }
+        }
+        Climb::ShowBarWithComposer => {
+            show_bar(app);
+            emit_ladder(app, constants::ui::ladder_steps::COMPOSER);
+        }
+        Climb::BarNext => emit_ladder(app, constants::ui::ladder_steps::NEXT),
+    }
+}
+
+/// Someone opened Juno while it was running. The Dock icon climbs the same
+/// ladder as the tray icon, one rung per click; from hidden, Juno comes back as
+/// the bar's text input.
+pub async fn answer_reopen(app: &AppHandle) {
+    let surface = active_chat_surface(app);
+    climb_chat_ladder(app, surface).await;
+    // In menu-bar-only mode this is usually someone hunting for an app they
+    // cannot see. Count it, and say where Juno went.
+    crate::commands::dock_icon::handle_reopen(app);
+}
+
+/// A second launch: what a Dock click does, plus becoming the active app, which
+/// the Dock does by itself.
+pub fn come_forward(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Still starting: the bar is about to put itself up, and showing it
+        // early would skip its placing and its reveal.
+        if onboarding_is_open(&app) || crate::intro::bar_has_appeared() {
+            answer_reopen(&app).await;
+        }
+        #[cfg(target_os = "macos")]
+        crate::platform::app_activation::activate(&app);
+    });
+}
+
+/// Escape in the big chat: one rung down, to the floating chat.
+///
+/// Returns whether it stepped. Running work comes off the stack first, and the
+/// stop key's monitor is already handling that press, so with anything to stop
+/// this does nothing and the next press steps down.
+#[tauri::command]
+pub async fn escape_main_window(app: AppHandle) -> Result<bool, String> {
+    if crate::commands::escape_key_coordinator::something_to_stop(&app).await {
+        return Ok(false);
+    }
+    close_main_window(app.clone()).await?;
+    show_bar(&app);
+    emit_ladder(&app, constants::ui::ladder_steps::FLOATING);
+    Ok(true)
+}
+
+/// Escape on the idle bar: the last rung. Juno leaves the screen; the Dock or
+/// tray icon brings her back.
+#[tauri::command]
+pub async fn hide_floating_bar(app: AppHandle) -> Result<(), String> {
+    // Put away by the person: not one for `bar_presence` to put away later.
+    crate::bar_presence::forget();
+    WindowManager::hide_window(&app, window_labels::FLOATING_BAR).await
+}
+
 /// Window management operations
 pub struct WindowManager;
 
@@ -306,35 +434,62 @@ impl WindowManager {
     }
 }
 
-/// Handle window menu events
-pub async fn handle_window_menu_event(app: &AppHandle, event_id: &str) {
-    match event_id {
-        constants::app_menu_ids::MINIMIZE => {
-            info!("[Menu] Minimize menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::MINIMIZE_WINDOW_REQUESTED, ()) {
-                error!("[Menu] Failed to emit minimize event: {}", e);
-            }
+/// How many times one window's page is reloaded after its web process dies,
+/// inside [`RELOAD_WINDOW`]. A page that dies on every load would otherwise
+/// reload for as long as Juno runs.
+const RELOADS_PER_WINDOW: usize = 5;
+const RELOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+static RELOADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record a reload at `now` and say whether it is within budget.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reload_allowed(history: &mut Vec<std::time::Instant>, now: std::time::Instant) -> bool {
+    history.retain(|at| now.duration_since(*at) < RELOAD_WINDOW);
+    if history.len() >= RELOADS_PER_WINDOW {
+        return false;
+    }
+    history.push(now);
+    true
+}
+
+/// A window's web process ended (a crash, or macOS reclaiming memory): load
+/// its page again. Without this the window stays blank until Juno is
+/// relaunched, because wry answers the callback itself and WebKit then leaves
+/// the page dead. The bar is also put back on screen at once, rather than
+/// waiting out the startup fallback.
+#[cfg(target_os = "macos")]
+pub fn recover_terminated_webview(webview: &tauri::Webview) {
+    let label = webview.label().to_string();
+    let allowed = {
+        let mut reloads = match RELOADS.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        reload_allowed(
+            reloads.entry(label.clone()).or_default(),
+            std::time::Instant::now(),
+        )
+    };
+    if allowed {
+        warn!(
+            "[Webview] The {} window's web process ended; reloading it",
+            label
+        );
+        if let Err(e) = webview.reload() {
+            warn!("Could not reload the {} window: {}", label, e);
         }
-        constants::app_menu_ids::ZOOM => {
-            info!("[Menu] Zoom menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::ZOOM_WINDOW_REQUESTED, ()) {
-                error!("[Menu] Failed to emit zoom event: {}", e);
-            }
-        }
-        constants::app_menu_ids::BRING_ALL_TO_FRONT => {
-            info!("[Menu] Bring All to Front menu item clicked");
-            // This is handled automatically by macOS for most cases
-            info!("[Menu] Bring All to Front executed");
-        }
-        constants::app_menu_ids::TOGGLE_FULLSCREEN => {
-            info!("[Menu] Toggle Fullscreen menu item clicked");
-            if let Err(e) = app.emit(constants::events::menu::TOGGLE_FULLSCREEN_REQUESTED, ()) {
-                error!("[Menu] Failed to emit toggle fullscreen event: {}", e);
-            }
-        }
-        _ => {
-            info!("[Menu] Unhandled window menu event: {:?}", event_id);
-        }
+    } else {
+        warn!(
+            "[Webview] The {} window's web process keeps ending; not reloading it again",
+            label
+        );
+    }
+    if label == window_labels::FLOATING_BAR {
+        crate::intro::show_bar_with_reveal(webview.app_handle());
     }
 }
 
@@ -538,6 +693,20 @@ async fn put_away_for_onboarding(app: &AppHandle) {
 /// Put back what [`open_onboarding_window`] took away. Safe to call twice: the
 /// close command and the window's destruction both land here.
 pub async fn restore_after_onboarding(app: &AppHandle) {
+    // Setup is the only thing that wants permissions polled every second, so
+    // setup going away is what stops it. This used to be a React cleanup in
+    // Onboarding.tsx, which never ran: every way out of onboarding destroys
+    // the webview (the close command, Cmd+W, the red X), and React flushes
+    // effect cleanups on unmount, not on page teardown. So the 1s tick — four
+    // TCC round trips with the cache deliberately invalidated each time —
+    // outlived setup and ran for the rest of the process's life (LAC-2070).
+    // The poll is Rust's, so its lifetime is Rust's.
+    if let Err(e) = crate::commands::permissions::stop_permissions_monitoring().await {
+        warn!(
+            "Could not stop permissions monitoring after onboarding: {}",
+            e
+        );
+    }
     if ONBOARDING_ISOLATED.swap(false, std::sync::atomic::Ordering::SeqCst) {
         restore_dock_after_onboarding(app).await;
     }
@@ -614,11 +783,28 @@ pub fn bring_onboarding_forward(app: &AppHandle) {
 /// the same thing twice. The bar collapses to its idle pill rather than
 /// hiding, which keeps the hotkey and the mic reachable while the big window
 /// is up.
+///
+/// The Island holds the big chat itself, so with it on screen this opens the
+/// Island's large chat instead. Every route to the window comes through here
+/// (the bar, the Dock, the tray, Escape's ladder, onboarding's restore), which
+/// is what makes this the one place that decision lives.
 #[tauri::command]
 pub async fn open_main_window(app: AppHandle) -> Result<(), String> {
+    if bar_owns_full_chat(&app) {
+        show_bar(&app);
+        emit_ladder(&app, constants::ui::ladder_steps::FULL);
+        return Ok(());
+    }
     WindowManager::create_or_show_window(&app, window_labels::MAIN).await?;
     announce_main_window(&app, true);
     Ok(())
+}
+
+/// Whether the look on screen holds the big chat itself, leaving no place for
+/// the full-size chat window.
+pub fn bar_owns_full_chat(app: &AppHandle) -> bool {
+    let config = crate::commands::ui_commands::bar_config_now(app);
+    constants::ui::bar_appearances::owns_full_chat(&config.bar_appearance)
 }
 
 /// Put the full-size chat window away and give the conversation back to the bar.
@@ -647,8 +833,12 @@ pub fn announce_main_window(app: &AppHandle, open: bool) {
     // and the bar show the same conversation, so an idle bar belongs behind it.
     if open {
         crate::bar_stacking::note_front(app, window_labels::MAIN);
-        // The bar already knows how to put its pane away.
-        if let Err(e) = app.emit(constants::events::bar::DISMISS_PANE, ()) {
+        // The bar already knows how to put its pane away. The reason tells it
+        // this was not a typed Escape, so it never walks on to hiding the bar.
+        if let Err(e) = app.emit(
+            constants::events::bar::DISMISS_PANE,
+            serde_json::json!({ "reason": "main_window" }),
+        ) {
             warn!("Could not tell the bar to dismiss its pane: {}", e);
         }
     } else {
@@ -693,6 +883,56 @@ mod tests {
             serde_json::from_str(raw).expect("tauri.conf.json is not valid JSON");
         serde_json::from_value(value["app"]["windows"].clone())
             .expect("app.windows in tauri.conf.json does not parse as Tauri window configs")
+    }
+
+    #[test]
+    fn a_page_that_keeps_dying_stops_being_reloaded_until_the_window_passes() {
+        let start = std::time::Instant::now();
+        let mut history = Vec::new();
+        for i in 0..RELOADS_PER_WINDOW {
+            let at = start + std::time::Duration::from_secs(i as u64);
+            assert!(reload_allowed(&mut history, at), "reload {i} is in budget");
+        }
+        let soon = start + std::time::Duration::from_secs(RELOADS_PER_WINDOW as u64);
+        assert!(!reload_allowed(&mut history, soon), "budget is spent");
+        // A page that died once a long time ago is not a crash loop.
+        let later =
+            start + RELOAD_WINDOW + std::time::Duration::from_secs(RELOADS_PER_WINDOW as u64);
+        assert!(reload_allowed(&mut history, later));
+    }
+
+    #[test]
+    fn the_process_terminate_hook_recovers_every_window_not_only_the_bar() {
+        let lib = include_str!("lib.rs");
+        let hook = lib
+            .split_once("on_web_content_process_terminate(")
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once("});"))
+            .map(|(body, _)| body)
+            .expect("lib.rs installs the hook");
+        assert!(hook.contains("recover_terminated_webview"));
+        assert!(
+            !hook.contains("FLOATING_BAR"),
+            "a label check in the hook leaves every other window blank after a crash"
+        );
+    }
+
+    #[test]
+    fn the_icons_climb_one_rung_at_a_time() {
+        assert_eq!(
+            climb_step(ChatSurface::BarPane, false),
+            Climb::ShowBarWithComposer
+        );
+        assert_eq!(climb_step(ChatSurface::BarPane, true), Climb::BarNext);
+        assert_eq!(
+            climb_step(ChatSurface::MainWindow { frontmost: false }, true),
+            Climb::BringMainForward
+        );
+        // The top rung: a click never puts the big chat away.
+        assert_eq!(
+            climb_step(ChatSurface::MainWindow { frontmost: true }, false),
+            Climb::Stay
+        );
     }
 
     #[test]
@@ -813,6 +1053,18 @@ mod tests {
     }
 
     #[test]
+    fn the_floating_panel_declares_its_own_window_flags() {
+        // The panel's page used to set these over IPC, which its capability
+        // refused (LAC-9349). The declared config is the only place now.
+        let windows = declared_windows();
+        let panel = find_declared_window(&windows, window_labels::FLOATING_PANEL)
+            .expect("floating panel should be declared");
+        assert!(panel.always_on_top);
+        assert!(panel.skip_taskbar);
+        assert!(!panel.resizable);
+    }
+
+    #[test]
     fn onboarding_is_not_always_on_top() {
         // It would cover System Settings while a permission is being granted.
         // Juno joins the Dock instead, and comes forward when spoken to.
@@ -820,5 +1072,28 @@ mod tests {
         let onboarding = find_declared_window(&windows, window_labels::ONBOARDING)
             .expect("onboarding window should be declared");
         assert!(!onboarding.always_on_top);
+    }
+
+    /// Setup's 1s permission poll belongs to Rust, so it has to die with setup.
+    /// It was stopped only from a React cleanup that window teardown never runs,
+    /// so it outlived onboarding and polled TCC once a second for the rest of
+    /// the process's life (LAC-2070). Both ways out of onboarding — the close
+    /// command and `WindowEvent::Destroyed` — land in `restore_after_onboarding`,
+    /// so that is the one place the stop can live.
+    #[test]
+    fn leaving_onboarding_stops_the_permission_poll() {
+        let source = include_str!("window_management.rs");
+        let body = source
+            .split_once("pub async fn restore_after_onboarding")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("restore_after_onboarding should still exist");
+        assert!(
+            body.contains("stop_permissions_monitoring"),
+            "restore_after_onboarding must stop the permissions poll. Without it \
+             the 1s tick started for onboarding auto-advance runs forever, \
+             because the React cleanup that used to own this never fires on \
+             window teardown."
+        );
     }
 }

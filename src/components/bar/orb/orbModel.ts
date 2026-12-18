@@ -1,4 +1,5 @@
 import { UI } from "@/lib/constants.generated";
+import { turnActivityFields } from "@/lib/stepActivity";
 import type { ChatMessage } from "@/types/chat";
 
 /**
@@ -406,6 +407,13 @@ export interface Turn {
   answer: ChatMessage | null;
   approval: ChatMessage | null;
   runningTool: string | null;
+  /** When the running step's request arrived, for its clock. */
+  startedAt: number | null;
+  /** "Thought for Ns", between the thinking and the first step. */
+  lastThought: string | null;
+  /** A step that failed with nothing started after it. */
+  failedTool: string | null;
+  failedAt: number | null;
   /** Tool calls that have finished, so the orb can quicken. */
   stepsDone: number;
 }
@@ -422,7 +430,6 @@ export function latestTurn(messages: ChatMessage[]): Turn {
   const question = start >= 0 ? messages[start].content : "";
   let answer: ChatMessage | null = null;
   let approval: ChatMessage | null = null;
-  let runningTool: string | null = null;
   let stepsDone = 0;
   for (let i = start + 1; i < messages.length; i += 1) {
     const m = messages[i];
@@ -432,15 +439,12 @@ export function latestTurn(messages: ChatMessage[]): Turn {
     } else if (m.role === "tool_call_request") {
       if (m.approval_state === "pending") {
         approval = m;
-      } else if (m.success === undefined && m.approval_state !== "denied") {
-        runningTool = m.content || m.tool_name || null;
-      } else {
-        runningTool = null;
-        if (m.success !== undefined) stepsDone += 1;
+      } else if (m.success !== undefined) {
+        stepsDone += 1;
       }
     }
   }
-  return { question, answer, approval, runningTool, stepsDone };
+  return { question, answer, approval, ...turnActivityFields(messages, start), stepsDone };
 }
 
 /** A stable identity for an answer, so a new one can be told from growth of the old. */
