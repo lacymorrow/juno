@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.352] - 2026-12-18
+
+### Added
+
+- **computer-use:** scroll an off-screen element into view once, never click under a sheet (LAC-9304) (#1157) (a49188be)
+
+### Fixed
+
+- **agent:** show the reply from a provider that does not stream (LAC-10463) (#1279) (7fca3691)
+
 ## [0.8.351] - 2026-12-18
 
 ### Fixed
@@ -2320,7 +2330,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.351...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.352...HEAD
+[0.8.352]: https://github.com/lacymorrow/juno/compare/cua-v0.8.351...v0.8.352
 [0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
 [0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
 [0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
