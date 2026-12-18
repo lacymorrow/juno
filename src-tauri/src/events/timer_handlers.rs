@@ -216,8 +216,8 @@ impl TimerEventHandler {
     /// Main handler for timer-expired events
     pub async fn handle_timer_expired(&self, timer_data: TimerTask) -> Result<(), TimerEventError> {
         info!(
-            "Processing timer-expired event: {} - {}",
-            timer_data.id, timer_data.description
+            "Processing timer-expired event: {}",
+            timer_data.id
         );
 
         // Check rate limit
@@ -266,7 +266,7 @@ impl TimerEventHandler {
         // 4. Execute based on strategy
         match strategy {
             TimerHandlingStrategy::ExecuteImmediately => {
-                self.restart_agent_with_context(&timer_data.context, &timer_data.description)
+                self.restart_agent_with_context(&timer_data.id, &timer_data.context, &timer_data.description)
                     .await?;
             }
             TimerHandlingStrategy::QueueForLater | TimerHandlingStrategy::QueueWithPriority => {
@@ -277,7 +277,7 @@ impl TimerEventHandler {
             }
             TimerHandlingStrategy::EvaluateContext => {
                 // Additional context evaluation logic would go here
-                self.restart_agent_with_context(&timer_data.context, &timer_data.description)
+                self.restart_agent_with_context(&timer_data.id, &timer_data.context, &timer_data.description)
                     .await?;
             }
             TimerHandlingStrategy::DiscardExpired => {
@@ -405,10 +405,13 @@ impl TimerEventHandler {
     /// Restart agent with provided context
     async fn restart_agent_with_context(
         &self,
+        timer_id: &str,
         context: &Value,
         description: &str,
     ) -> Result<(), TimerEventError> {
-        info!("Restarting agent with timer context: {}", description);
+        // Id, not the text: the description is the person's own words and the
+        // log is pasted into public bug reports.
+        info!("Restarting agent with context of timer {}", timer_id);
 
         // Extract query from context or use description as fallback
         let query = context
@@ -493,7 +496,7 @@ impl TimerEventHandler {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Restart with timer context
-        self.restart_agent_with_context(&timer_data.context, &timer_data.description)
+        self.restart_agent_with_context(&timer_data.id, &timer_data.context, &timer_data.description)
             .await
     }
 
