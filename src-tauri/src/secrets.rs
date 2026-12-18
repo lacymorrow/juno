@@ -1,5 +1,6 @@
-//! Juno's secrets: the AI provider keys, the voice engines' account keys and
-//! the cloud device key.
+//! Juno's secrets: the AI provider keys, the voice engines' account keys, the
+//! cloud device key, and the credentials an MCP integration is connected with
+//! (one static header value or one OAuth token set per server, LAC-4210).
 //!
 //! They live in the OS credential store (the Keychain on macOS, Credential
 //! Manager on Windows) through the `keyring` crate, and nowhere else: not in
@@ -40,6 +41,13 @@ pub enum Secret {
     Replicate,
     /// The key this device signs its cloud connection with.
     CloudDevice,
+    /// A static header value for an HTTP MCP server, named by the account a
+    /// `keychain:{account}` header reference points at.
+    McpHeader(String),
+    /// The OAuth token set `mcp_oauth` keeps for one MCP server, named by the
+    /// server id. A refresh token for someone's Gmail, so never the settings
+    /// file.
+    McpOAuth(String),
 }
 
 /// The providers that take a key. The CLIs carry their own sign-in.
@@ -52,7 +60,10 @@ const KEYED_PROVIDERS: [Provider; 5] = [
 ];
 
 impl Secret {
-    /// Every secret, for loading at launch and for Reset.
+    /// Every secret that exists before anything has run, for loading at
+    /// launch and for Reset. The MCP variants are deliberately absent: one is
+    /// created per server when someone connects it, so there is no list of
+    /// them to read at launch. They come in through [`read`] instead.
     pub fn all() -> Vec<Secret> {
         let mut all: Vec<Secret> = KEYED_PROVIDERS.into_iter().map(Secret::Provider).collect();
         all.extend([Secret::ElevenLabs, Secret::Replicate, Secret::CloudDevice]);
@@ -74,6 +85,8 @@ impl Secret {
             Secret::ElevenLabs => "voice.elevenlabs".to_string(),
             Secret::Replicate => "voice.replicate".to_string(),
             Secret::CloudDevice => "cloud.device".to_string(),
+            Secret::McpHeader(account) => format!("mcp.header.{}", account),
+            Secret::McpOAuth(server_id) => format!("mcp.oauth.{}", server_id),
         }
     }
 }
@@ -222,6 +235,31 @@ impl Vault {
             .cloned()
     }
 
+    /// A secret outside [`Secret::all`], so the launch read could not have
+    /// enumerated it. Reaches the store on the first ask and caches the
+    /// answer, leaving every later read a map lookup like the rest. Blocks.
+    ///
+    /// `changing` is held across the store read *and* the cache write:
+    /// check-lock-recheck, because a delete landing between the two would
+    /// otherwise be undone by the insert.
+    fn read_through(&self, secret: &Secret) -> Result<Option<String>, String> {
+        if let Some(value) = self.get(secret) {
+            return Ok(Some(value));
+        }
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(value) = self.get(secret) {
+            return Ok(Some(value));
+        }
+        let Some(stored) = self.store.read(&secret.account())? else {
+            return Ok(None);
+        };
+        let Some(value) = usable(&stored) else {
+            return Ok(None);
+        };
+        self.cache_mut().insert(secret.clone(), value.clone());
+        Ok(Some(value))
+    }
+
     fn provider_key(&self, provider: &Provider) -> Option<String> {
         self.get(&Secret::Provider(provider.clone()))
             .or_else(|| match provider {
@@ -311,9 +349,36 @@ pub async fn delete_all() -> Result<(), String> {
     blocking(|| VAULT.delete_all()).await
 }
 
-async fn blocking<F>(work: F) -> Result<(), String>
+/// The saved value of a secret created while the app runs rather than
+/// enumerated at launch: one MCP server's header value or token set. The first
+/// read of each reaches the credential store, which is why this is async where
+/// [`get`] is a cache lookup. `Ok(None)` is "nothing stored", an ordinary
+/// state and not an error.
+pub async fn read(secret: Secret) -> Result<Option<String>, String> {
+    blocking(move || VAULT.read_through(&secret)).await
+}
+
+/// The marker an `MCPServerConfig` header value uses to say "the real value is
+/// in the credential store, under this account".
+pub const KEYCHAIN_VALUE_PREFIX: &str = "keychain:";
+
+/// Resolve an MCP header value: a literal passes through, and a
+/// `keychain:{account}` reference is read from the store. A dangling reference
+/// is an error rather than an empty header, because an empty credential header
+/// produces a 401 that reads like the server's fault.
+pub async fn resolve_header_value(value: &str) -> Result<String, String> {
+    match value.strip_prefix(KEYCHAIN_VALUE_PREFIX) {
+        None => Ok(value.to_string()),
+        Some(account) => read(Secret::McpHeader(account.to_string()))
+            .await?
+            .ok_or_else(|| format!("No credential stored for header reference '{}'", account)),
+    }
+}
+
+async fn blocking<F, T>(work: F) -> Result<T, String>
 where
-    F: FnOnce() -> Result<(), String> + Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
 {
     tokio::task::spawn_blocking(work)
         .await
@@ -426,5 +491,86 @@ mod tests {
         let accounts: std::collections::HashSet<String> =
             Secret::all().iter().map(Secret::account).collect();
         assert_eq!(accounts.len(), Secret::all().len());
+    }
+
+    /// LAC-4210: an MCP secret is created when someone connects a server, long
+    /// after the launch read, so it is deliberately absent from
+    /// [`Secret::all`] and the cache never held it. A read still has to find
+    /// it, or a connected app reads as disconnected on every restart.
+    #[test]
+    fn an_mcp_secret_reads_through_the_cache_it_was_never_loaded_into() {
+        let token = Secret::McpOAuth("composio".to_string());
+        let vault = vault_with(&[(&token, "{\"refresh_token\":\"r\"}")]);
+
+        assert!(!Secret::all().contains(&token));
+        assert_eq!(vault.get(&token), None);
+
+        assert_eq!(
+            vault.read_through(&token).expect("reads the store"),
+            Some("{\"refresh_token\":\"r\"}".to_string())
+        );
+        // Cached from then on, so a refresh is not a Keychain prompt per turn.
+        assert_eq!(
+            vault.get(&token).as_deref(),
+            Some("{\"refresh_token\":\"r\"}")
+        );
+
+        // Nothing stored is an ordinary answer, not an error.
+        assert_eq!(
+            vault
+                .read_through(&Secret::McpOAuth("never-connected".to_string()))
+                .expect("reads the store"),
+            None
+        );
+    }
+
+    /// Disconnect deletes the token set. The read-through cache has to go with
+    /// it, or a disconnected app keeps answering with the token it was
+    /// disconnected from until the app restarts.
+    #[test]
+    fn deleting_an_mcp_secret_clears_what_a_read_had_cached() {
+        let token = Secret::McpOAuth("composio".to_string());
+        let vault = vault_with(&[(&token, "tokens")]);
+        assert!(vault.read_through(&token).expect("reads").is_some());
+
+        vault.delete(&token).expect("deletes");
+
+        assert_eq!(vault.get(&token), None);
+        assert_eq!(vault.read_through(&token).expect("reads"), None);
+        assert_eq!(vault.store.read(&token.account()).expect("reads"), None);
+    }
+
+    /// The account names are a contract with what is already in someone's
+    /// credential store: renaming one orphans their connection silently, and a
+    /// header value and a token set for one server must not collide.
+    #[test]
+    fn mcp_accounts_are_namespaced_by_kind_and_by_server() {
+        assert_eq!(
+            Secret::McpOAuth("composio".to_string()).account(),
+            "mcp.oauth.composio"
+        );
+        assert_eq!(
+            Secret::McpHeader("composio".to_string()).account(),
+            "mcp.header.composio"
+        );
+        assert_ne!(
+            Secret::McpOAuth("x".to_string()).account(),
+            Secret::McpHeader("x".to_string()).account()
+        );
+    }
+
+    /// A header value that is not a reference is not a store lookup, so the
+    /// common case never waits on the credential store. A reference to nothing
+    /// is an error rather than an empty header, because an empty credential
+    /// header produces a 401 that reads like the server's fault.
+    #[tokio::test]
+    async fn a_literal_header_value_passes_straight_through() {
+        assert_eq!(
+            resolve_header_value("plain-value")
+                .await
+                .expect("a literal resolves"),
+            "plain-value"
+        );
+        assert!(resolve_header_value("keychain:never-stored").await.is_err());
     }
 }
