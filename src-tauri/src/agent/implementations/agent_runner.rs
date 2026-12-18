@@ -12,6 +12,7 @@ use crate::agent::core::{
     Role, // Removed ToolCall, ToolResult
 };
 // use crate::agent::tool_logger; // Added for logging
+use crate::agent::context_overflow::ContextOverflow;
 use crate::agent::tools::permission_policy::ApprovalOutcome;
 use crate::agent::traits::{AgentBrain, AgentRunnable, MemoryManager, ToolProvider};
 use crate::constants::events;
@@ -492,6 +493,19 @@ where
         );
         self.state = new_state;
         // TODO: Emit state change events if needed (e.g., for UI updates)
+    }
+
+    /// The one way a turn ends on a context overflow, so both give-up paths
+    /// report the same state and the same error (review of #1287). `why` says
+    /// which path it was; the numbers come from the provider's own refusal.
+    async fn give_up_on_overflow(&mut self, overflow: ContextOverflow, why: &str) -> AgentError {
+        log::error!(
+            "Provider refused the conversation as too long ({}); {why}, ending the turn",
+            overflow.describe()
+        );
+        self.transition_state(AgentState::Failed("Context window exceeded".to_string()))
+            .await;
+        AgentError::ContextTooLong(overflow)
     }
 
     /// Enhanced tool execution with intelligent batching support
@@ -1894,15 +1908,9 @@ where
                     // generic failure and every retry fails identically
                     // (LAC-10493).
                     if shed_for_overflow {
-                        log::error!(
-                            "Provider refused the conversation as too long again after shedding ({}); ending the turn",
-                            overflow.describe()
-                        );
-                        self.transition_state(AgentState::Failed(
-                            "Context window exceeded".to_string(),
-                        ))
-                        .await;
-                        return Err(AgentError::ContextTooLong(overflow));
+                        return Err(self
+                            .give_up_on_overflow(overflow, "refused again after shedding")
+                            .await);
                     }
                     shed_for_overflow = true;
 
@@ -1911,15 +1919,9 @@ where
                         mem.shed_for_context_overflow().await?
                     };
                     if !shed {
-                        log::error!(
-                            "Provider refused the conversation as too long ({}) and there is nothing to shed; ending the turn",
-                            overflow.describe()
-                        );
-                        self.transition_state(AgentState::Failed(
-                            "Context window exceeded".to_string(),
-                        ))
-                        .await;
-                        return Err(AgentError::ContextTooLong(overflow));
+                        return Err(self
+                            .give_up_on_overflow(overflow, "nothing left to shed")
+                            .await);
                     }
 
                     self.announce_context_shed();
@@ -3138,14 +3140,28 @@ mod batch_halt_tests {
             branch.contains("self.announce_context_shed()"),
             "the person is not told the earlier conversation was dropped"
         );
-        // Both give-up paths end the turn on the overflow, never on Juno's
-        // generic failure: `anthropic.rs` keys the plain line off this variant.
+        // Both give-up paths leave through the one helper, which is what ends
+        // the turn on the overflow rather than on Juno's generic failure:
+        // `anthropic.rs` keys the plain line off this variant.
         assert_eq!(
-            branch
-                .matches("return Err(AgentError::ContextTooLong(overflow));")
-                .count(),
+            branch.matches("give_up_on_overflow(").count(),
             2,
             "a give-up path reports something other than the overflow"
+        );
+
+        // And the helper is what carries the variant, so read its body too:
+        // the assertion above would otherwise pass against a helper that
+        // reported Juno's generic failure instead.
+        let (_, helper) = source
+            .split_once("async fn give_up_on_overflow(")
+            .expect("the overflow give-up helper is gone");
+        let helper = helper
+            .split_once("\n    }")
+            .map(|(before, _)| before)
+            .expect("the helper no longer ends where it used to");
+        assert!(
+            helper.contains("AgentState::Failed") && helper.contains("ContextTooLong"),
+            "the give-up helper no longer ends the turn on the overflow"
         );
     }
 

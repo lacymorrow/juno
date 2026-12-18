@@ -74,26 +74,29 @@ impl ContextOverflow {
     ///
     /// `body` is the raw response body. Anthropic and Copilot wrap the message
     /// in `{"error":{"type":..,"message":..}}`; a gateway in front of either
-    /// may not, so a 400 whose body is not that envelope is still scanned for
-    /// the same phrases. Nothing but a 400 is ever read as an overflow.
+    /// may put it at `message` instead, or send plain text. Those are the only
+    /// three places read: a body that parses as JSON and states no error of
+    /// its own is not an overflow, however its echoed content reads. Nothing
+    /// but a 400 is ever read as an overflow.
     pub fn from_http(status: u16, body: &str) -> Option<Self> {
         if status != 400 {
             return None;
         }
 
-        let envelope = serde_json::from_str::<serde_json::Value>(body).ok();
-        let message = envelope
-            .as_ref()
-            .and_then(|value| {
-                // Only the documented envelope counts as a message. A body
-                // that parses as JSON but carries no `error.message` falls
-                // back to the raw text below.
-                value
-                    .pointer("/error/message")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| body.to_string());
+        // A body that parses as JSON is read only at the places a provider
+        // states its own error, never scanned whole: a 400 can echo request
+        // content back (a tool description, a quoted argument), and a request
+        // that merely talks about a long prompt must not read as one.
+        // Unparseable bodies have no such structure, so there the raw text is
+        // all there is.
+        let message = match serde_json::from_str::<serde_json::Value>(body) {
+            Ok(value) => value
+                .pointer("/error/message")
+                .or_else(|| value.pointer("/message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)?,
+            Err(_) => body.to_string(),
+        };
 
         let lowered = message.to_lowercase();
         if !OVERFLOW_PHRASES
@@ -181,6 +184,31 @@ mod tests {
         ] {
             assert!(ContextOverflow::from_http(400, body).is_none(), "{body}");
         }
+    }
+
+    /// A 400 can quote the request back. The phrase sitting in echoed content
+    /// is the request's own words, not the provider's verdict on it, so only
+    /// the places a provider states its error are read (review of #1287).
+    #[test]
+    fn an_echoed_request_body_is_not_the_providers_verdict() {
+        for body in [
+            // The complaint is a schema fault; the phrase is in the echo.
+            r#"{"error":{"type":"invalid_request_error","message":"tools.0.custom.input_schema: Extra inputs are not permitted","request":{"system":"Tell the person when the prompt is too long: 1073260 tokens > 1000000 maximum"}}}"#,
+            // Parses as JSON, states no error of its own.
+            r#"{"detail":"prompt is too long: 1073260 tokens > 1000000 maximum"}"#,
+            r#"{}"#,
+        ] {
+            assert!(ContextOverflow::from_http(400, body).is_none(), "{body}");
+        }
+    }
+
+    /// A gateway that wraps the refusal at the top level still counts: it is
+    /// the gateway's own statement, not an echo of what was sent.
+    #[test]
+    fn a_top_level_message_counts_as_the_providers_own() {
+        let body = r#"{"message":"prompt is too long: 1073260 tokens > 1000000 maximum"}"#;
+        let overflow = ContextOverflow::from_http(400, body).expect("an overflow");
+        assert_eq!(overflow.tokens, Some(1_073_260));
     }
 
     /// Only a 400 is an overflow. A person asking Juno about the phrase, or a

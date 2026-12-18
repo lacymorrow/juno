@@ -1695,6 +1695,14 @@ impl MemoryManager for AdvancedMemoryManager {
         // results carrying screenshots and file bodies are what overflow.
         messages.truncate(1);
         let after = messages.len();
+        // What the kept question still carries, so a retry that is refused
+        // again is diagnosable from the log rather than from a guess: images
+        // are the one thing on it that a shed cannot shrink.
+        let kept_images = messages
+            .first()
+            .and_then(|m| m.images.as_deref().map(<[String]>::len))
+            .unwrap_or(0);
+        let kept_chars = messages.first().map_or(0, |m| m.content.len());
         drop(messages);
 
         // The assistant turns that owned these are gone, so nothing is pending.
@@ -1708,10 +1716,12 @@ impl MemoryManager for AdvancedMemoryManager {
         }
 
         log::warn!(
-            "Memory: shed {} of {} messages after the provider refused the conversation as too long; kept {} (the person's last question)",
+            "Memory: shed {} of {} messages after the provider refused the conversation as too long; kept {} (the person's last question: {} chars, {} image(s))",
             before - after,
             before,
-            after
+            after,
+            kept_chars,
+            kept_images
         );
 
         Ok(true)
