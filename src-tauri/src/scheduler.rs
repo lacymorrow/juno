@@ -611,8 +611,7 @@ fn skip_if_too_late<Z: TimeZone>(automation: &mut ScheduledAutomation, now: u64,
         return false;
     }
     info!(
-        "Skipping missed run of automation '{}' ({}): due {}s ago, grace is {}s",
-        automation.name,
+        "Skipping missed run of automation {}: due {}s ago, grace is {}s",
         automation.id,
         now.saturating_sub(next_run),
         automation.missed_run_grace_secs
@@ -763,20 +762,20 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                 .await?;
                 if let Some(Healed {
                     outcome: MissingNextRun::Disable(note),
-                    name,
+                    name: _,
                     cron,
                 }) = healed
                 {
                     match note {
                         Some(error) => {
                             warn!(
-                                "Disabling automation '{}' with unparseable cron: {}",
-                                name, error
+                                "Disabling automation {} with unparseable cron: {}",
+                                automation.id, error
                             )
                         }
                         None => info!(
-                            "Disabling finished automation '{}': cron '{}' has no occurrences left",
-                            name, cron
+                            "Disabling finished automation {}: cron '{}' has no occurrences left",
+                            automation.id, cron
                         ),
                     }
                 }
@@ -891,8 +890,8 @@ fn report_firing(result: &Result<QueryOutcome, String>, query: &str) -> FireRepo
 /// notification.
 pub async fn fire_automation(app: &AppHandle, automation: &mut ScheduledAutomation) {
     info!(
-        "Firing scheduled automation '{}' ({})",
-        automation.name, automation.id
+        "Firing scheduled automation {}",
+        automation.id
     );
 
     let state = app.state::<crate::state::AppState>();
