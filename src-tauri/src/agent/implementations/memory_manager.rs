@@ -1679,15 +1679,18 @@ impl MemoryManager for AdvancedMemoryManager {
         }
 
         let Some(last_question) = messages.iter().rposition(|m| m.role == Role::User) else {
-            // No person turn to fall back on (a specialist handed work, the
-            // history is tool traffic only). Everything goes.
+            // No person turn to fall back on (a specialist was handed work, so
+            // the history is tool traffic only). This used to clear everything
+            // and report a shed, which sent an *empty* conversation: a second
+            // 400, of a different kind, and a wasted round trip before the
+            // same give-up (review of #1287). There is nothing smaller to ask
+            // with, so say so and let the caller end the turn. The history is
+            // left alone on purpose: the next person message gives a later
+            // shed something to keep.
             log::warn!(
-                "Memory: context overflow with no person message to keep; clearing {before}"
+                "Memory: context overflow with no person message to keep ({before} message(s)); nothing to shed"
             );
-            messages.clear();
-            drop(messages);
-            self.pending_tool_calls.write().await.clear();
-            return Ok(true);
+            return Ok(false);
         };
 
         messages.drain(..last_question);
@@ -2066,6 +2069,37 @@ mod tests {
     async fn an_empty_conversation_sheds_nothing() {
         let mut memory = AdvancedMemoryManager::new();
         assert!(!memory.shed_for_context_overflow().await.expect("shed"));
+    }
+
+    /// Tool traffic with no person turn (a specialist handed work). There is
+    /// nothing to fall back to, so this reports `false` and the caller ends
+    /// the turn. It used to clear the history and report `true`, which sent an
+    /// empty conversation: a second 400 of a different kind, and a wasted
+    /// round trip before the same give-up (review of #1287).
+    #[tokio::test]
+    async fn tool_traffic_with_no_question_sheds_nothing_and_keeps_the_history() {
+        let mut memory = AdvancedMemoryManager::new();
+        for id in ["call-1", "call-2"] {
+            memory
+                .add_message(assistant_with_tool_call(id))
+                .await
+                .expect("add");
+            memory
+                .add_message(tool_result(id, "a screenshot"))
+                .await
+                .expect("add");
+        }
+        let before = memory.get_messages().await.expect("messages").len();
+
+        assert!(
+            !memory.shed_for_context_overflow().await.expect("shed"),
+            "reporting a shed here costs a round trip on an empty conversation"
+        );
+        assert_eq!(
+            memory.get_messages().await.expect("messages").len(),
+            before,
+            "nothing was shed, so nothing should have been dropped either"
+        );
     }
 
     /// Attached pictures reach the wire as their own image blocks, so leaving

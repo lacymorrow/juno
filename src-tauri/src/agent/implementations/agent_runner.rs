@@ -158,6 +158,14 @@ where
     brain: Arc<dyn AgentBrain + Send + Sync>, // Use trait object directly
     max_steps: u32,
     current_step: u32,
+    /// Whether this turn has executed a tool batch yet.
+    ///
+    /// Read only by the context-overflow recovery, which must not shed the
+    /// history once the turn has acted: the shed drops the record of what was
+    /// done, and the retry would start the task over (review of #1287). Set
+    /// the moment a non-empty batch is committed to, not when it finishes, so
+    /// a batch that half ran still counts. Reset per `run`.
+    tools_ran_this_turn: bool,
     app_handle: Arc<AppHandle>, // Added AppHandle for logging
     /// Parallel-session registry row this run belongs to, when session
     /// tracking is active. Lets the approval wait surface `NeedsInput` in
@@ -216,6 +224,41 @@ const LIVENESS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 pub const CONTEXT_SHED_NOTICE: &str =
     "This chat got too long for the model to read, so I'm starting again from your last message.";
 
+/// What a turn does when the provider refuses the conversation as too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverflowNext {
+    /// Drop the history back to the person's question and ask once more.
+    ShedAndRetry,
+    /// Already shed once this run, so nothing smaller is left to send.
+    RefusedAfterShedding,
+    /// Tools have already run this turn. Shedding drops the record of what
+    /// they did, so a retry would start the task over and could do it twice.
+    WouldRepeatWork,
+}
+
+/// The decision behind the run loop's overflow recovery, as a pure function so
+/// it can be tested without an `AppHandle` (review of #1287).
+///
+/// `tools_ran` is the safety gate, and it is the important one. The shed keeps
+/// only the person's last question, which drops every record of what this turn
+/// already did. If the turn has sent an email, written a file or submitted a
+/// form, restarting from the question invites the model to do it again. Those
+/// actions are not ours to repeat silently, so a turn that has already acted
+/// ends on the plain line instead. Nothing is lost that was not lost anyway:
+/// before this fix that turn died in Juno's generic failure.
+///
+/// The reported bug is unaffected. There the conversation outgrew the model on
+/// a fresh question, before any tool ran, which is exactly `ShedAndRetry`.
+pub(crate) const fn overflow_next(already_shed: bool, tools_ran: bool) -> OverflowNext {
+    if already_shed {
+        OverflowNext::RefusedAfterShedding
+    } else if tools_ran {
+        OverflowNext::WouldRepeatWork
+    } else {
+        OverflowNext::ShedAndRetry
+    }
+}
+
 impl<M, T> DefaultAgentRunner<M, T>
 where
     M: MemoryManager + Send + Sync + 'static,
@@ -239,6 +282,7 @@ where
             brain: Arc::new(brain),
             max_steps,
             current_step: 0,
+            tools_ran_this_turn: false,
             app_handle: Arc::new(app_handle), // Store AppHandle
             session_id: None,
             pending_images: None,
@@ -267,6 +311,7 @@ where
             brain: Arc::from(brain), // Convert Box to Arc
             max_steps,
             current_step: 0,
+            tools_ran_this_turn: false,
             app_handle: Arc::new(app_handle), // Store AppHandle
             session_id: None,
             pending_images: None,
@@ -1759,6 +1804,9 @@ where
 
         self.transition_state(AgentState::Thinking).await;
         self.current_step = 0;
+        // A fresh turn has done nothing yet, so an overflow on its first step
+        // is safe to shed and retry.
+        self.tools_ran_this_turn = false;
         log::info!(
             "DefaultAgentRunner::run starting loop. current_step reset to: {}, max_steps: {}",
             self.current_step,
@@ -1907,10 +1955,21 @@ where
                     // ask once more. Without this the turn ends in Juno's
                     // generic failure and every retry fails identically
                     // (LAC-10493).
-                    if shed_for_overflow {
-                        return Err(self
-                            .give_up_on_overflow(overflow, "refused again after shedding")
-                            .await);
+                    match overflow_next(shed_for_overflow, self.tools_ran_this_turn) {
+                        OverflowNext::RefusedAfterShedding => {
+                            return Err(self
+                                .give_up_on_overflow(overflow, "refused again after shedding")
+                                .await);
+                        }
+                        OverflowNext::WouldRepeatWork => {
+                            return Err(self
+                                .give_up_on_overflow(
+                                    overflow,
+                                    "this turn has already run tools, so shedding could repeat them",
+                                )
+                                .await);
+                        }
+                        OverflowNext::ShedAndRetry => {}
                     }
                     shed_for_overflow = true;
 
@@ -2059,6 +2118,12 @@ where
                     log::warn!("ExecuteTool action received with empty tool call list. Switching to Think.");
                     return Ok(AgentAction::Think); // Return Think if no tools to call
                 }
+
+                // From here the turn may act on the world, so a later context
+                // overflow must not shed its history and start over. Set
+                // before execution, not after: a batch that half ran has
+                // already had its effect (review of #1287).
+                self.tools_ran_this_turn = true;
 
                 self.transition_state(AgentState::Executing).await;
                 log::info!("Executing {} tool call(s)", tool_calls.len());
@@ -3105,6 +3170,53 @@ mod batch_halt_tests {
         );
     }
 
+    /// The reported bug: the conversation outgrew the model on a fresh
+    /// question, before this turn did anything. That is the one case that
+    /// sheds and asks again.
+    #[test]
+    fn a_fresh_turn_sheds_and_retries() {
+        assert_eq!(overflow_next(false, false), OverflowNext::ShedAndRetry);
+    }
+
+    /// Shedding keeps only the person's question, which drops the record of
+    /// what this turn already did. Restarting from the question could send the
+    /// same email or write the same file a second time, so a turn that has
+    /// acted never retries, however much shedding would save (review of
+    /// #1287). This is the assertion that stops Juno repeating work.
+    #[test]
+    fn a_turn_that_already_ran_tools_is_never_restarted() {
+        assert_eq!(overflow_next(false, true), OverflowNext::WouldRepeatWork);
+        assert_ne!(overflow_next(false, true), OverflowNext::ShedAndRetry);
+    }
+
+    /// One shed per run. A second refusal means nothing smaller is available,
+    /// so asking again is the forever loop this issue is about.
+    #[test]
+    fn a_second_refusal_never_sheds_again() {
+        assert_eq!(
+            overflow_next(true, false),
+            OverflowNext::RefusedAfterShedding
+        );
+        // Having already shed outranks the tool gate: both end the turn, and
+        // the log should say which came first.
+        assert_eq!(
+            overflow_next(true, true),
+            OverflowNext::RefusedAfterShedding
+        );
+    }
+
+    /// Exactly one of the four input pairs retries. Written as a sweep so a
+    /// new input to the decision cannot quietly widen what gets restarted.
+    #[test]
+    fn only_a_fresh_unshed_turn_retries() {
+        let retries: Vec<(bool, bool)> =
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .filter(|&(shed, tools)| overflow_next(shed, tools) == OverflowNext::ShedAndRetry)
+                .collect();
+        assert_eq!(retries, vec![(false, false)]);
+    }
+
     /// **A tripwire, not a behavioural test.** It reads this file's own source
     /// and asserts the recovery branch is still wired, because `run` needs an
     /// `AppHandle` and cannot be driven from a unit test. Same shape as the
@@ -3139,8 +3251,9 @@ mod batch_halt_tests {
             "the overflow arm sheds the history and then never asks again"
         );
         assert!(
-            branch.contains("if shed_for_overflow {"),
-            "nothing stops a second overflow from shedding and retrying forever"
+            branch.contains("overflow_next(shed_for_overflow, self.tools_ran_this_turn)"),
+            "the arm no longer asks overflow_next, so a second overflow can shed and retry \
+             forever, or a turn that already ran tools can be restarted and repeat them"
         );
         assert!(
             branch.contains("if !shed {"),
@@ -3155,7 +3268,7 @@ mod batch_halt_tests {
         // `anthropic.rs` keys the plain line off this variant.
         assert_eq!(
             branch.matches("give_up_on_overflow(").count(),
-            2,
+            3,
             "a give-up path reports something other than the overflow"
         );
 
