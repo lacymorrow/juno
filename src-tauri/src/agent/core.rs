@@ -59,6 +59,12 @@ pub enum AgentError {
     /// turn ends with a plain line saying when it comes back.
     #[error("Usage limit reached")]
     UsageLimit(crate::agent::usage_limit::UsageLimit),
+    /// The conversation no longer fits the model's context window
+    /// (LAC-10493). The run loop sheds the history and sends the question once
+    /// more; only a second refusal reaches the person, and then as a plain
+    /// line rather than Juno's generic failure.
+    #[error("Context window exceeded: {0:?}")]
+    ContextTooLong(crate::agent::context_overflow::ContextOverflow),
     /// A CLI provider is missing or signed out, and the person can fix it
     /// with one button (LAC-9324). `tool` and `problem` are the ids in
     /// `providers::cli_setup`; `message` is the diagnostic for logs and the

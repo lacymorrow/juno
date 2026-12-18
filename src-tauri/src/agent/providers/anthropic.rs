@@ -2872,6 +2872,22 @@ impl AnthropicBrain {
             ) {
                 return Err(AgentError::UsageLimit(limit));
             }
+            // The conversation outgrew the model. Not a failure to report as
+            // one, and not one a resend fixes: the history that overflowed is
+            // still in memory, so the run loop sheds it and asks again once
+            // (LAC-10493). Checked after the usage limit, which can also be a
+            // 400, and before the generic formatter, which has no words for it.
+            if let Some(overflow) = crate::agent::context_overflow::ContextOverflow::from_http(
+                status.as_u16(),
+                &error_body,
+            ) {
+                log::warn!(
+                    "{} refused the request as too long: {}",
+                    self.service_name(),
+                    overflow.describe()
+                );
+                return Err(AgentError::ContextTooLong(overflow));
+            }
             if matches!(self.endpoint, Endpoint::Copilot { .. })
                 && status == reqwest::StatusCode::UNAUTHORIZED
             {
