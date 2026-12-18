@@ -53,7 +53,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex as TokioMutex;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::anthropic::QueryOutcome;
 use crate::constants::events;
@@ -835,7 +835,7 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                     // tick that found nothing due, and a run that starts a tick
                     // late looks like a scheduling fault rather than a queue
                     // (LAC-9597).
-                    debug!(
+                    info!(
                         "Automation '{}' ({}) stays due: other unattended work holds the lane",
                         fired.name, fired.id
                     );
