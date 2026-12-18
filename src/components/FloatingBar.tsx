@@ -55,8 +55,9 @@ import { BAR_DEPTH_GLOW } from "@/components/bar/barAppearance";
 import { cn } from "@/lib/utils";
 import { COMMANDS, EVENTS, UI } from "@/lib/constants.generated";
 import { drivingLabel, type InputControlStatePayload } from "@/lib/inputControl";
-import { nearestWell, wellForSlot, SLOT, type Well } from "@/lib/snapWells";
+import { wellForSlot, SLOT, type Well } from "@/lib/snapWells";
 import { monitorIndexAt, setDockSlot } from "@/lib/barDock";
+import { loadGravityWells, restingWell } from "@/lib/gravityWells";
 import {
   contentPlacement,
   contentRect,
@@ -1621,7 +1622,11 @@ export function FloatingBar(_props: { barAppearance?: BarAppearance }) {
         const wells = steadyWells(rects, PILL_STEADY_SPEC);
         if (!wells.length) return;
 
-        let target: Well | null = saved ? nearestWell(saved, wells) : null;
+        // Gravity wells off (hidden setting): reopen exactly where it was left.
+        const wellsOn = await loadGravityWells();
+        let target: Well | null = saved
+          ? restingWell(wellsOn, saved, PILL_STEADY_SPEC.rest, wells, rects)
+          : null;
         if (!target) {
           // The monitor the window was created on, or the first one.
           const mon = Math.max(0, monitorIndexAt(rects, pos.x, pos.y));

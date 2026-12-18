@@ -4,6 +4,7 @@ import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { takeBootBarPosition } from "@/lib/barBoot";
 import { monitorIndexAt, setDockSlot } from "@/lib/barDock";
+import { loadGravityWells, restingWell } from "@/lib/gravityWells";
 import {
   FALLBACK_MENU_BAR,
   curlCornerFor,
@@ -14,7 +15,7 @@ import {
   type NotchEdge,
   type NotchForm,
 } from "@/lib/notchWells";
-import { nearestWell, wellForSlot, type Well } from "@/lib/snapWells";
+import { wellForSlot, type Well } from "@/lib/snapWells";
 import {
   contentPlacement,
   getSteady,
@@ -127,7 +128,11 @@ export function useNotchFrame(enabled: boolean): NotchFrame {
         if (cancelled || !mons.length) return;
         const rects = toMonitorRects(mons);
         const wells = steadyWells(rects, NOTCH_STEADY_SPEC);
-        let target: Well | null = saved ? nearestWell(saved, wells) : null;
+        // Gravity wells off (hidden setting): reopen exactly where it was left.
+        const wellsOn = await loadGravityWells();
+        let target: Well | null = saved
+          ? restingWell(wellsOn, saved, NOTCH_STEADY_SPEC.rest, wells, rects)
+          : null;
         if (!target) {
           const mon = Math.max(0, monitorIndexAt(rects, pos.x, pos.y));
           target = wellForSlot(NOTCH_SLOT, mon, wells) ?? wells[0] ?? null;

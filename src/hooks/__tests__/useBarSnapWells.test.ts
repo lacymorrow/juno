@@ -70,6 +70,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import { armBarSnap, resetBarSnapState, settleBarSnap } from "../useBarSnapWells";
 import { getDockIntent, getDockSlot, resetDockSlots, setDockSlot } from "@/lib/barDock";
+import { resetGravityWells, setGravityWellsEnabled } from "@/lib/gravityWells";
+import { emit } from "@tauri-apps/api/event";
+import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 
 // `monitors` and the recorded Tauri listeners are module globals, so a block
 // that changes either one would otherwise leak into every block that runs
@@ -107,6 +110,38 @@ describe("settleBarSnap", () => {
     cursor = null;
     await settleBarSnap();
     expect(getDockSlot("floating-bar")?.fy).toBe(1);
+  });
+});
+
+describe("gravity wells off (hidden setting)", () => {
+  beforeEach(() => {
+    resetBarSnapState();
+    win.setPosition.mockClear();
+    vi.mocked(emit).mockClear();
+    vi.mocked(invoke).mockClear();
+    setGravityWellsEnabled(false);
+  });
+  afterEach(() => resetGravityWells());
+
+  it("shows no drop indicator and leaves the bar where it was let go", async () => {
+    await armBarSnap({ x: 150, y: 20 });
+    // Released mid-screen, nowhere near a well.
+    win.position = { x: 523, y: 311 };
+    cursor = { x: 673, y: 331 };
+    await settleBarSnap();
+    expect(vi.mocked(emit).mock.calls.some(([name]) => name === EVENTS.SNAP_WELLS_SHOW)).toBe(false);
+    expect(win.setPosition).not.toHaveBeenCalled();
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(COMMANDS.BAR_SET_BAR_POSITION, { x: 523, y: 311 });
+  });
+
+  it("snaps again the moment Rust says the wells are back on", async () => {
+    setGravityWellsEnabled(true);
+    await armBarSnap({ x: 150, y: 20 });
+    win.position = { x: 523, y: 311 };
+    cursor = { x: 673, y: 331 };
+    await settleBarSnap();
+    expect(vi.mocked(emit).mock.calls.some(([name]) => name === EVENTS.SNAP_WELLS_SHOW)).toBe(true);
+    expect(win.setPosition).toHaveBeenCalled();
   });
 });
 
