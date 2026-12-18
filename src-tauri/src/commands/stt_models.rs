@@ -2780,9 +2780,8 @@ mod tests {
         /// Closer than this is a tie. On the set's 621 words, one model at 3%
         /// word error has a standard error of about 0.7 points
         /// (sqrt(0.03 * 0.97 / 621)), and the difference between two models,
-        /// treated as unpaired, about 1.0. Widened to 1.25 so turbo 2.35 and
-        /// Parakeet CTC 3.44 (1.09 apart) tie with large-v3 near 3.1 (LAC-10467).
-        const TIE_POINTS: f64 = 1.25;
+        /// treated as unpaired, about 1.0.
+        const TIE_POINTS: f64 = 1.0;
         let baseline: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tauri-plugin-voice-transcription/tests/dictation/baseline.json"
         ))

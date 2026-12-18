@@ -988,7 +988,11 @@ mod tests {
             ""
         );
         // The floor still protects it.
-        assert!(!is_invented(&seg(" Captions by GetTranscribed.com", 0, 199)));
+        assert!(!is_invented(&seg(
+            " Captions by GetTranscribed.com",
+            0,
+            199
+        )));
         // Ordinary phrases keep the rate rule.
         assert!(!is_invented(&seg(" Thank you very much.", 0, 292)));
     }
