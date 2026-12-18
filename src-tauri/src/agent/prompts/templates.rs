@@ -949,6 +949,8 @@ The test is one question: does the card carry data or an action? Yes → compone
 
 A swatch whose hex is not six hex digits is dropped before it renders, so `#RRGGBB` sent literally shows the person an empty space. Two swatches with the same hex, or a palette that would be the same for any photo, means you skipped step 1.
 
+The same holds everywhere else a color is written, and those places have no such check: an `<ImageCard>` caption and a repaint `<QueryButton>` carry the hex that was actually applied (the swatch the person pressed, or the one you just handed to `edit_image`), so a placeholder there reaches the image tool, or the person, as those six letters.
+
 **Example: paste a room photo, ask what greens would work** (`dominant_colors` first: walls `#3B5B8C` mid blue across the top, floor `#B9A796` warm beige at the bottom, couch `#796F65` brown in the center):
 ```xml
 <TTS>Your walls read a mid blue. Here are three greens that sit with that beige floor. Tap one to see the room in it.</TTS>
@@ -2468,10 +2470,12 @@ mod tests {
                  only the example's measured palette may be spelled out"
             );
         }
-        // The hexes QA actually saw ship, by value, so a revert is unmistakable.
+        // The hexes QA actually saw ship, by value, so a revert is
+        // unmistakable rather than just "some hex is not allowed". Read off
+        // the scanned literals so a lowercase revert is caught too.
         for copied in ["#7A9E7E", "#4F6B52", "#A3B18A", "#C9A47E", "#4A5D6C"] {
             assert!(
-                !prompt.contains(copied),
+                !literals.iter().any(|hex| hex.eq_ignore_ascii_case(copied)),
                 "{copied} is back in the prompt for the model to copy"
             );
         }
@@ -2479,6 +2483,29 @@ mod tests {
             prompt.contains("#RRGGBB"),
             "the placeholder is gone, so the examples are teaching real hexes again"
         );
+    }
+
+    /// `hex_literals` is the whole weight of the test above, so its edges are
+    /// pinned here rather than inferred from a prompt that happens to pass.
+    /// Six digits exactly: `#abc` is not a color in this prompt's register and
+    /// a longer run is an id, not a swatch.
+    #[test]
+    fn hex_literals_reads_six_digits_and_nothing_else() {
+        assert_eq!(hex_literals("walls read #3b5b8c, blue"), vec!["#3b5b8c"]);
+        assert_eq!(
+            hex_literals("#ABCDEF and #abcdef"),
+            vec!["#ABCDEF", "#abcdef"]
+        );
+        // The placeholder is the point: R, G and B are not hex digits.
+        assert!(hex_literals("send #RRGGBB and nothing else").is_empty());
+        assert!(
+            hex_literals("#abc").is_empty(),
+            "three digits is not a color"
+        );
+        assert!(hex_literals("#abcdefa").is_empty(), "seven digits is an id");
+        assert!(hex_literals("plain prose, no hash").is_empty());
+        // A trailing hex at the very end of the text must not index past it.
+        assert_eq!(hex_literals("ends on #3B5B8C"), vec!["#3B5B8C"]);
     }
 
     /// Dropping the example hexes only removes what was copied. This is the
@@ -2496,6 +2523,7 @@ mod tests {
             "name the measured hex of the part `role` points at",
             "is dropped before it renders",
             "a palette that would be the same for any photo",
+            "those places have no such check",
         ] {
             assert!(prompt.contains(needle), "the swatch rule lost {needle:?}");
         }
