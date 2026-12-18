@@ -141,6 +141,10 @@ impl WhisperSession {
         // `audio` is the exact buffer `.full(params, audio)` decoded above, so
         // t0/t1 index it with no offset or padding.
         let segments = TimedSegment::from_whisper_all(raw, audio);
+        // TEMP(LAC-10467): CI diagnostic, remove before merge.
+        for s in &segments {
+            eprintln!("[seg] {}..{} ms {:?}", s.start_ms, s.end_ms, s.text);
+        }
         Ok(caption_boilerplate::keep_spoken(&segments))
     }
 }

@@ -250,7 +250,7 @@ impl TimedSegment {
         let mut out = Vec::with_capacity(raw.len());
         let mut carry: Option<(String, Option<i64>)> = None;
         for (text, t0, t1) in raw {
-            if !text.chars().any(char::is_alphanumeric) {
+            if is_blank_or_interjection(&text) {
                 let (mut held, start) = carry.take().unwrap_or((String::new(), t0));
                 held.push_str(&text);
                 carry = Some((held, start));
@@ -360,6 +360,14 @@ struct StockMatch {
     after_interjection: bool,
 }
 
+/// No letter or digit, or nothing but [`LEADING_INTERJECTIONS`] ("Whew."):
+/// text that cannot stand as a segment of its own.
+fn is_blank_or_interjection(text: &str) -> bool {
+    normalized(text)
+        .split_whitespace()
+        .all(|w| LEADING_INTERJECTIONS.contains(&w))
+}
+
 /// What the whole of `text` is, when it is a captioned-video sign-off, alone or
 /// behind leading interjections, and nothing else. Empty text never matches.
 fn stock_phrase(text: &str) -> Option<StockMatch> {
@@ -400,10 +408,6 @@ pub fn is_invented(segment: &TimedSegment) -> bool {
 
 /// Rules 1 to 3 alone: what the text and the span say, before the audio has its
 /// say in rule 4.
-fn reads_as_invented(segment: &TimedSegment) -> bool {
-    judge(segment).is_some()
-}
-
 /// `Some(after_interjection)` when rules 1 to 3 hold.
 fn judge(segment: &TimedSegment) -> Option<bool> {
     let found = stock_phrase(&segment.text)?;
@@ -960,6 +964,18 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, ". Thank you.");
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 3500));
+        assert_eq!(keep_spoken(&segs), "");
+    }
+
+    #[test]
+    fn an_interjection_segment_folds_into_the_phrase_after_it() {
+        let silent = vec![0.0_f32; 16_000 * 4];
+        let raw = vec![
+            ("Whew.".to_string(), Some(0), Some(100)),
+            (" Thank you.".to_string(), Some(100), Some(350)),
+        ];
+        let segs = TimedSegment::from_whisper_all(raw, &silent);
+        assert_eq!(segs.len(), 1);
         assert_eq!(keep_spoken(&segs), "");
     }
 
