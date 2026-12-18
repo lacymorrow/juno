@@ -53,7 +53,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex as TokioMutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::anthropic::QueryOutcome;
 use crate::constants::events;
@@ -829,6 +829,16 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                 // Held timers go one at a time; so does this.
                 let Some(_lane) = app.state::<crate::state::AppState>().try_unattended_lane()
                 else {
+                    // Still due, so a later tick runs it. Said out loud because
+                    // otherwise this is the one branch of the tick that skips an
+                    // automation and leaves no trace: in the log it reads as a
+                    // tick that found nothing due, and a run that starts a tick
+                    // late looks like a scheduling fault rather than a queue
+                    // (LAC-9597).
+                    debug!(
+                        "Automation '{}' ({}) stays due: other unattended work holds the lane",
+                        fired.name, fired.id
+                    );
                     continue;
                 };
                 if !fire_automation(app, &mut fired).await {
