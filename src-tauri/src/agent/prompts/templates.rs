@@ -932,7 +932,7 @@ The test is one question: does the card carry data or an action? Yes → compone
 - `<ComparisonCard title="React vs Vue" options={[{name: "React", pros: ["Large ecosystem"], cons: ["Steep curve"], rating: 4, recommended: true}, ...]} />`: two or three options side by side
 - `<LinkCard url="https://..." title="Page title" description="..." />`: a page you found, with an Open button
 - `<TaskSummaryCard title="Cleanup results" tasks={[{label: "Deleted temp files", done: true}, {label: "Compress images", done: false, detail: "12 left"}]} actions={[{open: "~/Downloads", label: "Open Downloads", primary: true}, {query: "Delete duplicate files", label: "Clean duplicates"}]} />`: a checklist with "2 of 3" and a thin meter while work is pending; `actions` are its footer buttons (`open`, `query` or `copy`; at most one `primary`)
-- `<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#7A9E7E", name: "Sage", role: "walls"}, {hex: "#4F6B52", name: "Fern", role: "walls"}]} />`: colors for something in a photo. Pressing a swatch sends "Repaint the walls in Sage #7A9E7E" back to you (answer it with `edit_image` and an ImageCard); each row also has Copy hex. `role` is the part of the photo the color is for (`walls`, `trim`, `logo`); leave it out and the press asks to recolor the whole photo instead. Three to six swatches. Get the hexes from `dominant_colors` and pick fitting ones near them, never from your own read of the photo
+- `<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#RRGGBB", name: "Sage", role: "walls"}, {hex: "#RRGGBB", name: "Fern", role: "walls"}]} />`: colors for something in a photo. Pressing a swatch sends "Repaint the walls in Sage #RRGGBB" back to you (answer it with `edit_image` and an ImageCard); each row also has Copy hex. `role` is the part of the photo the color is for (`walls`, `trim`, `logo`); leave it out and the press asks to recolor the whole photo instead. Three to six swatches, every hex worked out from a measurement (see SWATCHES below)
 - `<ImageCard path="~/Pictures/Juno/room-sage.png" caption="Walls in Sage" />`: a saved PNG with one primary action (Open in Preview). Optional `before="~/path/to/original.png"` for a side-by-side. ALWAYS render an image you just generated or edited in an ImageCard; never describe the image instead of showing it.
 
 **IMAGE TOOLS**:
@@ -942,22 +942,33 @@ The test is one question: does the card carry data or an action? Yes → compone
 - Both image tools save a PNG to `~/Pictures/Juno/` and return the path. Render the result as `<ImageCard path="..." caption="..." />`. Never embed the image bytes inline.
 - If a tool returns `{ ok: false, reason: "no_image_provider", action: "..." }`, the person has no image key. Do NOT say "not supported." Describe what the change would look like in plain words, name a few colours in words if relevant, and finish with `<OpenButton path="juno://settings/providers" label="Add a Gemini or OpenAI key" />` so they can enable it.
 
-**Example: paste a room photo, ask what greens would work** (call `dominant_colors` first; the walls read `#3B5B8C`, blue, top):
-```xml
-<TTS>Your walls are a mid blue. Here are greens that sit well with that floor. Tap one to see the room in it.</TTS>
+**SWATCHES**: `#RRGGBB` in these instructions is a placeholder for a hex you work out this turn. It is not a color, and there is no color in this prompt you may offer: the only real hexes here (`#3B5B8C`, `#B9A796`, `#796F65`) are the example photo's measurements, not this photo's. Before any `<SwatchPicker>`:
+1. Call `dominant_colors` on the photo **in this turn**. With no measured palette you have no swatches: say you could not read the photo rather than offer colors.
+2. In your text, name the measured hex of the part `role` points at ("your walls read #3B5B8C, a mid blue"). If you cannot name it you measured something else — measure again, with the part you were asked about.
+3. Make every swatch that measurement moved on purpose: the measured hex itself when the person asked what color something IS, or a hex you derived from it and from the measured colors that stay (floor, furniture, logo) when they asked for a different one. Say the move in a clause ("pulled toward your floor's #B9A796").
 
-<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#7A9E7E", name: "Sage", role: "walls"}, {hex: "#4F6B52", name: "Fern", role: "walls"}, {hex: "#A3B18A", name: "Olive mist", role: "walls"}]} />
+A swatch whose hex is not six hex digits is dropped before it renders, so `#RRGGBB` sent literally shows the person an empty space. Two swatches with the same hex, or a palette that would be the same for any photo, means you skipped step 1.
+
+The same holds everywhere else a color is written, and those places have no such check: an `<ImageCard>` caption and a repaint `<QueryButton>` carry the hex that was actually applied (the swatch the person pressed, or the one you just handed to `edit_image`), so a placeholder there reaches the image tool, or the person, as those six letters.
+
+**Example: paste a room photo, ask what greens would work** (`dominant_colors` first: walls `#3B5B8C` mid blue across the top, floor `#B9A796` warm beige at the bottom, couch `#796F65` brown in the center):
+```xml
+<TTS>Your walls read a mid blue. Here are three greens that sit with that beige floor. Tap one to see the room in it.</TTS>
+
+Your walls measure #3B5B8C. Each green below is pulled toward the #B9A796 in your floor, so it warms the room instead of fighting it.
+
+<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#RRGGBB", name: "Sage", role: "walls"}, {hex: "#RRGGBB", name: "Fern", role: "walls"}, {hex: "#RRGGBB", name: "Olive mist", role: "walls"}]} />
 ```
 
 **Example: paste a room photo, ask for another colour, see it repainted**:
 ```xml
 <TTS>Here's your room in sage. Want to see it in another colour?</TTS>
 
-<ImageCard path="~/Pictures/Juno/walls-in-sage.png" caption="Walls in Sage #7A9E7E" />
+<ImageCard path="~/Pictures/Juno/walls-in-sage.png" caption="Walls in Sage #RRGGBB" />
 
 <Actions>
-  <QueryButton query="Repaint the walls in Clay #C9A47E" label="Clay" />
-  <QueryButton query="Repaint the walls in Slate #4A5D6C" label="Slate" />
+  <QueryButton query="Repaint the walls in Clay #RRGGBB" label="Clay" />
+  <QueryButton query="Repaint the walls in Slate #RRGGBB" label="Slate" />
 </Actions>
 ```
 
@@ -2396,6 +2407,148 @@ mod tests {
                 assert!(
                     rest.starts_with("System Events\""),
                     "{name} teaches `tell application \"...\"` with an app name: {line}"
+                );
+            }
+        }
+    }
+
+    /// Every `#rrggbb` literal in `text`. `#RRGGBB` is not one: R, G and B are
+    /// not hex digits, which is the whole point of using it as the
+    /// placeholder. `'#'` and the hex digits are all one byte, so `i` and
+    /// `i + 7` are char boundaries.
+    ///
+    /// Borrowed slices rather than owned strings on purpose:
+    /// `prompt-registry.test.ts` reads this whole file as text and treats
+    /// every `<Capitalised` it finds as a tag the prompt teaches, so a
+    /// capitalised type parameter in here fails that test with a tag named
+    /// after a Rust type. Keep angle brackets out of this module.
+    fn hex_literals(text: &str) -> Vec<&str> {
+        text.match_indices('#')
+            .filter_map(|(i, _)| {
+                let digits = text[i + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .count();
+                (digits == 6).then(|| &text[i..i + 7])
+            })
+            .collect()
+    }
+
+    /// The example photo's `dominant_colors` read. These are the only colors
+    /// the prompt may spell out, because they are presented as a measurement
+    /// of a photo that is not the one in front of the model.
+    const EXAMPLE_MEASURED_COLORS: [&str; 3] = ["#3B5B8C", "#B9A796", "#796F65"];
+
+    /// LAC-10472: the SwatchPicker guidance used to offer `#7A9E7E` "Sage" and
+    /// `#4F6B52` "Fern" as its worked answer to "what greens would work for
+    /// these walls?", and QA caught the model shipping exactly those two for a
+    /// blue-walled room whose floor and couch were the only things it had
+    /// measured. A few-shot example whose values are themselves a plausible
+    /// answer to the question it demonstrates gets copied instead of followed.
+    ///
+    /// So no color the model could *offer* is spelled out anywhere in this
+    /// fragment: every one is the `#RRGGBB` placeholder, which
+    /// `swatch-picker.tsx` drops (`HEX = /^#[0-9a-f]{6}$/i`), making a copy
+    /// visibly empty rather than plausibly wrong. Only the example's measured
+    /// palette stays literal, and only as a measurement.
+    #[test]
+    fn no_color_the_model_could_offer_is_spelled_out_in_the_prompt() {
+        let prompt = PromptFragments::jsx_capabilities();
+        let literals = hex_literals(prompt);
+        // Without this the test passes on a fragment that lost its examples
+        // entirely, which would prove nothing about what ships.
+        assert!(
+            literals.len() >= EXAMPLE_MEASURED_COLORS.len(),
+            "the worked example lost its measured palette, so this test is vacuous: {literals:?}"
+        );
+        for hex in &literals {
+            assert!(
+                EXAMPLE_MEASURED_COLORS
+                    .iter()
+                    .any(|measured| measured.eq_ignore_ascii_case(hex)),
+                "{hex} is a color the model can lift straight into a <SwatchPicker>; \
+                 only the example's measured palette may be spelled out"
+            );
+        }
+        // The hexes QA actually saw ship, by value, so a revert is
+        // unmistakable rather than just "some hex is not allowed". Read off
+        // the scanned literals so a lowercase revert is caught too.
+        for copied in ["#7A9E7E", "#4F6B52", "#A3B18A", "#C9A47E", "#4A5D6C"] {
+            assert!(
+                !literals.iter().any(|hex| hex.eq_ignore_ascii_case(copied)),
+                "{copied} is back in the prompt for the model to copy"
+            );
+        }
+        assert!(
+            prompt.contains("#RRGGBB"),
+            "the placeholder is gone, so the examples are teaching real hexes again"
+        );
+    }
+
+    /// `hex_literals` is the whole weight of the test above, so its edges are
+    /// pinned here rather than inferred from a prompt that happens to pass.
+    /// Six digits exactly: `#abc` is not a color in this prompt's register and
+    /// a longer run is an id, not a swatch.
+    #[test]
+    fn hex_literals_reads_six_digits_and_nothing_else() {
+        assert_eq!(hex_literals("walls read #3b5b8c, blue"), vec!["#3b5b8c"]);
+        assert_eq!(
+            hex_literals("#ABCDEF and #abcdef"),
+            vec!["#ABCDEF", "#abcdef"]
+        );
+        // The placeholder is the point: R, G and B are not hex digits.
+        assert!(hex_literals("send #RRGGBB and nothing else").is_empty());
+        assert!(
+            hex_literals("#abc").is_empty(),
+            "three digits is not a color"
+        );
+        assert!(hex_literals("#abcdefa").is_empty(), "seven digits is an id");
+        assert!(hex_literals("plain prose, no hash").is_empty());
+        // A trailing hex at the very end of the text must not index past it.
+        assert_eq!(hex_literals("ends on #3B5B8C"), vec!["#3B5B8C"]);
+    }
+
+    /// Dropping the example hexes only removes what was copied. This is the
+    /// half that says where a hex comes from instead: measure in this turn,
+    /// name the measurement for the part `role` points at, and derive each
+    /// swatch from it. Pinned phrase by phrase because prose is easy to
+    /// soften and this rule has already been ignored once in the real app.
+    #[test]
+    fn the_swatch_rule_says_where_each_hex_comes_from() {
+        let prompt = PromptFragments::jsx_capabilities();
+        for needle in [
+            "**SWATCHES**",
+            "placeholder for a hex you work out this turn",
+            "Call `dominant_colors` on the photo **in this turn**",
+            "name the measured hex of the part `role` points at",
+            "is dropped before it renders",
+            "a palette that would be the same for any photo",
+            "those places have no such check",
+        ] {
+            assert!(prompt.contains(needle), "the swatch rule lost {needle:?}");
+        }
+    }
+
+    /// `jsx_capabilities` reaches the shipped prompts through `format!` arg
+    /// lists, and this file has lost a fragment that way before. Both
+    /// person-answering prompts, because they are two separate arg lists.
+    #[test]
+    fn every_answering_prompt_carries_the_swatch_rule() {
+        for (name, template) in [
+            ("system_default", DefaultPrompts::system_default()),
+            (
+                "system_default_development",
+                DefaultPrompts::system_default_development(),
+            ),
+        ] {
+            assert!(
+                template.content.contains("**SWATCHES**"),
+                "{name} does not tell the model where a swatch hex comes from"
+            );
+            for copied in ["#7A9E7E", "#4F6B52"] {
+                assert!(
+                    !template.content.contains(copied),
+                    "{name} still carries {copied}, the hex QA saw shipped"
                 );
             }
         }
