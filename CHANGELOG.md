@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.351] - 2026-12-18
+
+### Fixed
+
+- **settings:** warn on an unbacked settings claim; tidy the rule wording (LAC-10138) (#1244) (14474cfd)
+
 ## [0.8.350] - 2026-12-17
 
 ### Added
@@ -2314,7 +2320,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.350...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.351...HEAD
+[0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
 [0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
 [0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
 [0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
