@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.353] - 2026-12-18
+
+### Added
+
+- **screenshot:** QA switch to force the CoreGraphics fallback (LAC-10181) (#1281) (e92cda3f)
+
 ## [0.8.352] - 2026-12-18
 
 ### Added
@@ -2330,7 +2336,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.352...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.353...HEAD
+[0.8.353]: https://github.com/lacymorrow/juno/compare/cua-v0.8.352...v0.8.353
 [0.8.352]: https://github.com/lacymorrow/juno/compare/cua-v0.8.351...v0.8.352
 [0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
 [0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
