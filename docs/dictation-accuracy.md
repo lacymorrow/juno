@@ -76,7 +76,7 @@ GitHub `macos-latest` (Apple Silicon), Whisper on the CPU.
 | Whisper tiny.en (bundled) | 7.25% | 5.80% | 8 |
 | Whisper small.en | 5.15% | 3.22% | 11 |
 | Whisper large-v3-turbo | 2.90% | 2.58% | 14 |
-| Whisper large-v3 | 3.22% | 2.42% | 15 |
+| Whisper large-v3 | 3.19% | 2.39% | 15 |
 | Parakeet TDT 0.6B | 3.06% | 2.74% | 9 |
 | Parakeet CTC 0.6B | 3.22% | 2.42% | 0 |
 
