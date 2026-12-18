@@ -1,6 +1,6 @@
 # Dictation accuracy
 
-Juno scores its dictation on 34 fixed English clips (627 words). The score
+Juno scores its dictation on 37 fixed English clips (639 words). The score
 answers one question about a change: did it make dictation better or worse?
 
 Eight of the clips test the filter that drops the "Thank you." Whisper invents
@@ -9,6 +9,9 @@ for a silent hold (`caption_boilerplate.rs`). Two are a quiet speaker saying
 holds with no speech in them (a cough, a sigh, a breath, typing, heavy
 breathing, a laptop keyboard) and an empty reference, so any word typed over
 them counts against the row.
+
+Three more test short input: a word after a pause cut, a word on its own, and
+a tap on the desk with no speech.
 
 ## Run it
 
@@ -67,21 +70,32 @@ When a change makes a row better, or changes the clips, record a new baseline in
 the same pull request: copy the `rows` from the run's `report.json` into
 `baseline.json`. A worse baseline needs a reason in the pull request.
 
-## First measurements, 2026-11-30
+## Measurements, 2026-12-11
 
-GitHub `macos-latest` (Apple Silicon), Whisper on the CPU.
+GitHub `macos-latest` (Apple Silicon), Whisper on the CPU, on the 37 clips and
+639 words above. Earlier sets had 621, 627 and 633 words, so their numbers are
+not comparable.
 
 | Model | WER, cut at pauses | WER, whole utterance | Extra sentence breaks |
 |---|---|---|---|
-| Whisper tiny.en (bundled) | 7.25% | 5.80% | 8 |
-| Whisper small.en | 5.15% | 3.22% | 11 |
-| Whisper large-v3-turbo | 2.90% | 2.58% | 14 |
-| Whisper large-v3 | 3.22% | 2.42% | 15 |
-| Parakeet TDT 0.6B | 3.06% | 2.74% | 9 |
-| Parakeet CTC 0.6B | 3.22% | 2.42% | 0 |
+| Whisper tiny.en (bundled) | 8.61% | 7.82% | 9 |
+| Whisper small.en | 5.32% | 3.76% | 11 |
+| Whisper large-v3-turbo | 2.35% | 3.91% | 11 |
+| Whisper large-v3 | 4.54% | 3.29% | 16 |
+| Parakeet TDT 0.6B | 2.19% | 2.82% | 4 |
+| Parakeet CTC 0.6B | 3.44% | 2.97% | 0 |
 
-**Cutting at pauses costs accuracy on every model measured here.** It is worst
-for small.en (1.9 points) and tiny.en (1.5 points). large-v3 was measured in a
+**large-v3 is the worst of the large models here, and not because of this
+set's speech.** On the same speech clips it scores as before. It types words
+over three of the six no-speech clips ("Whew. Thank you." on the sigh,
+"Captions by GetTranscribed.com" on typing, ". Thank you." on the keyboard):
+9 invented words, 1.4 points. `main` shows the same without this change
+(4.63% cut on the 34-clip set). The pips test fails on these numbers (see below).
+
+**Cutting at pauses costs accuracy on the small Whisper models.** It is worst
+for small.en (1.6 points) and tiny.en (0.8 points). Parakeet CTC loses 0.5.
+large-v3-turbo, Parakeet TDT and large-v3 (whole 3.29%) are not hurt by cuts,
+within what this set can tell apart (see below). large-v3 was measured in a
 separate run; it is not in the default rows. Parakeet CTC writes no
 punctuation, so it cannot add sentence breaks.
 
@@ -92,6 +106,12 @@ These measurements constrain the pips in Settings. A test in
 model that measures more than 1 point better than another does not have more
 pips. Models closer than that are a tie on a set this size (1 point is about 6
 words), and their relative pips are a judgement this score does not settle.
+
+On the 2026-12-11 numbers the test fails twice: large-v3-turbo measures 1.09
+points better than Parakeet CTC (both have 4 pips), and large-v3 measures worse
+than both (5 pips). Moving large-v3 to 3 pips would make Settings say that
+"Most accurate" is less accurate than "Balanced", so the pips are left for a
+decision (LAC-10147).
 
 A model added to the catalog in that file needs its row in `baseline.json` in
 the same pull request, or the test panics with "has no measured score".
@@ -129,6 +149,8 @@ The log says
 - Read speech from audiobooks, mostly clean. It says little about noisy rooms,
   accents outside this set, or technical vocabulary.
 - English only.
+- A real "Thank you" said alone and briefly is dropped when the audio had to
+  be padded to decode, as it was dropped before the padding existed.
 - The wait at release is not measured, and the stop tail is not exercised.
   All the audio, ending in 300 ms of quiet, has arrived before the stop, so
   the 250 ms capture continues past the release with nothing left to hear: a

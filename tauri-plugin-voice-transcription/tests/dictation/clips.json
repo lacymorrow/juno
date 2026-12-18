@@ -443,5 +443,46 @@
     "file": "noise-laptop-keyboard.wav"
    }
   ]
+ },
+ {
+  "id": "short-after-cut",
+  "kind": "short_word_after_cut",
+  "text": "IT WILL GROW ON POOR SOILS AND IS EXTREMELY PRODUCTIVE MODE",
+  "parts": [
+   {
+    "file": "2078-142845-0011.flac",
+    "to_ms": 4250
+   },
+   {
+    "silence_ms": 300
+   },
+   {
+    "file": "1919-142785-0012.flac",
+    "from_ms": 480,
+    "to_ms": 900
+   }
+  ]
+ },
+ {
+  "id": "short-alone",
+  "kind": "short_word_alone",
+  "text": "MODE",
+  "parts": [
+   {
+    "file": "1919-142785-0012.flac",
+    "from_ms": 480,
+    "to_ms": 900
+   }
+  ]
+ },
+ {
+  "id": "noise-tap",
+  "kind": "noise_tap",
+  "text": "",
+  "parts": [
+   {
+    "tap_ms": 400
+   }
+  ]
  }
 ]
