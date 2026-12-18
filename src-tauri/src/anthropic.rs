@@ -2986,13 +2986,60 @@ mod approval_answer_tests {
         assert!(!held_for_approval(&state, QuerySource::Unattended).await);
 
         // A request left behind by a waiter that was dropped holds nothing up.
+        //
+        // This still ages the request by subtraction, which needs the machine
+        // to have been up for the window: `Instant` cannot represent a time
+        // before boot, and there is no way to reach `approval_waiting` with a
+        // dead request without one. The window itself is pinned without a
+        // clock by `an_abandoned_ask_stops_counting_after_its_window` below;
+        // what this adds on top is the wiring, that `approval_waiting` is the
+        // thing consulting it (LAC-10471).
         let [mut abandoned, ..] = waiting_approvals();
         abandoned.timeout_seconds = 0;
+        let window = abandoned.abandon_after_secs();
         abandoned.asked_at = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(31))
-            .expect("the test machine has been up for half a minute");
+            .checked_sub(std::time::Duration::from_secs(window + 1))
+            .unwrap_or_else(|| {
+                panic!(
+                    "this machine has been up for less than {}s, so no Instant is \
+                     that far back; nothing is wrong with Juno, re-run it later",
+                    window + 1
+                )
+            });
         state.add_pending_tool_approval(abandoned).await;
         assert!(!held_for_approval(&state, QuerySource::Unattended).await);
+    }
+
+    /// The abandonment window, with the clock out of it. A waiter that was
+    /// dropped never removes its request, so `approval_waiting` has to stop
+    /// counting one eventually or a single dropped future holds every
+    /// automation for the rest of the run (LAC-10471).
+    #[test]
+    fn an_abandoned_ask_stops_counting_after_its_window() {
+        use std::time::Duration;
+        let [ask, ..] = waiting_approvals();
+
+        // Its own timeout, half as long again, plus 30s of slow-loop grace.
+        let mut sixty = ask.clone();
+        sixty.timeout_seconds = 60;
+        assert_eq!(sixty.abandon_after_secs(), 120);
+        assert!(sixty.is_live_after(Duration::from_secs(119)));
+        assert!(!sixty.is_live_after(Duration::from_secs(120)));
+
+        // The 30 is a floor, not a scale: a zero timeout keeps the grace, so an
+        // ask nobody has had a chance to answer is not already abandoned.
+        let mut none = ask.clone();
+        none.timeout_seconds = 0;
+        assert_eq!(none.abandon_after_secs(), 30);
+        assert!(none.is_live_after(Duration::from_secs(29)));
+        assert!(!none.is_live_after(Duration::from_secs(30)));
+
+        // A timeout large enough to overflow the arithmetic saturates rather
+        // than wrapping to a window in the past, which would read as abandoned.
+        let mut huge = ask;
+        huge.timeout_seconds = u64::MAX;
+        assert_eq!(huge.abandon_after_secs(), u64::MAX);
+        assert!(huge.is_live_after(Duration::from_secs(u64::MAX - 1)));
     }
 
     /// Empty words read as a correction to a waiting send, which denies it. A

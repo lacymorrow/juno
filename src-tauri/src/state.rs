@@ -194,6 +194,31 @@ pub fn default_conversation_key() -> String {
     "default".to_string()
 }
 
+/// How often unattended work still held by a waiting approval says so.
+pub const HELD_REPORT_EVERY: Duration = Duration::from_secs(300);
+
+/// Whether held unattended work should say so now, from how long it has been
+/// held and how many times it has already said it.
+///
+/// Both callers that wait on [`AppState::unattended_must_wait`] retry without
+/// a cap, and neither cadence was readable in the log (LAC-10471). A timer's
+/// `Deferred` loop said nothing at all between its start and its finish, so an
+/// approval nobody answers made it spin invisibly. The scheduler's tick said it
+/// every tick, which at 30 seconds is 120 identical lines an hour per
+/// automation, in a log kept a week and pasted into public bug reports.
+///
+/// The first line goes out at once, so held work is never silent; after that
+/// one every [`HELD_REPORT_EVERY`]. An hour then costs 13 lines rather than
+/// 120 or 0. There is deliberately no cap on the waiting itself: the wait ends
+/// when the person answers, and giving up on their behalf would drop the
+/// automation they asked for. What was missing is the saying, not a limit.
+pub fn held_wait_should_report(waited: Duration, already_said: u32) -> bool {
+    if already_said == 0 {
+        return true;
+    }
+    waited.as_secs() >= u64::from(already_said).saturating_mul(HELD_REPORT_EVERY.as_secs())
+}
+
 impl ToolApprovalRequest {
     pub fn new(tool_id: String, tool_name: String, tool_input: Value, description: String) -> Self {
         Self {
@@ -220,9 +245,32 @@ impl ToolApprovalRequest {
     /// request when it ends; one whose future was dropped never does, so past
     /// its timeout (with room for the polling loop to run slow) it is dead.
     pub fn is_live(&self) -> bool {
+        self.is_live_after(self.asked_at.elapsed())
+    }
+
+    /// How long an ask may sit before a waiter that never cleaned up is
+    /// presumed dead: its own timeout, half as long again, and 30 seconds of
+    /// room for a polling loop running slow.
+    ///
+    /// The 30 is a floor, not a scale, so even `timeout_seconds: 0` keeps the
+    /// grace. A headless `--timeout 0` polls zero times
+    /// (`agent_runner::poll_iterations`) but its request is still readable for
+    /// half a minute, which is what stops a slow loop from treating an ask
+    /// nobody has had a chance to answer as abandoned.
+    pub fn abandon_after_secs(&self) -> u64 {
         let timeout = self.timeout_seconds;
-        let limit = timeout.saturating_add(timeout / 2).saturating_add(30);
-        self.asked_at.elapsed().as_secs() < limit
+        timeout.saturating_add(timeout / 2).saturating_add(30)
+    }
+
+    /// [`Self::is_live`] with the clock taken out of it, so the window can be
+    /// checked by stating the age rather than by owning an `Instant` that old.
+    ///
+    /// A machine up for less than the window cannot represent one:
+    /// `Instant::now().checked_sub(31s)` is `None` on a Mac booted half a
+    /// minute ago, so a test that ages a request by subtraction fails there on
+    /// the machine rather than on anything about Juno (LAC-10471).
+    pub fn is_live_after(&self, waited: Duration) -> bool {
+        waited.as_secs() < self.abandon_after_secs()
     }
 
     /// Scope a "do not ask again" granted on this request to one conversation.
@@ -365,6 +413,12 @@ pub struct AgentExecutionState {
     pub current_step: Option<u32>,
     pub max_steps: Option<u32>,
     /// Whether this run has asked the person to approve something.
+    ///
+    /// Only meaningful together with `execution_active`, and never read
+    /// without it (see [`AppState::asking_run_in_progress`]). It is cleared
+    /// both when a run starts and when one finishes, so between runs it reads
+    /// `false` because there is no run rather than because the last one asked
+    /// nothing. A reader that takes it alone cannot tell those apart.
     pub asked_approval: bool,
 }
 
@@ -452,9 +506,19 @@ pub struct AppState {
     pub mcp_manager: Arc<TokioMutex<MCPManager>>,
     pub tool_provider_registry: Arc<TokioMutex<Vec<Weak<TokioMutex<LocalToolProvider>>>>>,
     pub pending_tool_approvals: Arc<TokioMutex<HashMap<String, ToolApprovalRequest>>>,
-    /// Held by one piece of unattended work at a time while it runs, so work
-    /// released together does not replace itself. See
-    /// [`AppState::wait_unattended_turn`].
+    /// Held while one piece of unattended work runs, so work released together
+    /// does not replace itself. See [`AppState::wait_unattended_turn`].
+    ///
+    /// It does not serialise every unattended run, and the two callers differ.
+    /// An automation takes it on every fire and gives up its tick if it is
+    /// busy ([`AppState::try_unattended_lane`], held across `fire_automation`),
+    /// so automations are ordered against each other. A timer takes it only
+    /// when something is holding it up: `wait_unattended_turn` returns with
+    /// `lane` empty when `unattended_must_wait` is already false, so a timer
+    /// that nothing holds runs without the lane and is not ordered against
+    /// anything. The lane earns its keep at the release, where everything that
+    /// queued behind one approval would otherwise start at once and cut each
+    /// other off.
     unattended_lane: Arc<TokioMutex<()>>,
     /// Standing "do not ask again" grants: conversation key to tool names.
     /// In memory only, so a restart forgets them. See
@@ -3122,6 +3186,115 @@ mod tests {
             crate::settings::AudioSettings::default().tts_provider,
             defaults::TTS_PROVIDER,
             "the persisted default and the in-memory default must not drift"
+        );
+    }
+
+    /// The held-wait cadence: loud once, then rare, never silent and never
+    /// per-tick (LAC-10471).
+    #[test]
+    fn held_work_says_so_once_then_every_five_minutes() {
+        let every = HELD_REPORT_EVERY.as_secs();
+        assert_eq!(every, 300);
+
+        // The first line goes out before any time has passed, so work that is
+        // held is never silent even if it is released a second later.
+        assert!(held_wait_should_report(Duration::ZERO, 0));
+
+        // Having said it once, it stays quiet until the next window. This is
+        // the assert that reddens if the cadence goes back to per-tick.
+        assert!(!held_wait_should_report(Duration::from_secs(1), 1));
+        assert!(!held_wait_should_report(Duration::from_secs(every - 1), 1));
+        assert!(held_wait_should_report(Duration::from_secs(every), 1));
+
+        // And it keeps going rather than falling silent: a wait nobody ever
+        // answers is still visible at the third window and the twelfth.
+        assert!(!held_wait_should_report(
+            Duration::from_secs(every * 2 - 1),
+            2
+        ));
+        assert!(held_wait_should_report(Duration::from_secs(every * 2), 2));
+        assert!(held_wait_should_report(Duration::from_secs(every * 12), 12));
+
+        // An hour of 30-second ticks costs 13 lines, not the 120 a per-tick
+        // line costs. This is the number the change is actually for.
+        let mut said = 0;
+        for tick in 0..=120 {
+            if held_wait_should_report(Duration::from_secs(tick * 30), said) {
+                said += 1;
+            }
+        }
+        assert_eq!(said, 13);
+
+        // Having just spoken, it does not speak again on the same window: the
+        // count is what moves the bar, so a caller that increments after every
+        // line cannot be made to double-report by a slow loop.
+        assert!(!held_wait_should_report(
+            Duration::from_secs(every * 12),
+            13
+        ));
+    }
+
+    /// Every Tauri builder must manage `AppState`, which is the invariant the
+    /// bare `app_handle.state::<AppState>()` reads rest on (LAC-10471).
+    ///
+    /// There are 150 bare reads against 46 `try_state` ones, which reads as an
+    /// inconsistency and is not: `.manage(app_state)` runs on the *builder*, so
+    /// the state is in place before any plugin hook, command or event handler
+    /// can run, and a bare read cannot fail. The `try_state` ones are a
+    /// graceful default where one exists (`commands/sound.rs` plays the sound
+    /// anyway), not a fix for a panic that could fire. State managed inside
+    /// `setup()` instead (the `VoiceController`) genuinely can be missing,
+    /// which is why `handle_voice_error` hedges on that one and not on
+    /// `AppState`. See `src-tauri/CLAUDE.md` for the three postures.
+    ///
+    /// The one way to break it is a new builder that forgets the line, so this
+    /// finds builders rather than taking a list of the three that exist today.
+    /// A list would be an allowlist, and the fourth builder is exactly the case
+    /// it would not cover.
+    #[test]
+    fn every_tauri_builder_manages_app_state() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut builders = Vec::new();
+        let mut offenders = Vec::new();
+
+        for entry in walkdir::WalkDir::new(&src).into_iter().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            // Spelled in two pieces so this test does not match itself.
+            let builds = text.contains(&["tauri::Builder", "::default()"].concat());
+            if !builds {
+                continue;
+            }
+            let name = path
+                .strip_prefix(&src)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            builders.push(name.clone());
+            // `init_app_state` is the only constructor, so either spelling of
+            // the argument counts; what must not happen is no `.manage` of it.
+            let manages = text.contains(".manage(app_state)")
+                || text.contains("manage(startup::init_app_state")
+                || text.contains("manage(init_app_state");
+            if !manages {
+                offenders.push(name);
+            }
+        }
+
+        assert!(
+            !builders.is_empty(),
+            "no Tauri builder found under src/; this test has gone blind and \
+             needs its search updated, it must never pass by finding nothing"
+        );
+        assert!(
+            offenders.is_empty(),
+            "these build a Tauri app without managing AppState, which makes \
+             every bare state::<AppState>() read a panic: {offenders:?}"
         );
     }
 }

@@ -441,6 +441,14 @@ impl TimerEventHandler {
         // Nobody is behind this text (the model wrote it when it set the
         // timer), so it goes in as unattended, and waits again if an approval
         // appeared since the check above.
+        //
+        // The wait is uncapped on purpose: it ends when the person answers, and
+        // giving up for them would drop the timer they asked for. What it must
+        // not be is silent, which it was: between the line above and the one
+        // after the loop, a timer held by an approval nobody answers left no
+        // trace at all (LAC-10471).
+        let held_since = std::time::Instant::now();
+        let mut said = 0u32;
         loop {
             match crate::anthropic::run_unattended_query(
                 query.to_string(),
@@ -450,6 +458,16 @@ impl TimerEventHandler {
             .await
             {
                 Ok(QueryOutcome::Deferred) => {
+                    let waited = held_since.elapsed();
+                    if crate::state::held_wait_should_report(waited, said) {
+                        said = said.saturating_add(1);
+                        info!(
+                            "Timer '{}' is still held after {}s: an approval is waiting, \
+                             or the run that asked for one has not ended",
+                            description,
+                            waited.as_secs()
+                        );
+                    }
                     tokio::time::sleep(APPROVAL_RECHECK).await;
                     self.app_handle
                         .state::<AppState>()

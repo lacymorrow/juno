@@ -46,10 +46,10 @@ use chrono::{DateTime, Local, Offset, TimeZone};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex as TokioMutex;
@@ -88,6 +88,48 @@ static IN_FLIGHT: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
 
 fn in_flight() -> &'static StdMutex<HashSet<String>> {
     IN_FLIGHT.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// How long each automation has been waiting on a busy unattended lane, and how
+/// many times it has said so. Keyed by automation id, dropped when it gets the
+/// lane. An automation deleted while it waits leaves one small entry behind
+/// until the next launch, which is cheaper than re-reading the store to prune.
+static STAYS_DUE: OnceLock<StdMutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+
+fn stays_due() -> &'static StdMutex<HashMap<String, (Instant, u32)>> {
+    STAYS_DUE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Say that an automation is still waiting for the lane: on the first tick it
+/// stays due, then once every [`crate::state::HELD_REPORT_EVERY`].
+///
+/// A missed line here is a silent skipped automation (LAC-9597) and a line per
+/// tick is 120 an hour per automation (LAC-10471), so this is the one branch
+/// where the cadence matters more than the wording.
+fn report_stays_due(name: &str, id: &str) {
+    let mut waits = stays_due().lock().unwrap_or_else(|p| p.into_inner());
+    let wait = waits
+        .entry(id.to_string())
+        .or_insert_with(|| (Instant::now(), 0));
+    let waited = wait.0.elapsed();
+    if !crate::state::held_wait_should_report(waited, wait.1) {
+        return;
+    }
+    wait.1 = wait.1.saturating_add(1);
+    info!(
+        "Automation '{}' ({}) stays due after {}s: other unattended work holds the lane",
+        name,
+        id,
+        waited.as_secs()
+    );
+}
+
+/// Forget an automation's wait, so a later one counts from its own start.
+fn forget_stays_due(id: &str) {
+    stays_due()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id);
 }
 
 /// RAII claim on a firing automation; releases the id when dropped, so every
@@ -834,13 +876,15 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
                     // automation and leaves no trace: in the log it reads as a
                     // tick that found nothing due, and a run that starts a tick
                     // late looks like a scheduling fault rather than a queue
-                    // (LAC-9597).
-                    info!(
-                        "Automation '{}' ({}) stays due: other unattended work holds the lane",
-                        fired.name, fired.id
-                    );
+                    // (LAC-9597). Said on the first tick and then every five
+                    // minutes rather than every tick, because every tick is 120
+                    // identical lines an hour per automation in a log kept a
+                    // week and pasted into public bug reports (LAC-10471).
+                    report_stays_due(&fired.name, &fired.id);
                     continue;
                 };
+                // It has the lane, so any later wait is a fresh one.
+                forget_stays_due(&fired.id);
                 if !fire_automation(app, &mut fired).await {
                     // Still due, so the next tick tries again.
                     continue;
