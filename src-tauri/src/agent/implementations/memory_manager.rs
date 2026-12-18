@@ -249,6 +249,19 @@ impl AdvancedMemoryManager {
 
         total_tokens += tool_call_tokens;
 
+        // Pictures attached to the turn. They are data URLs that reach the
+        // wire as their own image blocks (`anthropic::user_image_blocks`), so
+        // leaving them out told the pruner a turn carrying several megabytes
+        // of base64 was free, and pruning never fired for them (LAC-10493).
+        // `estimate_content_tokens` recognises the data URL prefix and rates
+        // the payload as an image rather than as text.
+        if let Some(images) = &message.images {
+            total_tokens += images
+                .iter()
+                .map(|image| Self::estimate_content_tokens(image))
+                .sum::<usize>();
+        }
+
         // Log warning for very large messages
         if total_tokens > limits::LARGE_MESSAGE_WARNING_TOKENS {
             log::warn!(
@@ -1631,6 +1644,79 @@ impl MemoryManager for AdvancedMemoryManager {
         Ok(result)
     }
 
+    /// The provider refused the conversation as larger than the model can
+    /// read: keep the person's last question and drop everything else
+    /// (LAC-10493).
+    ///
+    /// Ordinary pruning cannot do this. It works to a message *count* with a
+    /// floor of `min_messages_to_keep`, so one oversized turn inside the floor
+    /// is unremovable and every resend is refused identically: three failed
+    /// runs in a row in github.com/lacymorrow/juno#1274. This answers the
+    /// provider's own verdict rather than an estimate, and is allowed to break
+    /// the floor.
+    ///
+    /// **A lone user message, and nothing after it.** Keeping any assistant
+    /// turn risks a `tool_use` whose result was just dropped, which the
+    /// Anthropic path refuses outright; a single user message is always a
+    /// valid request, so what is sent next needs no repair.
+    ///
+    /// The person loses nothing they can see: `add_message` tees every message
+    /// to the history persister before pruning, so the saved conversation
+    /// still holds the full thread. This shrinks only the live context.
+    async fn shed_for_context_overflow(&mut self) -> Result<bool, AgentError> {
+        let mut messages = self.messages.write().await;
+        let before = messages.len();
+
+        if before <= 1 {
+            // One message is already the floor. The person's own question is
+            // bigger than the model can read and nothing here can shrink it,
+            // so the caller must not send it again.
+            log::warn!(
+                "Memory: nothing to shed for a context overflow ({} message(s) held)",
+                before
+            );
+            return Ok(false);
+        }
+
+        let Some(last_question) = messages.iter().rposition(|m| m.role == Role::User) else {
+            // No person turn to fall back on (a specialist handed work, the
+            // history is tool traffic only). Everything goes.
+            log::warn!(
+                "Memory: context overflow with no person message to keep; clearing {before}"
+            );
+            messages.clear();
+            drop(messages);
+            self.pending_tool_calls.write().await.clear();
+            return Ok(true);
+        };
+
+        messages.drain(..last_question);
+        // Everything the agent did after the question goes too: the tool
+        // results carrying screenshots and file bodies are what overflow.
+        messages.truncate(1);
+        let after = messages.len();
+        drop(messages);
+
+        // The assistant turns that owned these are gone, so nothing is pending.
+        self.pending_tool_calls.write().await.clear();
+        self.summary_cache.write().await.clear();
+
+        {
+            let mut metrics = self.metrics.write().await;
+            metrics.pruning_events += 1;
+            metrics.last_prune_time = Some(SystemTime::now());
+        }
+
+        log::warn!(
+            "Memory: shed {} of {} messages after the provider refused the conversation as too long; kept {} (the person's last question)",
+            before - after,
+            before,
+            after
+        );
+
+        Ok(true)
+    }
+
     async fn clear_memory(&mut self) -> Result<(), AgentError> {
         let _start_time = Instant::now();
 
@@ -1800,5 +1886,209 @@ impl MemoryManager for DelegatedMemoryManager {
         // For tool results, we don't need to do anything locally
         // This is handled by the individual messages which are never orphaned in our setup
         Ok(0)
+    }
+
+    /// Forwarded, because a specialist's context *is* the parent's history:
+    /// `get_messages` reads the parent, so the conversation the provider
+    /// refused is the parent's and shedding anything local would change
+    /// nothing. The same reasoning `clear_memory` already follows
+    /// (LAC-10493). Local tool tracking goes with it; the assistant turns that
+    /// owned those calls are gone.
+    async fn shed_for_context_overflow(&mut self) -> Result<bool, AgentError> {
+        self.local_pending_tool_calls.write().await.clear();
+        let mut parent = self.parent.lock().await;
+        parent.shed_for_context_overflow().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdvancedMemoryManager;
+    use crate::agent::core::{Message, Role, ToolCall};
+    use crate::agent::traits::MemoryManager;
+
+    /// A screenshot-sized data URL: big enough to clear every "is this
+    /// base64" floor in `estimate_content_tokens`.
+    fn big_image() -> String {
+        format!("data:image/png;base64,{}", "A".repeat(60_000))
+    }
+
+    fn tool_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "computer".to_string(),
+            input: serde_json::json!({ "action": "screenshot" }),
+        }
+    }
+
+    fn tool_result(id: &str, content: &str) -> Message {
+        let mut message = Message::new(Role::Tool, content);
+        message.tool_call_id = Some(id.to_string());
+        message.name = Some("computer".to_string());
+        message
+    }
+
+    fn assistant_with_tool_call(id: &str) -> Message {
+        let mut message = Message::new(Role::Assistant, "Taking a look.");
+        message.tool_calls = Some(vec![tool_call(id)]);
+        message
+    }
+
+    /// The reported case: a long computer-use conversation whose tool results
+    /// carry the screenshots, refused by the provider as too long. Everything
+    /// but the person's question goes, so what is sent next is a request the
+    /// provider has never refused.
+    #[tokio::test]
+    async fn shedding_keeps_only_the_persons_last_question() {
+        let mut memory = AdvancedMemoryManager::new();
+        memory
+            .add_message(Message::from_user("Open the settings window", None))
+            .await
+            .expect("added");
+        memory
+            .add_message(assistant_with_tool_call("call-1"))
+            .await
+            .expect("added");
+        memory
+            .add_message(tool_result("call-1", &big_image()))
+            .await
+            .expect("added");
+        memory
+            .add_message(assistant_with_tool_call("call-2"))
+            .await
+            .expect("added");
+        memory
+            .add_message(tool_result("call-2", &big_image()))
+            .await
+            .expect("added");
+
+        assert!(
+            memory.shed_for_context_overflow().await.expect("shed"),
+            "a five-message conversation has something to shed"
+        );
+
+        let kept = memory.get_messages().await.expect("messages");
+        assert_eq!(kept.len(), 1, "kept more than the question: {kept:?}");
+        assert_eq!(kept[0].role, Role::User);
+        assert_eq!(kept[0].content, "Open the settings window");
+    }
+
+    /// Ordinary pruning keeps a floor of `min_messages_to_keep` and works to a
+    /// message count, so a conversation already at the floor is untouched by
+    /// it however large it is. Shedding has to be able to go below that, or
+    /// the oversized turn is pinned and every resend is refused identically
+    /// (the forever loop in juno#1274).
+    #[tokio::test]
+    async fn shedding_goes_below_the_ordinary_pruning_floor() {
+        let mut memory = AdvancedMemoryManager::new();
+        let floor = memory.get_config().await.min_messages_to_keep;
+        assert!(floor > 1, "the floor is what makes this case possible");
+
+        memory
+            .add_message(Message::from_user("Read this page", None))
+            .await
+            .expect("added");
+        memory
+            .add_message(assistant_with_tool_call("call-1"))
+            .await
+            .expect("added");
+        memory
+            .add_message(tool_result("call-1", &big_image()))
+            .await
+            .expect("added");
+
+        // Ordinary pruning cannot touch a conversation at the floor.
+        assert_eq!(
+            memory.prune_memory(None).await.expect("pruned"),
+            0,
+            "ordinary pruning removed something at the floor, so this no longer tests the pinning"
+        );
+
+        assert!(memory.shed_for_context_overflow().await.expect("shed"));
+        assert_eq!(memory.get_messages().await.expect("messages").len(), 1);
+    }
+
+    /// The last question, not the first: a follow-up asked after a long thread
+    /// is what the person is waiting on.
+    #[tokio::test]
+    async fn shedding_keeps_the_latest_question() {
+        let mut memory = AdvancedMemoryManager::new();
+        memory
+            .add_message(Message::from_user("First question", None))
+            .await
+            .expect("added");
+        memory
+            .add_message(Message::new(Role::Assistant, "An answer."))
+            .await
+            .expect("added");
+        memory
+            .add_message(Message::from_user("Second question", None))
+            .await
+            .expect("added");
+
+        assert!(memory.shed_for_context_overflow().await.expect("shed"));
+        let kept = memory.get_messages().await.expect("messages");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].content, "Second question");
+    }
+
+    /// Nothing left to shed means the caller must not send it again. One
+    /// oversized message is the person's own, and no retry makes it smaller;
+    /// returning `true` here is what would turn one refusal into two.
+    #[tokio::test]
+    async fn a_lone_oversized_question_sheds_nothing() {
+        let mut memory = AdvancedMemoryManager::new();
+        memory
+            .add_message(Message::from_user(big_image(), None))
+            .await
+            .expect("added");
+
+        assert!(
+            !memory.shed_for_context_overflow().await.expect("shed"),
+            "reported a shed it did not make, which costs a pointless retry"
+        );
+        assert_eq!(memory.get_messages().await.expect("messages").len(), 1);
+    }
+
+    /// An empty conversation is the same answer, without a panic on the
+    /// `rposition` fallback.
+    #[tokio::test]
+    async fn an_empty_conversation_sheds_nothing() {
+        let mut memory = AdvancedMemoryManager::new();
+        assert!(!memory.shed_for_context_overflow().await.expect("shed"));
+    }
+
+    /// Attached pictures reach the wire as their own image blocks, so leaving
+    /// them out of the estimate told the pruner a turn carrying megabytes of
+    /// base64 was free (LAC-10493). Before the fix both sides of this were
+    /// equal.
+    #[test]
+    fn attached_pictures_count_towards_the_estimate() {
+        let plain = Message::from_user("Look at this", None);
+        let with_picture = Message::from_user("Look at this", Some(vec![big_image()]));
+
+        let plain_tokens = AdvancedMemoryManager::estimate_message_tokens(&plain);
+        let picture_tokens = AdvancedMemoryManager::estimate_message_tokens(&with_picture);
+
+        assert!(
+            picture_tokens > plain_tokens + 1_000,
+            "a 60KB picture added {} tokens to the estimate",
+            picture_tokens - plain_tokens
+        );
+    }
+
+    /// Several pictures cost more than one. A fix that counted only the first
+    /// would pass the test above.
+    #[test]
+    fn every_attached_picture_counts() {
+        let one = Message::from_user("Look", Some(vec![big_image()]));
+        let three = Message::from_user("Look", Some(vec![big_image(), big_image(), big_image()]));
+
+        let one_tokens = AdvancedMemoryManager::estimate_message_tokens(&one);
+        let three_tokens = AdvancedMemoryManager::estimate_message_tokens(&three);
+        assert!(
+            three_tokens > one_tokens * 2,
+            "three pictures estimated at {three_tokens}, one at {one_tokens}"
+        );
     }
 }

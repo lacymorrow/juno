@@ -207,6 +207,14 @@ struct WatchedApp {
 /// closes the app has closed it before the next click.
 const LIVENESS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What the person is told, inline, when a conversation grew past what the
+/// model can read and Juno restarted from their last message (LAC-10493).
+///
+/// It names what happened and what Juno did about it, in that order, because
+/// the next answer may not know things the conversation already covered.
+pub const CONTEXT_SHED_NOTICE: &str =
+    "This chat got too long for the model to read, so I'm starting again from your last message.";
+
 impl<M, T> DefaultAgentRunner<M, T>
 where
     M: MemoryManager + Send + Sync + 'static,
@@ -1655,6 +1663,33 @@ where
         crate::agent::tool_logger::emit_stream_end(&self.app_handle, message_id, display);
     }
 
+    /// Tell the person, inline, that the earlier conversation was dropped
+    /// (LAC-10493).
+    ///
+    /// Starting over silently is the wrong trade: the model is about to answer
+    /// without the context it had, so the person has to know why the next
+    /// answer may repeat work or ask something it was already told. One line,
+    /// and it is not spoken: a dictation user asked a question, not for a
+    /// progress report.
+    ///
+    /// Emitted as a complete stream cycle with no `agent_state`, which the
+    /// chat reads as closing one message rather than the run, so the retried
+    /// turn streams into its own message after it (the same shape
+    /// `retired_model::announce` uses).
+    fn announce_context_shed(&self) {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let text = CONTEXT_SHED_NOTICE.to_string();
+        crate::agent::tool_logger::emit_stream_start(&self.app_handle, message_id.clone());
+        crate::agent::tool_logger::emit_streaming_text_chunk(
+            &self.app_handle,
+            text.clone(),
+            Some(message_id.clone()),
+            None,
+        );
+        let _ = crate::conversation_history::take_streamed(&message_id);
+        crate::agent::tool_logger::emit_stream_end(&self.app_handle, message_id, text);
+    }
+
     /// Safety net for brains that leave `<TTS>` blocks in their final text
     /// instead of extracting them while streaming (OpenAI, Gemini, rig, the
     /// Anthropic non-streaming path). Speaks each block through the normal TTS
@@ -1725,6 +1760,12 @@ where
             ))
             .await?;
         }
+
+        // A provider refusing the conversation as too long is recovered from
+        // once per run, and once only (LAC-10493). A second refusal after the
+        // history has already been shed means nothing smaller is available, so
+        // it ends the turn instead of asking again forever.
+        let mut shed_for_overflow = false;
 
         loop {
             // --- Cancellation Check (Start of Loop) ---
@@ -1843,7 +1884,49 @@ where
             let _ = app_state.update_agent_current_step(self.current_step);
 
             // Execute one step of the agent loop, passing the cloned receiver
-            let action = self.step(step_cancel_rx.clone()).await?;
+            let action = match self.step(step_cancel_rx.clone()).await {
+                Ok(action) => action,
+                Err(AgentError::ContextTooLong(overflow)) => {
+                    // The conversation outgrew the model. Sending it again
+                    // cannot work, because the history that overflowed is
+                    // still in memory. Shed it down to the person's question and
+                    // ask once more. Without this the turn ends in Juno's
+                    // generic failure and every retry fails identically
+                    // (LAC-10493).
+                    if shed_for_overflow {
+                        log::error!(
+                            "Provider refused the conversation as too long again after shedding ({}); ending the turn",
+                            overflow.describe()
+                        );
+                        self.transition_state(AgentState::Failed(
+                            "Context window exceeded".to_string(),
+                        ))
+                        .await;
+                        return Err(AgentError::ContextTooLong(overflow));
+                    }
+                    shed_for_overflow = true;
+
+                    let shed = {
+                        let mut mem = self.memory.lock().await;
+                        mem.shed_for_context_overflow().await?
+                    };
+                    if !shed {
+                        log::error!(
+                            "Provider refused the conversation as too long ({}) and there is nothing to shed; ending the turn",
+                            overflow.describe()
+                        );
+                        self.transition_state(AgentState::Failed(
+                            "Context window exceeded".to_string(),
+                        ))
+                        .await;
+                        return Err(AgentError::ContextTooLong(overflow));
+                    }
+
+                    self.announce_context_shed();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             // Handle agent action
             match action {
@@ -3018,5 +3101,63 @@ mod batch_halt_tests {
             branch.contains("self.show_unstreamed_reply("),
             "a brain that does not stream has nothing showing its reply"
         );
+    }
+
+    /// `run` needs an `AppHandle`, so the recovery branch cannot be driven
+    /// from a unit test. This reads it instead and fails if any part of it
+    /// goes away. Same shape as the non-streaming test above, and for the
+    /// same reason: the bug in juno#1274 was a missing branch, not a wrong one.
+    #[test]
+    fn an_overflow_sheds_the_history_and_asks_once_more() {
+        let source = include_str!("agent_runner.rs");
+        let (_, after) = source
+            .split_once("Err(AgentError::ContextTooLong(overflow)) => {")
+            .expect("the run loop no longer recovers from a context overflow");
+        let branch = after
+            .split_once("Err(e) => return Err(e),")
+            .map(|(before, _)| before)
+            .expect("the overflow arm no longer ends before the catch-all");
+
+        assert!(
+            branch.contains("mem.shed_for_context_overflow().await"),
+            "the overflow arm resends the history the provider just refused"
+        );
+        assert!(
+            branch.contains("continue;"),
+            "the overflow arm sheds the history and then never asks again"
+        );
+        assert!(
+            branch.contains("if shed_for_overflow {"),
+            "nothing stops a second overflow from shedding and retrying forever"
+        );
+        assert!(
+            branch.contains("if !shed {"),
+            "a shed that removed nothing still costs a retry the provider will refuse"
+        );
+        assert!(
+            branch.contains("self.announce_context_shed()"),
+            "the person is not told the earlier conversation was dropped"
+        );
+        // Both give-up paths end the turn on the overflow, never on Juno's
+        // generic failure: `anthropic.rs` keys the plain line off this variant.
+        assert_eq!(
+            branch
+                .matches("return Err(AgentError::ContextTooLong(overflow));")
+                .count(),
+            2,
+            "a give-up path reports something other than the overflow"
+        );
+    }
+
+    /// The notice is what the person reads when their conversation restarts,
+    /// so it says what happened and is not an error.
+    #[test]
+    fn the_shed_notice_says_what_happened() {
+        assert!(CONTEXT_SHED_NOTICE.contains("too long"));
+        assert!(
+            !CONTEXT_SHED_NOTICE.contains("wrong"),
+            "nothing went wrong; the chat outgrew the model"
+        );
+        assert!(!CONTEXT_SHED_NOTICE.contains('\u{2014}'), "no em dashes");
     }
 }

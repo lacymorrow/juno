@@ -259,6 +259,9 @@ fn run_outcome_text(result: &Result<String, AgentError>, headless: bool) -> Stri
             crate::agent::providers::cli_setup::refusal_text(tool, problem)
                 .unwrap_or_else(|| FAILED_REPLY.to_string())
         }
+        // The error's own text names token counts, which is for the log. A
+        // person reading a notification gets the line the chat shows.
+        Err(AgentError::ContextTooLong(_)) if !headless => CONTEXT_TOO_LONG_REPLY.to_string(),
         Err(e) => e.to_string(),
     }
 }
@@ -871,6 +874,16 @@ fn brain_init_failure_reply(error: &AgentError) -> String {
         _ => FAILED_REPLY.to_string(),
     }
 }
+
+/// What a person sees when a conversation outgrew the model and restarting
+/// from their last message was not enough either (LAC-10493).
+///
+/// It never says "something went wrong": nothing did. The chat is simply
+/// bigger than the model can read, and the only thing that fixes it is a new
+/// one, so that is what the line says. Reaching this means the run loop
+/// already shed the history and asked once more, or had nothing left to shed.
+const CONTEXT_TOO_LONG_REPLY: &str =
+    "This chat is too long for the model to read. Start a new chat and I'll pick it up from there.";
 
 /// What a person sees when a run hit Juno's step limit.
 const MAX_STEPS_REPLY: &str =
@@ -2095,6 +2108,19 @@ async fn execute_agent_internal(
                         // does not know.
                         None => ("Failed".to_string(), FAILED_REPLY.to_string()),
                     }
+                }
+                AgentError::ContextTooLong(overflow) => {
+                    // Not a failure of Juno's: the conversation is bigger than
+                    // the model can read. The run loop already shed the
+                    // history and asked again, or had nothing to shed, so the
+                    // person gets the one line that actually helps and no
+                    // error sound. Ahead of the signed-out arm below: a
+                    // refusal this specific is never "you are signed out".
+                    warn!(
+                        "Agent run ended on a context overflow: {}",
+                        overflow.describe()
+                    );
+                    ("Failed".to_string(), CONTEXT_TOO_LONG_REPLY.to_string())
                 }
                 _ if crate::connectivity::signed_out() => {
                     // Not a failure either: the person isn't signed in, which
