@@ -13,7 +13,7 @@
 //! Draft text is never logged.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -212,22 +212,52 @@ fn write_unsynced<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Resul
 }
 
 /// Wait for the disk: what the per-key saves left with the OS is now safe from
-/// a power cut too. Runs when Juno quits and when another chat comes on screen.
+/// a power cut too. Runs when Juno quits, when another chat comes on screen and
+/// [`IDLE_FLUSH`] after the last key.
 pub(crate) fn flush(app: &AppHandle) {
     let _guard = lock();
+    flush_files(|file| {
+        app.store(file)
+            .map_err(|e| e.to_string())
+            .and_then(|store| store.save().map_err(|e| e.to_string()))
+    });
+}
+
+/// The part of [`flush`] that does not need an app: `save` waits for one file.
+/// A file is only saved if it was written unsynced since the last flush, and a
+/// failed save leaves it marked so the next flush tries again.
+fn flush_files(save: impl Fn(&str) -> Result<(), String>) {
     for (slot, file) in [DRAFTS_FILE, IMAGES_FILE].into_iter().enumerate() {
         if !UNFLUSHED[slot].swap(false, Ordering::AcqRel) {
             continue;
         }
-        if let Err(e) = app
-            .store(file)
-            .map_err(|e| e.to_string())
-            .and_then(|store| store.save().map_err(|e| e.to_string()))
-        {
+        if let Err(e) = save(file) {
             UNFLUSHED[slot].store(true, Ordering::Release);
             log::warn!("[Drafts] could not flush {file}: {e}");
         }
     }
+}
+
+/// Counts keystrokes, so the timer started by the last one is the only that acts.
+static KEYS: AtomicU64 = AtomicU64::new(0);
+
+/// Typing stops, and this long after the last key the drafts are flushed. Bounds
+/// the power-cut window (LAC-10457). The flush runs on a blocking thread, but it
+/// holds [`LOCK`] and the store's own mutex for the fsyncs (~40-80 ms), so a key
+/// that lands during it waits for them. Waiting 3 s of quiet first makes that
+/// rare; it does not make it impossible. Releasing [`LOCK`] early would not help:
+/// `Store::save` and `Store::save_unsynced` share the store's mutex.
+const IDLE_FLUSH: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn schedule_idle_flush(app: &AppHandle) {
+    let key = KEYS.fetch_add(1, Ordering::AcqRel) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(IDLE_FLUSH).await;
+        if KEYS.load(Ordering::Acquire) == key {
+            tauri::async_runtime::spawn_blocking(move || flush(&app));
+        }
+    });
 }
 
 fn is_saved(app: &AppHandle, id: &str) -> bool {
@@ -429,6 +459,7 @@ pub fn save_draft(
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     store_draft(&app, &conversation_id, &text, images.as_deref())?;
+    schedule_idle_flush(&app);
     let stored = started.elapsed();
     // Other windows may be showing the same conversation's box.
     let announced = app
@@ -454,9 +485,132 @@ pub fn save_draft(
     announced
 }
 
+/// The vendored store's writers, compiled here because that crate is outside
+/// the workspace and its own tests never run in CI.
+#[cfg(test)]
+#[path = "../../vendor/tauri-plugin-store/src/atomic.rs"]
+mod atomic_writers;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::atomic_writers as atomic;
+
+    // `UNFLUSHED` is global: any test that writes drafts or flushes must hold
+    // `lock()` for its whole body, or the flag tests below race with it.
+
+    fn temps_in(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_unsynced_write_leaves_the_new_bytes_and_no_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("drafts.json");
+        atomic::write_atomically_unsynced(&path, b"first").expect("first write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        assert!(temps_in(dir.path()).is_empty());
+
+        atomic::write_atomically_unsynced(&path, b"second, longer").expect("second write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second, longer");
+        assert!(temps_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_unsynced_write_keeps_the_old_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("drafts.json");
+        atomic::write_atomically_unsynced(&path, b"old").expect("seed");
+        // A directory cannot be renamed over by a file, so the rename fails.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).expect("mkdir");
+        assert!(atomic::write_atomically_unsynced(&blocked, b"new").is_err());
+        assert!(temps_in(dir.path()).is_empty());
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+    }
+
+    /// The measurement behind LAC-9651's "43 ms to 1 ms p50": 200 saves of a
+    /// drafts file the size of a busy one, the synced writer (`Store::save`)
+    /// against the unsynced one (`Store::save_unsynced`), same temp file and
+    /// rename. The store adds a lock and a serialise to both, so the gap is the
+    /// two flushes. Not part of the suite: it measures the disk.
+    ///
+    /// ```text
+    /// cargo test --manifest-path src-tauri/Cargo.toml --release \
+    ///     drafts::tests::save_rig -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measures the disk; run by hand, see the doc comment"]
+    fn save_rig() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut entries = Entries::new();
+        for n in 0..MAX_DRAFTS {
+            typed(&mut entries, &format!("c{n}"), "c", &"x".repeat(400));
+        }
+        let bytes = serde_json::to_vec(&entries).expect("serialise");
+        let p50 = |write: &dyn Fn(&std::path::Path, &[u8]) -> std::io::Result<()>| {
+            let path = dir.path().join("rig.json");
+            let mut took: Vec<std::time::Duration> = (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    write(&path, &bytes).expect("write");
+                    started.elapsed()
+                })
+                .collect();
+            took.sort();
+            took[took.len() / 2]
+        };
+        let synced = p50(&atomic::write_atomically);
+        let unsynced = p50(&atomic::write_atomically_unsynced);
+        println!(
+            "save_rig ({} bytes, 200 writes) p50: synced {synced:?}, unsynced {unsynced:?}",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn flush_saves_what_was_written_unsynced_then_clears_the_flag() {
+        let _guard = lock();
+        UNFLUSHED[0].store(true, Ordering::Release);
+        UNFLUSHED[1].store(false, Ordering::Release);
+        let saved = Mutex::new(Vec::new());
+        flush_files(|file| {
+            saved.lock().expect("saved").push(file.to_string());
+            Ok(())
+        });
+        assert_eq!(*saved.lock().expect("saved"), vec![DRAFTS_FILE.to_string()]);
+        assert!(!UNFLUSHED[0].load(Ordering::Acquire));
+
+        // Nothing written since: nothing to wait for.
+        flush_files(|_| Err("must not be called".into()));
+    }
+
+    #[test]
+    fn a_failed_flush_is_tried_again_next_time() {
+        let _guard = lock();
+        UNFLUSHED[0].store(true, Ordering::Release);
+        UNFLUSHED[1].store(true, Ordering::Release);
+        flush_files(|file| {
+            if file == IMAGES_FILE {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!UNFLUSHED[0].load(Ordering::Acquire));
+        assert!(UNFLUSHED[1].load(Ordering::Acquire));
+        flush_files(|_| Ok(()));
+        assert!(!UNFLUSHED[1].load(Ordering::Acquire));
+    }
 
     fn typed(entries: &mut Entries, slot: &str, owner: &str, text: &str) {
         put(entries, slot, owner, text, None);

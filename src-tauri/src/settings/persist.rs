@@ -356,29 +356,19 @@ mod tests {
         // this crate. Pin it to the same routine so it cannot drift back to
         // `fs::write`.
         let source = include_str!("../../../vendor/tauri-plugin-store/src/store.rs");
+        let writer = include_str!("../../../vendor/tauri-plugin-store/src/atomic.rs");
         assert!(source.contains("write_atomically(&self.path, &bytes)?;"));
-        assert!(source.contains("fs::rename(tmp, path)?;"));
-        assert!(source.contains("file.sync_all()?;"));
+        assert!(writer.contains("fs::rename(tmp, path)?;"));
+        assert!(writer.contains("file.sync_all()?;"));
         assert!(!source.contains("fs::write(&self.path"));
     }
 
     #[test]
-    fn vendored_unsynced_save_still_renames_and_is_not_the_default() {
-        // Drafts save on every key without waiting for the disk (LAC-9651).
-        // That path must still swap a finished temp file in with a rename, so a
-        // kill never leaves half a file, and it must stay opt-in: `save` is what
-        // settings use and it keeps both flushes.
+    fn vendored_unsynced_save_is_opt_in() {
+        // `save` is what settings use and it keeps both flushes; the unsynced
+        // writer is only reached through `save_unsynced`. What the unsynced
+        // writer does is tested in `drafts.rs`.
         let source = include_str!("../../../vendor/tauri-plugin-store/src/store.rs");
-        let start = source
-            .find("fn write_atomically_unsynced")
-            .expect("unsynced writer exists");
-        let end = source[start..]
-            .find("pub type SerializeFn")
-            .expect("end of the unsynced writer");
-        let unsynced = &source[start..start + end];
-        assert!(unsynced.contains("write_then_rename"));
-        assert!(unsynced.contains("fs::rename(tmp, path)"));
-        assert!(!unsynced.contains("sync_all"));
         assert!(source.contains("write_atomically_unsynced(&self.path, &bytes)?;"));
         assert!(source.contains("write_atomically(&self.path, &bytes)?;"));
     }
