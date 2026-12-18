@@ -14,6 +14,7 @@ pub mod default_selection;
 pub mod factory;
 pub mod gemini;
 pub mod juno_mcp;
+pub mod local;
 pub mod openai;
 pub mod retired_model;
 pub mod rig;
