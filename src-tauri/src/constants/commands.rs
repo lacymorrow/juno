@@ -515,6 +515,9 @@ pub mod intro {
     pub const READY: &str = "intro_ready";
     /// Run the reveal again on the bar that is on screen (developer control).
     pub const REPLAY: &str = "replay_intro";
+    /// Switch the launch reveal (the smoke that clears as the bar arrives)
+    /// on or off.
+    pub const SET_LAUNCH_ANIMATION: &str = "set_launch_animation";
 }
 
 /// What Juno remembers about the person

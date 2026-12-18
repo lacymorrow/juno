@@ -134,6 +134,13 @@ pub struct FloatingBarSettings {
     /// an unknown value is read as blue (see `agent_cursor_colors::resolve`).
     #[serde(default = "defaults::agent_cursor_color")]
     pub agent_cursor_color: String,
+    /// Show the launch reveal: the smoke that gathers and clears as the bar
+    /// arrives (`crate::intro`). Off means the bar appears at once, the plain
+    /// way. On by default; older stores lack the key. Separate from
+    /// `enable_animations`, which is carried in the bar's config object and
+    /// decides nothing today: this one is read at the reveal itself.
+    #[serde(default = "defaults::launch_animation")]
+    pub launch_animation: bool,
 }
 
 /// Agent behavior and execution settings
@@ -692,6 +699,7 @@ impl Default for FloatingBarSettings {
             follow_cursor_display: defaults::follow_cursor_display(),
             show_glow_border: defaults::show_glow_border(),
             agent_cursor_color: defaults::agent_cursor_color(),
+            launch_animation: defaults::LAUNCH_ANIMATION,
         }
     }
 }
