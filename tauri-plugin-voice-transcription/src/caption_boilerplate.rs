@@ -352,12 +352,24 @@ pub fn normalized(text: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Openers of a caption credit. Whisper stamped one over 2.9 s of keyboard
+/// noise, which is 1.03 w/s for three words and slipped under the rate rule.
+const CREDIT_PREFIXES: &[&str] = &[
+    "captions by ",
+    "subtitles by ",
+    "transcription by ",
+    "translation by ",
+];
+
 /// A stock phrase found in a segment's text.
 struct StockMatch {
     /// Words in the whole text, interjections included, for the rate rule.
     words: usize,
     /// The phrase was preceded by [`LEADING_INTERJECTIONS`].
     after_interjection: bool,
+    /// A caption credit ("captions by ..."): a line nobody dictates, so the
+    /// 1 w/s rate does not apply, only the span floor and the burst check.
+    credit: bool,
 }
 
 /// No letter or digit, or nothing but [`LEADING_INTERJECTIONS`] ("Whew."):
@@ -383,6 +395,7 @@ fn stock_phrase(text: &str) -> Option<StockMatch> {
         .then_some(StockMatch {
             words: words.len(),
             after_interjection: lead > 0,
+            credit: CREDIT_PREFIXES.iter().any(|p| rest.starts_with(p)),
         })
 }
 
@@ -415,7 +428,8 @@ fn judge(segment: &TimedSegment) -> Option<bool> {
     if seconds < MIN_DROP_SECONDS {
         return None;
     }
-    ((found.words as f32 / seconds) < MIN_WORDS_PER_SECOND).then_some(found.after_interjection)
+    let slow = (found.words as f32 / seconds) < MIN_WORDS_PER_SECOND;
+    (slow || found.credit).then_some(found.after_interjection)
 }
 
 /// Joins the segments of a final decode, leaving out the invented ones.
@@ -965,6 +979,18 @@ mod tests {
         assert_eq!(segs[0].text, ". Thank you.");
         assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 3500));
         assert_eq!(keep_spoken(&segs), "");
+    }
+
+    #[test]
+    fn a_caption_credit_is_dropped_even_when_the_span_is_just_under_three_seconds() {
+        assert_eq!(
+            keep_spoken(&[seg(" Captions by GetTranscribed.com", 0, 292)]),
+            ""
+        );
+        // The floor still protects it.
+        assert!(!is_invented(&seg(" Captions by GetTranscribed.com", 0, 199)));
+        // Ordinary phrases keep the rate rule.
+        assert!(!is_invented(&seg(" Thank you very much.", 0, 292)));
     }
 
     #[test]
