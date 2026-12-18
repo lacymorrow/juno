@@ -2911,7 +2911,8 @@ mod end_notice_tests {
 
 #[cfg(test)]
 mod approval_answer_tests {
-    use super::{approval_answer, held_for_approval, QuerySource};
+    use super::{approval_answer, held_for_approval, may_close_announcement, QuerySource};
+    use crate::agent::local_intents::parse_local_intent;
     use crate::agent::providers::cli_approval::PendingAnswer;
     use crate::agent::tools::mac_apps::send;
     use crate::state::{AppState, ToolApprovalRequest};
@@ -3025,6 +3026,47 @@ mod approval_answer_tests {
             approval_answer(&state, "send it", false, QuerySource::Person).await,
             PendingAnswer::Answered
         );
+    }
+
+    /// LAC-9486 / LAC-10163: words a person says that answer nothing and
+    /// resolve to a local intent ("pause Spotify" while a tool ask waits) must
+    /// leave every seam alone: the ask is not answered, the live run is not
+    /// announced as over, and the unattended work held behind the ask stays
+    /// held. A generic tool ask is the case: its text goes to
+    /// `parse_spoken_approval`, which owns "not an answer". A waiting *send*
+    /// reads anything but the phrase as a correction, which is a different
+    /// contract (`a_message_with_a_picture_never_answers_a_waiting_send`).
+    ///
+    /// These are the three ordered checks a query passes through, and each
+    /// one's discriminator is a separate field (`source`, `has_images`, the
+    /// text itself). This pins the discriminators and the invariant. It does
+    /// not pin their call order in `submit`, which no unit test can reach:
+    /// that is held by the comment there and by the `QueryOutcome::Deferred`
+    /// return being first.
+    #[tokio::test]
+    async fn a_persons_local_intent_answers_nothing_and_releases_nothing() {
+        let state = AppState::new(None);
+        let [.., tool_ask] = waiting_approvals();
+        state.add_pending_tool_approval(tool_ask).await;
+        state
+            .mark_agent_execution_started("live-run".to_string())
+            .expect("no run was executing");
+
+        // The words are a local intent, and not an answer to the ask.
+        assert!(parse_local_intent("pause Spotify").is_some());
+        assert_eq!(
+            approval_answer(&state, "pause Spotify", false, QuerySource::Person).await,
+            PendingAnswer::NotAnAnswer
+        );
+        assert_eq!(state.get_tool_approval_status("tool").await, None);
+
+        // A person is never held, and serving the intent beside a live run
+        // must not close that run's announcement.
+        assert!(!held_for_approval(&state, QuerySource::Person).await);
+        assert!(!may_close_announcement(&state));
+
+        // The ask it did not answer still holds unattended work.
+        assert!(held_for_approval(&state, QuerySource::Unattended).await);
     }
 }
 
