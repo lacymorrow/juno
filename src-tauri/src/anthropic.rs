@@ -707,10 +707,16 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
     });
 }
 
-/// Whether a query served as a local intent may announce that the run is over.
-/// Only when no agent run is executing: a Replace submission lands beside a
-/// live run, and closing the announcement then ends that run's reply.
-fn local_intent_may_close_announcement(state: &AppState) -> bool {
+/// Whether a path that starts no agent run of its own may announce that the
+/// work is over. Only when no agent run is executing.
+///
+/// A query served as a local intent, and a submit or microphone start that
+/// failed before its turn, both land beside a live run without stopping it. The
+/// announcement and the execution flag are one call, so closing it there would
+/// end that run's reply mid-stream (LAC-10163) and release held unattended work
+/// into it ([`crate::state::AppState::unattended_must_wait`], LAC-9486). The
+/// live run's own end closes the announcement instead.
+pub(crate) fn may_close_announcement(state: &AppState) -> bool {
     !state.is_agent_executing()
 }
 
@@ -800,7 +806,7 @@ async fn run_turn(
             // announcement instead. Capture closes itself when the microphone
             // shuts, which has already happened by the time a spoken command
             // reaches this line.
-            if local_intent_may_close_announcement(&state) {
+            if may_close_announcement(&state) {
                 if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
                     &app_handle,
                     false,
@@ -3128,7 +3134,7 @@ mod cli_setup_card_tests {
 
 #[cfg(test)]
 mod local_intent_announcement_tests {
-    use super::local_intent_may_close_announcement;
+    use super::may_close_announcement;
     use crate::state::AppState;
 
     /// LAC-10163: an automation saying "pause Spotify" while a reply is
@@ -3141,7 +3147,7 @@ mod local_intent_announcement_tests {
             .mark_agent_execution_started("live-run".to_string())
             .unwrap();
 
-        assert!(!local_intent_may_close_announcement(&state));
+        assert!(!may_close_announcement(&state));
         assert!(state.is_agent_executing());
     }
 
@@ -3150,6 +3156,6 @@ mod local_intent_announcement_tests {
     #[test]
     fn a_local_intent_with_nothing_running_closes_the_announcement() {
         let state = AppState::new(None);
-        assert!(local_intent_may_close_announcement(&state));
+        assert!(may_close_announcement(&state));
     }
 }
