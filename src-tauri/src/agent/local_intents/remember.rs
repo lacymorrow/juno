@@ -142,11 +142,30 @@ pub fn collapse_whitespace(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Backslash-escape markdown so a saved line shows as typed, never as a link,
+/// emphasis or HTML. The stored line is untouched; only the echo is escaped.
+fn escape_markdown(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '!' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The reply for a save that finished (or did not). Pure.
 pub fn reply_for(line: &str, outcome: Result<RememberOutcome, String>) -> Reply {
     match outcome {
         Ok(RememberOutcome::Saved) => Reply::card(
-            format!("Remembered: {line}\n\n[Memory settings](juno://settings/memory)"),
+            format!(
+                "Remembered: {}\n\n[Memory settings](juno://settings/memory)",
+                escape_markdown(line)
+            ),
             SPOKEN_SAVED,
         ),
         Ok(RememberOutcome::AlreadyThere) => Reply::text(ALREADY),
@@ -256,6 +275,25 @@ mod tests {
             }
             other => panic!("expected a line, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn space_before_the_colon_still_parses() {
+        // Decision (LAC-9726): "remember : x" is accepted, same as "remember: x".
+        assert_eq!(parse("remember : I use bun"), line("I use bun"));
+        assert_eq!(parse("remember :"), Some(RememberRequest::Usage));
+    }
+
+    #[test]
+    fn reply_shows_markdown_as_typed() {
+        let r = reply_for("see [x](https://e.com) *now*", Ok(RememberOutcome::Saved));
+        assert!(r
+            .display
+            .starts_with("Remembered: see \\[x\\]\\(https://e.com\\) \\*now\\*\n\n"));
+        // The link to settings is ours and stays live.
+        assert!(r
+            .display
+            .ends_with("[Memory settings](juno://settings/memory)"));
     }
 
     #[test]
