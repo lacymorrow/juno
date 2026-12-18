@@ -10,7 +10,8 @@
 //!
 //! "Exposed nothing" and "could not look" are different answers, so a lookup
 //! returns a [`Lookup`]. An app that has no such element (no default button, no
-//! focused field) is [`Lookup::NotExposed`]. A hung app, a timeout, a dead
+//! focused field) is [`Lookup::Empty`]; one that does not expose the attribute
+//! at all is [`Lookup::NotExposed`]. A hung app, a timeout, a dead
 //! element or any other AX error is [`Lookup::Failed`], and the gate must not
 //! read that as "nothing hazardous here".
 
@@ -31,7 +32,12 @@ pub struct AxNode {
 pub enum Lookup {
     /// The element and its ancestors.
     Found(Vec<AxNode>),
-    /// The app answered that nothing is there (or exposes no such attribute).
+    /// The app answered that there is no such element right now (no focus, no
+    /// default button). A normal state, not a gap in what Juno can see.
+    Empty,
+    /// The app does not expose the attribute at all (`AttributeUnsupported`,
+    /// `NotImplemented`): Chrome without accessibility, most non-AX Electron.
+    /// Juno cannot see a password field there, so typing asks.
     NotExposed,
     /// The lookup did not complete: timeout, invalid element, API error.
     Failed,
@@ -51,13 +57,28 @@ impl Lookup {
     }
 }
 
-/// `kAXErrorAttributeUnsupported`, `kAXErrorNotImplemented`, `kAXErrorNoValue`:
-/// the app answered, and the answer is "no such thing". Every other code
+/// `kAXErrorNoValue` is "nothing there", `kAXErrorAttributeUnsupported` and
+/// `kAXErrorNotImplemented` are "this app does not expose it". Every other code
 /// (`CannotComplete` is what a hung app's timeout returns) is a failure.
 pub fn lookup_for_error(code: i32) -> Lookup {
     match code {
-        -25205 | -25208 | -25212 => Lookup::NotExposed,
+        -25212 => Lookup::Empty,
+        -25205 | -25208 => Lookup::NotExposed,
         _ => Lookup::Failed,
+    }
+}
+
+/// The result of reading the role of the first element in a chain. An app that
+/// says it has no role is still an answer (an empty role); a timeout or any
+/// other error is not, and a chain built on it must not read as "not a
+/// password field".
+pub fn role_or_failed(read: Result<String, i32>) -> Result<String, Lookup> {
+    match read {
+        Ok(role) => Ok(role),
+        Err(code) => match lookup_for_error(code) {
+            Lookup::Failed => Err(Lookup::Failed),
+            _ => Ok(String::new()),
+        },
     }
 }
 
@@ -106,7 +127,7 @@ mod imp {
         value
             .downcast::<AXUIElement>()
             .map(bounded)
-            .ok_or(Lookup::NotExposed)
+            .ok_or(Lookup::Empty)
     }
 
     fn static_value(element: &AXUIElement) -> Option<String> {
@@ -136,33 +157,53 @@ mod imp {
         (!words.is_empty()).then(|| words.join(" "))
     }
 
-    fn node(element: &AXUIElement) -> AxNode {
-        let role = string(element, AXAttribute::role()).unwrap_or_default();
+    /// The role, with a failed read told apart from an app that has none.
+    fn role_of(element: &AXUIElement) -> Result<String, Lookup> {
+        role_or_failed(
+            element
+                .attribute(&AXAttribute::role())
+                .map(|s| s.to_string())
+                .map_err(|e| match e {
+                    accessibility::Error::Ax(code) => code,
+                    _ => -1,
+                }),
+        )
+    }
+
+    fn node(element: &AXUIElement) -> Result<AxNode, Lookup> {
+        let role = role_of(element)?;
         let text = match role.as_str() {
             "AXStaticText" => static_value(element),
             "AXButton" | "AXLink" | "AXMenuItem" | "AXMenuButton" => inner_text(element, 0),
             _ => None,
         };
-        AxNode {
+        Ok(AxNode {
             subrole: string(element, AXAttribute::subrole()),
             title: string(element, AXAttribute::title()),
             description: string(element, AXAttribute::description()),
             role,
             text,
-        }
+        })
     }
 
-    pub(crate) fn chain(element: AXUIElement) -> Vec<AxNode> {
+    /// The element and its ancestors. If the element's own role cannot be read
+    /// the lookup failed: the role is what says whether it is a password field.
+    /// An ancestor that cannot be read is left blank and the walk goes on.
+    pub(crate) fn chain(element: AXUIElement) -> Lookup {
         let mut chain = Vec::new();
         let mut current = bounded(element);
-        for _ in 0..=MAX_ANCESTORS {
-            chain.push(node(&current));
+        for depth in 0..=MAX_ANCESTORS {
+            match node(&current) {
+                Ok(n) => chain.push(n),
+                Err(failed) if depth == 0 => return failed,
+                Err(_) => chain.push(AxNode::default()),
+            }
             match current.attribute(&AXAttribute::parent()) {
                 Ok(parent) => current = bounded(parent),
                 Err(_) => break,
             }
         }
-        chain
+        Lookup::Found(chain)
     }
 
     /// The element of this app at a screen point.
@@ -185,13 +226,13 @@ mod imp {
             return Lookup::Failed;
         }
         // SAFETY: a Copy function hands the caller one owned reference.
-        Lookup::Found(chain(unsafe { AXUIElement::wrap_under_create_rule(found) }))
+        chain(unsafe { AXUIElement::wrap_under_create_rule(found) })
     }
 
     /// The element of this app that would receive a keystroke.
     pub fn focused_chain(pid: i32) -> Lookup {
         match linked(&app(pid), "AXFocusedUIElement") {
-            Ok(element) => Lookup::Found(chain(element)),
+            Ok(element) => chain(element),
             Err(lookup) => lookup,
         }
     }
@@ -203,7 +244,7 @@ mod imp {
             Err(lookup) => return lookup,
         };
         match linked(&window, "AXDefaultButton") {
-            Ok(button) => Lookup::Found(chain(button)),
+            Ok(button) => chain(button),
             Err(lookup) => lookup,
         }
     }
@@ -221,23 +262,23 @@ pub use imp::{chain_at, default_button, focused_chain, pointer_location};
 
 /// The chain for a control from an `elements` listing.
 #[cfg(target_os = "macos")]
-pub fn element_chain(element: &crate::ax_elements::ElementRef) -> Vec<AxNode> {
+pub fn element_chain(element: &crate::ax_elements::ElementRef) -> Lookup {
     imp::chain(element.0.clone())
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn chain_at(_pid: i32, _x: f64, _y: f64) -> Lookup {
-    Lookup::NotExposed
+    Lookup::Empty
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn focused_chain(_pid: i32) -> Lookup {
-    Lookup::NotExposed
+    Lookup::Empty
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn default_button(_pid: i32) -> Lookup {
-    Lookup::NotExposed
+    Lookup::Empty
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -246,8 +287,8 @@ pub fn pointer_location() -> Option<(f64, f64)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn element_chain(_element: &crate::ax_elements::ElementRef) -> Vec<AxNode> {
-    Vec::new()
+pub fn element_chain(_element: &crate::ax_elements::ElementRef) -> Lookup {
+    Lookup::Empty
 }
 
 #[cfg(test)]
@@ -255,9 +296,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_saying_nothing_is_there_is_not_exposed() {
-        for code in [-25205, -25208, -25212] {
+    fn app_saying_nothing_is_there_is_empty_and_no_attribute_is_not_exposed() {
+        assert_eq!(lookup_for_error(-25212), Lookup::Empty);
+        for code in [-25205, -25208] {
             assert_eq!(lookup_for_error(code), Lookup::NotExposed, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_role_read_that_times_out_fails_the_lookup() {
+        assert_eq!(
+            role_or_failed(Ok("AXTextField".into())).as_deref(),
+            Ok("AXTextField")
+        );
+        // The app answered "no role": an empty role, still an answer.
+        for code in [-25205, -25208, -25212] {
+            assert_eq!(role_or_failed(Err(code)).as_deref(), Ok(""), "{code}");
+        }
+        // -25204 is the 1s messaging timeout; -25202 a dead element.
+        for code in [-25204, -25202, -25211, -25200, -1] {
+            assert_eq!(role_or_failed(Err(code)), Err(Lookup::Failed), "{code}");
         }
     }
 
@@ -274,6 +332,7 @@ mod tests {
     fn only_found_yields_a_chain() {
         assert!(Lookup::Failed.into_chain().is_empty());
         assert!(Lookup::NotExposed.into_chain().is_empty());
+        assert!(Lookup::Empty.into_chain().is_empty());
         assert_eq!(Lookup::Found(vec![AxNode::default()]).into_chain().len(), 1);
     }
 }

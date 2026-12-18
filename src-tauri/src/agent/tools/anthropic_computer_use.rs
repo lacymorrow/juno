@@ -249,29 +249,34 @@ async fn screen_context(input: &Value) -> ScreenContext {
         let element = element.as_ref().map(ax_gate::element_chain);
         let mut screen = ScreenContext::default();
         if clicks {
-            screen.pointed = match (element, click_pid, point) {
-                (Some(chain), _, _) => chain,
-                (None, Some(pid), Some((x, y))) => {
-                    let found = ax_gate::chain_at(pid, x, y);
-                    screen.pointed_failed = found.is_failed();
-                    found.into_chain()
-                }
-                _ => Vec::new(),
+            // A click that cannot be aimed at anything is a click Juno could
+            // not look at, not a click on nothing.
+            let found = match (element, click_pid, point) {
+                (Some(found), _, _) => found,
+                (None, Some(pid), Some((x, y))) => ax_gate::chain_at(pid, x, y),
+                _ => ax_gate::Lookup::Failed,
             };
+            screen.pointed_failed = found.is_failed();
+            screen.pointed = found.into_chain();
         } else {
-            match (element, key_pid) {
-                (Some(chain), _) => screen.focused = chain,
-                (None, Some(pid)) => {
-                    let found = ax_gate::focused_chain(pid);
-                    screen.focused_failed = found.is_failed();
-                    screen.focused = found.into_chain();
+            let found = match (element, key_pid) {
+                (Some(found), _) => found,
+                (None, Some(pid)) => ax_gate::focused_chain(pid),
+                // No app to type into could be resolved.
+                (None, None) => ax_gate::Lookup::Failed,
+            };
+            screen.focused_failed = found.is_failed();
+            // The app hides its focus from accessibility: a password field
+            // there cannot be told from any other.
+            screen.focused_unexposed = matches!(found, ax_gate::Lookup::NotExposed);
+            screen.focused = found.into_chain();
+            match key_pid {
+                Some(pid) => {
+                    let found = ax_gate::default_button(pid);
+                    screen.default_button_failed = found.is_failed();
+                    screen.default_button = found.into_chain();
                 }
-                (None, None) => {}
-            }
-            if let Some(pid) = key_pid {
-                let found = ax_gate::default_button(pid);
-                screen.default_button_failed = found.is_failed();
-                screen.default_button = found.into_chain();
+                None => screen.default_button_failed = true,
             }
         }
         if screen.focused_failed || screen.pointed_failed || screen.default_button_failed {
