@@ -126,6 +126,11 @@ impl Default for Health {
 }
 
 impl Health {
+    /// Who answers right now.
+    pub fn answerer(&self) -> Answerer {
+        self.answerer
+    }
+
     pub fn status(&self) -> Status {
         if !self.network_up {
             Status::Offline
@@ -245,14 +250,21 @@ pub fn jsx_attr(text: &str) -> String {
 /// situation that has moved on. A query that carried images gets no button,
 /// since only its words could be sent again.
 pub fn unanswered_reply(line: &str, query: &str, had_images: bool) -> Reply {
+    unanswered_reply_labeled(line, query, had_images, "Send again")
+}
+
+/// [`unanswered_reply`] with the button's own word ("Continue" for a plan that
+/// ran out).
+pub fn unanswered_reply_labeled(line: &str, query: &str, had_images: bool, label: &str) -> Reply {
     let query = query.trim();
     if had_images || query.is_empty() {
         return Reply::text(line);
     }
     Reply::card(
         format!(
-            "{line}\n\n<QueryButton query=\"{}\" label=\"Send again\" />",
-            jsx_attr(query)
+            "{line}\n\n<QueryButton query=\"{}\" label=\"{}\" />",
+            jsx_attr(query),
+            jsx_attr(label)
         ),
         line,
     )

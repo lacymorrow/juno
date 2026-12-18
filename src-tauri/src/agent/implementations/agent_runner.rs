@@ -40,6 +40,32 @@ fn unanswered_calls<'a>(
         .collect()
 }
 
+/// What a brain that did not stream has left for the person to read, if
+/// anything.
+///
+/// A streaming brain shows its words as they arrive, so by the time it returns
+/// an action the chat already holds the reply. A brain that answers in one
+/// piece — Gemini, OpenAI, rig — has shown nothing at all, and nothing
+/// downstream of here puts its words on screen: `save_reply` writes them to
+/// history and `run_turn` returns them to its caller, neither of which the
+/// chat is listening to. So the turn ended with the step row and no answer
+/// (LAC-10463), on every provider that does not stream.
+///
+/// Returns the **display** text: the spoken `<TTS>` blocks are stripped here
+/// because `speak_and_strip_tts` on the way out of `run` is what speaks them,
+/// and a chunk carrying `tts_content` would say them a second time.
+pub(crate) fn unstreamed_reply_text(action: &AgentAction) -> Option<String> {
+    let text = match action {
+        AgentAction::Finish(text) | AgentAction::RespondToUser(text) => text,
+        AgentAction::Think | AgentAction::ExecuteTool(_) | AgentAction::Error(_) => return None,
+    };
+    let (display, _spoken) = crate::agent::tts_tags::split_tts_tags(text);
+    if display.trim().is_empty() {
+        return None;
+    }
+    Some(display)
+}
+
 /// The text of a tool result as the model will actually read it.
 ///
 /// This is the other half of the lying problem, and it was upstream of the
@@ -1721,6 +1747,33 @@ where
         }
     }
 
+    /// Show a non-streaming brain's reply the way a streaming one would.
+    ///
+    /// Start, one chunk, end, under a fresh message id: that is the whole
+    /// contract the chat renders from (`useBackendEvents`), and `emit_stream_end`
+    /// is what marks the text as JSX, so an agent-rendered card gets parsed on
+    /// this path too. The run's end is announced separately on `agent-active`,
+    /// so this end carries no `agent_state`, matching the streaming providers.
+    fn show_unstreamed_reply(&self, action: &AgentAction) {
+        let Some(display) = unstreamed_reply_text(action) else {
+            return;
+        };
+        let message_id = uuid::Uuid::new_v4().to_string();
+        crate::agent::tool_logger::emit_stream_start(&self.app_handle, message_id.clone());
+        crate::agent::tool_logger::emit_streaming_text_chunk(
+            &self.app_handle,
+            display.clone(),
+            Some(message_id.clone()),
+            // Speaking is `speak_and_strip_tts`'s job on the way out of `run`.
+            None,
+        );
+        // The chunk recorded itself against that id in case a turn is cut
+        // short. Only the streaming path takes what it recorded, so drop this
+        // one here rather than leave the map growing all session.
+        let _ = crate::conversation_history::take_streamed(&message_id);
+        crate::agent::tool_logger::emit_stream_end(&self.app_handle, message_id, display);
+    }
+
     /// Safety net for brains that leave `<TTS>` blocks in their final text
     /// instead of extracting them while streaming (OpenAI, Gemini, rig, the
     /// Anthropic non-streaming path). Speaks each block through the normal TTS
@@ -2023,7 +2076,13 @@ where
         } else {
             // Fall back to regular brain method
             log::debug!("Using non-streaming brain");
-            self.brain.decide_next_action(&messages, &tools).await?
+            let action = self.brain.decide_next_action(&messages, &tools).await?;
+            // The brain showed the person nothing, so the reply goes out on the
+            // same three events a streaming brain emits. This is the only place
+            // that knows a brain does not stream, which is why it is the only
+            // place that can do it for all of them at once (LAC-10463).
+            self.show_unstreamed_reply(&action);
+            action
         };
 
         log::debug!("Brain decided action: {:?}", brain_action);
@@ -2988,5 +3047,95 @@ mod batch_halt_tests {
         step.close();
         drop(step);
         assert_eq!(log.lock().map(|n| *n).unwrap_or(99), 0);
+    }
+
+    // ---- A brain that does not stream still has to be heard (LAC-10463) ----
+
+    #[test]
+    fn a_reply_from_a_brain_that_does_not_stream_is_shown() {
+        let action = AgentAction::Finish("Three greens would work.".to_string());
+        assert_eq!(
+            unstreamed_reply_text(&action).as_deref(),
+            Some("Three greens would work.")
+        );
+    }
+
+    #[test]
+    fn an_intermediate_reply_is_shown_too() {
+        let action = AgentAction::RespondToUser("Looking at the photo.".to_string());
+        assert_eq!(
+            unstreamed_reply_text(&action).as_deref(),
+            Some("Looking at the photo.")
+        );
+    }
+
+    #[test]
+    fn a_card_in_the_reply_reaches_the_chat_as_jsx() {
+        // The shape that failed: the palette tool ran, the model answered with a
+        // card, and the chat showed the step row and nothing else.
+        let reply = "<SwatchPicker title=\"Greens that fit your room\" swatches={[\"#2f4f3a\"]} />";
+        let shown = unstreamed_reply_text(&AgentAction::Finish(reply.to_string()))
+            .expect("a card is something to show");
+        assert_eq!(shown, reply);
+        // `emit_stream_end` flags this for MixedContentRenderer; without the
+        // flag the card renders as its own source text.
+        assert!(crate::anthropic::is_jsx_content(&shown));
+    }
+
+    #[test]
+    fn spoken_blocks_are_left_for_the_speaker_not_shown() {
+        // `speak_and_strip_tts` speaks these on the way out of `run`. Handing
+        // them to the chunk as well would say them twice and print the tags.
+        let action = AgentAction::Finish("<TTS>Here you go.</TTS>Three greens.".to_string());
+        let shown = unstreamed_reply_text(&action).expect("there are words to show");
+        assert!(!shown.contains("<TTS>"), "tags reached the chat: {shown}");
+        assert!(shown.contains("Three greens."));
+    }
+
+    #[test]
+    fn a_tool_call_is_not_a_reply() {
+        let action = AgentAction::ExecuteTool(vec![crate::agent::core::ToolCall {
+            id: "c1".to_string(),
+            name: "dominant_colors".to_string(),
+            input: serde_json::json!({}),
+        }]);
+        assert_eq!(unstreamed_reply_text(&action), None);
+        assert_eq!(unstreamed_reply_text(&AgentAction::Think), None);
+    }
+
+    #[test]
+    fn a_reply_with_nothing_in_it_opens_no_message() {
+        // An empty start/end pair would leave a blank assistant bubble behind.
+        assert_eq!(
+            unstreamed_reply_text(&AgentAction::Finish("   \n".to_string())),
+            None
+        );
+        assert_eq!(
+            unstreamed_reply_text(&AgentAction::Finish("<TTS>Done.</TTS>".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn the_non_streaming_branch_still_shows_what_it_got() {
+        // The bug was the missing call, not the missing decision: every test
+        // above passes with `show_unstreamed_reply` never wired up. This reads
+        // the fallback branch and fails if the call goes away again.
+        let source = include_str!("agent_runner.rs");
+        let (_, after) = source
+            .split_once("log::debug!(\"Using non-streaming brain\");")
+            .expect("the non-streaming fallback branch moved or was renamed");
+        let branch = after
+            .split_once("log::debug!(\"Brain decided action")
+            .map(|(before, _)| before)
+            .unwrap_or(after);
+        assert!(
+            branch.contains("decide_next_action(&messages, &tools)"),
+            "the fallback branch no longer asks the brain"
+        );
+        assert!(
+            branch.contains("self.show_unstreamed_reply("),
+            "a brain that does not stream has nothing showing its reply"
+        );
     }
 }

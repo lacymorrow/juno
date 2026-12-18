@@ -526,6 +526,18 @@ pub fn describe_tool_call(tool_name: &str, input: &Value) -> Option<String> {
         return describe_computer_action(input);
     }
 
+    // Codex names the call `computer/<action>`, sometimes with stray brackets
+    // (`computer/press_key()`), and carries the action in the name alone.
+    if let Some(action) = slash_computer_action(label) {
+        let mut merged = input.clone();
+        if let Some(map) = merged.as_object_mut() {
+            map.entry("action").or_insert(Value::String(action));
+        } else {
+            merged = serde_json::json!({ "action": action });
+        }
+        return describe_computer_action(&merged);
+    }
+
     // Every argument is scrubbed for token shapes before it is shortened, so
     // a key in a search pattern or a url never reaches a title.
     fn field(input: &Value, key: &str) -> Option<String> {
@@ -580,6 +592,26 @@ pub fn step_title(tool_name: &str, input: &Value) -> String {
     describe_tool_call(tool_name, input).unwrap_or_default()
 }
 
+/// The action in a `computer/<action>` tool name, normalised to the API
+/// vocabulary: `computer/press_key()` gives `key`, `computer/left_click` gives
+/// `left_click`. None for any other name.
+fn slash_computer_action(label: &str) -> Option<String> {
+    let rest = label.strip_prefix("computer/")?;
+    let action = rest.trim_end_matches("()").trim().replace([' ', '-'], "_");
+    if action.is_empty() {
+        return None;
+    }
+    Some(
+        match action.as_str() {
+            "press_key" => "key",
+            "type_text" => "type",
+            "click" => "left_click",
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
 /// Say what Juno's own desktop tool is about to do. Action names match the
 /// vocabulary in `agent::tools::anthropic_computer_use`.
 fn describe_computer_action(input: &Value) -> Option<String> {
@@ -602,6 +634,7 @@ fn describe_computer_action(input: &Value) -> Option<String> {
 
     let described = match action {
         "screenshot" => "Taking a screenshot".to_string(),
+        "elements" => "Looking at the screen".to_string(),
         "cursor_position" => "Finding the cursor".to_string(),
         "mouse_move" => with_point("Moving to"),
         "left_click" => with_point("Clicking"),
@@ -709,6 +742,27 @@ mod tests {
             title("capture_screenshot", json!({})),
             "Using capture screenshot"
         );
+    }
+
+    #[test]
+    fn codex_slash_names_read_as_phrases() {
+        let t = |name: &str, input: Value| describe_tool_call(name, &input).unwrap_or_default();
+        assert_eq!(t("computer/left_click", json!({})), "Clicking");
+        assert_eq!(
+            t("computer/left_click", json!({"coordinate": [1, 2]})),
+            "Clicking (1, 2)"
+        );
+        assert_eq!(
+            t("computer/press_key()", json!({"text": "cmd+s"})),
+            "Pressing cmd+s"
+        );
+        assert_eq!(t("computer/press_key()", json!({})), "Pressing a key");
+        assert_eq!(t("computer/elements", json!({})), "Looking at the screen");
+        assert_eq!(t("computer/type", json!({"text": "pw"})), "Typing");
+        assert_eq!(t("computer/scroll", json!({})), "Scrolling down");
+        // Fallbacks keep today's behaviour.
+        assert_eq!(t("computer/", json!({})), "Using computer/");
+        assert_eq!(t("other/thing", json!({})), "Using other/thing");
     }
 
     #[test]

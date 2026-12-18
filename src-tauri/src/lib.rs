@@ -1435,6 +1435,8 @@ pub fn run() {
                             agent::providers::claude_cli_session::shutdown_all(),
                         );
                         agent::providers::codex_session::shutdown();
+                        // Half-typed messages saved without waiting for the disk.
+                        drafts::flush(app_handle);
                         // The browser Juno launched, armed timers, temp files.
                         // Bounded, so a stuck Chrome cannot hold up quitting.
                         cleanup::run_exit_cleanup(app_handle);

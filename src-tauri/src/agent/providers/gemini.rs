@@ -639,10 +639,16 @@ impl AgentBrain for GeminiBrain {
             .map_err(|e| AgentError::LlmError(format!("HTTP request failed: {}", e)))?;
 
         if !response.status().is_success() {
+            let status = response.status().as_u16();
             let error_text = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
+            if let Some(limit) =
+                crate::agent::usage_limit::UsageLimit::from_http(status, &error_text, None)
+            {
+                return Err(AgentError::UsageLimit(limit));
+            }
             return Err(AgentError::LlmError(format!("API error: {}", error_text)));
         }
 

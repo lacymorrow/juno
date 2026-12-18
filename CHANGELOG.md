@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.352] - 2026-12-18
+
+### Added
+
+- **computer-use:** scroll an off-screen element into view once, never click under a sheet (LAC-9304) (#1157) (a49188be)
+
+### Fixed
+
+- **agent:** show the reply from a provider that does not stream (LAC-10463) (#1279) (7fca3691)
+
+## [0.8.351] - 2026-12-18
+
+### Fixed
+
+- **settings:** warn on an unbacked settings claim; tidy the rule wording (LAC-10138) (#1244) (14474cfd)
+
+## [0.8.350] - 2026-12-17
+
+### Added
+
+- **agent:** say when the plan resets instead of showing an error (LAC-9323) (#1131) (2996028d)
+
+### Fixed
+
+- **drafts:** save a draft without waiting for the disk on every key (LAC-9651) (#1149) (2b7906ec)
+
+## [0.8.349] - 2026-12-17
+
+### Fixed
+
+- **remember:** escape markdown in the reply echo, pin 'remember :' (LAC-9726) (#1165) (e911993e)
+- **setup:** share a stalled CLI status read for 4s so mounting cards cost one probe (LAC-10417) (#1270) (fb7e32a3)
+- **setup:** one branch order, single-flight status probe, busy state (LAC-10071) (#1231) (b6565e1c)
+
+## [0.8.348] - 2026-12-17
+
+### Fixed
+
+- **agents:** Codex computer steps read as phrases, not tool paths (LAC-10399) (#1269) (9a2e89b1)
+- **capture:** ScreenCaptureKit display capture requests native pixel size (LAC-10185) (#1268) (47d570df)
+
+## [0.8.347] - 2026-12-17
+
+### Fixed
+
+- **composer:** a restored draft no longer opens four lines tall (LAC-10376) (#1266) (309c7343)
+
+## [0.8.346] - 2026-12-15
+
+### Fixed
+
+- **agents:** scope the CLI cursor sweep's exit check and pin its contract (LAC-10040) (#1248) (d57c37d3)
+
+## [0.8.345] - 2026-12-15
+
+### Changed
+
+- **continuation:** drop the unread responses map, comment the emit-failure path (LAC-10197) (#1259) (228105a4)
+
+### Fixed
+
+- **image:** ImageCard explains an unresolvable path and never shows the old picture; test the decode limit and EXIF orientation (LAC-8891) (#1247) (77fdbd6f)
+
 ## [0.8.344] - 2026-12-11
 
 ### Fixed
@@ -2267,7 +2330,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.344...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.352...HEAD
+[0.8.352]: https://github.com/lacymorrow/juno/compare/cua-v0.8.351...v0.8.352
+[0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
+[0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
+[0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
+[0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
+[0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
+[0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346
+[0.8.345]: https://github.com/lacymorrow/juno/compare/cua-v0.8.344...v0.8.345
 [0.8.344]: https://github.com/lacymorrow/juno/compare/cua-v0.8.343...v0.8.344
 [0.8.343]: https://github.com/lacymorrow/juno/compare/cua-v0.8.342...v0.8.343
 [0.8.342]: https://github.com/lacymorrow/juno/compare/cua-v0.8.341...v0.8.342
