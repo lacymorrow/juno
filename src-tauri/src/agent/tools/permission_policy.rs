@@ -336,7 +336,7 @@ pub fn describe_action(tool_name: &str, tool_input: &Value) -> String {
         "delete_scheduled_automation" => "Remove one of your scheduled tasks".to_string(),
 
         "computer" => match field("action") {
-            Some("key") => match field("text") {
+            Some("key" | "hold_key") => match field("key").or_else(|| field("text")) {
                 Some(keys) => format!("Press {}", clip(keys, 40)),
                 None => "Press a key combination".to_string(),
             },
