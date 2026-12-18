@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.354] - 2026-12-18
+
+### Fixed
+
+- **dictation:** a tap in the lead-in is not speech (LAC-10169) (#1254) (31d5d55e)
+- **dictation:** keep a quiet word after a long lead-in on tiny-en and parakeet-ctc (LAC-10128) (#1243) (8c65e5cd)
+
 ## [0.8.353] - 2026-12-18
 
 ### Added
@@ -2336,7 +2343,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.353...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.354...HEAD
+[0.8.354]: https://github.com/lacymorrow/juno/compare/cua-v0.8.353...v0.8.354
 [0.8.353]: https://github.com/lacymorrow/juno/compare/cua-v0.8.352...v0.8.353
 [0.8.352]: https://github.com/lacymorrow/juno/compare/cua-v0.8.351...v0.8.352
 [0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
