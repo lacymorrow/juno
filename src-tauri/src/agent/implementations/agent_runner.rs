@@ -1975,7 +1975,22 @@ where
 
                     let shed = {
                         let mut mem = self.memory.lock().await;
-                        mem.shed_for_context_overflow().await?
+                        mem.shed_for_context_overflow().await
+                    };
+                    // A shed that fails is still an overflow the turn cannot
+                    // answer, so it leaves through the same exit rather than
+                    // `?` into the generic failure arm with the state machine
+                    // left in Thinking. Unreachable today (the shed only
+                    // returns `Ok`), kept consistent on purpose (review of
+                    // #1287).
+                    let shed = match shed {
+                        Ok(shed) => shed,
+                        Err(e) => {
+                            log::error!("Shedding the history failed: {e}");
+                            return Err(self
+                                .give_up_on_overflow(overflow, "the shed itself failed")
+                                .await);
+                        }
                     };
                     if !shed {
                         return Err(self
@@ -3268,7 +3283,7 @@ mod batch_halt_tests {
         // `anthropic.rs` keys the plain line off this variant.
         assert_eq!(
             branch.matches("give_up_on_overflow(").count(),
-            3,
+            4,
             "a give-up path reports something other than the overflow"
         );
 

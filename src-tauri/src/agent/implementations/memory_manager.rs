@@ -1975,6 +1975,19 @@ mod tests {
             .await
             .expect("added");
 
+        // The shed finds the question with `rposition(role == User)`, which is
+        // only correct because a tool result is `Role::Tool` in memory and
+        // never `Role::User`. The Anthropic *wire* shape does carry tool
+        // results as user-role blocks, but that conversion happens in the
+        // provider, after this. Pinned here so the search stays sound if the
+        // wire shape ever leaks inwards (review of #1287).
+        let before = memory.get_messages().await.expect("messages");
+        assert_eq!(
+            before.iter().filter(|m| m.role == Role::User).count(),
+            1,
+            "only the person's turn is Role::User: {before:?}"
+        );
+
         assert!(
             memory.shed_for_context_overflow().await.expect("shed"),
             "a five-message conversation has something to shed"
