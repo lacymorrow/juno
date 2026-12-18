@@ -24,6 +24,7 @@
 
 import { useEffect, useRef, useReducer } from "react";
 import { FlameWrap } from "@/components/canvasui/FlameWrap";
+import type { FlameAccent, FlameBreath } from "@/components/bar/barFlame";
 
 type RGB = [number, number, number];
 
@@ -45,9 +46,23 @@ const APPROACH = 0.28;
 const EPS = 0.0015;
 const approach = (a: number, b: number) => a + (b - a) * APPROACH;
 
-/** Breathe depth + period for the `pulse` state (ongoing work). */
-const BREATHE_AMP = 0.06;
-const BREATHE_PERIOD_MS = 1100;
+/** Mix `a` toward `b` by `w` (0..1), per channel. */
+const mixRgb = (a: RGB, b: RGB, w: number): RGB => [
+  a[0] + (b[0] - a[0]) * w,
+  a[1] + (b[1] - a[1]) * w,
+  a[2] + (b[2] - a[2]) * w,
+];
+
+/** Swell shape of an accent: `beats` half-sine lifts across its duration. */
+const accentEnvelope = (elapsed: number, accent: FlameAccent): number =>
+  elapsed >= accent.durationMs
+    ? 0
+    : Math.abs(Math.sin((elapsed / accent.durationMs) * accent.beats * Math.PI));
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export interface BarFlameBorderProps {
   /** Target flame colour as a hex string; eased toward, not switched. */
@@ -56,11 +71,13 @@ export interface BarFlameBorderProps {
   intensity: number;
   /** Corner radius of the burning outline, in CSS px — match the pill. */
   radius: number;
-  /** Slow breathe around the target intensity, for ongoing work. */
-  pulse?: boolean;
+  /** Slow swell around the target intensity; the rate says what is going on. */
+  breath?: FlameBreath | null;
+  /** One short lift toward another colour, replayed when its `key` changes. */
+  accent?: FlameAccent | null;
 }
 
-export function BarFlameBorder({ color, intensity, radius, pulse = false }: BarFlameBorderProps) {
+export function BarFlameBorder({ color, intensity, radius, breath = null, accent = null }: BarFlameBorderProps) {
   // Live, eased values the flame renders with (in a ref so the loop never
   // stales on a captured value).
   // Mounted the moment the bar goes active: start dark and fade up, so the
@@ -68,17 +85,26 @@ export function BarFlameBorder({ color, intensity, radius, pulse = false }: BarF
   const cur = useRef<{ c: RGB; i: number }>({ c: hexToRgb(color), i: 0 });
   const startedAt = useRef(performance.now());
   const [, rerender] = useReducer((x: number) => x + 1, 0);
+  // Reduced motion keeps the intensity level and drops the swell and the lift.
+  const calm = prefersReducedMotion();
+  const pulse = !!breath && !calm;
+  const accentKey = accent && !calm ? accent.key : null;
 
   useEffect(() => {
     let running = true;
     let raf = 0;
+    const accentAt = performance.now();
     const tick = () => {
       if (!running) return;
-      const tc = hexToRgb(color);
-      const breathe = pulse
-        ? Math.sin((performance.now() - startedAt.current) / BREATHE_PERIOD_MS) * BREATHE_AMP
-        : 0;
-      const targetI = Math.max(0, intensity + breathe);
+      const now = performance.now();
+      const lift = accentKey && accent ? accentEnvelope(now - accentAt, accent) : 0;
+      const base = hexToRgb(color);
+      const tc = lift > 0 && accent ? mixRgb(base, hexToRgb(accent.color), lift * accent.mix) : base;
+      const breathe =
+        pulse && breath
+          ? Math.sin(((now - startedAt.current) / breath.periodMs) * 2 * Math.PI) * breath.depth * intensity
+          : 0;
+      const targetI = Math.max(0, (intensity + breathe) * (1 + 0.5 * lift));
       const c = cur.current;
       const nc: RGB = [approach(c.c[0], tc[0]), approach(c.c[1], tc[1]), approach(c.c[2], tc[2])];
       const ni = approach(c.i, targetI);
@@ -87,7 +113,8 @@ export function BarFlameBorder({ color, intensity, radius, pulse = false }: BarF
       const colorSettled = nc.every((v, k) => Math.abs(v - tc[k]) < EPS);
       const intensitySettled = Math.abs(ni - targetI) < EPS;
       // Keep animating forever while pulsing; otherwise stop once settled.
-      if (colorSettled && intensitySettled && !pulse) return;
+      const accentDone = !accentKey || !accent || now - accentAt >= accent.durationMs + 400;
+      if (colorSettled && intensitySettled && !pulse && accentDone) return;
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -95,7 +122,7 @@ export function BarFlameBorder({ color, intensity, radius, pulse = false }: BarF
       running = false;
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [color, intensity, pulse]);
+  }, [color, intensity, pulse, breath?.periodMs, breath?.depth, accentKey]);
 
   return (
     <FlameWrap
