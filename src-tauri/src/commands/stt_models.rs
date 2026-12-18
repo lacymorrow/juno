@@ -1383,10 +1383,17 @@ async fn download_from_any_host(
 }
 
 /// Whether Juno's own copy is worth trying after this Hugging Face outcome.
-/// Only for a network that blocks Hugging Face: any other failure would fail
-/// the same way from the copy, and a cancel means stop.
+/// For a network that blocks Hugging Face, and for a file Hugging Face no
+/// longer serves (a pinned revision it dropped answers 404, which is
+/// `Permanent`). The copy is checksummed, so trying it after either is safe.
+/// A lost connection or a full disk would fail the same way from the copy, and
+/// a cancel means stop.
 fn mirror_may_help(outcome: &Result<(), FetchError>, cancelled: bool) -> bool {
-    !cancelled && *outcome == Err(FetchError::HostUnavailable)
+    !cancelled
+        && matches!(
+            outcome,
+            Err(FetchError::HostUnavailable | FetchError::Permanent(_))
+        )
 }
 
 async fn run_download(
@@ -2733,7 +2740,7 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_is_tried_only_when_this_network_blocks_hugging_face() {
+    fn the_copy_is_tried_when_hugging_face_is_blocked_or_stops_serving_the_file() {
         use crate::model_host::HostStatus;
         // A refusal before the download and a block found by it both count.
         assert!(mirror_may_help(
@@ -2747,6 +2754,16 @@ mod tests {
             &Err(FetchError::for_host(HostStatus::Offline)),
             false
         ));
+        // A revision Hugging Face dropped answers 404.
+        assert!(mirror_may_help(
+            &Err(FetchError::Permanent("server answered 404".into())),
+            false
+        ));
+        assert!(!mirror_may_help(
+            &Err(FetchError::Permanent("x".into())),
+            true
+        ));
+        assert!(!mirror_may_help(&Err(FetchError::Network("x".into())), false));
         assert!(!mirror_may_help(&Err(FetchError::NoSpace), false));
         assert!(!mirror_may_help(&Err(FetchError::Cancelled), false));
     }

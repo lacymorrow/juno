@@ -45,9 +45,12 @@ fetch() {
 }
 
 # The same revisions and files the app downloads (parakeet_model.rs pins the
-# Parakeet ones); whisper.cpp's repo is pinned here.
+# Parakeet ones); whisper.cpp's repo is pinned here. Hugging Face dropped
+# revision 0bbb45a3 of the TDT repo ("Invalid rev id"), so those three files
+# come from Juno's own copy on the models-v1 release (src-tauri/src/model_mirror.rs),
+# byte for byte the same files; fetch() still checks each SHA-256.
 whisper=https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1
-tdt=https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85
+tdt=https://github.com/lacymorrow/juno/releases/download/models-v1
 ctc=https://huggingface.co/onnx-community/parakeet-ctc-0.6b-ONNX/resolve/7df2cab7aed886b8b7f80d68a8214007e4847601
 
 row_args=()
@@ -71,9 +74,9 @@ for row in "${rows[@]}"; do
       ;;
     parakeet-tdt)
       path="$models/parakeet-tdt"
-      fetch "$tdt/encoder-model.int8.onnx" "$path/encoder-model.int8.onnx" 3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155
-      fetch "$tdt/decoder_joint-model.int8.onnx" "$path/decoder_joint-model.int8.onnx" a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3
-      fetch "$tdt/vocab.txt" "$path/vocab.txt" ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d
+      fetch "$tdt/parakeet-tdt-0.6b-v2-encoder.int8.onnx" "$path/encoder-model.int8.onnx" 3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155
+      fetch "$tdt/parakeet-tdt-0.6b-v2-decoder_joint.int8.onnx" "$path/decoder_joint-model.int8.onnx" a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3
+      fetch "$tdt/parakeet-tdt-0.6b-v2-vocab.txt" "$path/vocab.txt" ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d
       ;;
     parakeet-ctc)
       path="$models/parakeet-ctc"
