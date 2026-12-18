@@ -25,6 +25,7 @@ use tracing::{error, info};
 
 // Make element module public
 pub mod ax_elements;
+pub mod ax_reach;
 pub mod ax_text;
 pub mod background;
 pub mod click_verify;
