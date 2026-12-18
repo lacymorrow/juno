@@ -24,6 +24,24 @@ pub struct ScreenContext {
     pub pointed: Vec<AxNode>,
     /// What Return would press.
     pub default_button: Vec<AxNode>,
+    /// The lookup did not complete (timeout, dead element, a panicked worker).
+    /// That is not "nothing exposed": an empty chain from a lookup that failed
+    /// says nothing about whether the field is a password.
+    pub focused_failed: bool,
+    pub pointed_failed: bool,
+    pub default_button_failed: bool,
+}
+
+impl ScreenContext {
+    /// Every lookup the action needed failed, as when the worker never ran.
+    pub fn all_failed() -> Self {
+        Self {
+            focused_failed: true,
+            pointed_failed: true,
+            default_button_failed: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Why an action has to be asked about.
@@ -33,6 +51,8 @@ pub enum ScreenHazard {
     PasswordField,
     /// A control that sends, deletes or spends is about to be pressed.
     Control(String),
+    /// Text or Return is about to land somewhere Juno could not look at.
+    Unreadable,
 }
 
 impl ScreenHazard {
@@ -41,6 +61,9 @@ impl ScreenHazard {
     pub fn description(&self) -> String {
         match self {
             Self::PasswordField => "Type into a password field".to_string(),
+            Self::Unreadable => {
+                "Type or press Return where Juno could not check what is on screen".to_string()
+            }
             Self::Control(label) => format!(
                 "Press \u{201c}{}\u{201d}",
                 label.chars().take(40).collect::<String>()
@@ -222,6 +245,10 @@ fn is_password_field(chain: &[AxNode]) -> bool {
     })
 }
 
+fn unreadable(failed: bool) -> Option<ScreenHazard> {
+    failed.then_some(ScreenHazard::Unreadable)
+}
+
 /// What on screen makes this `computer` call one to ask about, if anything.
 ///
 /// `input` is in the `computer` tool's shape. `click_focused` is the one extra
@@ -236,12 +263,23 @@ pub fn screen_hazard(input: &Value, screen: &ScreenContext) -> Option<ScreenHaza
         "left_click" | "double_click" | "triple_click" | "left_mouse_down" => {
             control(&screen.pointed)
         }
-        "click_focused" => control(&screen.focused),
+        "click_focused" => control(&screen.focused).or_else(|| unreadable(screen.focused_failed)),
         "type" => {
             if password() {
                 return Some(ScreenHazard::PasswordField);
             }
             let text = input.get("text").and_then(Value::as_str).unwrap_or("");
+            // Could not see the field: it may be a password.
+            if !text.is_empty() {
+                if let Some(h) = unreadable(screen.focused_failed) {
+                    return Some(h);
+                }
+            }
+            if text.contains(['\n', '\r']) {
+                if let Some(h) = unreadable(screen.default_button_failed) {
+                    return Some(h);
+                }
+            }
             // Typed Return and Space press buttons too.
             if text.contains(['\n', '\r']) {
                 control(&screen.focused).or_else(|| control(&screen.default_button))
@@ -254,6 +292,16 @@ pub fn screen_hazard(input: &Value, screen: &ScreenContext) -> Option<ScreenHaza
         "key" | "hold_key" => chords(input).iter().find_map(|chord| {
             if password() && chord.enters_text() {
                 return Some(ScreenHazard::PasswordField);
+            }
+            if chord.enters_text() {
+                if let Some(h) = unreadable(screen.focused_failed) {
+                    return Some(h);
+                }
+            }
+            if chord.is_return() && !chord.command && !chord.control {
+                if let Some(h) = unreadable(screen.focused_failed || screen.default_button_failed) {
+                    return Some(h);
+                }
             }
             if chord.command || chord.control {
                 None
@@ -484,5 +532,64 @@ mod tests {
     fn the_key_field_is_read_like_the_executor_reads_it() {
         let input = json!({"action": "key", "key": "cmd+Return", "text": "a"});
         assert_eq!(key_combo_risk(&input), RiskLevel::Critical);
+    }
+
+    fn failed_focus() -> ScreenContext {
+        ScreenContext {
+            focused_failed: true,
+            ..ScreenContext::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_asks_before_typing_or_return() {
+        let typing = json!({"action": "type", "text": "hunter2"});
+        assert_eq!(
+            screen_hazard(&typing, &failed_focus()),
+            Some(ScreenHazard::Unreadable)
+        );
+        let letter = json!({"action": "key", "text": "a"});
+        assert_eq!(
+            screen_hazard(&letter, &failed_focus()),
+            Some(ScreenHazard::Unreadable)
+        );
+        let enter = json!({"action": "key", "text": "Return"});
+        assert_eq!(
+            screen_hazard(&enter, &failed_focus()),
+            Some(ScreenHazard::Unreadable)
+        );
+        let default_failed = ScreenContext {
+            default_button_failed: true,
+            ..ScreenContext::default()
+        };
+        assert_eq!(
+            screen_hazard(&enter, &default_failed),
+            Some(ScreenHazard::Unreadable)
+        );
+        assert_eq!(
+            screen_hazard(&typing, &ScreenContext::all_failed()),
+            Some(ScreenHazard::Unreadable)
+        );
+    }
+
+    #[test]
+    fn not_exposed_and_failed_keys_that_enter_nothing_stay_quiet() {
+        // Not exposed (empty chain, no failure flag) never asks.
+        let typing = json!({"action": "type", "text": "hello"});
+        assert_eq!(screen_hazard(&typing, &ScreenContext::default()), None);
+        // Tab and Escape enter no text and press nothing.
+        let tab = json!({"action": "key", "text": "Tab"});
+        assert_eq!(screen_hazard(&tab, &failed_focus()), None);
+    }
+
+    #[test]
+    fn a_click_with_nothing_exposed_does_not_ask() {
+        let click = json!({"action": "left_click", "coordinate": [10, 10]});
+        assert_eq!(screen_hazard(&click, &ScreenContext::default()), None);
+        let failed_point = ScreenContext {
+            pointed_failed: true,
+            ..ScreenContext::default()
+        };
+        assert_eq!(screen_hazard(&click, &failed_point), None);
     }
 }

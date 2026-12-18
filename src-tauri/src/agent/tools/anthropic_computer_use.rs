@@ -244,26 +244,49 @@ async fn screen_context(input: &Value) -> ScreenContext {
         .flatten();
 
     // AX calls block, up to their timeout on a hung app.
+    let action = action.to_string();
     tokio::task::spawn_blocking(move || {
         let element = element.as_ref().map(ax_gate::element_chain);
         let mut screen = ScreenContext::default();
         if clicks {
-            screen.pointed = element.unwrap_or_else(|| match (click_pid, point) {
-                (Some(pid), Some((x, y))) => ax_gate::chain_at(pid, x, y),
+            screen.pointed = match (element, click_pid, point) {
+                (Some(chain), _, _) => chain,
+                (None, Some(pid), Some((x, y))) => {
+                    let found = ax_gate::chain_at(pid, x, y);
+                    screen.pointed_failed = found.is_failed();
+                    found.into_chain()
+                }
                 _ => Vec::new(),
-            });
+            };
         } else {
-            screen.focused = element
-                .or_else(|| key_pid.map(ax_gate::focused_chain))
-                .unwrap_or_default();
-            screen.default_button = key_pid.map(ax_gate::default_button).unwrap_or_default();
+            match (element, key_pid) {
+                (Some(chain), _) => screen.focused = chain,
+                (None, Some(pid)) => {
+                    let found = ax_gate::focused_chain(pid);
+                    screen.focused_failed = found.is_failed();
+                    screen.focused = found.into_chain();
+                }
+                (None, None) => {}
+            }
+            if let Some(pid) = key_pid {
+                let found = ax_gate::default_button(pid);
+                screen.default_button_failed = found.is_failed();
+                screen.default_button = found.into_chain();
+            }
+        }
+        if screen.focused_failed || screen.pointed_failed || screen.default_button_failed {
+            // The action name only: never the text, keys or coordinates.
+            warn!(
+                "AX lookup failed before a {} action; the gate will ask",
+                action
+            );
         }
         screen
     })
     .await
     .unwrap_or_else(|e| {
         warn!("Could not look at the screen before an action: {}", e);
-        ScreenContext::default()
+        ScreenContext::all_failed()
     })
 }
 

@@ -7,6 +7,12 @@
 //! button's hit test usually lands on the text inside it, so the control the
 //! person would name is often one or two steps up. An empty chain means the
 //! app exposed nothing there.
+//!
+//! "Exposed nothing" and "could not look" are different answers, so a lookup
+//! returns a [`Lookup`]. An app that has no such element (no default button, no
+//! focused field) is [`Lookup::NotExposed`]. A hung app, a timeout, a dead
+//! element or any other AX error is [`Lookup::Failed`], and the gate must not
+//! read that as "nothing hazardous here".
 
 /// One element of a chain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +24,41 @@ pub struct AxNode {
     /// Visible text: a static text's own value, or that of the static texts
     /// inside a control. Never the value of a field.
     pub text: Option<String>,
+}
+
+/// The answer to one lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// The element and its ancestors.
+    Found(Vec<AxNode>),
+    /// The app answered that nothing is there (or exposes no such attribute).
+    NotExposed,
+    /// The lookup did not complete: timeout, invalid element, API error.
+    Failed,
+}
+
+impl Lookup {
+    /// The chain, empty unless found.
+    pub fn into_chain(self) -> Vec<AxNode> {
+        match self {
+            Self::Found(chain) => chain,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+/// `kAXErrorAttributeUnsupported`, `kAXErrorNotImplemented`, `kAXErrorNoValue`:
+/// the app answered, and the answer is "no such thing". Every other code
+/// (`CannotComplete` is what a hung app's timeout returns) is a failure.
+pub fn lookup_for_error(code: i32) -> Lookup {
+    match code {
+        -25205 | -25208 | -25212 => Lookup::NotExposed,
+        _ => Lookup::Failed,
+    }
 }
 
 /// How far up a chain goes, and how far down a control's text is looked for.
@@ -55,12 +96,17 @@ mod imp {
             .filter(|s| !s.trim().is_empty())
     }
 
-    fn linked(element: &AXUIElement, name: &str) -> Option<AXUIElement> {
-        element
+    fn linked(element: &AXUIElement, name: &str) -> Result<AXUIElement, Lookup> {
+        let value = element
             .attribute(&AXAttribute::<CFType>::new(&CFString::new(name)))
-            .ok()
-            .and_then(|value| value.downcast::<AXUIElement>())
+            .map_err(|e| match e {
+                accessibility::Error::Ax(code) => lookup_for_error(code),
+                _ => Lookup::Failed,
+            })?;
+        value
+            .downcast::<AXUIElement>()
             .map(bounded)
+            .ok_or(Lookup::NotExposed)
     }
 
     fn static_value(element: &AXUIElement) -> Option<String> {
@@ -120,7 +166,7 @@ mod imp {
     }
 
     /// The element of this app at a screen point.
-    pub fn chain_at(pid: i32, x: f64, y: f64) -> Vec<AxNode> {
+    pub fn chain_at(pid: i32, x: f64, y: f64) -> Lookup {
         let app = app(pid);
         let mut found: accessibility_sys::AXUIElementRef = std::ptr::null_mut();
         // SAFETY: `app` is a live element and `found` is a valid out pointer.
@@ -132,26 +178,34 @@ mod imp {
                 &mut found,
             )
         };
-        if error != 0 || found.is_null() {
-            return Vec::new();
+        if error != 0 {
+            return lookup_for_error(error);
+        }
+        if found.is_null() {
+            return Lookup::Failed;
         }
         // SAFETY: a Copy function hands the caller one owned reference.
-        chain(unsafe { AXUIElement::wrap_under_create_rule(found) })
+        Lookup::Found(chain(unsafe { AXUIElement::wrap_under_create_rule(found) }))
     }
 
     /// The element of this app that would receive a keystroke.
-    pub fn focused_chain(pid: i32) -> Vec<AxNode> {
-        linked(&app(pid), "AXFocusedUIElement")
-            .map(chain)
-            .unwrap_or_default()
+    pub fn focused_chain(pid: i32) -> Lookup {
+        match linked(&app(pid), "AXFocusedUIElement") {
+            Ok(element) => Lookup::Found(chain(element)),
+            Err(lookup) => lookup,
+        }
     }
 
     /// The button Return presses in this app's focused window, if it has one.
-    pub fn default_button(pid: i32) -> Vec<AxNode> {
-        linked(&app(pid), "AXFocusedWindow")
-            .and_then(|window| linked(&window, "AXDefaultButton"))
-            .map(chain)
-            .unwrap_or_default()
+    pub fn default_button(pid: i32) -> Lookup {
+        let window = match linked(&app(pid), "AXFocusedWindow") {
+            Ok(window) => window,
+            Err(lookup) => return lookup,
+        };
+        match linked(&window, "AXDefaultButton") {
+            Ok(button) => Lookup::Found(chain(button)),
+            Err(lookup) => lookup,
+        }
     }
 
     /// Where the pointer is, in screen points.
@@ -172,18 +226,18 @@ pub fn element_chain(element: &crate::ax_elements::ElementRef) -> Vec<AxNode> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn chain_at(_pid: i32, _x: f64, _y: f64) -> Vec<AxNode> {
-    Vec::new()
+pub fn chain_at(_pid: i32, _x: f64, _y: f64) -> Lookup {
+    Lookup::NotExposed
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn focused_chain(_pid: i32) -> Vec<AxNode> {
-    Vec::new()
+pub fn focused_chain(_pid: i32) -> Lookup {
+    Lookup::NotExposed
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn default_button(_pid: i32) -> Vec<AxNode> {
-    Vec::new()
+pub fn default_button(_pid: i32) -> Lookup {
+    Lookup::NotExposed
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -194,4 +248,32 @@ pub fn pointer_location() -> Option<(f64, f64)> {
 #[cfg(not(target_os = "macos"))]
 pub fn element_chain(_element: &crate::ax_elements::ElementRef) -> Vec<AxNode> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_saying_nothing_is_there_is_not_exposed() {
+        for code in [-25205, -25208, -25212] {
+            assert_eq!(lookup_for_error(code), Lookup::NotExposed, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_or_any_other_error_is_failed() {
+        // -25204 CannotComplete is what the 1s messaging timeout returns;
+        // -25202 InvalidUIElement, -25211 APIDisabled, -25200 Failure.
+        for code in [-25204, -25202, -25211, -25200, -1] {
+            assert!(lookup_for_error(code).is_failed(), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_found_yields_a_chain() {
+        assert!(Lookup::Failed.into_chain().is_empty());
+        assert!(Lookup::NotExposed.into_chain().is_empty());
+        assert_eq!(Lookup::Found(vec![AxNode::default()]).into_chain().len(), 1);
+    }
 }
