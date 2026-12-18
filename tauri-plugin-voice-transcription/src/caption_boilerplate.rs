@@ -370,10 +370,12 @@ fn stock_phrase(text: &str) -> Option<StockMatch> {
         .take_while(|w| LEADING_INTERJECTIONS.contains(w))
         .count();
     let rest = words[lead..].join(" ");
-    STOCK_PHRASES.contains(&rest.as_str()).then_some(StockMatch {
-        words: words.len(),
-        after_interjection: lead > 0,
-    })
+    STOCK_PHRASES
+        .contains(&rest.as_str())
+        .then_some(StockMatch {
+            words: words.len(),
+            after_interjection: lead > 0,
+        })
 }
 
 /// Is this the entire text of a segment, and nothing but a captioned-video
@@ -908,7 +910,10 @@ mod tests {
 
     #[test]
     fn gettranscribed_credit_over_a_long_hold_is_dropped() {
-        assert_eq!(keep_spoken(&[seg("Captions by GetTranscribed.com", 0, 350)]), "");
+        assert_eq!(
+            keep_spoken(&[seg("Captions by GetTranscribed.com", 0, 350)]),
+            ""
+        );
     }
 
     #[test]
@@ -919,7 +924,10 @@ mod tests {
 
     #[test]
     fn an_interjection_phrase_said_quickly_or_in_a_sentence_is_kept() {
-        assert_eq!(keep_spoken(&[seg("Whew. Thank you.", 0, 120)]), "Whew. Thank you.");
+        assert_eq!(
+            keep_spoken(&[seg("Whew. Thank you.", 0, 120)]),
+            "Whew. Thank you."
+        );
         assert_eq!(
             keep_spoken(&[seg("Whew, thank you for the ride.", 0, 350)]),
             "Whew, thank you for the ride."
