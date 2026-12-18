@@ -3105,10 +3105,20 @@ mod batch_halt_tests {
         );
     }
 
-    /// `run` needs an `AppHandle`, so the recovery branch cannot be driven
-    /// from a unit test. This reads it instead and fails if any part of it
-    /// goes away. Same shape as the non-streaming test above, and for the
-    /// same reason: the bug in juno#1274 was a missing branch, not a wrong one.
+    /// **A tripwire, not a behavioural test.** It reads this file's own source
+    /// and asserts the recovery branch is still wired, because `run` needs an
+    /// `AppHandle` and cannot be driven from a unit test. Same shape as the
+    /// non-streaming test above, and for the same reason: the bug in juno#1274
+    /// was a missing branch, not a wrong one, and nothing else here would
+    /// notice the branch being deleted.
+    ///
+    /// So: it proves the wiring exists, it does not prove the wiring is right.
+    /// It is **expected to break on a rename or a refactor of the arm** (it
+    /// already did once, in the review of #1287). When it breaks, re-anchor it
+    /// on whatever the arm now says. Do not delete it, and do not read a
+    /// failure here as a behavioural regression on its own: check the arm, then
+    /// the anchor. The behaviour itself is covered by the `shed_*` tests in
+    /// `memory_manager.rs` and the classifier tests in `context_overflow.rs`.
     #[test]
     fn an_overflow_sheds_the_history_and_asks_once_more() {
         let source = include_str!("agent_runner.rs");

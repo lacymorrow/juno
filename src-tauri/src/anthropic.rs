@@ -883,7 +883,7 @@ fn brain_init_failure_reply(error: &AgentError) -> String {
 /// one, so that is what the line says. Reaching this means the run loop
 /// already shed the history and asked once more, or had nothing left to shed.
 const CONTEXT_TOO_LONG_REPLY: &str =
-    "This chat is too long for the model to read. Start a new chat and I'll pick it up from there.";
+    "This chat is too long for the model to read. Start a new chat and tell me where to pick up.";
 
 /// What a person sees when a run hit Juno's step limit.
 const MAX_STEPS_REPLY: &str =
@@ -2927,7 +2927,10 @@ mod approval_answer_tests {
 
 #[cfg(test)]
 mod cli_setup_card_tests {
-    use super::{cli_setup_card, run_outcome_text, terminal_outcome, AgentError, FAILED_REPLY};
+    use super::{
+        cli_setup_card, run_outcome_text, terminal_outcome, AgentError, CONTEXT_TOO_LONG_REPLY,
+        FAILED_REPLY,
+    };
     use crate::agent::providers::cli_setup::retries_registered_here;
     use crate::agents::AgentSessionStatus;
 
@@ -2998,6 +3001,38 @@ mod cli_setup_card_tests {
         // The card sites still register one each.
         let _ = cli_setup_card(&setup("claude", "missing"), "q", None, false);
         assert_eq!(retries_registered_here(), before + 1);
+    }
+
+    /// A conversation the model can no longer read reaches the person as the
+    /// plain line, never as Juno's generic failure and never as the provider's
+    /// own wording. Headless is the other way round on purpose: there is no
+    /// chat to read it, and the caller wants the numbers (review of #1287).
+    #[test]
+    fn an_overflow_notifies_with_the_plain_line() {
+        let overflow = Err(AgentError::ContextTooLong(
+            crate::agent::context_overflow::ContextOverflow {
+                tokens: Some(1_073_260),
+                limit: Some(1_000_000),
+            },
+        ));
+
+        let shown = run_outcome_text(&overflow, false);
+        assert_eq!(shown, CONTEXT_TOO_LONG_REPLY);
+        assert_ne!(shown, FAILED_REPLY, "an overflow is not a Juno failure");
+        assert!(
+            !shown.contains("1073260") && !shown.contains("1000000"),
+            "token counts are for the log, not the person: {shown}"
+        );
+
+        // Headless keeps the error's own text, which names the numbers.
+        let headless = run_outcome_text(&overflow, true);
+        assert_ne!(headless, CONTEXT_TOO_LONG_REPLY);
+        assert!(headless.contains("1073260"), "{headless}");
+
+        // And the status is Failed either way: the turn did not finish.
+        let (status, text) = terminal_outcome(&overflow, false);
+        assert_eq!(status, AgentSessionStatus::Failed);
+        assert_eq!(text, CONTEXT_TOO_LONG_REPLY);
     }
 
     /// The `Ok` arm carries the run's message, not an empty string.
