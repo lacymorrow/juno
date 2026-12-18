@@ -3214,7 +3214,7 @@ mod batch_halt_tests {
                 .into_iter()
                 .filter(|&(shed, tools)| overflow_next(shed, tools) == OverflowNext::ShedAndRetry)
                 .collect();
-        assert_eq!(retries, vec![(false, false)]);
+        assert_eq!(retries, [(false, false)]);
     }
 
     /// **A tripwire, not a behavioural test.** It reads this file's own source

@@ -111,37 +111,45 @@ impl ContextOverflow {
         // Unparseable bodies have no such structure, so there the raw text is
         // all there is.
         let json = serde_json::from_str::<serde_json::Value>(body).ok();
-        let message = match &json {
+        let read = match &json {
             Some(value) => value
                 .pointer("/error/message")
                 .or_else(|| value.pointer("/message"))
                 .and_then(|v| v.as_str())
-                .map(str::to_string)?,
+                .map(str::to_string),
             // A gateway's plain-text refusal is short. Anything long enough to
             // be a page rather than a message is not a provider stating an
             // error, it is a document that might quote the prompt back, so it
             // is not scanned at all (review of #1287).
-            None if body.len() <= MAX_UNSTRUCTURED_BODY => body.to_string(),
-            None => return None,
+            None if body.len() <= MAX_UNSTRUCTURED_BODY => Some(body.to_string()),
+            None => None,
         };
 
-        let lowered = message.to_lowercase();
-        if !OVERFLOW_PHRASES
-            .iter()
-            .any(|phrase| lowered.contains(phrase))
-        {
-            // A provider that reworded its refusal would silently return Juno
-            // to the forever loop this module exists to stop, and nothing else
-            // would say so. One line per unmatched 400 makes that visible in
-            // the log without carrying the body (review of #1287).
+        let overflow = read.filter(|message| {
+            let lowered = message.to_lowercase();
+            OVERFLOW_PHRASES
+                .iter()
+                .any(|phrase| lowered.contains(phrase))
+        });
+
+        // Every way of not matching lands here, on purpose: a reworded
+        // refusal, a changed envelope and a body too long to read are all
+        // invisible otherwise, and each one silently returns Juno to the
+        // forever loop this module exists to stop (review of #1287). The line
+        // carries the shape of the body, never the body.
+        let Some(message) = overflow else {
             log::debug!(
-                "A 400 was not read as a context overflow ({} chars, {}structured). If Juno is \
-                 looping on an oversized conversation, the provider's wording may have changed.",
-                message.len(),
-                if json.is_some() { "" } else { "un" }
+                "A 400 was not read as a context overflow ({}, {} bytes). If Juno is looping on \
+                 an oversized conversation, the provider's wording or envelope may have changed.",
+                if json.is_some() {
+                    "structured"
+                } else {
+                    "unstructured"
+                },
+                body.len()
             );
             return None;
-        }
+        };
 
         Some(Self {
             tokens: Self::first_number(TOKENS.as_ref(), &message),
@@ -175,7 +183,7 @@ impl ContextOverflow {
 
 #[cfg(test)]
 mod tests {
-    use super::ContextOverflow;
+    use super::{ContextOverflow, MAX_UNSTRUCTURED_BODY};
 
     /// The body from the report, verbatim.
     const REPORTED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1073260 tokens > 1000000 maximum"},"request_id":"req_011CV"}"#;
