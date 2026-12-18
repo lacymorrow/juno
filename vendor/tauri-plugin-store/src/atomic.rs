@@ -66,7 +66,7 @@ fn replace_with_temp(tmp: &Path, path: &Path, dir: &Path, bytes: &[u8]) -> std::
 /// already with the kernel when this returns, so they survive the app being
 /// killed or crashing; only a power cut or kernel panic before the OS writes
 /// them out can lose them (the file may then be empty). For data typed one key
-/// at a time and flushed with [`Store::save`] on quit.
+/// at a time and flushed with `Store::save` on quit.
 pub fn write_atomically_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::Ordering;
 
