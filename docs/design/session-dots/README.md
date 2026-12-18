@@ -134,6 +134,29 @@ Build the step list on the activity block from PR #1190, keyed by session.
 - Needs you: the tag turns solid in the session color, with a black round badge
   carrying the "!" in the session color, and black text, for example "Stripe needs you: sign in". The cursor parks where the person has to act.
 
+### Name tag at screen edges, and long names
+
+![The tag at the right edge, bottom edge and corner](edges.png)
+
+`edges.html` draws this by running the rule below (LAC-10362).
+
+- Default: the tag's top left corner is 14 px right of and 18 px below the cursor tip.
+- If that would put the tag within 8 px of the **right** edge, mirror it: its right edge sits
+  14 px left of the tip.
+- If that would put it within 8 px of the **bottom** edge, move it above: its bottom edge sits
+  18 px above the tip.
+- Each axis is decided alone, so the bottom right corner gives upper left.
+- Edges are those of the display the cursor is on (the full display, not the desktop union and
+  not the area above the Dock). The left and top edges need no rule.
+- The same rule covers the "needs you" tag.
+- **No flicker.** Choose the side when the cursor is given a new point, from that destination.
+  While it stays there, a text change never moves the tag back to the default side; it flips
+  only if the current side no longer fits. The tag jumps to its new side with no animation of
+  its own.
+- **Long names.** The session name is at most 160 px and ends in an ellipsis. The step takes the
+  rest of the tag's 320 px (at least 116 px) and also ends in an ellipsis. The full name stays in
+  the island and in the tag's accessibility label.
+
 ## Docking
 
 - When a session has nothing to point at (running a command, reading a file, calling a tool, thinking), its cursor shrinks into a dot and glides to its place in the island over about 300 ms. The island dot fills.
