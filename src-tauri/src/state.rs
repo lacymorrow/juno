@@ -3294,8 +3294,10 @@ mod tests {
 
         assert!(
             !builders.is_empty(),
-            "no Tauri builder found under src/; this test has gone blind and \
-             needs its search updated, it must never pass by finding nothing"
+            "no file under src/ contains `tauri::Builder` followed by \
+             `::default()`, which is how this test finds a builder at all. \
+             Either the builder moved out of src/ or it is now built through a \
+             helper; update the search. It must never pass by finding nothing"
         );
         assert!(
             offenders.is_empty(),

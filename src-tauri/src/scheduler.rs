@@ -110,6 +110,17 @@ fn stays_due() -> &'static StdMutex<HashMap<String, (Instant, u32)>> {
 /// A missed line here is a silent skipped automation (LAC-9597) and a line per
 /// tick is 120 an hour per automation (LAC-10471), so this is the one branch
 /// where the cadence matters more than the wording.
+///
+/// This names the automation where the timer equivalent in `timer_handlers.rs`
+/// deliberately prints only an id, and the difference is on purpose. A timer
+/// description is model-written prose from what somebody asked for; an
+/// automation name is a label they typed into Settings. More to the point, a
+/// timer always has its id and description logged together once by
+/// `handle_timer_expired`, so an id alone stays readable. An automation has no
+/// such line: every `name` + `id` pairing in this file (`skip_if_too_late`,
+/// `fire_automation`) needs the automation to have fired or been skipped
+/// already, which is exactly what one held from its first tick never does. An
+/// id alone here would make the only diagnostic this line carries unreadable.
 fn report_stays_due(name: &str, id: &str) {
     let mut waits = stays_due().lock().unwrap_or_else(|p| p.into_inner());
     let wait = waits
