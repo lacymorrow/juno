@@ -1065,12 +1065,14 @@ fn network_note_for(
     network: crate::model_host::HostStatus,
     models: &[SttModelInfo],
 ) -> Option<String> {
-    let some_missing = models.iter().any(|m| !m.downloaded);
-    if network == crate::model_host::HostStatus::Blocked && some_missing {
-        Some(SOME_NOT_ON_THIS_NETWORK.to_string())
-    } else {
-        network.note().map(str::to_string)
+    if network == crate::model_host::HostStatus::Blocked {
+        // Nothing left to fetch means no verdict to give (LAC-10534).
+        return models
+            .iter()
+            .any(|m| !m.downloaded)
+            .then(|| SOME_NOT_ON_THIS_NETWORK.to_string());
     }
+    network.note().map(str::to_string)
 }
 
 #[tauri::command]
@@ -2486,12 +2488,9 @@ mod tests {
             network_note_for(HostStatus::Reachable, &only_unmirrored_missing),
             HostStatus::Reachable.note().map(str::to_string)
         );
-        // Blocked with nothing missing keeps the status's own note.
+        // LAC-10534: blocked with nothing missing has nothing to say.
         let all_here = [row("a", true, true), row("b", false, true)];
-        assert_eq!(
-            network_note_for(HostStatus::Blocked, &all_here).as_deref(),
-            Some(NOT_ON_THIS_NETWORK)
-        );
+        assert_eq!(network_note_for(HostStatus::Blocked, &all_here), None);
     }
 
     #[test]
