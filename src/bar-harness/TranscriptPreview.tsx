@@ -11,6 +11,8 @@
  *   scene=superseded    a reply with follow-up buttons and a form, before and
  *                       after the person has moved on (default)
  *   scene=continuation  the "Stop or continue?" row pending, stopped, continued
+ *   scene=overflow      a conversation that outgrew the model, shed and answered
+ *   scene=overflow-exhausted  the same, still refused after shedding
  *   theme=light|dark    (default light)
  *
  * Unlinked, never reachable through normal UI. Only this route imports it.
@@ -63,6 +65,19 @@ const reply = (content: string, t: number): ChatMessage => ({
   messageId: `reply-${t}`,
 });
 
+// What a person reads when the conversation outgrew the model (LAC-10493).
+// Both lines are emitted by Rust as ordinary streamed assistant replies
+// (`announce_context_shed`), which is the point: neither is an error state.
+//
+// Kept in step by hand with `CONTEXT_SHED_NOTICE`
+// (`src-tauri/src/agent/implementations/agent_runner.rs`) and
+// `CONTEXT_TOO_LONG_REPLY` (`src-tauri/src/anthropic.rs`). Nothing generates
+// these into TS, so if you change either constant, change it here too.
+const SHED_NOTICE =
+  "This chat got too long for the model to read, so I'm starting again from your last message.";
+const TOO_LONG_REPLY =
+  "This chat is too long for the model to read. Start a new chat and tell me where to pick up.";
+
 const SCENES: Record<string, ChatMessage[]> = {
   // The first reply has moved on twice: the person answered in words, then
   // asked for something else and got a form. The buttons and the form from
@@ -75,6 +90,21 @@ const SCENES: Record<string, ChatMessage[]> = {
     reply(REMINDER, 34),
     user("Actually, make it a note instead.", 80),
     reply(REMINDER.replace("New reminder", "New note").replace("Create reminder", "Create note"), 84),
+  ],
+  // The recovery: the provider refused the conversation as too long, Juno
+  // shed the history down to this question and asked again, and the retry
+  // answered. The notice reads as a normal reply because nothing went wrong.
+  overflow: [
+    user("Which of those windows is the one I had open before lunch?", 0),
+    reply(SHED_NOTICE, 2),
+    reply("The second one, Preview, with last quarter's invoices in it.", 6),
+  ],
+  // The other outcome: still refused after shedding, so there is nothing
+  // smaller left to send and the turn ends on the plain line.
+  "overflow-exhausted": [
+    user("Here are the twelve screenshots, compare them all.", 0),
+    reply(SHED_NOTICE, 2),
+    reply(TOO_LONG_REPLY, 8),
   ],
   continuation: [
     user("Rename every screenshot on the Desktop by date.", 0),
