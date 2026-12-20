@@ -162,7 +162,7 @@ export function useFlameSignal(working: boolean): FlameSignal {
   const [retry, setRetry] = useState<{ attempt: number; max: number } | null>(null);
   useEventListener(EVENTS.TOOLS_APPROVAL_REQUEST, () => setWaiting((n) => n + 1));
   useEventListener(EVENTS.TOOLS_APPROVAL_RESOLVED, () => setWaiting((n) => Math.max(0, n - 1)));
-  useEventListener<{ attempt?: number; max?: number } | null>("agent-retrying", (payload) => {
+  useEventListener<{ attempt?: number; max?: number } | null>(EVENTS.TOOLS_AGENT_RETRYING, (payload) => {
     if (typeof payload?.attempt === "number" && typeof payload?.max === "number") {
       setRetry({ attempt: payload.attempt, max: payload.max });
     }

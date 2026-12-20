@@ -1122,7 +1122,7 @@ export default function AppearancePreview() {
           signalSent = true;
           void emit(EVENTS.TOOLS_APPROVAL_REQUEST, {});
         } else if (signal?.startsWith("retry:")) {
-          void emit("agent-retrying", { attempt: Number(signal.slice(6)) || 1, max: 3 });
+          void emit(EVENTS.TOOLS_AGENT_RETRYING, { attempt: Number(signal.slice(6)) || 1, max: 3 });
         }
         later(hold, 400);
       };
