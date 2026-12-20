@@ -2519,6 +2519,20 @@ mod tests {
             "three digits is not a color"
         );
         assert!(hex_literals("#abcdefa").is_empty(), "seven digits is an id");
+        // The run that is counted is of hex *digits*, so a longer run is not a
+        // color while a non-hex character ends the run. Both directions are
+        // deliberate: a scan that stopped at six would read `#abcdef12` as a
+        // color, and one that required whitespace would miss `#3b5b8c,`.
+        assert!(
+            hex_literals("#abcdef12").is_empty(),
+            "eight hex digits is not a color"
+        );
+        assert_eq!(
+            hex_literals("#abcdefzz"),
+            vec!["#abcdef"],
+            "a non-hex letter ends the run, so this reads as a color and is \
+             reported; the prompt has no such word and would be caught if it did"
+        );
         assert!(hex_literals("plain prose, no hash").is_empty());
         // A trailing hex at the very end of the text must not index past it.
         assert_eq!(hex_literals("ends on #3B5B8C"), vec!["#3B5B8C"]);
