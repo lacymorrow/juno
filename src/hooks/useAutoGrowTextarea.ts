@@ -71,6 +71,33 @@ export function useAutoGrowTextarea({
   useLayoutEffect(measure, [measure, value, node]);
 
   /**
+   * And again when the box changes width, which rewraps the same text. A
+   * restored draft is measured inside the Island's idle capsule, where the box
+   * has no width and every character takes a line, so it stayed four lines
+   * tall once the face opened.
+   *
+   * Width only: measuring changes the height, which must not set off another
+   * measurement. It waits a frame because resizing the observed element from
+   * inside its own callback is reported by the browser as a loop.
+   */
+  useLayoutEffect(() => {
+    if (!node || typeof ResizeObserver === "undefined") return;
+    let width = node.offsetWidth;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (node.offsetWidth === width) return;
+      width = node.offsetWidth;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    });
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [node, measure]);
+
+  /**
    * Attach to the textarea.
    *
    * Detaching resets the measured height, because a composer that is not on

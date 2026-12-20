@@ -96,7 +96,7 @@
 //! kept. Reaching it needs a span over 4 s, since no stock phrase is longer than
 //! five words, so it is rare. Pinned by test, not fixed.
 
-use tracing::info;
+use tracing::{debug, info};
 
 /// Words per second below which a stock phrase is not something anyone said.
 ///
@@ -219,7 +219,11 @@ impl TimedSegment {
         let t0 = t0.unwrap_or(0);
         let t1 = t1.unwrap_or(t0);
         let mut segment = Self::from_centiseconds(text, t0, t1);
-        segment.voiced = span_has_voiced_burst(audio, segment.start_ms, segment.end_ms);
+        segment.voiced = span_has_voiced_burst(
+            audio,
+            segment.start_ms,
+            segment.end_ms.saturating_add(VOICED_END_SLACK_MS),
+        );
         segment
     }
 
@@ -230,6 +234,23 @@ impl TimedSegment {
     }
 }
 
+/// How far past the end whisper.cpp gives a segment the burst check listens.
+///
+/// whisper.cpp's end time is not where the speech ends. It moves by 20 ms or
+/// more when the buffer changes by a few samples, and it can land inside the
+/// last word. A short quiet "thank you" fills only three 100 ms windows, all
+/// of which rule 4 needs, so an end 20 ms early decided whether a real word
+/// was typed or dropped: quiet-2 on tiny-en was stamped 0..3.48 s on one
+/// buffer and 0..3.50 s on a near-identical one, with the words at 3.2..3.5 s,
+/// and only the second was kept (LAC-10128). Only the end gets slack. The
+/// boilerplate whisper invents after real speech starts where that speech
+/// stops, so slack at the start would let the speech protect it; slack at the
+/// end of the last segment runs off the buffer and changes nothing. Only the
+/// burst check sees it: the span the rate is judged on is whisper's own.
+///
+/// Ten times the observed jitter and no more: every extra millisecond lets real
+/// speech that follows an invented segment vouch for it.
+const VOICED_END_SLACK_MS: i64 = 200;
 /// Sample rate of the buffer whisper decodes.
 const SAMPLE_RATE: i64 = 16_000;
 /// Analysis window for the burst check: 100 ms.
@@ -240,8 +261,9 @@ const VOICED_MIN_RMS: f32 = 0.005;
 /// Every window counted toward a burst stands this many times over the span's
 /// median window RMS. Steady noise on the real clips peaks at 2.0.
 const VOICED_OVER_MEDIAN: f32 = 4.0;
-/// And reaches this (-60 dBFS), so a span of digital silence, whose median is
-/// zero, does not count every window as standing out.
+/// A window under this (-60 dBFS) never counts toward a burst. Without it, a
+/// span of digital silence, whose median is zero, would count every window as
+/// standing out.
 const SUPPORT_MIN_RMS: f32 = 0.001;
 /// Voiced windows needed inside any [`BURST_FRAME`] consecutive ones. A
 /// transient of 100 ms touches at most two windows, so it can never reach this.
@@ -324,12 +346,15 @@ pub fn is_stock_phrase(text: &str) -> bool {
 /// seconds, which is under the floor, so it is kept: an unjudgeable segment is
 /// not a hallucination.
 pub fn is_invented(segment: &TimedSegment) -> bool {
+    !segment.voiced && reads_as_invented(segment)
+}
+
+/// Rules 1 to 3 alone: what the text and the span say, before the audio has its
+/// say in rule 4.
+fn reads_as_invented(segment: &TimedSegment) -> bool {
     let Some(phrase) = stock_phrase(&segment.text) else {
         return false;
     };
-    if segment.voiced {
-        return false;
-    }
     let seconds = segment.duration_secs();
     if seconds < MIN_DROP_SECONDS {
         return false;
@@ -345,13 +370,22 @@ pub fn is_invented(segment: &TimedSegment) -> bool {
 pub fn keep_spoken(segments: &[TimedSegment]) -> String {
     let mut out = String::new();
     for segment in segments {
-        if is_invented(segment) {
-            info!(
-                "[CaptionBoilerplate] Dropping {:?} stamped across {:.1}s of audio: nobody talks that slowly",
-                segment.text.trim(),
-                segment.duration_secs()
+        if reads_as_invented(segment) {
+            if !segment.voiced {
+                info!(
+                    "[CaptionBoilerplate] Dropping {:?} stamped across {:.1}s of audio: nobody talks that slowly",
+                    segment.text.trim(),
+                    segment.duration_secs()
+                );
+                continue;
+            }
+            // Numbers only: this is a segment that gets typed.
+            debug!(
+                "[CaptionBoilerplate] Kept a segment on the burst check: {}..{} ms, {} words",
+                segment.start_ms,
+                segment.end_ms,
+                segment.text.split_whitespace().count()
             );
-            continue;
         }
         out.push_str(&segment.text);
     }
@@ -475,6 +509,52 @@ mod tests {
         let mut a = vec![noise; (quiet_s * 16_000.0) as usize];
         a.extend(vec![loud; (loud_s * 16_000.0) as usize]);
         a
+    }
+
+    /// 16 kHz audio from (milliseconds, level) runs, in whole samples so no
+    /// run lands a sample off a window edge.
+    fn runs(parts: &[(usize, f32)]) -> Vec<f32> {
+        parts
+            .iter()
+            .flat_map(|&(ms, level)| vec![level; ms * 16])
+            .collect()
+    }
+
+    #[test]
+    fn a_word_whisper_ends_the_segment_inside_is_still_heard() {
+        // quiet-2's shape (LAC-10128): a 300 ms word at 3.2..3.5 s fills three
+        // windows, and tiny-en ended the segment at 3.48 s on one buffer.
+        let clip = runs(&[(3_200, 0.001), (300, 0.1), (500, 0.001)]);
+        // Without the slack the span holds two of the word's three windows.
+        assert!(!span_has_voiced_burst(&clip, 0, 3_480));
+        let s = TimedSegment::from_whisper(" Thank you.", Some(0), Some(348), &clip);
+        assert!(s.voiced);
+        assert!(!is_invented(&s));
+        // The rate is still judged on whisper's own span.
+        assert_eq!(s.end_ms, 3_480);
+    }
+
+    #[test]
+    fn speech_before_a_trailing_stock_phrase_does_not_protect_it() {
+        // Whisper's usual invention: real words, then "Thank you." stamped
+        // over the quiet after them from where they stop. The slack is at the
+        // end only, so the words before cannot vouch for it.
+        let clip = runs(&[(1_000, 0.1), (3_000, 0.001)]);
+        let s = TimedSegment::from_whisper(" Thank you.", Some(100), Some(400), &clip);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
+    }
+
+    #[test]
+    fn speech_shortly_after_a_stock_phrase_does_not_protect_it() {
+        // Invented over the quiet between two utterances, ending 200 ms before
+        // the second one starts.
+        let clip = runs(&[(1_000, 0.1), (2_400, 0.001), (1_000, 0.1)]);
+        // A 500 ms slack would have reached into the next utterance.
+        assert!(span_has_voiced_burst(&clip, 1_000, 3_700));
+        let s = TimedSegment::from_whisper(" Thank you.", Some(100), Some(320), &clip);
+        assert!(!s.voiced);
+        assert!(is_invented(&s));
     }
 
     #[test]
@@ -629,6 +709,29 @@ mod tests {
             clip[start * 16..start * 16 + 1_600].copy_from_slice(&w);
         }
         assert!(!span_has_voiced_burst(&clip, 0, 5_000));
+    }
+
+    #[test]
+    fn a_frame_needs_a_third_window_but_only_the_loudest_must_reach_the_floor() {
+        // One constant level per 100 ms window, over a quiet median.
+        let voiced = |frame: &[f32]| {
+            let quiet = [0.0005_f32; 4];
+            let clip: Vec<f32> = [&quiet[..], frame, &quiet[..]]
+                .concat()
+                .into_iter()
+                .flat_map(|level| [level; WINDOW])
+                .collect();
+            span_has_voiced_burst(&clip, 0, (clip.len() / 16) as i64)
+        };
+        let (loud, mid, quiet) = (0.1, 0.004, 0.0005);
+        assert!(mid < VOICED_MIN_RMS);
+
+        // Two loud windows with a gap between them are not a burst.
+        assert!(!voiced(&[loud, quiet, quiet, loud]));
+        // A third window that only stands out completes it, adjacent or not.
+        assert!(voiced(&[loud, mid, quiet, loud]));
+        // It has to be inside the same four windows.
+        assert!(!voiced(&[loud, quiet, quiet, loud, mid]));
     }
 
     /// A word of `envelope` (one amplitude per 10 ms, 0..=1) at `crest` RMS,

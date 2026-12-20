@@ -792,8 +792,19 @@ fn capture_via_screencapturekit_unbounded(
         .with_excluding_windows(&own_windows)
         .build();
 
-    // Use default configuration — captures at native resolution
-    let config = SCStreamConfiguration::new();
+    // SCStreamConfiguration::new() outputs 1920x1080 whatever the display is,
+    // so a 3024x1964 panel came back resampled and distorted (LAC-10185).
+    // Ask for the display's native pixel size. SCDisplay reports points, so
+    // the pixel size comes from the current display mode.
+    let (px_w, px_h) = native_pixel_size(
+        target_display.display_id(),
+        target_display.width(),
+        target_display.height(),
+    );
+    debug!("ScreenCaptureKit: requesting native {}x{}", px_w, px_h);
+    let config = SCStreamConfiguration::new()
+        .with_width(px_w)
+        .with_height(px_h);
 
     // Capture single screenshot (synchronous — blocks until complete)
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| {
@@ -817,6 +828,28 @@ fn capture_via_screencapturekit_unbounded(
             format!("Failed to create ImageBuffer from SCK data: dimensions {}x{}, data length {} (expected {})",
                 width, height, data_len, width * height * 4)
         ))
+}
+
+/// Native pixel size of a display. The current mode's pixel size is the
+/// truth; if CoreGraphics gives none (or zero), fall back to the point size
+/// SCK reported so the request is never 0x0.
+#[cfg(feature = "screencapturekit-backend")]
+fn native_pixel_size(display_id: CGDirectDisplayID, points_w: u32, points_h: u32) -> (u32, u32) {
+    let mode = core_graphics::display::CGDisplay::new(display_id).display_mode();
+    let mode_px = mode.map(|m| (m.pixel_width(), m.pixel_height()));
+    pick_pixel_size(mode_px, points_w, points_h)
+}
+
+/// Pure choice behind `native_pixel_size`, so it is testable off-device.
+#[cfg(feature = "screencapturekit-backend")]
+fn pick_pixel_size(mode_px: Option<(u64, u64)>, points_w: u32, points_h: u32) -> (u32, u32) {
+    match mode_px {
+        Some((w, h)) if w > 0 && h > 0 => (
+            u32::try_from(w).unwrap_or(points_w),
+            u32::try_from(h).unwrap_or(points_h),
+        ),
+        _ => (points_w.max(1), points_h.max(1)),
+    }
 }
 
 /// A window's pixels and its frame (x, y, width, height) in screen points.
@@ -1022,7 +1055,15 @@ fn capture_display_buffer(
     // not fail, it never returns. See `capture_backend`.
     #[cfg(feature = "screencapturekit-backend")]
     {
-        if capture_backend() == CaptureBackend::ScreenCaptureKit {
+        if capture_backend() == CaptureBackend::ScreenCaptureKit
+            && super::capture_backend::force_coregraphics_screenshot()
+        {
+            // QA switch (LAC-10181): behave as if ScreenCaptureKit had errored.
+            warn!(
+                "{} is set: skipping ScreenCaptureKit, using the CoreGraphics fallback",
+                super::capture_backend::FORCE_COREGRAPHICS_ENV
+            );
+        } else if capture_backend() == CaptureBackend::ScreenCaptureKit {
             match capture_via_screencapturekit(display_id) {
                 Ok(buffer) => {
                     debug!("Screenshot captured via ScreenCaptureKit");
@@ -1262,6 +1303,21 @@ pub fn window_to_global_coordinates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn pixel_size_prefers_native_mode_over_points() {
+        // MBP 14": 1512x982 points, 3024x1964 pixels (LAC-10185).
+        assert_eq!(pick_pixel_size(Some((3024, 1964)), 1512, 982), (3024, 1964));
+    }
+
+    #[cfg(feature = "screencapturekit-backend")]
+    #[test]
+    fn pixel_size_falls_back_to_points_and_never_zero() {
+        assert_eq!(pick_pixel_size(None, 1440, 900), (1440, 900));
+        assert_eq!(pick_pixel_size(Some((0, 0)), 1440, 900), (1440, 900));
+        assert_eq!(pick_pixel_size(None, 0, 0), (1, 1));
+    }
 
     #[test]
     fn test_macos_role_to_generic_role_known() {

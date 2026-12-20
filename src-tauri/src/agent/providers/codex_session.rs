@@ -1251,6 +1251,12 @@ async fn stream_turn(
                                     .or(last_error)
                                     .unwrap_or_else(|| "Codex could not answer".to_string());
                                 warn!("[CodexSession] Turn failed: {message}");
+                                if let Some(limit) =
+                                    crate::agent::usage_limit::UsageLimit::from_reply(&message)
+                                {
+                                    surface.close("Usage limit reached".to_string());
+                                    return Err(AgentError::UsageLimit(limit));
+                                }
                                 surface.close(format!("Error: {message}"));
                                 Err(AgentError::LlmError(message))
                             }

@@ -13,6 +13,7 @@
 //! Draft text is never logged.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,13 @@ struct Entry {
     seq: u64,
     has_images: bool,
 }
+
+/// Which files were written by [`write_unsynced`] and not flushed since:
+/// drafts, then pictures.
+static UNFLUSHED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// A save slower than this is logged with where the time went.
+const SLOW_SAVE: std::time::Duration = std::time::Duration::from_millis(10);
 
 type Entries = BTreeMap<String, Entry>;
 type Images = BTreeMap<String, Vec<String>>;
@@ -195,6 +203,14 @@ trait Backing {
     fn images(&self) -> Images;
     fn save_entries(&self, entries: &Entries) -> Result<(), String>;
     fn save_images(&self, images: &Images) -> Result<(), String>;
+    /// The per-key saves: [`save_entries`] and [`save_images`] without waiting
+    /// for the disk (LAC-9651). Backings with nothing to wait for keep these.
+    fn save_entries_unsynced(&self, entries: &Entries) -> Result<(), String> {
+        self.save_entries(entries)
+    }
+    fn save_images_unsynced(&self, images: &Images) -> Result<(), String> {
+        self.save_images(images)
+    }
     fn is_saved(&self, id: &str) -> bool;
 }
 
@@ -216,6 +232,39 @@ fn write<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), Str
     store.save().map_err(|e| e.to_string())
 }
 
+/// [`write`] for the save that follows every key. The bytes are with the OS
+/// when this returns, so a quit, a kill or a crash right after keeps them, but
+/// it does not wait for the disk: that wait was ~40 ms on every key, on the main
+/// thread (LAC-9651). A power cut can lose what was typed since the last
+/// [`flush`], and the file may then read as empty, which starts the drafts over.
+fn write_unsynced<T: Serialize>(app: &AppHandle, file: &str, value: &T) -> Result<(), String> {
+    let store = app.store(file).map_err(|e| e.to_string())?;
+    store.set(KEY, serde_json::to_value(value).map_err(|e| e.to_string())?);
+    store.save_unsynced().map_err(|e| e.to_string())?;
+    let slot = usize::from(file == IMAGES_FILE);
+    UNFLUSHED[slot].store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Wait for the disk: what the per-key saves left with the OS is now safe from
+/// a power cut too. Runs when Juno quits and when another chat comes on screen.
+pub(crate) fn flush(app: &AppHandle) {
+    let _guard = lock();
+    for (slot, file) in [DRAFTS_FILE, IMAGES_FILE].into_iter().enumerate() {
+        if !UNFLUSHED[slot].swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        if let Err(e) = app
+            .store(file)
+            .map_err(|e| e.to_string())
+            .and_then(|store| store.save().map_err(|e| e.to_string()))
+        {
+            UNFLUSHED[slot].store(true, Ordering::Release);
+            log::warn!("[Drafts] could not flush {file}: {e}");
+        }
+    }
+}
+
 impl Backing for Disk<'_> {
     fn entries(&self) -> Entries {
         read(self.0, DRAFTS_FILE)
@@ -228,6 +277,12 @@ impl Backing for Disk<'_> {
     }
     fn save_images(&self, images: &Images) -> Result<(), String> {
         write(self.0, IMAGES_FILE, images)
+    }
+    fn save_entries_unsynced(&self, entries: &Entries) -> Result<(), String> {
+        write_unsynced(self.0, DRAFTS_FILE, entries)
+    }
+    fn save_images_unsynced(&self, images: &Images) -> Result<(), String> {
+        write_unsynced(self.0, IMAGES_FILE, images)
     }
     fn is_saved(&self, id: &str) -> bool {
         conversation_history::list(self.0)
@@ -332,9 +387,9 @@ fn store_in(
         if let Some(list) = new_images {
             pictures.insert(slot, list);
         }
-        back.save_images(&pictures)?;
+        back.save_images_unsynced(&pictures)?;
     }
-    back.save_entries(&entries)?;
+    back.save_entries_unsynced(&entries)?;
     Ok(left_out)
 }
 
@@ -381,6 +436,7 @@ fn forget_in(back: &dyn Backing, id: &str) {
 
 /// A different conversation is on screen: every message box shows its draft.
 pub(crate) fn show(app: &AppHandle, id: &str) {
+    flush(app);
     if let Err(e) = app.emit(events::messages::DRAFT_CHANGED, load(app, id)) {
         log::warn!("[Drafts] could not announce the draft: {e}");
     }
@@ -450,19 +506,31 @@ pub fn save_draft(
     text: String,
     images: Option<Vec<String>>,
 ) -> Result<Vec<usize>, String> {
+    let started = std::time::Instant::now();
     let left_out = store_draft(&app, &conversation_id, &text, images.as_deref())?;
+    let stored = started.elapsed();
     // Other windows may be showing the same conversation's box.
-    app.emit(
-        events::messages::DRAFT_CHANGED,
-        Draft {
-            conversation_id,
-            text,
-            images,
-            source: Some(window.label().to_string()),
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(left_out)
+    let announced = app
+        .emit(
+            events::messages::DRAFT_CHANGED,
+            Draft {
+                conversation_id,
+                text,
+                images,
+                source: Some(window.label().to_string()),
+            },
+        )
+        .map_err(|e| e.to_string());
+    // This runs on the main thread once per key, so a slow one is worth a line:
+    // it says which half (the write or the announcement) took the time.
+    let total = started.elapsed();
+    if total > SLOW_SAVE {
+        log::info!(
+            "[Drafts] save_draft took {total:?} (write {stored:?}, announce {:?})",
+            total.saturating_sub(stored)
+        );
+    }
+    announced.map(|()| left_out)
 }
 
 #[cfg(test)]
