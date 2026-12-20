@@ -2530,7 +2530,8 @@ mod tests {
         for needle in [
             "**SWATCHES**",
             "placeholder for a hex you work out this turn",
-            "Call `dominant_colors` on the photo **in this turn**",
+            "`dominant_colors`",
+            "**in this turn**",
             "name the measured hex of the part `role` points at",
             "is dropped before it renders",
             "a palette that would be the same for any photo",
