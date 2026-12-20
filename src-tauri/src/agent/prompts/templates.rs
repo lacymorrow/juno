@@ -2439,6 +2439,41 @@ mod tests {
     /// of a photo that is not the one in front of the model.
     const EXAMPLE_MEASURED_COLORS: [&str; 3] = ["#3B5B8C", "#B9A796", "#796F65"];
 
+    /// Fails if `text` spells out any color the model could lift straight into
+    /// a swatch, an `ImageCard` caption or a repaint query. Shared by the
+    /// fragment test and the assembled-prompt test, so a stray example hex
+    /// added in *another* fragment is caught too, not only one added here.
+    fn assert_offers_no_hex(label: &str, text: &str) {
+        let literals = hex_literals(text);
+        // Without this the test passes on a prompt that lost its examples
+        // entirely, which would prove nothing about what ships. On an
+        // assembled prompt it is also the proof that the fragment reached it
+        // at all, which a marker string alone does not give.
+        assert!(
+            literals.len() >= EXAMPLE_MEASURED_COLORS.len(),
+            "{label} lost the worked example's measured palette, so this test is vacuous: {literals:?}"
+        );
+        for hex in &literals {
+            assert!(
+                EXAMPLE_MEASURED_COLORS
+                    .iter()
+                    .any(|measured| measured.eq_ignore_ascii_case(hex)),
+                "{label} spells out {hex}, which the model can lift straight into a swatch; \
+                 only the example's measured palette may be spelled out"
+            );
+        }
+        // Named by value, because the loop above only rejects what the
+        // allowlist does not name: widening EXAMPLE_MEASURED_COLORS is how a
+        // red test gets "fixed", and it would re-admit exactly these. Read off
+        // the scanned literals so a lowercase revert is caught too.
+        for copied in ["#7A9E7E", "#4F6B52", "#A3B18A", "#C9A47E", "#4A5D6C"] {
+            assert!(
+                !literals.iter().any(|hex| hex.eq_ignore_ascii_case(copied)),
+                "{label} carries {copied} again, a hex QA saw the model copy"
+            );
+        }
+    }
+
     /// LAC-10472: the SwatchPicker guidance used to offer `#7A9E7E` "Sage" and
     /// `#4F6B52` "Fern" as its worked answer to "what greens would work for
     /// these walls?", and QA caught the model shipping exactly those two for a
@@ -2454,31 +2489,7 @@ mod tests {
     #[test]
     fn no_color_the_model_could_offer_is_spelled_out_in_the_prompt() {
         let prompt = PromptFragments::jsx_capabilities();
-        let literals = hex_literals(prompt);
-        // Without this the test passes on a fragment that lost its examples
-        // entirely, which would prove nothing about what ships.
-        assert!(
-            literals.len() >= EXAMPLE_MEASURED_COLORS.len(),
-            "the worked example lost its measured palette, so this test is vacuous: {literals:?}"
-        );
-        for hex in &literals {
-            assert!(
-                EXAMPLE_MEASURED_COLORS
-                    .iter()
-                    .any(|measured| measured.eq_ignore_ascii_case(hex)),
-                "{hex} is a color the model can lift straight into a <SwatchPicker>; \
-                 only the example's measured palette may be spelled out"
-            );
-        }
-        // The hexes QA actually saw ship, by value, so a revert is
-        // unmistakable rather than just "some hex is not allowed". Read off
-        // the scanned literals so a lowercase revert is caught too.
-        for copied in ["#7A9E7E", "#4F6B52", "#A3B18A", "#C9A47E", "#4A5D6C"] {
-            assert!(
-                !literals.iter().any(|hex| hex.eq_ignore_ascii_case(copied)),
-                "{copied} is back in the prompt for the model to copy"
-            );
-        }
+        assert_offers_no_hex("jsx_capabilities", prompt);
         assert!(
             prompt.contains("#RRGGBB"),
             "the placeholder is gone, so the examples are teaching real hexes again"
@@ -2545,12 +2556,7 @@ mod tests {
                 template.content.contains("**SWATCHES**"),
                 "{name} does not tell the model where a swatch hex comes from"
             );
-            for copied in ["#7A9E7E", "#4F6B52"] {
-                assert!(
-                    !template.content.contains(copied),
-                    "{name} still carries {copied}, the hex QA saw shipped"
-                );
-            }
+            assert_offers_no_hex(name, &template.content);
         }
     }
 }
