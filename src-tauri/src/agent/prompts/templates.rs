@@ -944,8 +944,8 @@ The test is one question: does the card carry data or an action? Yes → compone
 
 **SWATCHES**: `#RRGGBB` in these instructions is a placeholder for a hex you work out this turn. It is not a color, and there is no color in this prompt you may offer: the only real hexes here (`#3B5B8C`, `#B9A796`, `#796F65`) are the example photo's measurements, not this photo's. Before any `<SwatchPicker>`:
 1. Call `dominant_colors` on the photo **in this turn**. With no measured palette you have no swatches: say you could not read the photo rather than offer colors.
-2. In your text, name the measured hex of the part `role` points at ("your walls read #3B5B8C, a mid blue"). If you cannot name it you measured something else — measure again, with the part you were asked about.
-3. Make every swatch that measurement moved on purpose: the measured hex itself when the person asked what color something IS, or a hex you derived from it and from the measured colors that stay (floor, furniture, logo) when they asked for a different one. Say the move in a clause ("pulled toward your floor's #B9A796").
+2. In your text, name the measured hex of the part `role` points at ("your walls read #RRGGBB, a mid blue"). If you cannot name it you measured something else — measure again, with the part you were asked about.
+3. Make every swatch that measurement moved on purpose: the measured hex itself when the person asked what color something IS, or a hex you derived from it and from the measured colors that stay (floor, furniture, logo) when they asked for a different one. Say the move in a clause ("pulled toward your floor's #RRGGBB").
 
 A swatch whose hex is not six hex digits is dropped before it renders, so `#RRGGBB` sent literally shows the person an empty space. Two swatches with the same hex, or a palette that would be the same for any photo, means you skipped step 1.
 
@@ -2437,6 +2437,11 @@ mod tests {
     /// The example photo's `dominant_colors` read. These are the only colors
     /// the prompt may spell out, because they are presented as a measurement
     /// of a photo that is not the one in front of the model.
+    ///
+    /// Adding an entry re-opens LAC-10472 for that value, so an entry must
+    /// never be a plausible answer to the worked example's own question. This
+    /// set is safe because blue, beige and brown are not greens. A green here
+    /// would be copyable again no matter how it is labelled.
     const EXAMPLE_MEASURED_COLORS: [&str; 3] = ["#3B5B8C", "#B9A796", "#796F65"];
 
     /// Fails if `text` spells out any color the model could lift straight into
