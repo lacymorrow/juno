@@ -197,6 +197,7 @@ export const EVENTS = {
   TOOLS_USAGE: 'tool-usage',
   TOOLS_APPROVAL_REQUEST: 'tool-approval-request',
   TOOLS_APPROVAL_RESOLVED: 'tool-approval-resolved',
+  TOOLS_AGENT_RETRYING: 'agent-retrying',
   TOOLS_COMMAND_EXECUTION_START: 'command-execution-start',
   TOOLS_COMMAND_EXECUTION_END: 'command-execution-end',
   TOOLS_COMPUTER_USE_AUDIT: 'computer-use-audit',

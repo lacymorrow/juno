@@ -530,6 +530,10 @@ pub mod tools {
     /// idempotent and a control that only reports some of its outcomes is how
     /// the last one rotted.
     pub const APPROVAL_RESOLVED: &str = "tool-approval-resolved";
+    /// The agent hit a retryable failure and is trying again.
+    ///
+    /// Payload fields: attempt, max. The bar flame reads it as its retry cue.
+    pub const AGENT_RETRYING: &str = "agent-retrying";
     pub const COMMAND_EXECUTION_START: &str = "command-execution-start";
     pub const COMMAND_EXECUTION_END: &str = "command-execution-end";
     /// Emitted for every computer use action with target app, sensitivity, and timing.
