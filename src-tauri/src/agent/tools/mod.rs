@@ -43,6 +43,7 @@ pub mod path_security; // Shared canonicalization + workspace-boundary enforceme
 pub mod permission_policy; // The one decision: does this action need asking, and what do we call it
 pub mod safari_tools; // Native Safari DOM automation with AppleScript injection
 pub mod self_awareness_tools; // Self-building and introspection capabilities
+pub mod settings_claim; // Warns when a reply claims a settings change no `settings` call made (LAC-10138)
 pub mod settings_tool; // The agent drives its own Settings window (list, get, set, open, highlight)
                        // pub mod self_improvement; // Research-backed autonomous code generation system - TODO: Fix module not found
 

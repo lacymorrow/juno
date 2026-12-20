@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.354] - 2026-12-18
+
+### Fixed
+
+- **dictation:** a tap in the lead-in is not speech (LAC-10169) (#1254) (31d5d55e)
+- **dictation:** keep a quiet word after a long lead-in on tiny-en and parakeet-ctc (LAC-10128) (#1243) (8c65e5cd)
+
+## [0.8.353] - 2026-12-18
+
+### Added
+
+- **screenshot:** QA switch to force the CoreGraphics fallback (LAC-10181) (#1281) (e92cda3f)
+
+## [0.8.352] - 2026-12-18
+
+### Added
+
+- **computer-use:** scroll an off-screen element into view once, never click under a sheet (LAC-9304) (#1157) (a49188be)
+
+### Fixed
+
+- **agent:** show the reply from a provider that does not stream (LAC-10463) (#1279) (7fca3691)
+
+## [0.8.351] - 2026-12-18
+
+### Fixed
+
+- **settings:** warn on an unbacked settings claim; tidy the rule wording (LAC-10138) (#1244) (14474cfd)
+
+## [0.8.350] - 2026-12-17
+
+### Added
+
+- **agent:** say when the plan resets instead of showing an error (LAC-9323) (#1131) (2996028d)
+
+### Fixed
+
+- **drafts:** save a draft without waiting for the disk on every key (LAC-9651) (#1149) (2b7906ec)
+
+## [0.8.349] - 2026-12-17
+
+### Fixed
+
+- **remember:** escape markdown in the reply echo, pin 'remember :' (LAC-9726) (#1165) (e911993e)
+- **setup:** share a stalled CLI status read for 4s so mounting cards cost one probe (LAC-10417) (#1270) (fb7e32a3)
+- **setup:** one branch order, single-flight status probe, busy state (LAC-10071) (#1231) (b6565e1c)
+
 ## [0.8.348] - 2026-12-17
 
 ### Fixed
@@ -2296,7 +2343,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.348...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.354...HEAD
+[0.8.354]: https://github.com/lacymorrow/juno/compare/cua-v0.8.353...v0.8.354
+[0.8.353]: https://github.com/lacymorrow/juno/compare/cua-v0.8.352...v0.8.353
+[0.8.352]: https://github.com/lacymorrow/juno/compare/cua-v0.8.351...v0.8.352
+[0.8.351]: https://github.com/lacymorrow/juno/compare/cua-v0.8.350...v0.8.351
+[0.8.350]: https://github.com/lacymorrow/juno/compare/cua-v0.8.349...v0.8.350
+[0.8.349]: https://github.com/lacymorrow/juno/compare/cua-v0.8.348...v0.8.349
 [0.8.348]: https://github.com/lacymorrow/juno/compare/cua-v0.8.347...v0.8.348
 [0.8.347]: https://github.com/lacymorrow/juno/compare/cua-v0.8.346...v0.8.347
 [0.8.346]: https://github.com/lacymorrow/juno/compare/cua-v0.8.345...v0.8.346

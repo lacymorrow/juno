@@ -58,6 +58,10 @@ pub const NEAR_SILENT_RMS: f32 = 0.003;
 pub const PROMPT_TAIL_CHARS: usize = 200;
 /// Re-evaluate for a cut at most once per this many new frames (100 ms).
 const EVAL_EVERY_FRAMES: usize = 5;
+/// Speech is a run of at least this many frames at or above
+/// [`NEAR_SILENT_RMS`] (100 ms). A click, tap or cough is one or two frames
+/// and loud, so a level test alone cannot tell it from a word (LAC-10169).
+const SPEECH_RUN_FRAMES: usize = 5;
 
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -76,6 +80,39 @@ pub fn is_near_silent(audio: &[f32], sample_rate: u32) -> bool {
     audio
         .chunks(frame_len(sample_rate))
         .all(|frame| rms(frame) < NEAR_SILENT_RMS)
+}
+
+/// Quiet kept on each side of the speech by [`trim_quiet_edges`].
+pub const EDGE_PAD_MS: u32 = 300;
+
+/// `audio` without the near-silence before its first sound and after its
+/// last, keeping [`EDGE_PAD_MS`] of it on each side.
+///
+/// For Parakeet. Its front end scales each mel band by that band's mean and
+/// spread over the **whole** input, so a long quiet lead-in sets the scale and
+/// a quiet word after it lands far outside what the model was trained on. The
+/// CTC model then writes blank on every frame: 3.2 s of room noise before a
+/// "thank you" at -40 dBFS came back empty, the same word after 0.2 s came
+/// back whole, and trimming the 3.2 s to any pad from 0.1 to 1 s brought it
+/// back at -40, -30 and -20 dBFS (LAC-10128). "Sound" is a [`FRAME_MS`] frame
+/// at [`NEAR_SILENT_RMS`] or over, the level [`decode_segment`] gates on, so
+/// nothing that gate would decode is cut away. Audio with no such frame is
+/// returned whole; the gate is what skips it.
+pub fn trim_quiet_edges(audio: &[f32], sample_rate: u32) -> &[f32] {
+    let frame = frame_len(sample_rate);
+    let mut loud = audio
+        .chunks(frame)
+        .enumerate()
+        .filter(|(_, f)| rms(f) >= NEAR_SILENT_RMS)
+        .map(|(i, _)| i);
+    let Some(first) = loud.next() else {
+        return audio;
+    };
+    let last = loud.next_back().unwrap_or(first);
+    let pad = (sample_rate as u64 * EDGE_PAD_MS as u64 / 1000) as usize;
+    let start = (first * frame).saturating_sub(pad);
+    let end = ((last + 1) * frame).saturating_add(pad).min(audio.len());
+    &audio[start..end]
 }
 
 /// Finds safe cut points in a growing recording.
@@ -159,11 +196,17 @@ impl CommitPlanner {
 
         let threshold = pause_threshold(frames);
         let mut run_start: Option<usize> = None;
+        let mut loud_start: Option<usize> = None;
         let mut first_speech: Option<usize> = None;
         let mut cut = None;
         for (i, &level) in frames.iter().enumerate() {
-            if first_speech.is_none() && level >= NEAR_SILENT_RMS {
-                first_speech = Some(i);
+            if level >= NEAR_SILENT_RMS {
+                let s = *loud_start.get_or_insert(i);
+                if first_speech.is_none() && i + 1 - s >= SPEECH_RUN_FRAMES {
+                    first_speech = Some(s);
+                }
+            } else {
+                loud_start = None;
             }
             if level >= threshold {
                 run_start = None;
@@ -803,6 +846,42 @@ mod tests {
         }
     }
 
+    /// One tap or click in the lead-in is a single loud frame, not a word.
+    /// Taking it for speech brought the lead-in cut back: 3 s of room noise
+    /// committed as a segment, the soft word left in a 1 s tail (LAC-10169).
+    #[test]
+    fn a_tap_in_the_lead_in_is_not_speech() {
+        let soft: Vec<f32> = speech(500, RATE).iter().map(|s| s * 0.1).collect();
+        let audio = cat(&[speech(20, RATE), quiet(3_200, RATE), soft, quiet(300, RATE)]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
+    /// Speech that starts at the cut point is not speech before it. A breath
+    /// (above [`NEAR_SILENT_RMS`], under the pause threshold the loud words
+    /// later set) starts exactly at the earliest cut, frame 150. A segment
+    /// ending there holds nothing to decode, so no cut. Pins `s < candidate`
+    /// against `s <= candidate`, `s < i` and plain `is_some()`.
+    #[test]
+    fn a_breath_at_the_cut_point_does_not_make_the_lead_in_speech() {
+        let breath: Vec<f32> = speech(100, RATE).iter().map(|s| s * 0.057).collect();
+        assert!((rms(&breath) - 0.004).abs() < 0.0002, "{}", rms(&breath));
+        let audio = cat(&[
+            quiet(MIN_SEGMENT_MS, RATE),
+            breath,
+            quiet(300, RATE),
+            speech(2_000, RATE),
+        ]);
+        for chunk in [1, 160, 480, 4_801] {
+            let mut p = CommitPlanner::new(RATE);
+            assert!(feed(&mut p, &audio, chunk).is_empty(), "chunk {chunk}");
+            assert_eq!(p.committed_samples(), 0);
+        }
+    }
+
     /// The lead-in is not lost to the rule above: it goes out with the first
     /// words, and the cut still lands in the first real pause after them.
     #[test]
@@ -830,6 +909,36 @@ mod tests {
         let soft: Vec<f32> = speech(800, RATE).iter().map(|s| s * 0.3).collect();
         let audio = cat(&[speech(4_000, RATE), soft, speech(2_000, RATE)]);
         assert!(feed(&mut CommitPlanner::new(RATE), &audio, 160).is_empty());
+    }
+
+    #[test]
+    fn quiet_edges_are_trimmed_to_the_pad() {
+        // quiet-2's shape: a long quiet lead-in, a short word, a quiet tail.
+        let audio = cat(&[quiet(3_200, RATE), speech(500, RATE), quiet(1_000, RATE)]);
+        let ms = |ms: usize| ms * RATE as usize / 1000;
+        assert_eq!(
+            trim_quiet_edges(&audio, RATE),
+            &audio[ms(3_200 - 300)..ms(3_200 + 500 + 300)]
+        );
+        // At the microphone's rate too.
+        let rate = 48_000;
+        let audio = cat(&[quiet(3_000, rate), speech(500, rate)]);
+        assert_eq!(trim_quiet_edges(&audio, rate), &audio[2_700 * 48..]);
+    }
+
+    #[test]
+    fn edges_shorter_than_the_pad_and_pauses_inside_are_kept() {
+        let short = cat(&[quiet(200, RATE), speech(500, RATE), quiet(100, RATE)]);
+        assert_eq!(trim_quiet_edges(&short, RATE), &short[..]);
+        let paused = cat(&[speech(300, RATE), quiet(2_000, RATE), speech(300, RATE)]);
+        assert_eq!(trim_quiet_edges(&paused, RATE), &paused[..]);
+    }
+
+    #[test]
+    fn audio_with_nothing_to_hear_is_returned_whole() {
+        let silent = quiet(2_000, RATE);
+        assert_eq!(trim_quiet_edges(&silent, RATE), &silent[..]);
+        assert!(trim_quiet_edges(&[], RATE).is_empty());
     }
 
     #[test]

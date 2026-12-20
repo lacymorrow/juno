@@ -1055,7 +1055,15 @@ fn capture_display_buffer(
     // not fail, it never returns. See `capture_backend`.
     #[cfg(feature = "screencapturekit-backend")]
     {
-        if capture_backend() == CaptureBackend::ScreenCaptureKit {
+        if capture_backend() == CaptureBackend::ScreenCaptureKit
+            && super::capture_backend::force_coregraphics_screenshot()
+        {
+            // QA switch (LAC-10181): behave as if ScreenCaptureKit had errored.
+            warn!(
+                "{} is set: skipping ScreenCaptureKit, using the CoreGraphics fallback",
+                super::capture_backend::FORCE_COREGRAPHICS_ENV
+            );
+        } else if capture_backend() == CaptureBackend::ScreenCaptureKit {
             match capture_via_screencapturekit(display_id) {
                 Ok(buffer) => {
                     debug!("Screenshot captured via ScreenCaptureKit");
