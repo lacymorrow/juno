@@ -808,6 +808,7 @@ pub fn run() {
             // TTS Commands
             // Window Management Commands
             window_management::open_settings_window,
+            agent::tools::settings_tool::open_provider_settings,
             agent::local_intents::settings_follow::run_reply_chip,
             window_management::close_settings_window,
             window_management::open_main_window,
