@@ -61,8 +61,10 @@ mail_rs="$root/src-tauri/src/agent/tools/mac_apps/mail.rs"
 work="$(mktemp -d "${TMPDIR:-/tmp}/lac5007.XXXXXX")"
 subject="LAC-5007 harness $(date +%s)"
 sentinel="lac5007 typing stays here"
+tab="$(printf '\t')"
 mail_was_running=0
 sampler_pid=""
+typist_pid=""
 cleaned=0
 drafted=0
 fails=()
@@ -146,36 +148,80 @@ wrap_script() {
 	printf 'end run\n'
 }
 
-# What the draft script answered, as "kind<TAB>first<TAB>second". Kind is ok,
-# err or junk. The field offsets are the easiest thing here to get silently
-# wrong, so they are read in one place and tested.
+# What the draft script answered. Sets kind (ok, err or junk), first and
+# second. The field offsets are the easiest thing here to get silently wrong,
+# so they are read in one place and have fixtures.
+#
+# It sets variables rather than printing a row for a caller to split. A row
+# split on tab is wrong in a way that reads fine: tab is IFS whitespace, so
+# `read` collapses a run of tabs into one separator and an empty field shifts
+# everything after it left. An error with no message would arrive as a message
+# with no number.
 draft_fields() {
-	printf '%s' "$1" | awk -F"$(printf '\037')" '
-		/^OK/ { printf "ok\t%s\t%s\n", $2, $3; done = 1 }
-		/^ERR/ { printf "err\t%s\t%s\n", $2, $3; done = 1 }
-		END { if (!done) printf "junk\t%s\t\n", $0 }
-	'
+	kind=junk
+	first=""
+	second=""
+	local one two
+	one="$(printf '%s' "$1" | awk -F"$(printf '\037')" '{ print $2; exit }')"
+	two="$(printf '%s' "$1" | awk -F"$(printf '\037')" '{ print $3; exit }')"
+	case "$1" in
+	OK*)
+		kind=ok
+		first="$one"
+		second="$two"
+		;;
+	ERR*)
+		kind=err
+		first="$one"
+		second="$two"
+		;;
+	*) first="$1" ;;
+	esac
 }
 
-# Score a sampler log against the app that held the front at the start. Prints
-# "readings<TAB>blind<TAB>took_front<TAB>changed".
+# Score a sampler log against the app that held the front at the start. Sets
+# readings, blind, took_front and changed. Same reason as above for setting
+# variables rather than printing a row: with an empty took_front, a tab-split
+# row hands the app that did take the front to the variable that names Mail,
+# and the script then blames Mail for someone else's focus steal.
 #
 # Counted with awk, not `grep -c`: on an empty file grep prints 0 and exits 1,
 # so a `|| printf 0` fallback appends a second 0 and every later -eq test
 # errors out instead of comparing. That is how a watcher comes to report a pass
 # on no evidence at all, which is the bug this script's ancestor shipped with
-# and the reason these four numbers have fixtures in __tests__.
+# and the reason these four values have fixtures.
+#
+# "Mail" is matched with its separator, so MailMate and Mailplane are other
+# apps taking the screen, not this bug.
 front_report() {
-	awk -F'\t' -v b="$2" '
-		{ n++ }
-		$2 == "" { blind++ }
-		$2 ~ /^Mail/ && took == "" { took = $2 }
-		$2 != "" && $2 != b && $2 !~ /^Mail/ && changed == "" { changed = $2 }
-		END { printf "%d\t%d\t%s\t%s\n", n + 0, blind + 0, took, changed }
-	' "$1"
+	readings=0
+	blind=0
+	took_front=""
+	changed=""
+	local line
+	# `|| [ -n "$line" ]` because a sampler that was killed mid-write leaves a
+	# last line with no newline on it, and a plain read drops that line. The
+	# last reading is the one closest to what the draft did, so losing it is
+	# the worst one to lose.
+	while IFS= read -r line || [ -n "$line" ]; do
+		readings=$((readings + 1))
+		local who="${line#*"$tab"}"
+		[ "$who" = "$line" ] && who=""
+		if [ -z "$who" ]; then
+			blind=$((blind + 1))
+			continue
+		fi
+		case "$who" in
+		"Mail — "* | "Mail")
+			[ -z "$took_front" ] && took_front="$who"
+			;;
+		"$2") ;;
+		*) [ -z "$changed" ] && changed="$who" ;;
+		esac
+	done <"$1"
 }
 
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # ------------------------------------------------------------------- --check
 # Everything that needs neither Mail nor a screen, so CI can run it on Linux:
@@ -200,13 +246,14 @@ if [ "$check" -eq 1 ]; then
 			;;
 		esac
 	done
-	case "$wrapped" in
-	*"send m"*)
-		say "  MISSING a draft must never send, yet the script says \"send m\""
+	# At statement position, so this does not trip on the word inside a
+	# comment or a longer name. A draft that sends is not a draft.
+	if printf '%s\n' "$body" | grep -qE '^[[:space:]]*send[[:space:]]'; then
+		say "  MISSING a draft must never send, and this script has a send statement"
 		bad=1
-		;;
-	*) say "  ok      no send in the draft script" ;;
-	esac
+	else
+		say "  ok      no send statement in the draft script"
+	fi
 	printf '%s' "$wrapped" >"$work/wrapped.applescript"
 	say "  wrapped script: $(wc -l <"$work/wrapped.applescript" | tr -d ' ') lines, $(wc -c <"$work/wrapped.applescript" | tr -d ' ') bytes"
 	if command -v osacompile >/dev/null 2>&1; then
@@ -219,43 +266,49 @@ if [ "$check" -eq 1 ]; then
 	else
 		say "  skipped compile check (no osacompile on this host)"
 	fi
-	# The scoring fixtures. Four numbers decide the verdict, and two of the
+	# The scoring fixtures. Four values decide the verdict, and two of the
 	# cases below (nothing sampled, everything blind) are the ones that must
-	# come out INCONCLUSIVE rather than PASS.
-	fixture() { # want_tsv name log_contents
-		local want="$1" name="$2" contents="$3" got
-		printf '%s' "$contents" >"$work/fixture.log"
-		got="$(front_report "$work/fixture.log" "Google Chrome — tab")"
-		if [ "$got" = "$(printf '%b' "$want")" ]; then
+	# come out INCONCLUSIVE rather than PASS. They run through the real
+	# function and read the variables it sets, so a change to how those are
+	# produced is covered, not just the text of a row.
+	fixture() { # want "readings|blind|took_front|changed", name, log contents
+		local want="$1" name="$2" got
+		printf '%s' "$3" >"$work/fixture.log"
+		front_report "$work/fixture.log" "Google Chrome — tab"
+		got="$readings|$blind|$took_front|$changed"
+		if [ "$got" = "$want" ]; then
 			say "  ok      scoring: $name"
 		else
-			say "  WRONG   scoring: $name -> [$(printf '%s' "$got" | tr '\t' '|')]"
+			say "  WRONG   scoring: $name -> [$got], wanted [$want]"
 			bad=1
 		fi
 	}
-	fixture '0\t0\t\t' "nothing sampled" ''
-	fixture '2\t2\t\t' "every sample blind" "$(printf '1\t\n2\t\n')"
-	fixture '2\t0\t\t' "quiet, front never moved" "$(printf '1\tGoogle Chrome — tab\n2\tGoogle Chrome — tab\n')"
-	fixture '2\t0\tMail — draft\t' "Mail took the front" "$(printf '1\tGoogle Chrome — tab\n2\tMail — draft\n')"
-	fixture '2\t0\t\tzed — x' "someone else took it" "$(printf '1\tGoogle Chrome — tab\n2\tzed — x\n')"
-	fixture '3\t1\tMail — d\tzed — x' "blind, theft and a change" "$(printf '1\t\n2\tzed — x\n3\tMail — d\n')"
+	fixture '0|0||' "nothing sampled" ''
+	fixture '2|2||' "every sample blind" "$(printf '1\t\n2\t\n')"
+	fixture '2|0||' "quiet, front never moved" "$(printf '1\tGoogle Chrome — tab\n2\tGoogle Chrome — tab\n')"
+	fixture '2|0|Mail — draft|' "Mail took the front" "$(printf '1\tGoogle Chrome — tab\n2\tMail — draft\n')"
+	fixture '2|0||zed — x' "someone else took it" "$(printf '1\tGoogle Chrome — tab\n2\tzed — x\n')"
+	fixture '3|1|Mail — d|zed — x' "blind, theft and a change" "$(printf '1\t\n2\tzed — x\n3\tMail — d\n')"
+	fixture '2|0||MailMate — inbox' "MailMate is another app, not Mail" "$(printf '1\tGoogle Chrome — tab\n2\tMailMate — inbox\n')"
 
-	reply() { # want_tsv name raw
+	reply() { # want "kind|first|second", name, raw reply
 		local want="$1" name="$2" got
-		got="$(draft_fields "$3")"
-		if [ "$got" = "$(printf '%b' "$want")" ]; then
+		draft_fields "$3"
+		got="$kind|$first|$second"
+		if [ "$got" = "$want" ]; then
 			say "  ok      reply: $name"
 		else
-			say "  WRONG   reply: $name -> [$(printf '%s' "$got" | tr '\t' '|')]"
+			say "  WRONG   reply: $name -> [$got], wanted [$want]"
 			bad=1
 		fi
 	}
 	us="$(printf '\037')"
-	reply 'ok\t1\t2' "one draft, two files" "OK${us}1${us}2"
-	reply 'ok\t3\t0' "three drafts, no files" "OK${us}3${us}0"
-	reply 'err\t-1743\tNot authorized' "not permitted" "ERR${us}-1743${us}Not authorized"
-	reply 'err\t-1712\ttimed out' "timed out" "ERR${us}-1712${us}timed out"
-	reply 'junk\tsomething else\t' "outside the protocol" "something else"
+	reply 'ok|1|2' "one draft, two files" "OK${us}1${us}2"
+	reply 'ok|3|0' "three drafts, no files" "OK${us}3${us}0"
+	reply 'err|-1743|Not authorized' "not permitted" "ERR${us}-1743${us}Not authorized"
+	reply 'err|-1712|timed out' "timed out" "ERR${us}-1712${us}timed out"
+	reply 'err|-1743|' "an error with no message keeps its number" "ERR${us}-1743${us}"
+	reply 'junk|something else|' "outside the protocol" "something else"
 
 	if [ "$bad" -eq 0 ]; then
 		say "check passed."
@@ -272,7 +325,7 @@ fi
 baseline="$(read_front)"
 [ -n "$baseline" ] || inconclusive "cannot read the frontmost app. Grant Accessibility to this terminal (System Settings > Privacy & Security > Accessibility), then run it again."
 case "$baseline" in
-Mail*) inconclusive "Mail is already frontmost. Start with the app you would be typing in in front, the way the bug happens." ;;
+"Mail — "* | "Mail") inconclusive "Mail is already frontmost. Start with the app you would be typing in in front, the way the bug happens." ;;
 esac
 pgrep -x Mail >/dev/null && mail_was_running=1
 
@@ -326,6 +379,7 @@ if [ "$typist" -eq 1 ]; then
 	osascript -e 'on run argv' \
 		-e 'tell application "System Events" to keystroke (item 1 of argv)' \
 		-e 'end run' -- "$sentinel" >/dev/null 2>&1 &
+	typist_pid=$!
 fi
 
 say "Drafting \"$subject\" with two attachments, background mode (front flag 0)."
@@ -344,7 +398,7 @@ wait "$sampler_pid" 2>/dev/null
 sampler_pid=""
 
 # ------------------------------------------------------- 1. the draft itself
-IFS=$(printf '\t') read -r kind first second <<<"$(draft_fields "$raw")"
+draft_fields "$raw"
 open_count=0
 attached=0
 case "$kind" in
@@ -384,7 +438,7 @@ case "$ax_windows" in
 esac
 
 # ------------------------------------------------------- 3. who had the front
-IFS=$(printf '\t') read -r readings blind took_front changed <<<"$(front_report "$work/front.log" "$baseline")"
+front_report "$work/front.log" "$baseline"
 
 if [ "$readings" -eq 0 ] || [ "$readings" -eq "$blind" ]; then
 	inconclusive "the frontmost watcher read nothing ($readings samples, $blind blind). It cannot report that nothing took the screen."
@@ -399,6 +453,9 @@ fi
 
 # --------------------------------------------------------- the typist, if asked
 if [ "$typist" -eq 1 ]; then
+	# Wait for the keystrokes to finish before reading the document back.
+	# Reading early is a false "typing did not land".
+	[ -n "$typist_pid" ] && wait "$typist_pid" 2>/dev/null
 	typed="$(osascript -e 'tell application "System Events" to tell process "TextEdit" to get value of text area 1 of scroll area 1 of window 1' 2>/dev/null)"
 	case "$typed" in
 	*"$sentinel"*) note "the typed sentence landed in TextEdit, whole" ;;
