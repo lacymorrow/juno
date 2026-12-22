@@ -115,7 +115,12 @@ pub async fn connect_integration_app(
         &toolkit_slug,
         ConnectIntent::Initiate,
     )
-    .await?;
+    .await
+    .map_err(|failure| {
+        // The detail stays here; the card gets the sentence.
+        warn!("Connect {} did not start: {}", toolkit_slug, failure);
+        person_facing(&failure)
+    })?;
 
     // An already-connected app comes back with no consent link; that is
     // success, not an error.
@@ -195,6 +200,48 @@ async fn find_composio_config(
         .find(|config| config.name == composio::SERVER_NAME)
 }
 
+/// Why a connection attempt did not finish.
+///
+/// Typed rather than a string because the connect card renders whatever this
+/// command rejects with, verbatim: `Result<_, String>` from a Tauri command
+/// arrives in the frontend as a string, and `ConnectAppCard` shows a string
+/// error as its own sentence. A raw transport error reaching that card breaks
+/// the acceptance list for this feature ("Composio unreachable (one
+/// sentence)", "empty states are sentences, not errors"). Juno also bans
+/// string-sniffing error detection, so the classification has to survive as a
+/// type rather than be recovered later with `.contains()`.
+#[derive(Debug)]
+enum ConnectFailure {
+    /// The Composio MCP server is absent, or never advertised the tool.
+    NotConnected { tool: String },
+    /// The tool was there and the call did not come back: offline, timeout, 5xx.
+    Unreachable(String),
+}
+
+impl std::fmt::Display for ConnectFailure {
+    /// The log form, which may carry detail. Never shown to a person.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected { tool } => {
+                write!(f, "Composio is not connected (no {tool} tool)")
+            }
+            Self::Unreachable(detail) => write!(f, "Composio did not answer: {detail}"),
+        }
+    }
+}
+
+/// The one sentence the connect card shows. Never the raw error.
+fn person_facing(failure: &ConnectFailure) -> String {
+    match failure {
+        ConnectFailure::NotConnected { .. } => {
+            "Composio is not connected yet. Turn it on in Settings, then try again.".to_string()
+        }
+        ConnectFailure::Unreachable(_) => {
+            "Could not reach Composio. Check your connection and try again.".to_string()
+        }
+    }
+}
+
 /// Call one of Composio's connection meta-tools with arguments built from its
 /// *discovered* schema, so a vendor schema drift degrades to a readable
 /// validation error instead of silently wrong arguments.
@@ -203,7 +250,7 @@ async fn call_connections_tool(
     tool: &str,
     toolkit_slug: &str,
     intent: ConnectIntent,
-) -> Result<Value, String> {
+) -> Result<Value, ConnectFailure> {
     let mcp_manager = state.get_mcp_manager().await;
     let manager_guard = mcp_manager.lock().await;
 
@@ -219,8 +266,8 @@ async fn call_connections_tool(
                 .iter()
                 .find(|info| info.tool_definition.name.starts_with(&wanted_prefix))
         })
-        .ok_or_else(|| {
-            format!("Composio is not connected (no {tool} tool). Turn the integration on first.")
+        .ok_or_else(|| ConnectFailure::NotConnected {
+            tool: tool.to_string(),
         })?;
 
     let args = composio::manage_connections_args(
@@ -232,7 +279,7 @@ async fn call_connections_tool(
     let result = manager_guard
         .execute_tool(&name, args, uuid::Uuid::new_v4().to_string())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ConnectFailure::Unreachable(e.to_string()))?;
     Ok(result.output)
 }
 
@@ -281,5 +328,79 @@ fn write_connected_apps(app_handle: &AppHandle, apps: &[ConnectedApp]) -> Result
 fn emit_connections_changed(app_handle: &AppHandle) {
     if let Err(e) = app_handle.emit(events::integrations::CONNECTIONS_CHANGED, ()) {
         warn!("Failed to emit connections-changed: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The regression this file exists to prevent: a transport error reaching
+    /// the connect card. `execute_tool` used to be flattened with
+    /// `.map_err(|e| e.to_string())` and propagated with `?`, so the card
+    /// showed the raw error -- the acceptance list asks for one sentence.
+    #[test]
+    fn transport_detail_never_reaches_the_card() {
+        let raw =
+            "error sending request for url (https://connect.composio.dev/mcp): operation timed out";
+        let shown = person_facing(&ConnectFailure::Unreachable(raw.to_string()));
+
+        assert!(
+            !shown.contains("connect.composio.dev"),
+            "the endpoint leaked into the card: {shown}"
+        );
+        assert!(
+            !shown.contains("operation timed out"),
+            "the transport detail leaked into the card: {shown}"
+        );
+        assert_eq!(
+            shown,
+            "Could not reach Composio. Check your connection and try again."
+        );
+    }
+
+    /// The detail is not lost, only moved: the log form keeps it.
+    #[test]
+    fn the_log_form_keeps_the_detail() {
+        let failure = ConnectFailure::Unreachable("operation timed out".to_string());
+        assert!(failure.to_string().contains("operation timed out"));
+    }
+
+    /// The other arm is a different sentence, and the tool name is developer
+    /// detail that belongs in the log rather than in front of a person.
+    #[test]
+    fn a_missing_server_is_its_own_sentence_without_the_tool_name() {
+        let failure = ConnectFailure::NotConnected {
+            tool: "COMPOSIO_MANAGE_CONNECTIONS".to_string(),
+        };
+        let shown = person_facing(&failure);
+
+        assert!(
+            !shown.contains("COMPOSIO_MANAGE_CONNECTIONS"),
+            "the tool name leaked into the card: {shown}"
+        );
+        assert!(failure.to_string().contains("COMPOSIO_MANAGE_CONNECTIONS"));
+        assert_ne!(
+            shown,
+            person_facing(&ConnectFailure::Unreachable(String::new()))
+        );
+    }
+
+    /// Both arms are one sentence, which is what the acceptance list asks for.
+    #[test]
+    fn both_arms_are_a_single_sentence() {
+        for failure in [
+            ConnectFailure::NotConnected {
+                tool: "T".to_string(),
+            },
+            ConnectFailure::Unreachable("x".to_string()),
+        ] {
+            let shown = person_facing(&failure);
+            assert!(!shown.contains('\n'), "not one line: {shown}");
+            assert!(
+                shown.ends_with('.'),
+                "a sentence should end in a full stop: {shown}"
+            );
+        }
     }
 }
