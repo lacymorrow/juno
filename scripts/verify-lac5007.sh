@@ -232,7 +232,7 @@ front_report() {
 		# Compared on the app name alone. The reading carries the window
 		# title too, and a browser tab title that changes mid-run is not the
 		# front changing.
-		"$2"* | "${2%% — *}" | "${2%% — *} — "*) ;;
+		"${2%% — *}" | "${2%% — *} — "*) ;;
 		*) [ -z "$changed" ] && changed="$who" ;;
 		esac
 	done <"$1"
@@ -392,9 +392,12 @@ cat >"$work/sampler.applescript" <<-'APPLESCRIPT'
 APPLESCRIPT
 # Bounded on purpose. The trap stops the sampler on every ordinary exit, but a
 # SIGKILL skips the trap, and then this osascript would keep polling System
-# Events with nobody reading it. 1200 readings is a little under two minutes at
-# the measured rate, which covers script::SCRIPT_TIMEOUT (90s, the worst case
-# being a draft sitting behind a permission dialog) and bounds the leak.
+# Events with nobody reading it. 2400 readings is about four and a half minutes
+# at the measured rate of roughly nine a second. That is deliberately longer
+# than the 90s script::SCRIPT_TIMEOUT plus the 3s window poll: the failure that
+# costs a measurement is the sampler stopping before the draft does, and a slow
+# Mac can take longer than the nominal timings. Four minutes still bounds the
+# leak from a SIGKILL to something nobody has to notice.
 osascript "$work/sampler.applescript" 2400 2>>"$work/front.log" &
 sampler_pid=$!
 sleep 0.4
@@ -419,6 +422,10 @@ raw="$(osascript "$work/draft.applescript" \
 	"$work/lac5007-1.pdf" "$work/lac5007-2.pdf" 2>&1)"
 status=$?
 
+# Wait for the keystrokes before stopping the sampler, not after: typing can
+# outlast the draft, and a focus change during that tail is exactly what this
+# measures.
+[ -n "$typist_pid" ] && wait "$typist_pid" 2>/dev/null
 sleep 0.5
 kill "$sampler_pid" 2>/dev/null
 wait "$sampler_pid" 2>/dev/null
@@ -489,9 +496,7 @@ fi
 
 # --------------------------------------------------------- the typist, if asked
 if [ "$typist" -eq 1 ]; then
-	# Wait for the keystrokes to finish before reading the document back.
-	# Reading early is a false "typing did not land".
-	[ -n "$typist_pid" ] && wait "$typist_pid" 2>/dev/null
+	# The typist was already waited for, before the sampler stopped.
 	typed="$(osascript -e 'tell application "System Events" to tell process "TextEdit" to get value of text area 1 of scroll area 1 of window 1' 2>/dev/null)"
 	case "$typed" in
 	*"$sentinel"*) note "the typed sentence landed in TextEdit, whole" ;;
