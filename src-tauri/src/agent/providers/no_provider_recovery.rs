@@ -31,8 +31,7 @@ use super::{claude_cli, codex_cli};
 pub fn line(signed_out: Option<CliTool>) -> String {
     match signed_out {
         Some(tool) => format!(
-            "You're signed out of {}, so I have no AI to talk to. Sign in to {} again, or add a key under Providers.",
-            tool.name(),
+            "Signed out of {}. Sign in again, or add a key under Providers.",
             tool.name()
         ),
         None => "I have no AI to talk to yet. Install Claude or Codex and sign in, or add a key under Providers."
@@ -88,7 +87,7 @@ mod tests {
     #[test]
     fn a_signed_out_cli_is_named_and_the_card_has_one_primary_button() {
         let r = reply(Some(CliTool::Claude));
-        assert!(r.display.contains("signed out of Claude"));
+        assert!(r.display.contains("Signed out of Claude"));
         assert_eq!(r.display.matches("<ProviderRecoveryButton").count(), 1);
         assert!(r.display.contains("primary"));
         assert!(!r.spoken.contains('<'), "the spoken line carries no markup");
