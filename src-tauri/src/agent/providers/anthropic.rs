@@ -1047,8 +1047,8 @@ impl AnthropicBrain {
     ///
     /// `block_binding.prefix_mismatch_behavior: "drop_block"` is the insurance on the
     /// thinking blocks Juno replays on tool-use turns. From Fable 5.1 onward (so Fable 5.2,
-    /// Opus 5.5, Sonnet 5.5 and Haiku 5.5, which includes the default model) a replayed
-    /// block's signature is
+    /// Opus 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5 and Haiku 5.5, which includes the
+    /// default model) a replayed block's signature is
     /// bound to the prefix that produced it: the top-level `system` prompt, the `tools`
     /// array, and every message before the block. Juno changes all three inside a live
     /// conversation — the system prompt is rebuilt per turn from live settings and the MCP
@@ -3301,15 +3301,20 @@ mod computer_toolset_request_tests {
 
     #[test]
     fn toolset_only_models_select_the_toolset_path() {
-        // The current lineup accepts no earlier tool type, so these are the
-        // models worth the toolset's ~2x input-token overhead. Every other
-        // toolset-GA model stays on `computer_20251124` and is covered by the
-        // test below.
+        // These models accept no earlier tool type, so they are the ones worth
+        // the toolset's ~2x input-token overhead. Every other toolset-GA model
+        // stays on `computer_20251124` and is covered by the test below.
+        //
+        // Not the same set as the current lineup since 2026-12-22: Opus 5.5 and
+        // Sonnet 5.5 went legacy and are still toolset-only. Lifecycle does not
+        // decide the request shape (#580).
         for model in [
             model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
+            model_ids::CLAUDE_HAIKU_5_5,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
-            model_ids::CLAUDE_HAIKU_5_5,
         ] {
             let b = brain(model);
             assert!(b.uses_computer_toolset(), "{model} should use the toolset");
@@ -3358,9 +3363,11 @@ mod computer_toolset_request_tests {
     fn toolset_models_send_no_computer_use_beta_flag() {
         for model in [
             model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
+            model_ids::CLAUDE_HAIKU_5_5,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
-            model_ids::CLAUDE_HAIKU_5_5,
         ] {
             let b = brain(model);
             assert_eq!(b.resolve_computer_use_beta_header(), None, "{model}");
@@ -3503,6 +3510,8 @@ mod thinking_block_binding_tests {
         for model in [
             model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
             // Haiku 5.5 joined this list by gaining adaptive thinking, and for
@@ -3585,7 +3594,7 @@ mod thinking_block_binding_tests {
     /// would pass every assertion above and still send nothing.
     #[test]
     fn the_serialized_request_carries_the_binding_at_the_documented_path() {
-        let b = brain(model_ids::CLAUDE_OPUS_5_5);
+        let b = brain(model_ids::CLAUDE_OPUS_5_6);
         let request = AnthropicRequest {
             model: b.model.clone(),
             messages: Vec::new(),
@@ -3608,7 +3617,7 @@ mod thinking_block_binding_tests {
     /// empties the UI's reasoning panel, which is how this change could regress silently.
     #[test]
     fn the_existing_thinking_shape_is_unchanged() {
-        let thinking = brain(model_ids::CLAUDE_OPUS_5_5)
+        let thinking = brain(model_ids::CLAUDE_OPUS_5_6)
             .thinking_param()
             .expect("the default model sends thinking");
         assert_eq!(thinking["type"], serde_json::json!("adaptive"));

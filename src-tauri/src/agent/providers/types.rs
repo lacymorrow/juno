@@ -13,21 +13,22 @@ pub mod model_ids {
     // models", which lists the current four alongside every older model rather
     // than only the older ones. Read the "Latest models" table for the current
     // lineup and treat everything else in "All models" as legacy.
-    // (Verified live 2026-11-16, LAC-8375.)
+    // (Verified live 2026-12-22, LAC-10591.)
     pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
-    pub const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
-    pub const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
+    pub const CLAUDE_OPUS_5_6: &str = "claude-opus-5-6";
+    pub const CLAUDE_SONNET_5_6: &str = "claude-sonnet-5-6";
     pub const CLAUDE_HAIKU_5_5: &str = "claude-haiku-5-5";
 
     // Anthropic Claude Models — the older rows of "All models" on that same
-    // page: Fable 5.1, Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
-    // Sonnet 5, Sonnet 4.6, Haiku 4.5. Still callable, so they stay
-    // selectable, but only under advanced settings.
+    // page: Fable 5.1, Fable 5, Opus 5.5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6,
+    // Opus 4.5, Sonnet 5.5, Sonnet 5, Sonnet 4.6, Haiku 4.5. Still callable, so
+    // they stay selectable, but only under advanced settings.
     //
     // (Sonnet 5 moved here from the current lineup when Sonnet 5.5 launched;
     // 2026-10-05 weekly check, LAC-4142. Fable 5.1 and Haiku 4.5 moved here
     // when Fable 5.2 and Haiku 5.5 launched; 2026-11-16 weekly check,
-    // LAC-8375.)
+    // LAC-8375. Opus 5.5 and Sonnet 5.5 moved here when Opus 5.6 and Sonnet 5.6
+    // launched; 2026-12-22 weekly check, LAC-10591.)
     //
     // NOTE: Only models the Anthropic API still serves belong here. Opus 4.1
     // (retired 2026-08-05), Opus 4, Sonnet 4 (both retired 2026-06-15), and
@@ -64,6 +65,8 @@ pub mod model_ids {
     // with nothing in the code to trigger it (LAC-8948).
     pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
     pub const CLAUDE_FABLE_5: &str = "claude-fable-5";
+    pub const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
+    pub const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
     pub const CLAUDE_OPUS_5: &str = "claude-opus-5";
     pub const CLAUDE_OPUS_4_8: &str = "claude-opus-4-8";
     pub const CLAUDE_OPUS_4_7: &str = "claude-opus-4-7";
@@ -690,17 +693,38 @@ impl Provider {
                         image_tier: ImageTier::HighResolution,
                         adaptive_thinking: true,
                         server_side_fallback: true,
-                        // Opus 5.5 is the recommended default for computer use.
+                        // Opus 5.6 is the recommended default for computer use.
                         is_recommended: false,
                         router_role: None,
                     },
+                    // Opus 5.6 replaced Opus 5.5 in the current lineup
+                    // (2026-12-22 weekly check, LAC-10591) and inherits the
+                    // default. Every capability axis was re-read rather than
+                    // carried over from the row below — a new model in an
+                    // existing line changed four of six when Haiku 5.5 landed
+                    // (LAC-4856) — and all six happen to match Opus 5.5 this
+                    // time, prices included ($4/$20 with 0.05x cache hits).
+                    //
+                    // One thing is new and it lands on the DEFAULT model: Opus
+                    // 5.6 is a **Covered Model**, so it requires 30-day data
+                    // retention. An organization on standard Claude API
+                    // retention already meets that and notices nothing; only a
+                    // Legacy ZDR organization has to check eligibility
+                    // (api-and-data-retention#model-specific-data-retention-requirements).
+                    // Milder than Fable 5.2, which the same list makes
+                    // unavailable under Legacy ZDR unless Anthropic authorizes
+                    // it outright — but it is the first time Juno's default
+                    // carries the requirement at all, so it is the first thing
+                    // to check when a request fails only on this model.
                     ModelDefinition {
-                        id: model_ids::CLAUDE_OPUS_5_5,
-                        name: "Claude Opus 5.5",
+                        id: model_ids::CLAUDE_OPUS_5_6,
+                        name: "Claude Opus 5.6",
                         price: Price::per_mtok(4.0, 20.0, 0.20, 5.0),
-                        // Toolset-only on the Claude API: a `computer_20251124`
-                        // tool returns a 400. Juno now sends the toolset, so
-                        // this model drives the computer like any other.
+                        // Toolset-only on the Claude API: the docs name this
+                        // model as the example of one that "accepts the
+                        // computer_toolset_20260801 toolset but not your
+                        // version", and the `computer_20251124` row of Earlier
+                        // tool versions does not list it.
                         computer_use: CU_TOOLSET,
                         availability: Availability::Current,
                         toolset_ga: true,
@@ -710,39 +734,51 @@ impl Provider {
                         is_recommended: true,
                         router_role: None,
                     },
+                    // Sonnet 5.6 replaced Sonnet 5.5 in the current lineup
+                    // (2026-12-22 weekly check, LAC-10591). Same six axes as
+                    // Sonnet 5.5 and the same prices ($2/$10, 0.05x cache
+                    // hits), each re-read rather than inherited. Unlike Opus
+                    // 5.6 it is NOT a Covered Model, so no data-retention
+                    // requirement applies to it.
                     ModelDefinition {
-                        id: model_ids::CLAUDE_SONNET_5_5,
-                        name: "Claude Sonnet 5.5",
+                        id: model_ids::CLAUDE_SONNET_5_6,
+                        name: "Claude Sonnet 5.6",
                         price: Price::per_mtok(2.0, 10.0, 0.10, 2.50),
-                        // Toolset-only on the Claude API, exactly like Opus 5.5.
+                        // Toolset-only on the Claude API, exactly like Opus 5.6.
                         // Sending the legacy tool here would 400.
                         //
                         // This used to quote the docs as "Claude 5.5 and later
                         // models support computer use only through the
                         // computer_toolset_20260801 toolset". That sentence is
-                        // no longer on the page (0 occurrences, 2026-12-07), and
-                        // the generation rule it states is not the rule: Fable
-                        // 5.2 sorts below 5.5 and is toolset-only anyway, while
-                        // Fable 5.1, Fable 5, Opus 5, Opus 4.8 and Sonnet 5 all
-                        // sort below 5.5 and take the toolset too. Toolset
-                        // support is per model, read off the Availability
-                        // section (see `toolset_ga`), never inferred from a
-                        // version number.
+                        // no longer on the page (0 occurrences, re-checked
+                        // 2026-12-22), and the generation rule it states is not
+                        // the rule: Fable 5.2 sorts below 5.5 and is
+                        // toolset-only anyway, while Fable 5.1, Fable 5, Opus 5,
+                        // Opus 4.8 and Sonnet 5 all sort below 5.5 and take the
+                        // toolset too. Toolset support is per model, read off
+                        // the Availability section (see `toolset_ga`), never
+                        // inferred from a version number.
                         computer_use: CU_TOOLSET,
                         availability: Availability::Current,
                         toolset_ga: true,
                         image_tier: ImageTier::HighResolution,
                         adaptive_thinking: true,
-                        // Now listed among the models with safety classifiers on
-                        // the refusals-and-fallback page, unlike Sonnet 5.
+                        // Listed among the models that accept the `fallbacks`
+                        // parameter on the server-side-fallback page, unlike
+                        // Sonnet 5 and Haiku 5.5. Carve-out worth knowing: on
+                        // Opus 5.6 and Sonnet 5.6 a `general_harms` or
+                        // `reasoning_extraction` refusal is never retried even
+                        // when fallback models are named, so the parameter is
+                        // accepted and simply does less than on the 5.5 rows.
                         server_side_fallback: true,
                         is_recommended: false,
                         // The router's Chat model must be current and able to
-                        // drive the computer; Sonnet 5.5 is the current Sonnet,
-                        // so the role moves here from the now-legacy Sonnet 5. It
-                        // pays the toolset's ~2x input overhead on tool turns —
-                        // accepted, because the role requires a current model and
-                        // Sonnet 5.5 is the only current non-Opus/non-Haiku one.
+                        // drive the computer; Sonnet 5.6 is the current Sonnet,
+                        // so the role moves here from the now-legacy Sonnet 5.5.
+                        // It pays the toolset's ~2x input overhead on tool turns
+                        // — accepted, because the role requires a current model
+                        // and Sonnet 5.6 is the only current non-Opus/non-Haiku
+                        // one.
                         router_role: Some(RouterRole::Chat),
                     },
                     // Haiku 5.5 replaced Haiku 4.5 in the current lineup
@@ -786,7 +822,7 @@ impl Provider {
                         // reach it — `router::build_classifier_request` sends
                         // one tool of its own and no computer-use tools — and
                         // Haiku 5.5 still accepts the forced `tool_choice` that
-                        // request depends on, unlike the 5.5 Opus/Sonnet rows.
+                        // request depends on, unlike the current Opus/Sonnet rows.
                         router_role: Some(RouterRole::Classifier),
                     },
                     // --- Legacy: the older rows of "All models" ---
@@ -814,6 +850,27 @@ impl Provider {
                         name: "Claude Fable 5",
                         price: Price::per_mtok(10.0, 50.0, 1.0, 12.50),
                         computer_use: CU_20251124,
+                        availability: Availability::Legacy,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
+                        server_side_fallback: true,
+                        is_recommended: false,
+                        router_role: None,
+                    },
+                    // Opus 5.5 and Sonnet 5.5 moved here when 5.6 launched
+                    // (2026-12-22, LAC-10591). They are still `Active` on the
+                    // deprecations page with no retirement notice (floors
+                    // 2027-09-22 and 2027-09-28), so they stay selectable — and
+                    // they are still TOOLSET-ONLY: going legacy changed their
+                    // lifecycle, not their request shape. Reading `Legacy` as
+                    // "takes the earlier tool" would send `computer_20251124`
+                    // to a model that 400s on it.
+                    ModelDefinition {
+                        id: model_ids::CLAUDE_OPUS_5_5,
+                        name: "Claude Opus 5.5",
+                        price: Price::per_mtok(4.0, 20.0, 0.20, 5.0),
+                        computer_use: CU_TOOLSET,
                         availability: Availability::Legacy,
                         toolset_ga: true,
                         image_tier: ImageTier::HighResolution,
@@ -881,6 +938,19 @@ impl Provider {
                     // it still accepts the cheaper computer_20251124, so that is
                     // what Juno sends — the 5.5 "toolset-only" rule does not
                     // apply to it. It is toolset-GA but not fallback-capable.
+                    ModelDefinition {
+                        id: model_ids::CLAUDE_SONNET_5_5,
+                        name: "Claude Sonnet 5.5",
+                        price: Price::per_mtok(2.0, 10.0, 0.10, 2.50),
+                        computer_use: CU_TOOLSET,
+                        availability: Availability::Legacy,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
+                        server_side_fallback: true,
+                        is_recommended: false,
+                        router_role: None,
+                    },
                     ModelDefinition {
                         id: model_ids::CLAUDE_SONNET_5,
                         name: "Claude Sonnet 5",
@@ -1191,9 +1261,10 @@ impl Provider {
             }
             // GitHub Copilot: the same Claude models, served by the Copilot
             // API's Anthropic Messages endpoint under Copilot's own IDs
-            // (dotted, `claude-opus-5.5`). Every row was checked against the
+            // (dotted, `claude-opus-5.6`). Every row was checked against the
             // live API on 2026-11-12 (`GET {endpoints.api}/models`, then a
-            // computer-use request per model to `/v1/messages`):
+            // computer-use request per model to `/v1/messages`); the model list
+            // was re-read on 2026-12-22:
             //
             // - the computer-use tool versions match the Claude API's, except
             //   that Haiku 5.5 (Copilot-only here) takes the toolset;
@@ -1207,9 +1278,19 @@ impl Provider {
             // provider speaks.
             Provider::Copilot => {
                 const MODELS: &[ModelDefinition] = &[
+                    // Opus 5.6 and Sonnet 5.6 reached Copilot too, confirmed
+                    // live on 2026-12-22 (`GET {endpoints.api}/models`:
+                    // `claude-opus-5.6` and `claude-sonnet-5.6`, both
+                    // `preview: false`, both serving `/v1/messages`). Their
+                    // capability rows are derived from the Claude API rows for
+                    // the same models rather than wire-probed per model the way
+                    // the 2026-11-12 pass did, because the fleet's Copilot plan
+                    // is `free_limited_copilot`, which serves no Claude over
+                    // HTTP. `copilot_rows_agree_with_the_same_models_on_the_claude_api`
+                    // is what holds the derivation honest.
                     ModelDefinition {
-                        id: "claude-opus-5.5",
-                        name: "Claude Opus 5.5 (via Copilot)",
+                        id: "claude-opus-5.6",
+                        name: "Claude Opus 5.6 (via Copilot)",
                         price: Price::Subscription,
                         computer_use: CU_TOOLSET,
                         availability: Availability::Current,
@@ -1221,13 +1302,43 @@ impl Provider {
                         router_role: None,
                     },
                     ModelDefinition {
-                        id: "claude-sonnet-5.5",
-                        name: "Claude Sonnet 5.5 (via Copilot)",
+                        id: "claude-sonnet-5.6",
+                        name: "Claude Sonnet 5.6 (via Copilot)",
                         price: Price::Subscription,
                         // Toolset-only, as on the Claude API: computer_20251124
                         // returns a 400 here too.
                         computer_use: CU_TOOLSET,
                         availability: Availability::Current,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
+                        server_side_fallback: false,
+                        is_recommended: false,
+                        router_role: None,
+                    },
+                    // Demoted with their Claude API rows (2026-12-22): the
+                    // parity test asserts `availability` across the two
+                    // catalogs, so these two move in the same change or CI
+                    // reds with a diff git sees no conflict in (LAC-8375).
+                    ModelDefinition {
+                        id: "claude-opus-5.5",
+                        name: "Claude Opus 5.5 (via Copilot)",
+                        price: Price::Subscription,
+                        computer_use: CU_TOOLSET,
+                        availability: Availability::Legacy,
+                        toolset_ga: true,
+                        image_tier: ImageTier::HighResolution,
+                        adaptive_thinking: true,
+                        server_side_fallback: false,
+                        is_recommended: false,
+                        router_role: None,
+                    },
+                    ModelDefinition {
+                        id: "claude-sonnet-5.5",
+                        name: "Claude Sonnet 5.5 (via Copilot)",
+                        price: Price::Subscription,
+                        computer_use: CU_TOOLSET,
+                        availability: Availability::Legacy,
                         toolset_ga: true,
                         image_tier: ImageTier::HighResolution,
                         adaptive_thinking: true,
@@ -1413,13 +1524,13 @@ impl Provider {
             .unwrap_or_else(|| {
                 // Fallback constants if no definitions exist (shouldn't happen)
                 match self {
-                    Provider::Anthropic => model_ids::CLAUDE_OPUS_5_5,
+                    Provider::Anthropic => model_ids::CLAUDE_OPUS_5_6,
                     Provider::OpenAI => model_ids::OPENAI_SOL_5_6,
                     Provider::Rig => model_ids::OPENAI_SOL_5_6,
                     Provider::Gemini => model_ids::GEMINI_3_8_FLASH,
                     Provider::ClaudeCli => "sonnet",
                     Provider::CodexCli => "gpt-6-luna",
-                    Provider::Copilot => "claude-opus-5.5",
+                    Provider::Copilot => "claude-opus-5.6",
                 }
             })
     }
@@ -1708,6 +1819,8 @@ mod tests {
     #[test]
     fn copilot_rows_agree_with_the_same_models_on_the_claude_api() {
         let pairs = [
+            ("claude-opus-5.6", model_ids::CLAUDE_OPUS_5_6),
+            ("claude-sonnet-5.6", model_ids::CLAUDE_SONNET_5_6),
             ("claude-opus-5.5", model_ids::CLAUDE_OPUS_5_5),
             ("claude-sonnet-5.5", model_ids::CLAUDE_SONNET_5_5),
             ("claude-haiku-5.5", model_ids::CLAUDE_HAIKU_5_5),
@@ -1766,7 +1879,7 @@ mod tests {
             assert!(matches!(def.price, Price::Subscription), "{}", def.name);
             assert!(def.supports_computer_use(), "{}", def.name);
         }
-        assert_eq!(Provider::Copilot.default_model(), "claude-opus-5.5");
+        assert_eq!(Provider::Copilot.default_model(), "claude-opus-5.6");
         assert_eq!(
             Provider::from_str("github_copilot"),
             Some(Provider::Copilot)
@@ -1809,13 +1922,13 @@ mod tests {
     }
 
     /// And Juno's own constraint on top of that: the Anthropic default must be
-    /// a model Juno can actually drive the desktop with. Opus 5.5 is the
+    /// a model Juno can actually drive the desktop with. Opus 5.6 is the
     /// current lineup's headline model and the default for computer use.
     #[test]
     fn anthropic_default_can_drive_the_computer() {
         assert_eq!(
             Provider::Anthropic.default_model(),
-            model_ids::CLAUDE_OPUS_5_5
+            model_ids::CLAUDE_OPUS_5_6
         );
         assert!(
             Provider::Anthropic.model_supports_computer_use(Provider::Anthropic.default_model()),
@@ -1823,17 +1936,20 @@ mod tests {
         );
     }
 
-    /// Claude Opus 5.5 accepts computer use ONLY through the toolset on the
-    /// Claude API — `computer_20251124` returns a 400. Now that Juno sends the
-    /// toolset it is fully drivable, and it must resolve to the toolset type
-    /// with no beta flag.
+    /// Claude Opus 5.6 accepts computer use ONLY through the toolset on the
+    /// Claude API — `computer_20251124` returns a 400. The docs name this model
+    /// as the example: "Upgrade it before you move to a model, such as Claude
+    /// Opus 5.6, that accepts the `computer_toolset_20260801` toolset but not
+    /// your version" (computer-use-tool, verified live 2026-12-22), and the
+    /// `computer_20251124` row of Earlier tool versions does not list it. It is
+    /// Juno's default, so it must resolve to the toolset type with no beta flag.
     #[test]
-    fn opus_5_5_drives_the_computer_through_the_toolset() {
+    fn opus_5_6_drives_the_computer_through_the_toolset() {
         let def = Provider::Anthropic
             .model_definitions()
             .iter()
-            .find(|def| def.id == model_ids::CLAUDE_OPUS_5_5)
-            .expect("Claude Opus 5.5 must be in the catalog");
+            .find(|def| def.id == model_ids::CLAUDE_OPUS_5_6)
+            .expect("Claude Opus 5.6 must be in the catalog");
 
         assert_eq!(def.availability, Availability::Current);
         assert!(def.toolset_ga);
@@ -1847,23 +1963,23 @@ mod tests {
         assert_eq!(def.image_tier, ImageTier::HighResolution);
 
         // It is drivable, and the toolset is what reaches the wire.
-        assert!(Provider::Anthropic.model_supports_computer_use(model_ids::CLAUDE_OPUS_5_5));
-        assert!(Provider::Anthropic.uses_computer_toolset(model_ids::CLAUDE_OPUS_5_5));
+        assert!(Provider::Anthropic.model_supports_computer_use(model_ids::CLAUDE_OPUS_5_6));
+        assert!(Provider::Anthropic.uses_computer_toolset(model_ids::CLAUDE_OPUS_5_6));
         assert_eq!(
-            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_OPUS_5_5),
+            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_OPUS_5_6),
             Some("computer")
         );
         // GA: a beta flag here would name a tool version the request does not
         // contain.
         assert_eq!(
-            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_OPUS_5_5),
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_OPUS_5_6),
             None
         );
         assert_eq!(
             Provider::Anthropic.resolve_tool_type(
                 "computer",
                 "computer_20251124",
-                model_ids::CLAUDE_OPUS_5_5
+                model_ids::CLAUDE_OPUS_5_6
             ),
             "computer_toolset_20260801",
             "the legacy type it would otherwise send is exactly what it 400s on"
@@ -1871,24 +1987,26 @@ mod tests {
 
         // Nothing to refuse any more.
         assert_eq!(
-            Provider::Anthropic.computer_use_refusal(model_ids::CLAUDE_OPUS_5_5),
+            Provider::Anthropic.computer_use_refusal(model_ids::CLAUDE_OPUS_5_6),
             None
         );
     }
 
-    /// Claude Sonnet 5.5 is the second toolset-only model: "Claude 5.5 and
-    /// later models support computer use only through the
-    /// computer_toolset_20260801 toolset and return an error for the earlier
-    /// computer_20251124 tool version" (computer-use-tool docs, 2026-10-05).
-    /// It must behave exactly like Opus 5.5 on the wire, and unlike Sonnet 5,
-    /// it is fallback-capable.
+    /// Claude Sonnet 5.6 is toolset-only like its Opus sibling: the
+    /// computer-use page lists it under Availability as GA on the toolset and
+    /// omits it from the `computer_20251124` row of Earlier tool versions
+    /// (verified live 2026-12-22). This used to cite "Claude 5.5 and later
+    /// models support computer use only through the computer_toolset_20260801
+    /// toolset", a sentence no longer on the page stating a generation rule
+    /// Fable 5.2 already falsified. It must behave exactly like Opus 5.6 on the
+    /// wire, and unlike Sonnet 5, it is fallback-capable.
     #[test]
-    fn sonnet_5_5_drives_the_computer_through_the_toolset() {
+    fn sonnet_5_6_drives_the_computer_through_the_toolset() {
         let def = Provider::Anthropic
             .model_definitions()
             .iter()
-            .find(|def| def.id == model_ids::CLAUDE_SONNET_5_5)
-            .expect("Claude Sonnet 5.5 must be in the catalog");
+            .find(|def| def.id == model_ids::CLAUDE_SONNET_5_6)
+            .expect("Claude Sonnet 5.6 must be in the catalog");
 
         assert_eq!(def.availability, Availability::Current);
         assert!(def.toolset_ga);
@@ -1901,28 +2019,28 @@ mod tests {
         assert!(def.server_side_fallback);
         assert_eq!(def.image_tier, ImageTier::HighResolution);
 
-        assert!(Provider::Anthropic.model_supports_computer_use(model_ids::CLAUDE_SONNET_5_5));
-        assert!(Provider::Anthropic.uses_computer_toolset(model_ids::CLAUDE_SONNET_5_5));
+        assert!(Provider::Anthropic.model_supports_computer_use(model_ids::CLAUDE_SONNET_5_6));
+        assert!(Provider::Anthropic.uses_computer_toolset(model_ids::CLAUDE_SONNET_5_6));
         assert_eq!(
-            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_SONNET_5_5),
+            Provider::Anthropic.computer_toolset_name(model_ids::CLAUDE_SONNET_5_6),
             Some("computer")
         );
         // GA: no computer-use beta flag.
         assert_eq!(
-            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_SONNET_5_5),
+            Provider::Anthropic.computer_use_beta_flag(model_ids::CLAUDE_SONNET_5_6),
             None
         );
         assert_eq!(
             Provider::Anthropic.resolve_tool_type(
                 "computer",
                 "computer_20251124",
-                model_ids::CLAUDE_SONNET_5_5
+                model_ids::CLAUDE_SONNET_5_6
             ),
             "computer_toolset_20260801",
             "the legacy type it would otherwise send is exactly what it 400s on"
         );
         assert_eq!(
-            Provider::Anthropic.computer_use_refusal(model_ids::CLAUDE_SONNET_5_5),
+            Provider::Anthropic.computer_use_refusal(model_ids::CLAUDE_SONNET_5_6),
             None
         );
     }
@@ -1949,6 +2067,8 @@ mod tests {
     fn test_adaptive_thinking_and_fallback_capabilities() {
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_FABLE_5_2));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_FABLE_5_1));
+        assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_5_6));
+        assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_SONNET_5_6));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_5_5));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_SONNET_5_5));
         assert!(Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_5));
@@ -1958,16 +2078,26 @@ mod tests {
         assert!(!Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_HAIKU_4_5));
         assert!(!Provider::Anthropic.supports_adaptive_thinking(model_ids::CLAUDE_OPUS_4_5));
 
-        // "Claude Fable 5.1, Claude Fable 5, Claude Opus 5.5, Claude Opus 5,
-        // and Claude Sonnet 5.5 include safety classifiers that can decline a
-        // request."
-        // <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback>
+        // The models that accept the `fallbacks` parameter, from the
+        // Availability section of
+        // <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback>
+        // (read live 2026-12-22): Fable 5.2, Mythos 5.2, Fable 5.1, Mythos 5.1,
+        // Fable 5, Opus 5.6, Opus 5.5, Opus 5, Sonnet 5.6, Sonnet 5.5 —
+        // intersected with Juno's catalog below.
+        //
+        // Carve-out on the two newest, which is why "accepts the parameter" and
+        // "retries the refusal" are not the same claim: on Opus 5.6 and Sonnet
+        // 5.6 a `general_harms` or `reasoning_extraction` refusal is never
+        // retried even when fallback models are named. The parameter is still
+        // accepted, so the field stays true; it simply covers fewer refusals.
         for id in [
             model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
             model_ids::CLAUDE_FABLE_5,
+            model_ids::CLAUDE_OPUS_5_6,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_OPUS_5,
+            model_ids::CLAUDE_SONNET_5_6,
             model_ids::CLAUDE_SONNET_5_5,
         ] {
             assert!(
@@ -2034,7 +2164,12 @@ mod tests {
     ///               (the second section is now "All models", which lists the
     ///               current four as well, so it is not the legacy list)
     /// Tool version: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions>
-    /// Toolset GA:   the `supportedModels` list on that same page
+    /// Toolset GA:   the **Availability** section of that same page (the row
+    ///               whose Status is "Available", not "Beta"). NOT the
+    ///               `supportedModels` frontmatter, which is the page's general
+    ///               computer-use list and still carries Haiku 4.5, Opus 4.7,
+    ///               Opus 4.6, Sonnet 4.6 and Opus 4.5 — every one of which
+    ///               400s on the toolset (re-verified 2026-12-22).
     /// Image tier:   <https://platform.claude.com/docs/en/build-with-claude/vision#evaluate-image-size>
     #[test]
     fn anthropic_catalog_matches_the_documented_tables() {
@@ -2042,8 +2177,8 @@ mod tests {
         // Juno's catalog. Verified live 2026-11-16 (LAC-8375).
         let current_lineup = [
             model_ids::CLAUDE_FABLE_5_2,
-            model_ids::CLAUDE_OPUS_5_5,
-            model_ids::CLAUDE_SONNET_5_5,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
             model_ids::CLAUDE_HAIKU_5_5,
         ];
 
@@ -2053,31 +2188,49 @@ mod tests {
 
         // The models Juno actually SENDS the toolset to: the ones that accept
         // no earlier tool type, so the toolset's ~2x input-token overhead buys
-        // the only working path. The computer-use-tool page (verified live
-        // 2026-11-16) states "Claude Fable 5.2, Claude Mythos 5.2, Claude Opus
-        // 5.5, Claude Sonnet 5.5, and Claude Haiku 5.5 support computer use
-        // through the computer_toolset_20260801 toolset. They return a 400
-        // error for any computer use tool version they don't accept, such as
-        // computer_20251124 on the Claude API" — which is the whole current
-        // lineup. That page's `computer_20251124` model list confirms the
-        // other direction: none of these four appears on it. Opus 5.5 was
-        // additionally wire-verified 2026-09-22 (it returned "does not support
-        // tool types: computer_20251124"); every other toolset-GA model
-        // returned HTTP 200 for the legacy tool.
+        // the only working path.
+        //
+        // This list is read NEGATIVELY off the `computer_20251124` row of
+        // Earlier tool versions — a model absent from that row and GA under
+        // Availability accepts nothing earlier. The sentence this comment used
+        // to quote ("Claude Fable 5.2, Claude Mythos 5.2, Claude Opus 5.5 ...
+        // support computer use through the computer_toolset_20260801 toolset")
+        // is **no longer on the page** (0 occurrences, 2026-12-22), so the
+        // negative read is the one that survives a restructure. As of
+        // 2026-12-22 that row names Fable 5.1, Mythos 5.1, Fable 5, Mythos 5,
+        // Opus 5, Sonnet 5, Opus 4.8, Opus 4.7, Opus 4.6, Sonnet 4.6 and Opus
+        // 4.5, and none of the six below.
+        //
+        // Note this is NOT the same set as `current_lineup` any more: Opus 5.5
+        // and Sonnet 5.5 went legacy on 2026-12-22 and are still toolset-only.
+        // Lifecycle and request shape are independent axes (#580).
+        //
+        // Opus 5.5 was additionally wire-verified 2026-09-22 (it returned "does
+        // not support tool types: computer_20251124"); every other toolset-GA
+        // model returned HTTP 200 for the legacy tool.
         let toolset_only = [
             model_ids::CLAUDE_FABLE_5_2,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
+            model_ids::CLAUDE_HAIKU_5_5,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
-            model_ids::CLAUDE_HAIKU_5_5,
         ];
 
-        // `supportedModels` for computer_toolset_20260801, intersected with
-        // what Juno offers — the documented capability, which is broader than
-        // what Juno sends. (The docs also list claude-mythos-5 and
-        // claude-mythos-5-1, which are invite-only and not in Juno's catalog.)
+        // The Availability section's "Available" row for the Claude API,
+        // intersected with what Juno offers — the documented capability, which
+        // is broader than what Juno sends. (That row also lists Mythos 5,
+        // Mythos 5.1 and Mythos 5.2, which are limited-availability and not in
+        // Juno's catalog.) Read live 2026-12-22.
+        //
+        // Do NOT take this from the page's `supportedModels` frontmatter: that
+        // is its general computer-use list and includes Haiku 4.5, Opus 4.7,
+        // Opus 4.6, Sonnet 4.6 and Opus 4.5, none of which take the toolset.
         let toolset_ga = [
             model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
             model_ids::CLAUDE_HAIKU_5_5,
@@ -2097,6 +2250,8 @@ mod tests {
         let high_res = [
             model_ids::CLAUDE_FABLE_5_2,
             model_ids::CLAUDE_FABLE_5_1,
+            model_ids::CLAUDE_OPUS_5_6,
+            model_ids::CLAUDE_SONNET_5_6,
             model_ids::CLAUDE_OPUS_5_5,
             model_ids::CLAUDE_SONNET_5_5,
             model_ids::CLAUDE_HAIKU_5_5,
@@ -2240,14 +2395,14 @@ mod tests {
     fn the_toolset_path_is_selected_per_model_and_leaves_the_rest_alone() {
         for (model, expected_type, expected_flag) in [
             (
-                model_ids::CLAUDE_OPUS_5_5,
+                model_ids::CLAUDE_OPUS_5_6,
                 "computer_toolset_20260801",
                 None,
             ),
             // The whole current lineup is toolset-only on the Claude API, and
             // the toolset is GA, so none of these sends a beta flag.
             (
-                model_ids::CLAUDE_SONNET_5_5,
+                model_ids::CLAUDE_SONNET_5_6,
                 "computer_toolset_20260801",
                 None,
             ),
@@ -2258,6 +2413,20 @@ mod tests {
             ),
             (
                 model_ids::CLAUDE_HAIKU_5_5,
+                "computer_toolset_20260801",
+                None,
+            ),
+            // Legacy since 2026-12-22 and STILL toolset-only: a demotion moves
+            // the lifecycle axis and leaves the request shape alone. The
+            // "whole current lineup" comment above is no longer the whole
+            // toolset-only set, which is the #580 conflation in reverse.
+            (
+                model_ids::CLAUDE_OPUS_5_5,
+                "computer_toolset_20260801",
+                None,
+            ),
+            (
+                model_ids::CLAUDE_SONNET_5_5,
                 "computer_toolset_20260801",
                 None,
             ),
@@ -2461,13 +2630,13 @@ mod tests {
         assert!(new.adaptive_thinking && old.adaptive_thinking);
         assert!(new.server_side_fallback && old.server_side_fallback);
 
-        // Opus 5.5 stays the recommended default: the overview still says
-        // "start with Claude Opus 5.5", and Fable 5.2 is the escalation for
+        // The current Opus stays the recommended default: the overview says
+        // "start with Claude Opus 5.6", and Fable 5.2 is the escalation for
         // demanding reasoning, at 2x the input price.
         assert!(!new.is_recommended);
         assert_eq!(
             Provider::Anthropic.default_model(),
-            model_ids::CLAUDE_OPUS_5_5
+            model_ids::CLAUDE_OPUS_5_6
         );
     }
 
@@ -2536,12 +2705,12 @@ mod tests {
         //    refusals page lists it among the models that can decline.
         assert!(!new.server_side_fallback);
 
-        // It is not the recommended default — Opus 5.5 is, and a cheap routing
+        // It is not the recommended default — Opus 5.6 is, and a cheap routing
         // model becoming the default is the #580 shape in reverse.
         assert!(!new.is_recommended);
         assert_eq!(
             Provider::Anthropic.default_model(),
-            model_ids::CLAUDE_OPUS_5_5
+            model_ids::CLAUDE_OPUS_5_6
         );
     }
 
@@ -2651,9 +2820,10 @@ mod tests {
 
     /// The empty cell of that 2x2, asserted so it cannot rot into a comment.
     ///
-    /// As of 2026-11-16 every current Anthropic model is toolset-GA — Haiku
+    /// As of 2026-12-22 every current Anthropic model is toolset-GA — Haiku
     /// 4.5 was the last current row that was not, and it went legacy when
-    /// Haiku 5.5 launched. Nothing in the types forbids the combination, so
+    /// Haiku 5.5 launched; Opus 5.6 and Sonnet 5.6 arrived GA. Nothing in
+    /// the types forbids the combination, so
     /// this is a census, not a rule: when it fails, Anthropic has shipped a
     /// current model that declines the toolset. That is the live instance
     /// `toolset_ga_is_not_inferred_from_a_legacy_lifecycle` is missing, so
