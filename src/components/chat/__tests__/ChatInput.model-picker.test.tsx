@@ -140,9 +140,10 @@ describe("ChatInput model picker, mounted the way the app mounts it", () => {
     expect(list.getByText(OPUS_4_6.name)).toBeInTheDocument();
   });
 
-  it("never hides Opus 5.5, the default model", async () => {
+  it("never hides a listed model that is not the selected one", async () => {
     // Selected model is a different one, so the selected-model exception
-    // cannot be what keeps Opus 5.5 on the list.
+    // cannot be what keeps this row on the list. The fixtures are local
+    // stand-ins, not the live catalog, so they do not track the default.
     const list = await openPicker(SONNET_5_5);
     expect(list.getByText(OPUS_5_5.name)).toBeInTheDocument();
   });
