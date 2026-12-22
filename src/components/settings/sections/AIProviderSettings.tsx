@@ -11,6 +11,7 @@ import { COMMANDS } from "@/lib/constants.generated";
 import AssistantModelPicker from "./AssistantModelPicker";
 import CopilotStatusPanel from "./CopilotStatusPanel";
 import { useCopilotStatus } from "@/hooks/useCopilotStatus";
+import { CliSignedOutRow } from "./CliSignedOutRow";
 
 /** What a demo build carries, from the backend. */
 interface DemoInfo {
@@ -164,19 +165,14 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                         , or choose another provider above.
                       </>
                     ) : cli && !cli.authenticated ? (
-                      <>
-                        Run{" "}
-                        <code className="rounded bg-muted px-1 py-0.5 text-xs">
-                          claude login
-                        </code>{" "}
-                        in your terminal, then come back to this window.
-                      </>
+                      <>Sign in to use your Claude subscription.</>
                     ) : cli?.email ? (
                       <>Juno is using your Claude subscription, signed in as {cli.email}.</>
                     ) : (
                       <>Juno is using your Claude subscription. Nothing else to set up.</>
                     )}
                   </p>
+                  <CliSignedOutRow tool="claude" name="Claude Code" />
                 </div>
               ) : settings.activeProvider === "copilot" ? (
                 <CopilotStatusPanel
@@ -192,6 +188,7 @@ export default function AIProviderSettings({ settings }: SettingsSectionProps) {
                     Juno is using your ChatGPT plan through Codex. Nothing else
                     to set up.
                   </p>
+                  <CliSignedOutRow tool="codex" name="Codex" />
                 </div>
               ) : (
                 // The saved key never comes back to the page: the field is
