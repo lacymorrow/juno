@@ -21,63 +21,108 @@ import { monitorIndexAt } from "@/lib/barDock";
 import { nearestWell, type MonitorRect, type Well } from "@/lib/snapWells";
 
 /**
- * How long launch placement and a drag start wait for the answer before
- * going on with the copy they have. An answer that arrives later still lands.
+ * How long launch placement waits for the first answer before going on with
+ * the copy it has. An answer that arrives later still lands.
  */
 export const GRAVITY_WELLS_LOAD_TIMEOUT_MS = 1500;
+/**
+ * How long a drag start waits for the first answer. Short: the drop
+ * indicator must not lag the hand. Every bar look mounts
+ * `useBarDisplayFollow`, which asks at mount, so a drag normally finds the
+ * value already known and waits not at all.
+ */
+export const GRAVITY_WELLS_DRAG_TIMEOUT_MS = 150;
+/** After a failed ask, how long before one is tried again (in the background). */
+export const GRAVITY_WELLS_RETRY_MS = 30_000;
 
 let enabled: boolean = SETTING_DEFAULTS.GRAVITY_WELLS_ENABLED;
-let loading: Promise<boolean> | null = null;
+// `enabled` came from Rust: a reply or an announcement. Nobody waits after.
+let known = false;
+// Bumps on every announcement, so a reply asked for before one is not
+// allowed to overwrite it.
+let generation = 0;
+let inFlight: Promise<boolean> | null = null;
+let failedAt: number | null = null;
 
 /** The bar's current copy of the switch. */
 export function gravityWellsEnabled(): boolean {
   return enabled;
 }
 
-/** Take a value Rust announced (`bar-gravity-wells-changed`). Non-bools are ignored. */
+/**
+ * Take a value Rust announced (`bar-gravity-wells-changed`, which a reset
+ * also sends). Non-bools are ignored. An announcement always wins over a
+ * reply that was asked for before it.
+ */
 export function setGravityWellsEnabled(next: unknown): void {
-  if (typeof next === "boolean") enabled = next;
+  if (typeof next !== "boolean") return;
+  enabled = next;
+  known = true;
+  generation += 1;
 }
 
 /**
- * Ask Rust once. Launch placement awaits it so a bar left off-well reopens
- * where it was left. An older backend, or any failure, keeps the default for
- * now, and the next call asks again.
+ * The switch, for launch placement and drag starts.
  *
- * Callers: the bar's launch placement (each look's frame hook) and
- * `useBarDisplayFollow`, which every look mounts through `useBarDrag`. A
- * window that drags a bar without that hook reads the default.
+ * - Known (answered or announced): the copy, at once.
+ * - Never asked: ask, and wait at most `timeoutMs` for the answer.
+ * - The last ask failed: the copy, at once; a new ask runs in the background
+ *   once `GRAVITY_WELLS_RETRY_MS` has passed. A backend that keeps failing
+ *   never delays anything after the first try.
+ *
+ * Callers: the bar's launch placement (each look's frame hook),
+ * `useBarDisplayFollow` (every look, through `useBarDrag`) and `armBarSnap`.
  */
-export function loadGravityWells(): Promise<boolean> {
-  // Never wait on a backend that does not answer: placement and the drop
-  // indicator go on with the current copy after the timeout.
-  return Promise.race([
-    askOnce(),
-    new Promise<boolean>((resolve) =>
-      setTimeout(() => resolve(enabled), GRAVITY_WELLS_LOAD_TIMEOUT_MS),
-    ),
-  ]);
+export function loadGravityWells(
+  timeoutMs: number = GRAVITY_WELLS_LOAD_TIMEOUT_MS,
+): Promise<boolean> {
+  if (known) return Promise.resolve(enabled);
+  if (failedAt !== null) {
+    if (!inFlight && Date.now() - failedAt >= GRAVITY_WELLS_RETRY_MS) void ask();
+    return Promise.resolve(enabled);
+  }
+  return withTimeout(ask(), timeoutMs);
 }
 
-function askOnce(): Promise<boolean> {
-  if (!loading) {
-    loading = invoke<unknown>(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED)
+function ask(): Promise<boolean> {
+  if (!inFlight) {
+    const askedAt = generation;
+    inFlight = invoke<unknown>(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED)
       .then((value) => {
-        setGravityWellsEnabled(value);
+        // An announcement since the ask is newer than this reply.
+        if (generation === askedAt && typeof value === "boolean") enabled = value;
+        // A non-bool reply is an older backend: the default stands for good.
+        known = true;
+        failedAt = null;
         return enabled;
       })
       .catch(() => {
-        loading = null;
+        failedAt = Date.now();
         return enabled;
+      })
+      .finally(() => {
+        inFlight = null;
       });
   }
-  return loading;
+  return inFlight;
+}
+
+/** `p`, or the current copy after `ms`; the timer is cleared either way. */
+function withTimeout(p: Promise<boolean>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(enabled), ms);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
 /** Forget the cached switch. For tests, which share one module instance. */
 export function resetGravityWells(): void {
   enabled = SETTING_DEFAULTS.GRAVITY_WELLS_ENABLED;
-  loading = null;
+  known = false;
+  generation = 0;
+  inFlight = null;
+  failedAt = null;
 }
 
 /**

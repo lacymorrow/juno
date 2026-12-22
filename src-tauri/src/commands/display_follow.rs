@@ -54,11 +54,13 @@ pub async fn get_follow_cursor_display_enabled(
         .follow_cursor_display)
 }
 
-/// Turn display follow on or off. Applies immediately.
+/// Turn display follow on or off; the live follower always ends up matching
+/// the store, even when this returns `Err`.
 ///
-/// On an error the follower still takes whatever the store now holds (see
-/// `follower_after_write`), so a caller that sees `Err` may find the follower
-/// changed: the save landed and only the announcement failed.
+/// Applies immediately. On an error the store is read back and the follower
+/// takes that (see `follower_after_write`): the save may have landed with
+/// only the announcement failing, so `Err` does not mean "nothing changed".
+/// Read `get_follow_cursor_display_enabled` to see where it stands.
 #[tauri::command]
 pub async fn set_follow_cursor_display_enabled(
     app_handle: tauri::AppHandle,

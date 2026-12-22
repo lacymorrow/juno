@@ -47,6 +47,7 @@ import {
 } from "@/lib/snapWells";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
 import {
+  GRAVITY_WELLS_DRAG_TIMEOUT_MS,
   freeWell,
   gravityWellsEnabled,
   loadGravityWells,
@@ -412,9 +413,11 @@ export async function armBarSnap(grabOffset: { x: number; y: number }): Promise<
       y: grabOffset.y - steady.layout.anchor.y,
     };
   }
-  // The hidden gravity wells switch. Normally already loaded by
-  // `useBarDisplayFollow`; this covers a bar window that never mounted it.
-  await loadGravityWells();
+  // The hidden gravity wells switch. Normally already known (asked by
+  // `useBarDisplayFollow` at mount, or announced), and then this costs
+  // nothing. A bar window that never mounted that hook waits for the first
+  // answer at most GRAVITY_WELLS_DRAG_TIMEOUT_MS, once.
+  await loadGravityWells(GRAVITY_WELLS_DRAG_TIMEOUT_MS);
   // Released while that was in flight: the settle has already run, and an
   // overlay shown now would never be hidden.
   if (!snapArmed) return;

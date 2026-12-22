@@ -5,6 +5,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeM
 
 import {
   GRAVITY_WELLS_LOAD_TIMEOUT_MS,
+  GRAVITY_WELLS_RETRY_MS,
   freeWell,
   gravityWellsEnabled,
   loadGravityWells,
@@ -51,15 +52,69 @@ describe("the gravity wells switch", () => {
     expect(invokeMock).toHaveBeenCalledWith(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED);
   });
 
-  it("does not wait forever on a backend that never answers", async () => {
+  it("does not wait forever on a backend that never answers, and leaves no timer behind", async () => {
     vi.useFakeTimers();
     try {
       invokeMock.mockReturnValue(new Promise(() => {}));
-      setGravityWellsEnabled(false);
       const answer = loadGravityWells();
       await vi.advanceTimersByTimeAsync(GRAVITY_WELLS_LOAD_TIMEOUT_MS);
-      // The copy it had, not a hang.
-      expect(await answer).toBe(false);
+      expect(await answer).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears its timer as soon as the answer arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValue(false);
+      expect(await loadGravityWells()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never lets a reply asked for before an announcement overwrite it", async () => {
+    let reply: (v: unknown) => void = () => {};
+    invokeMock.mockReturnValue(new Promise((r) => (reply = r)));
+    const asked = loadGravityWells();
+    // Rust announces (a toggle, or a reset) while the ask is in flight...
+    setGravityWellsEnabled(false);
+    // ...and then the older reply arrives.
+    reply(true);
+    await asked;
+    expect(gravityWellsEnabled()).toBe(false);
+  });
+
+  it("does not ask or wait once the value is known", async () => {
+    setGravityWellsEnabled(false);
+    expect(await loadGravityWells()).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("after a failure, answers at once and retries in the background after a cooldown", async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValueOnce(new Error("not ready"));
+      expect(await loadGravityWells()).toBe(true);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+
+      // Within the cooldown: the copy at once, no new ask, no timer.
+      invokeMock.mockResolvedValue(false);
+      expect(await loadGravityWells()).toBe(true);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // After it: still the copy at once, with a retry behind it...
+      vi.setSystemTime(Date.now() + GRAVITY_WELLS_RETRY_MS);
+      expect(await loadGravityWells()).toBe(true);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      // ...whose answer the next call sees.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await loadGravityWells()).toBe(false);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
@@ -119,15 +174,6 @@ describe("where a dropped bar rests", () => {
     expect(over).toMatchObject({ monitorIndex: 0, x: 1440 - size.width, y: 900 - size.height });
     const left = freeWell({ x: -50, y: -10 }, size, wells, rects);
     expect(left).toMatchObject({ x: 0, y: 0 });
-  });
-
-  it("a failed load is asked again next time", async () => {
-    resetGravityWells();
-    invokeMock.mockReset();
-    invokeMock.mockRejectedValueOnce(new Error("not ready")).mockResolvedValueOnce(false);
-    expect(await loadGravityWells()).toBe(true);
-    expect(await loadGravityWells()).toBe(false);
-    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
   it("off: rounds a fractional drop to whole points", () => {
