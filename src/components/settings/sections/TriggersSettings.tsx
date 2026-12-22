@@ -298,7 +298,7 @@ const DEFAULT_BINDINGS: Partial<Record<string, string>> = {
  * lives in this window until its first binding or phrase is committed, then is
  * saved with an empty id like any new row and replaced by the id Rust hands out.
  */
-const DRAFT_ID = "draft";
+const DRAFT_ID = "__draft__";
 
 /** A new row, not yet saved. A Say row starts with no phrase: nobody typed one. */
 function defaultsFor(gesture: Gesture, target: TriggerTarget): Trigger {
@@ -447,7 +447,12 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
    * the draft on a refusal, so the editor stays open and the person can try
    * another key. The id comes back with the saved list.
    */
+  const inFlightRef = useRef(false);
   const commitDraft = useCallback(async (finished: Trigger) => {
+    // One save at a time: a second Enter or a second key press while the first
+    // is still out would write the row twice.
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     const next = [...triggersRef.current, { ...finished, id: "" }];
     try {
       const saved = await invoke<Trigger[]>(COMMANDS.TRIGGERS_SET_TRIGGERS, {
@@ -460,6 +465,8 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
     } catch (e) {
       toast.error(errStr(e));
       throw e;
+    } finally {
+      inFlightRef.current = false;
     }
   }, []);
 
@@ -569,6 +576,12 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
     setBindingTab((prev) => ({ ...prev, [DRAFT_ID]: "keyboard" }));
     setEditingKey(DRAFT_ID);
   }, []);
+
+  // Wake phrases are advanced-only. Turning advanced off takes a half-typed Say
+  // draft with it, so it cannot reappear, unseen, when advanced comes back.
+  useEffect(() => {
+    if (!advanced && draftRef.current?.gesture === "say") setDraft(null);
+  }, [advanced]);
 
   /** A Say draft is committed once it has a phrase to answer to. */
   const commitSayDraft = useCallback(() => {
@@ -895,7 +908,7 @@ interface TriggerSentenceProps {
       key recorded by pressing it and one chosen here take the same path. */
   onSetBinding: (id: string, binding: Binding | null) => Promise<void>;
   onRemove: () => void;
-  /** Enter or blur in a Say draft's phrase field: save it if it has a phrase. */
+  /** Enter in a Say draft's phrase field: save it if it has a phrase. Blur never commits, so Delete can discard. */
   onCommitPhrase: () => void;
   /** Row anchor for search and the agent's `settings` tool, if this row has one. */
   anchor?: string;
@@ -1022,7 +1035,6 @@ function TriggerSentence({
                 placeholder={trigger.target === "agent" ? "juno" : "transcribe"}
                 aria-label="Wake phrase"
                 autoFocus={key === DRAFT_ID}
-                onBlur={() => key === DRAFT_ID && onCommitPhrase()}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && key === DRAFT_ID) onCommitPhrase();
                 }}

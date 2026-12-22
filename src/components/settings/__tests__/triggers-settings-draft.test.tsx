@@ -95,4 +95,46 @@ describe("a new row is a draft until it is finished", () => {
     expect(screen.queryByLabelText("Wake phrase")).toBeNull();
     expect(saves()).toHaveLength(0);
   });
+  it("typing a phrase, blurring, then Delete saves nothing", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: /Add wake phrase/ }));
+    const input = await screen.findByLabelText("Wake phrase");
+    fireEvent.change(input, { target: { value: "computer" } });
+    fireEvent.blur(input);
+    fireEvent.click(screen.getByRole("button", { name: /^Delete Say/ }));
+    // Let any save a blur started resolve before asserting it never happened.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(saves()).toHaveLength(0);
+    expect(screen.queryByLabelText("Wake phrase")).toBeNull();
+  });
+
+  it("a keyboard draft commits through the recorder's save", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: /Add shortcut/ }));
+    const area = await screen.findByRole("textbox", { name: "Shortcut" });
+    const press = { code: "KeyK", key: "k", metaKey: true };
+    fireEvent.keyDown(area, press);
+    fireEvent.keyUp(area, press);
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    const sent = (saves()[0][1] as { triggers: Array<{ binding: { shortcut: string } }> }).triggers;
+    expect(sent).toHaveLength(2);
+    expect(sent[1].binding.shortcut).toMatch(/K/i);
+  });
+
+  it("a refused draft save keeps the editor open", async () => {
+    const base = invoke.getMockImplementation();
+    invoke.mockImplementation((command: string, args?: unknown) =>
+      command === COMMANDS.TRIGGERS_SET_TRIGGERS
+        ? Promise.reject("That shortcut is taken")
+        : base?.(command, args),
+    );
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: /Add shortcut/ }));
+    const area = await screen.findByRole("textbox", { name: "Shortcut" });
+    const press = { code: "KeyK", key: "k", metaKey: true };
+    fireEvent.keyDown(area, press);
+    fireEvent.keyUp(area, press);
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(await screen.findByRole("textbox", { name: "Shortcut" })).toBeTruthy();
+  });
 });
