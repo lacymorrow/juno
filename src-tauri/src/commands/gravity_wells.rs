@@ -64,14 +64,17 @@ pub async fn set_gravity_wells_enabled(
         .store(SETTINGS_STORE_FILE)
         .map_err(|e| format!("Failed to access settings store: {e}"))?;
     store.set(store_keys::GRAVITY_WELLS_ENABLED, Value::Bool(enabled));
-    store
-        .save()
-        .map_err(|e| format!("Failed to save settings store: {e}"))?;
+    // Announce before saving: `set` has already changed the in-memory store,
+    // so `get_gravity_wells_enabled` answers `enabled` from here on whether or
+    // not the save below lands. Telling the bar first keeps the two agreeing
+    // when it fails; the error still reaches the caller.
     if let Err(e) = app_handle.emit(GRAVITY_WELLS_CHANGED, enabled) {
         tracing::warn!("[Bar] Could not announce the gravity wells switch: {e}");
     }
     tracing::info!("[Bar] gravity wells {}", if enabled { "on" } else { "off" });
-    Ok(())
+    store
+        .save()
+        .map_err(|e| format!("Failed to save settings store: {e}"))
 }
 
 #[cfg(test)]
