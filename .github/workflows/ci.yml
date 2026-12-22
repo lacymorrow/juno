@@ -466,11 +466,18 @@ jobs:
             scripts/stamp-macos-floor.sh \
             scripts/__tests__/stamp-macos-floor.test.sh \
             scripts/ci-rust-relevant.sh \
+            scripts/ci-retry-abandoned.sh \
+            scripts/__tests__/ci-retry-abandoned.test.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
             scripts/verify-lac5007.sh \
             scripts/__tests__/verify-lac5007.test.sh \
             scripts/dictation-score.sh
+
+      # Which abandoned macOS jobs ci-retry-abandoned.yml re-runs (LAC-10653):
+      # abandoned yes; failure, supersede cancel and exhausted attempts no.
+      - name: Retry decision for abandoned macOS jobs
+        run: scripts/__tests__/ci-retry-abandoned.test.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh

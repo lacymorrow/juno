@@ -1,0 +1,61 @@
+name: CI retry (abandoned macOS job)
+
+# GitHub sometimes drops a queued `rust-macos` job without ever giving it a
+# runner: it ends `cancelled` after ~15 minutes with zero steps, and the
+# required check `Rust (fmt + clippy + test)` then fails in seconds. On
+# 2026-12-22 that cost PR #1294 five manual re-runs (~75 minutes) and #1296
+# another, while the pool was healthy for other branches (LAC-10653).
+#
+# A job cannot retry itself and a run cannot be re-run while it is in flight,
+# so the retry lives here, after CI has finished. It re-runs ONLY the macOS job
+# (and the required check that depends on it), and only when
+# scripts/ci-retry-abandoned.sh says the job was abandoned: no steps, no
+# runner, and the required check ran and failed (a supersede cancel cancels
+# that check too, so it is never retried). At most 3 attempts, then red stands.
+#
+# This does not touch the `rust` aggregator in ci.yml. Its `!= success` test is
+# still what decides green; this only asks for another draw from the queue.
+#
+# `workflow_run` workflows load from the default branch, so a change to this
+# file takes effect once it is on main.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Retry abandoned rust-macos
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The default branch, never the PR head: this job holds a write token.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/ci-retry-abandoned.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Re-run the macOS job if it was abandoned
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          MAX_ATTEMPTS: "3"
+        run: |
+          set -euo pipefail
+          verdict=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            | scripts/ci-retry-abandoned.sh)
+          echo "$verdict"
+          case "$verdict" in
+            "retry "*)
+              gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }"
+              echo "::notice::re-ran abandoned rust-macos (attempt $RUN_ATTEMPT of $MAX_ATTEMPTS used)"
+              ;;
+          esac
