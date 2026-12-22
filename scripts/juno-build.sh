@@ -182,6 +182,14 @@ dispatch_build() {
   # to 30, which no run has ever matched, so a normal build read as a hang and
   # a 16-minute failure read as early (LAC-10636).
   say "Asked GitHub to build $ref @ $short. This usually takes about an hour."
+  # `gh workflow run` does not report the run it created, so the run has to be
+  # found by time. `gh run list` is newest-first, so `tail -1` takes the OLDEST
+  # run created at or after `started` - the one closest to our own dispatch.
+  # That is deliberate: a build somebody else dispatches *after* us is newer and
+  # correctly excluded, where `head -1` would pick theirs. The residual window
+  # is sub-second (a competing dispatch landing between `started` and the
+  # `gh workflow run` above), and `build-branch.yml`'s `cancel-in-progress`
+  # group means only one of the two survives anyway, building the same ref.
   for _ in $(seq 30); do
     build_run=$(gh run list --repo "$repo" --workflow build-branch.yml --branch "$ref" --event workflow_dispatch \
           --limit 5 --json databaseId,createdAt -q ".[] | select(.createdAt >= \"$started\") | .databaseId" | tail -1)
