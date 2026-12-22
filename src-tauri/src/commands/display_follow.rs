@@ -9,6 +9,11 @@
 //! same way as the other hidden switches (`gravity_wells_enabled`,
 //! `cost_logging_enabled`): a get/set command pair and no UI.
 //!
+//! This goes through `SettingsManager`, unlike `gravity_wells.rs`, which
+//! writes a raw store key: this value is a field inside the floating bar
+//! section, that one is a standalone flag beside the sections. Do not unify
+//! them; each is written the way its storage requires.
+//!
 //! The setter writes only this one field (`update_floating_bar_settings`
 //! reads inside the writer's turn), then arms or disarms the follower, so it
 //! takes effect at once.
@@ -50,6 +55,10 @@ pub async fn get_follow_cursor_display_enabled(
 }
 
 /// Turn display follow on or off. Applies immediately.
+///
+/// On an error the follower still takes whatever the store now holds (see
+/// `follower_after_write`), so a caller that sees `Err` may find the follower
+/// changed: the save landed and only the announcement failed.
 #[tauri::command]
 pub async fn set_follow_cursor_display_enabled(
     app_handle: tauri::AppHandle,

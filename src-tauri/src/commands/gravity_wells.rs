@@ -10,6 +10,10 @@
 //! get/set command pair, no row in Settings, and listed in the reset's
 //! standalone flags so "Reset all settings" puts it back on.
 //!
+//! A raw store key, unlike `display_follow.rs`, which goes through
+//! `SettingsManager`: this is a standalone flag beside the settings sections,
+//! that one is a field inside the floating bar section. Keep them apart.
+//!
 //! The well maths lives in the bar's page (`src/hooks/useBarSnapWells.ts`),
 //! so the setter announces the change and the bar applies it on its next
 //! drop. Nothing needs a restart.
