@@ -226,6 +226,8 @@ jobs:
   # draw on every push from a 5-slot pool, and the required check below cannot
   # see a job it does not `need`.
   rust-macos:
+    # This name is matched verbatim by scripts/ci-retry-abandoned.sh (LAC-10653).
+    # Rename it there too, or abandoned-queue retries silently stop.
     name: Rust (macOS fmt + clippy + test)
     needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'

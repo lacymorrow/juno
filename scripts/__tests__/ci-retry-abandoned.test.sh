@@ -28,7 +28,7 @@ mk_jobs() {
 check() { # <name> <expected output> <env assignments> <jobs json>
   local name="$1" want="$2" got
   # shellcheck disable=SC2086  # $3 is several VAR=value words on purpose
-  got="$(printf '%s' "$4" | env $3 "$script")"
+  got="$(printf '%s' "$4" | env -u MAX_ATTEMPTS -u RUN_ATTEMPT $3 "$script")"
   # A bare verdict word ("skip") also matches "skip <reason>".
   case "$got" in
     "$want"|"$want "*) pass=$((pass + 1)); echo "ok   $name" ;;

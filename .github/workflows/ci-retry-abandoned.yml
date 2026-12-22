@@ -61,4 +61,7 @@ jobs:
                 { sleep 15; gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }"; }
               echo "::notice::re-ran abandoned rust-macos (attempt $RUN_ATTEMPT of $MAX_ATTEMPTS used)"
               ;;
+            "skip "*)
+              echo "::notice::not retrying: ${verdict#skip }"
+              ;;
           esac
