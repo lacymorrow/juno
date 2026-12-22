@@ -30,6 +30,20 @@ fixture_tree() {
 	printf '%s' "$t"
 }
 
+# Rewrite a line of the copied mail.rs, and prove the rewrite landed. Without
+# this, rewording the Rust makes a mutation match nothing and the test fails as
+# "want exit 1, got 0", which says nothing about why.
+mutate() { # tree perl-expression what
+	local tree="$1" expr="$2" what="$3"
+	cp "$tree/$mail_rs_rel" "$tree/before.rs"
+	perl -pi -e "$expr" "$tree/$mail_rs_rel"
+	if cmp -s "$tree/before.rs" "$tree/$mail_rs_rel"; then
+		bad "could not $what: the pattern matched nothing in mail.rs. It was probably reworded, so this test needs updating with it."
+		return 1
+	fi
+	ok
+}
+
 expect_exit() { # want name tree
 	local want="$1" name="$2" tree="$3" got
 	"$tree/scripts/verify-lac5007.sh" --check >"$tree/out.txt" 2>&1
@@ -51,34 +65,34 @@ rm -rf "$t"
 # The regression this ticket is about: `activate` must stay behind the flag. If
 # it ever goes unconditional again, the draft takes the person's screen.
 t="$(fixture_tree)"
-perl -pi -e 's/if bringToFront is "1" then activate/activate/' "$t/$mail_rs_rel"
+mutate "$t" 's/if bringToFront is "1" then activate/activate/' "make activate unconditional"
 expect_exit 1 "unconditional activate is caught" "$t"
 grep -q 'MISSING contains: if bringToFront is "1" then activate' "$t/out.txt" && ok || bad "no line naming the activate guard"
 rm -rf "$t"
 
 # The window is what makes a draft visible without fronting Mail.
 t="$(fixture_tree)"
-perl -pi -e 's/visible:true/visible:false/' "$t/$mail_rs_rel"
+mutate "$t" 's/visible:true/visible:false/' "remove visible:true"
 expect_exit 1 "visible:true removed is caught" "$t"
 rm -rf "$t"
 
 # A draft that sends is not a draft.
 t="$(fixture_tree)"
-perl -pi -e 's/set n to count of \(outgoing messages/send m\nset n to count of (outgoing messages/' "$t/$mail_rs_rel"
+mutate "$t" 's/set n to count of \(outgoing messages/send m\nset n to count of (outgoing messages/' "add a send statement"
 expect_exit 1 "a send in the draft script is caught" "$t"
 grep -q "must never send" "$t/out.txt" && ok || bad "no line naming the send"
 rm -rf "$t"
 
 # Attachments are item 2 of the four the ticket asked for.
 t="$(fixture_tree)"
-perl -pi -e 's/make new attachment/make new nothing/' "$t/$mail_rs_rel"
+mutate "$t" 's/make new attachment/make new nothing/' "remove the attachment line"
 expect_exit 1 "attachment line removed is caught" "$t"
 rm -rf "$t"
 
 # A rename or refactor that moves the constant must fail here, on that PR,
 # rather than weeks later as an INCONCLUSIVE on the one machine that can run it.
 t="$(fixture_tree)"
-perl -pi -e 's/const DRAFT_BODY/const DRAFT_SCRIPT/' "$t/$mail_rs_rel"
+mutate "$t" 's/const DRAFT_BODY/const DRAFT_SCRIPT/' "rename the constant"
 expect_exit 1 "a renamed constant is caught" "$t"
 grep -q "DRAFT_BODY not found" "$t/out.txt" && ok || bad "no line naming the missing constant"
 rm -rf "$t"

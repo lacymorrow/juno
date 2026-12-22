@@ -46,7 +46,9 @@ for arg in "$@"; do
 	--typist) typist=1 ;;
 	--check) check=1 ;;
 	-h | --help)
-		sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+		# Every comment line of the header, however long it grows. A fixed
+		# range silently stops printing the part that was added last.
+		awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 		exit 0
 		;;
 	*)
@@ -65,6 +67,7 @@ tab="$(printf '\t')"
 mail_was_running=0
 sampler_pid=""
 typist_pid=""
+textedit_was_running=0
 cleaned=0
 drafted=0
 fails=()
@@ -98,8 +101,12 @@ cleanup() {
 			osascript -e 'tell application "Mail" to quit' >/dev/null 2>&1
 		fi
 	fi
-	if [ "$typist" -eq 1 ] && [ "$drafted" -eq 1 ]; then
+	# Only if this run is what started TextEdit. `close every document saving
+	# no` against a TextEdit the person was already using throws away their
+	# unsaved text, and no measurement is worth that.
+	if [ "$typist" -eq 1 ] && [ "$drafted" -eq 1 ] && [ "$textedit_was_running" -eq 0 ]; then
 		osascript -e 'tell application "TextEdit" to close every document saving no' >/dev/null 2>&1
+		osascript -e 'tell application "TextEdit" to quit' >/dev/null 2>&1
 	fi
 	rm -rf "$work"
 }
@@ -212,6 +219,8 @@ front_report() {
 			continue
 		fi
 		case "$who" in
+		# A Mail window the person already had open counts here only if it
+		# became frontmost, which is the focus theft this measures.
 		"Mail — "* | "Mail")
 			[ -z "$took_front" ] && took_front="$who"
 			;;
@@ -328,6 +337,10 @@ case "$baseline" in
 "Mail — "* | "Mail") inconclusive "Mail is already frontmost. Start with the app you would be typing in in front, the way the bug happens." ;;
 esac
 pgrep -x Mail >/dev/null && mail_was_running=1
+if [ "$typist" -eq 1 ] && pgrep -x TextEdit >/dev/null; then
+	textedit_was_running=1
+	inconclusive "TextEdit is already open, and --typist would have to close documents it did not make. Quit TextEdit and run it again, or run without --typist: the frontmost sampler covers the same claim."
+fi
 
 # ------------------------------------------------- the shipped bytes, verbatim
 body="$(extract_draft_body "$mail_rs")"
@@ -368,7 +381,12 @@ cat >"$work/sampler.applescript" <<-'APPLESCRIPT'
 		end repeat
 	end run
 APPLESCRIPT
-osascript "$work/sampler.applescript" 20000 2>>"$work/front.log" &
+# Bounded on purpose. The trap stops the sampler on every ordinary exit, but a
+# SIGKILL skips the trap, and then this osascript would keep polling System
+# Events with nobody reading it. 1200 readings is a little under two minutes at
+# the measured rate, which covers script::SCRIPT_TIMEOUT (90s, the worst case
+# being a draft sitting behind a permission dialog) and bounds the leak.
+osascript "$work/sampler.applescript" 1200 2>>"$work/front.log" &
 sampler_pid=$!
 sleep 0.4
 
@@ -430,7 +448,16 @@ fi
 # This is the assertion that never existed. Mail's own scripting would answer
 # from the same object the draft was made from, so it is asked through the
 # accessibility tree instead: a window Mail is drawing, or nothing.
-ax_windows="$(osascript -e 'tell application "System Events" to tell process "Mail" to get name of every window' 2>&1)"
+# Polled, not read once. A slow Mac can take a moment to draw the window, and a
+# single read right after the script returns would call that a FAIL.
+ax_windows=""
+for _ in 1 2 3 4 5 6; do
+	ax_windows="$(osascript -e 'tell application "System Events" to tell process "Mail" to get name of every window' 2>&1)"
+	case "$ax_windows" in
+	*"$subject"*) break ;;
+	esac
+	sleep 0.5
+done
 case "$ax_windows" in
 *"$subject"*) note "compose window is on screen, titled with the subject" ;;
 *"not allowed assistive"* | *"-25211"*) inconclusive "cannot read Mail's windows: grant Accessibility to this terminal, then run it again." ;;
@@ -465,12 +492,16 @@ fi
 
 # -------------------------------------------------------------------- verdict
 say "Measured:"
-for n in "${notes[@]}"; do say "  - $n"; done
+# ${a[@]+"${a[@]}"} because macOS /bin/bash is 3.2, where expanding an empty
+# array under `set -u` aborts. A failing run can measure nothing worth noting,
+# and crashing instead of printing the FAIL list loses the one output that
+# matters most.
+for n in ${notes[@]+"${notes[@]}"}; do say "  - $n"; done
 say ""
 if [ "${#fails[@]}" -eq 0 ]; then
 	say "PASS. The draft opened with both files, its window is on screen, and nothing took the front."
 	exit 0
 fi
 say "FAIL:"
-for f in "${fails[@]}"; do say "  - $f"; done
+for f in ${fails[@]+"${fails[@]}"}; do say "  - $f"; done
 exit 1
