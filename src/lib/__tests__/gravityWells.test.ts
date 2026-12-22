@@ -4,6 +4,7 @@ const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
 
 import {
+  GRAVITY_WELLS_LOAD_TIMEOUT_MS,
   freeWell,
   gravityWellsEnabled,
   loadGravityWells,
@@ -48,6 +49,20 @@ describe("the gravity wells switch", () => {
     expect(await loadGravityWells()).toBe(false);
     expect(invokeMock).toHaveBeenCalledTimes(1);
     expect(invokeMock).toHaveBeenCalledWith(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED);
+  });
+
+  it("does not wait forever on a backend that never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockReturnValue(new Promise(() => {}));
+      setGravityWellsEnabled(false);
+      const answer = loadGravityWells();
+      await vi.advanceTimersByTimeAsync(GRAVITY_WELLS_LOAD_TIMEOUT_MS);
+      // The copy it had, not a hang.
+      expect(await answer).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the default when the backend cannot answer", async () => {

@@ -20,6 +20,12 @@ import { COMMANDS, SETTING_DEFAULTS } from "@/lib/constants.generated";
 import { monitorIndexAt } from "@/lib/barDock";
 import { nearestWell, type MonitorRect, type Well } from "@/lib/snapWells";
 
+/**
+ * How long launch placement and a drag start wait for the answer before
+ * going on with the copy they have. An answer that arrives later still lands.
+ */
+export const GRAVITY_WELLS_LOAD_TIMEOUT_MS = 1500;
+
 let enabled: boolean = SETTING_DEFAULTS.GRAVITY_WELLS_ENABLED;
 let loading: Promise<boolean> | null = null;
 
@@ -43,6 +49,17 @@ export function setGravityWellsEnabled(next: unknown): void {
  * window that drags a bar without that hook reads the default.
  */
 export function loadGravityWells(): Promise<boolean> {
+  // Never wait on a backend that does not answer: placement and the drop
+  // indicator go on with the current copy after the timeout.
+  return Promise.race([
+    askOnce(),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => resolve(enabled), GRAVITY_WELLS_LOAD_TIMEOUT_MS),
+    ),
+  ]);
+}
+
+function askOnce(): Promise<boolean> {
   if (!loading) {
     loading = invoke<unknown>(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED)
       .then((value) => {
