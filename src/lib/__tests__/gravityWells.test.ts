@@ -161,6 +161,18 @@ describe("where a dropped bar rests", () => {
     expect(rest).toMatchObject({ x: 1450, y: 500 });
   });
 
+  it("off: a display with no wells of its own keeps the drop on that display", () => {
+    // Only display 0 has wells (as if display 1's had not been computed).
+    const onlyFirst = wells.filter((w) => w.monitorIndex === 0);
+    const drop = { x: 2000, y: 400 };
+    const rest = freeWell(drop, size, onlyFirst, rects);
+    // The slot is borrowed from the nearest well anywhere, but the bar stays
+    // where it was dropped, on the display it was dropped on.
+    expect(rest).toMatchObject({ x: 2000, y: 400, monitorIndex: 1 });
+    const near = nearestWell(drop, onlyFirst);
+    expect(rest).toMatchObject({ fx: near?.fx, fy: near?.fy });
+  });
+
   it("off: a drop off every display still lands in a well", () => {
     const lost = { x: -5000, y: -5000 };
     expect(freeWell(lost, size, wells, rects)).toBeNull();

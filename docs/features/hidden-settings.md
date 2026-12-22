@@ -22,6 +22,8 @@ await window.__TAURI__.core.invoke('set_follow_cursor_display_enabled', { enable
 
 Pass `true` to turn either back on. `get_gravity_wells_enabled` and `get_follow_cursor_display_enabled` read the current value.
 
+A release build has no devtools, so there the file edit below is the only way to change them.
+
 **From the file:** quit Juno first, edit `app_settings.json`, then launch. Juno keeps its own copy of the store while it runs and writes it back over the file, so an edit made while it is running is lost.
 
 ```json
@@ -32,6 +34,10 @@ Pass `true` to turn either back on. `get_gravity_wells_enabled` and `get_follow_
 ```
 
 A value that is not `true` or `false` counts as the default.
+
+## One edge worth knowing
+
+The bar asks Rust for the gravity wells value when it mounts. If that answer has not arrived by the first drag (a cold start on a busy Mac), the drag waits at most 150ms and then uses the default, which is on. So the very first drag after launch can show the drop indicator and snap with wells switched off. Every drag after the answer arrives uses the stored value.
 
 ## Where they live
 
