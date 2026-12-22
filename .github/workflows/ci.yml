@@ -468,6 +468,8 @@ jobs:
             scripts/ci-rust-relevant.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
+            scripts/verify-lac5007.sh \
+            scripts/__tests__/verify-lac5007.test.sh \
             scripts/dictation-score.sh
 
       - name: Render the report against stubbed gh
@@ -501,3 +503,14 @@ jobs:
         run: |
           scripts/__tests__/ci-rust-relevant.test.sh
           scripts/check-rust-skip-reads.sh
+
+      # Background mode's promise is that drafting a mail message does not take
+      # the screen you are typing on (LAC-5007). The test that proves it needs
+      # Mail, a screen and an Automation grant, so it runs on a Mac by hand -
+      # but it reads the shipped AppleScript out of mail.rs, and that link is
+      # exactly what a refactor breaks silently. This runs the part that needs
+      # no Mail: the extraction, the `activate` guard the bug was about, and the
+      # scoring fixtures, including the two that must come out inconclusive
+      # rather than pass.
+      - name: LAC-5007 harness, the part that runs without a Mac
+        run: scripts/__tests__/verify-lac5007.test.sh
