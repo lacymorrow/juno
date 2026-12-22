@@ -18,6 +18,11 @@
 # Notes, and your typing all landed in Notes. One line naming another app is
 # the bug (focus theft), whoever took it.
 #
+# Most of that is now one command: scripts/verify-lac5007.sh runs the draft,
+# samples the front about ten times a second, and reads Mail's own window list
+# to check the compose window actually appeared. This script is the version to
+# reach for when a person is driving Juno by hand and wants to watch.
+#
 # Usage: watch-frontmost.sh [seconds]   (default 120)
 
 set -uo pipefail

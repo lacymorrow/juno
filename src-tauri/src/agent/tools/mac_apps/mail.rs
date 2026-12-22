@@ -93,6 +93,13 @@ return "OK" & US & "unseen""#;
 /// brings Mail to the front, and in background mode that is focus theft: the
 /// draft lands on top of whatever the person is typing in (LAC-5007). So it
 /// is a separate argument, and background mode passes "0".
+/// Two things read this constant's text, not just this module: the acceptance
+/// test `scripts/verify-lac5007.sh` lifts it out of this file and runs the
+/// bytes verbatim, and `scripts/__tests__/verify-lac5007.test.sh` asserts on
+/// `visible:true`, `make new attachment` and the `bringToFront` guard. Rename
+/// or reshape this and CI fails on your PR, which is the point: the test that
+/// proves a draft does not take the screen needs a Mac, so the one thing that
+/// can be checked without one is that it is still pointed at the real script.
 const DRAFT_BODY: &str = r#"set a to item 1 of argv
 set s to item 2 of argv
 set b to item 3 of argv

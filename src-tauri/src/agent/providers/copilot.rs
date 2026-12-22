@@ -1311,9 +1311,27 @@ mod tests {
         };
         let default = Provider::Copilot.default_model();
         assert_eq!(pick_model(default, &usable), "claude-haiku-4.5");
+        // The default moves with the lineup (Opus 5.5 to 5.6, LAC-10591), so
+        // the name it renders under is read from the catalog instead of pinned
+        // here. The rest of the sentence stays literal, which is what this test
+        // is actually about: the template, the order of the two names, and the
+        // substitute. Stripping the suffix is asserted rather than copied — if
+        // the Copilot rows stop carrying it, or the note stops removing it,
+        // one of these two lines fails instead of both quietly agreeing.
+        let listed = Provider::Copilot
+            .model_definitions()
+            .iter()
+            .find(|d| d.id == default)
+            .map(|d| d.name)
+            .expect("the Copilot default is a row in the Copilot catalog");
+        let bare = listed
+            .strip_suffix(" (via Copilot)")
+            .expect("Copilot rows carry the suffix the note strips");
+        let expected =
+            format!("{bare} is not available on this plan, so Juno uses Claude Haiku 4.5.");
         assert_eq!(
             substitution_note(default, &usable).as_deref(),
-            Some("Claude Opus 5.5 is not available on this plan, so Juno uses Claude Haiku 4.5.")
+            Some(expected.as_str())
         );
         assert_eq!(substitution_note("claude-haiku-4.5", &usable), None);
     }
