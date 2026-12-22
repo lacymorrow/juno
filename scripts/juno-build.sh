@@ -126,6 +126,53 @@ fetch_release() {
 }
 
 # ---------------------------------------------------------------- branch
+
+# Did GitHub conclude this run without ever handing a job a machine? Only ask
+# once the run is `completed`: a job still queued looks identical (no steps, no
+# runner) and is perfectly healthy. `skipped` looks identical too and never
+# wanted a runner, so it is excluded rather than counted.
+never_acquired() {
+  local id="$1" starved
+  starved=$(gh api "repos/$repo/actions/runs/$id/jobs" \
+    --jq '[.jobs[] | select(.conclusion != "skipped" and (.steps|length) == 0 and ((.runner_name // "") == ""))] | length' \
+    2>/dev/null) || return 1
+  [[ "$starved" =~ ^[0-9]+$ ]] && (( starved > 0 ))
+}
+
+# Dispatch a branch build and wait for it to reach a terminal state. Sets
+# build_run and build_conclusion; everything it prints is progress, on stderr.
+build_run=""
+build_conclusion=""
+dispatch_build() {
+  local ref="$1" short="$2" started status=""
+  build_run=""
+  build_conclusion=""
+  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  gh workflow run build-branch.yml --repo "$repo" --ref "$ref" >/dev/null
+  # Measured over the last 12 successful branch builds: 62 to 78 minutes of
+  # build (median 71) after 0 to 10 minutes of queue. This used to promise 15
+  # to 30, which no run has ever matched, so a normal build read as a hang and
+  # a 16-minute failure read as early (LAC-10636).
+  say "Asked GitHub to build $ref @ $short. This usually takes about an hour."
+  for _ in $(seq 30); do
+    build_run=$(gh run list --repo "$repo" --workflow build-branch.yml --branch "$ref" --event workflow_dispatch \
+          --limit 5 --json databaseId,createdAt -q ".[] | select(.createdAt >= \"$started\") | .databaseId" | tail -1)
+    [[ -n "$build_run" ]] && break
+    sleep 2
+  done
+  [[ -n "$build_run" ]] || die "the build was requested but did not show up; see https://github.com/$repo/actions/workflows/build-branch.yml"
+  say "Watching https://github.com/$repo/actions/runs/$build_run (Ctrl-C stops watching, not the build)"
+  # The watcher is only a progress display. It also exits non-zero when the
+  # network drops or the Mac sleeps, so ask GitHub how the run ended.
+  gh run watch "$build_run" --repo "$repo" --compact --interval 30 >&2 || true
+  while :; do
+    IFS=$'\t' read -r status build_conclusion < <(gh run view "$build_run" --repo "$repo" \
+      --json status,conclusion -q '[.status, .conclusion] | @tsv' 2>/dev/null || printf 'unknown\t\n')
+    [[ "$status" == "completed" ]] && break
+    sleep 30
+  done
+}
+
 build_branch() {
   local ref="$1"
   local sha
@@ -155,33 +202,39 @@ build_branch() {
         --limit 20 --json databaseId,headSha -q ".[] | select(.headSha == \"$sha\") | .databaseId" | head -1)
 
   if [[ -z "$run" ]]; then
-    local started; started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    gh workflow run build-branch.yml --repo "$repo" --ref "$ref" >/dev/null
-    say "Asked GitHub to build $ref @ $short. This takes about 15 to 30 minutes."
-    for _ in $(seq 30); do
-      run=$(gh run list --repo "$repo" --workflow build-branch.yml --branch "$ref" --event workflow_dispatch \
-            --limit 5 --json databaseId,createdAt -q ".[] | select(.createdAt >= \"$started\") | .databaseId" | tail -1)
-      [[ -n "$run" ]] && break
-      sleep 2
-    done
-    [[ -n "$run" ]] || die "the build was requested but did not show up; see https://github.com/$repo/actions/workflows/build-branch.yml"
-    say "Watching https://github.com/$repo/actions/runs/$run (Ctrl-C stops watching, not the build)"
-    # The watcher is only a progress display. It also exits non-zero when the
-    # network drops or the Mac sleeps, so ask GitHub how the run ended.
-    gh run watch "$run" --repo "$repo" --compact --interval 30 >&2 || true
-    local status="" conclusion=""
-    while :; do
-      IFS=$'\t' read -r status conclusion < <(gh run view "$run" --repo "$repo" \
-        --json status,conclusion -q '[.status, .conclusion] | @tsv' 2>/dev/null || printf 'unknown\t\n')
-      [[ "$status" == "completed" ]] && break
-      sleep 30
-    done
-    if [[ "$conclusion" != "success" ]]; then
+    # GitHub's macOS arm64 pool sometimes never hands the job a runner and
+    # concludes it anyway: `cancelled`, no steps, no runner, zero billed
+    # minutes, and no step log for the error path below to print. It says so
+    # only in the check-run annotation ("The job was not acquired by Runner of
+    # type hosted even after multiple attempts"), which no `gh run view` shows.
+    # It is not about the branch - on 2026-12-22 one branch lost that draw
+    # twice in an hour while two others built fine in the same window
+    # (LAC-10636). Nothing was built, so asking again is the whole remedy and
+    # it is free. Twice, not forever: a pool-wide outage should end with an
+    # answer, not a loop.
+    local attempt
+    for attempt in 1 2; do
+      dispatch_build "$ref" "$short"
+      run="$build_run"
+      [[ "$build_conclusion" == "success" ]] && break
+
+      if never_acquired "$run"; then
+        say ""
+        say "GitHub never gave that job a macOS runner, so no step ran and nothing was built."
+        say "Its own words: \"The job was not acquired by Runner of type hosted even after"
+        say "multiple attempts\" - the macOS arm64 pool was full. This is not your branch."
+        if (( attempt == 1 )); then
+          say "Asking again. A job that never started costs no runner minutes."
+          continue
+        fi
+        die "asked twice, no runner either time. The pool is busy, not broken: run this again later. Last run: https://github.com/$repo/actions/runs/$run"
+      fi
+
       say ""
-      say "The build ended with: $conclusion. Last lines of the failing step:"
+      say "The build ended with: $build_conclusion. Last lines of the failing step:"
       gh run view "$run" --repo "$repo" --log-failed 2>/dev/null | tail -30 >&2 || true
       die "full log: https://github.com/$repo/actions/runs/$run"
-    fi
+    done
   else
     say "$ref @ $short was already built (run $run). Downloading it."
   fi
