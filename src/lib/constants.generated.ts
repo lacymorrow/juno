@@ -679,6 +679,7 @@ export const COMMANDS = {
   WINDOWS_ESCAPE_MAIN_WINDOW: 'escape_main_window',
   WINDOWS_HIDE_FLOATING_BAR: 'hide_floating_bar',
   WINDOWS_OPEN_SETTINGS_WINDOW: 'open_settings_window',
+  WINDOWS_OPEN_PROVIDER_SETTINGS: 'open_provider_settings',
   WINDOWS_RUN_REPLY_CHIP: 'run_reply_chip',
   WINDOWS_CLOSE_WINDOW: 'close_window',
   WINDOWS_FOCUS_WINDOW: 'focus_window',
