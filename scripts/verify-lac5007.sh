@@ -104,6 +104,11 @@ cleanup() {
 	# Only if this run is what started TextEdit. `close every document saving
 	# no` against a TextEdit the person was already using throws away their
 	# unsaved text, and no measurement is worth that.
+	#
+	# The preflight above refuses --typist in that case, so this is redundant
+	# today. It is kept, and textedit_was_running is set unconditionally rather
+	# than inside that branch, because if the refusal is ever relaxed this is
+	# the only thing left between the script and someone's unsaved work.
 	if [ "$typist" -eq 1 ] && [ "$drafted" -eq 1 ] && [ "$textedit_was_running" -eq 0 ]; then
 		osascript -e 'tell application "TextEdit" to close every document saving no' >/dev/null 2>&1
 		osascript -e 'tell application "TextEdit" to quit' >/dev/null 2>&1
@@ -224,7 +229,10 @@ front_report() {
 		"Mail — "* | "Mail")
 			[ -z "$took_front" ] && took_front="$who"
 			;;
-		"$2") ;;
+		# Compared on the app name alone. The reading carries the window
+		# title too, and a browser tab title that changes mid-run is not the
+		# front changing.
+		"$2"* | "${2%% — *}" | "${2%% — *} — "*) ;;
 		*) [ -z "$changed" ] && changed="$who" ;;
 		esac
 	done <"$1"
@@ -299,6 +307,7 @@ if [ "$check" -eq 1 ]; then
 	fixture '2|0||zed — x' "someone else took it" "$(printf '1\tGoogle Chrome — tab\n2\tzed — x\n')"
 	fixture '3|1|Mail — d|zed — x' "blind, theft and a change" "$(printf '1\t\n2\tzed — x\n3\tMail — d\n')"
 	fixture '2|0||MailMate — inbox' "MailMate is another app, not Mail" "$(printf '1\tGoogle Chrome — tab\n2\tMailMate — inbox\n')"
+	fixture '2|0||' "same app, new window title, is not a change" "$(printf '1\tGoogle Chrome — tab\n2\tGoogle Chrome — a page that finished loading\n')"
 
 	reply() { # want "kind|first|second", name, raw reply
 		local want="$1" name="$2" got
@@ -337,8 +346,8 @@ case "$baseline" in
 "Mail — "* | "Mail") inconclusive "Mail is already frontmost. Start with the app you would be typing in in front, the way the bug happens." ;;
 esac
 pgrep -x Mail >/dev/null && mail_was_running=1
-if [ "$typist" -eq 1 ] && pgrep -x TextEdit >/dev/null; then
-	textedit_was_running=1
+pgrep -x TextEdit >/dev/null && textedit_was_running=1
+if [ "$typist" -eq 1 ] && [ "$textedit_was_running" -eq 1 ]; then
 	inconclusive "TextEdit is already open, and --typist would have to close documents it did not make. Quit TextEdit and run it again, or run without --typist: the frontmost sampler covers the same claim."
 fi
 
@@ -386,7 +395,7 @@ APPLESCRIPT
 # Events with nobody reading it. 1200 readings is a little under two minutes at
 # the measured rate, which covers script::SCRIPT_TIMEOUT (90s, the worst case
 # being a draft sitting behind a permission dialog) and bounds the leak.
-osascript "$work/sampler.applescript" 1200 2>>"$work/front.log" &
+osascript "$work/sampler.applescript" 2400 2>>"$work/front.log" &
 sampler_pid=$!
 sleep 0.4
 
