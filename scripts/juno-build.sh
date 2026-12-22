@@ -127,16 +127,37 @@ fetch_release() {
 
 # ---------------------------------------------------------------- branch
 
-# Did GitHub conclude this run without ever handing a job a machine? Only ask
-# once the run is `completed`: a job still queued looks identical (no steps, no
-# runner) and is perfectly healthy. `skipped` looks identical too and never
-# wanted a runner, so it is excluded rather than counted.
-never_acquired() {
-  local id="$1" starved
-  starved=$(gh api "repos/$repo/actions/runs/$id/jobs" \
-    --jq '[.jobs[] | select(.conclusion != "skipped" and (.steps|length) == 0 and ((.runner_name // "") == ""))] | length' \
-    2>/dev/null) || return 1
-  [[ "$starved" =~ ^[0-9]+$ ]] && (( starved > 0 ))
+# Did GitHub conclude this run without ever handing a job a machine? Prints the
+# sentence GitHub wrote, so the caller can quote something it has actually seen;
+# prints nothing when this was something else.
+#
+# The shape alone cannot answer this, which is the whole reason for the extra
+# call. A job GitHub starved, a job cancelled by hand, and a job cancelled by a
+# `concurrency` group while still queued are all `cancelled` with zero steps and
+# no runner name - identical in every field of the jobs API. Measured: run
+# 51095399624 (starved) and run 49826472952 (`The run was canceled by
+# @lacymorrow.`) differ in nothing but the annotation. Nor is the macOS capacity
+# notice a discriminator: GitHub attaches it to both. Only the acquisition
+# sentence is. Guessing from the shape would have let `juno-build` re-dispatch a
+# build somebody meant to stop, and fight the `cancel-in-progress` group on
+# `build-branch.yml` while doing it.
+#
+# `skipped` is excluded because it never wanted a runner, and a missing or
+# unreadable annotation prints nothing, so an API hiccup falls through to the
+# ordinary error path rather than inventing a diagnosis.
+not_acquired_annotation() {
+  local id="$1" job note
+  while read -r job; do
+    [[ -n "$job" ]] || continue
+    note=$(gh api "repos/$repo/check-runs/$job/annotations" \
+      --jq 'map(select(.message | test("not acquired by Runner"; "i")) | .message) | first // empty' \
+      2>/dev/null) || continue
+    if [[ -n "$note" ]]; then
+      printf '%s\n' "$note"
+      return 0
+    fi
+  done < <(gh api "repos/$repo/actions/runs/$id/jobs" \
+             --jq '.jobs[] | select(.conclusion != "skipped") | .id' 2>/dev/null)
 }
 
 # Dispatch a branch build and wait for it to reach a terminal state. Sets
@@ -148,7 +169,8 @@ dispatch_build() {
   build_run=""
   build_conclusion=""
   started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gh workflow run build-branch.yml --repo "$repo" --ref "$ref" >/dev/null
+  gh workflow run build-branch.yml --repo "$repo" --ref "$ref" >/dev/null \
+    || die "GitHub would not accept a build request for $ref (rate limit, or network). Nothing was dispatched. Try again in a few minutes."
   # Measured over the last 12 successful branch builds: 62 to 78 minutes of
   # build (median 71) after 0 to 10 minutes of queue. This used to promise 15
   # to 30, which no run has ever matched, so a normal build read as a hang and
@@ -212,17 +234,18 @@ build_branch() {
     # (LAC-10636). Nothing was built, so asking again is the whole remedy and
     # it is free. Twice, not forever: a pool-wide outage should end with an
     # answer, not a loop.
-    local attempt
+    local attempt starved
     for attempt in 1 2; do
       dispatch_build "$ref" "$short"
       run="$build_run"
       [[ "$build_conclusion" == "success" ]] && break
 
-      if never_acquired "$run"; then
+      starved=$(not_acquired_annotation "$run")
+      if [[ -n "$starved" ]]; then
         say ""
         say "GitHub never gave that job a macOS runner, so no step ran and nothing was built."
-        say "Its own words: \"The job was not acquired by Runner of type hosted even after"
-        say "multiple attempts\" - the macOS arm64 pool was full. This is not your branch."
+        say "GitHub says: $starved"
+        say "That means its macOS pool was full. It is not your branch."
         if (( attempt == 1 )); then
           say "Asking again. A job that never started costs no runner minutes."
           continue
