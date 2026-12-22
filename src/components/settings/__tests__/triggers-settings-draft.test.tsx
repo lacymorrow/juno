@@ -94,6 +94,9 @@ describe("a new row is a draft until it is finished", () => {
     expect(screen.getByText("Press Return to save.")).toBeTruthy();
     const draftSwitch = screen.getByRole("switch", { name: /^Enable Say/ });
     expect((draftSwitch as HTMLButtonElement).disabled).toBe(true);
+    // Nothing is saved, so nothing is listening: no chip, no mic note.
+    expect(screen.queryByText(/Needs mic|^Listening$/)).toBeNull();
+    expect(screen.queryByText(/microphone stays/)).toBeNull();
 
     fireEvent.change(input, { target: { value: "computer" } });
     expect(screen.getByText("Press Return to save.")).toBeTruthy();
@@ -103,6 +106,8 @@ describe("a new row is a draft until it is finished", () => {
     expect(
       (screen.getByRole("switch", { name: /^Enable Say/ }) as HTMLButtonElement).disabled,
     ).toBe(false);
+    expect(screen.getByText(/Needs mic/)).toBeTruthy();
+    expect(screen.getByText(/microphone stays/)).toBeTruthy();
   });
 
   it("deleting a wake phrase draft saves nothing", async () => {
