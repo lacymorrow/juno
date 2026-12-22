@@ -22,7 +22,6 @@ import { COMMANDS } from "@/lib/constants.generated";
 import {
   FRAG,
   VERT,
-  prefersReducedMotion,
   progressAt,
   uniformsFor,
   type IntroPlan,
@@ -51,9 +50,10 @@ export const IntroReveal = () => {
       } catch {
         return;
       }
-      // The backend's clock is running either way; with Reduce Motion the
-      // bar simply arrives on time with nothing drawn around it.
-      if (cancelled || prefersReducedMotion()) return;
+      // Reduce Motion is Rust's call alone: it is read live
+      // (`platform::reduce_motion`), so a reveal that honours it is never
+      // built, and one that reaches this page ("Replay intro") is meant to draw.
+      if (cancelled) return;
 
       try {
         renderer = new Renderer({ alpha: true, premultipliedAlpha: true });
