@@ -1,0 +1,6 @@
+2026-12-05T15:43:56.984Z BlackHole 2ch idle
+2026-12-05T15:43:56.984Z MacBook Pro Speakers idle
+2026-12-05T15:43:57.035Z BlackHole 2ch RUNNING
+2026-12-05T15:44:02.586Z MacBook Pro Speakers RUNNING
+2026-12-05T15:44:03.877Z MacBook Pro Speakers idle
+2026-12-05T15:44:07.093Z BlackHole 2ch idle
