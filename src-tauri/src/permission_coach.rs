@@ -36,7 +36,7 @@
 //! when it leaves. The page renders a card. [`place`] is pure and has its own
 //! tests; everything that touches a window is wrapped around it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -310,6 +310,19 @@ static LIVE: LazyLock<Mutex<Option<Live>>> = LazyLock::new(|| Mutex::new(None));
 /// Hands out [`Live::id`]. Monotonic, so an id is never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Did a coaching card start the permission watcher?
+///
+/// Ownership cannot live in the follow task that called `ensure`. That task
+/// exits while the watcher is still owed: a grant cancels its token and leaves
+/// the card registered for the receipt, and a second ask cancels it and leaves
+/// a *newer* card registered. Either way the local "we started it" was dropped
+/// on the floor and the 1s native poll ran for the life of the process, which
+/// is the LAC-2070 leak this module claims to avoid.
+///
+/// So the flag is module-level and the release is driven by the last card
+/// going away ([`release_watcher_if_no_card_left`]), not by a task ending.
+static COACH_STARTED_WATCHER: AtomicBool = AtomicBool::new(false);
+
 /// What the page asks for when it mounts, because the event that carries this
 /// may have been emitted before the page was listening.
 #[tauri::command]
@@ -480,6 +493,10 @@ fn put_away(app: &AppHandle, id: u64) {
         return;
     }
     hide_card(app);
+    // This is the only place a card stops being registered, so it is the only
+    // place that can know the watcher is no longer owed. The receipt timer
+    // reaches here after the follow task has already exited.
+    release_watcher_if_no_card_left();
 }
 
 /// Hide the window and blank the page behind it.
@@ -515,7 +532,9 @@ async fn follow(app: AppHandle, id: u64, token: CancellationToken) {
     // from neither (`PermissionNotice` opens the same pane). A card with no
     // watcher goes on saying "turn its switch on" until it times out, two
     // minutes after the person turned it on.
-    let ours = crate::commands::permissions::ensure_permissions_monitoring(&app);
+    if crate::commands::permissions::ensure_permissions_monitoring(&app) {
+        COACH_STARTED_WATCHER.store(true, Ordering::SeqCst);
+    }
 
     follow_until_done(&app, id, token).await;
 
@@ -528,9 +547,28 @@ async fn follow(app: AppHandle, id: u64, token: CancellationToken) {
     // `release` decides what stopping means. It also honours a stop that
     // somebody else asked for and was refused while this card was up, which is
     // why it is called whether or not this follow started the watcher.
-    if no_card_is_up() {
-        crate::commands::permissions::release_permissions_monitoring(ours);
+    release_watcher_if_no_card_left();
+}
+
+/// Hand the watcher back, but only once no card needs it.
+///
+/// A newer card that replaced this one cancelled our token, so we can arrive
+/// here while it is mid-ask; stopping its watcher would leave *it* unable to
+/// leave, which is the same bug one card along. When the lock cannot be read we
+/// keep the watcher: a spare poll loop is cheaper than a card that cannot go
+/// away.
+///
+/// Safe to call more than once. The flag is taken with a swap, so only the
+/// first call after a card started the watcher reports ownership, and
+/// `stop_monitoring_now` is itself idempotent. `release` also honours a stop
+/// somebody else asked for and was refused while a card was up, which is why it
+/// is called whether or not the coach started the watcher.
+fn release_watcher_if_no_card_left() {
+    if !no_card_is_up() {
+        return;
     }
+    let started_by_a_card = COACH_STARTED_WATCHER.swap(false, Ordering::SeqCst);
+    crate::commands::permissions::release_permissions_monitoring(started_by_a_card);
 }
 
 /// Does a coaching card still need the permission watcher running?
@@ -1132,6 +1170,19 @@ mod tests {
             "the follow task kept running during the receipt, so a tick could move or hide the card"
         );
 
+        // The card is still registered for the receipt, so the watcher is still
+        // owed. This is the leak: the follow task has already exited (its token
+        // was just cancelled) and a release driven by "the task ended" would
+        // either fire here, stranding the receipt, or drop the task-local
+        // ownership and never fire at all.
+        COACH_STARTED_WATCHER.store(true, Ordering::SeqCst);
+        release_watcher_if_no_card_left();
+        assert!(
+            COACH_STARTED_WATCHER.load(Ordering::SeqCst),
+            "ownership of the watcher was dropped while a card was still up, so \
+             the 1s permission poll would run for the life of the process"
+        );
+
         // A second ask lands inside the receipt's beat and replaces the card.
         let (second, second_token) = register(pane).expect("the registry took the second card");
         assert_ne!(second, first, "an id was reused");
@@ -1153,6 +1204,15 @@ mod tests {
             "the new card's follow was stopped by the old timer"
         );
 
+        // Handover does not spend it either. The replaced card's follow started
+        // the watcher; the new card's follow found one already running and so
+        // reported starting nothing. Ownership belongs to neither task.
+        release_watcher_if_no_card_left();
+        assert!(
+            COACH_STARTED_WATCHER.load(Ordering::SeqCst),
+            "a second ask inherited the watcher and lost the record of who started it"
+        );
+
         // The second card's own teardown does take it down.
         assert!(forget(second));
         assert!(second_token.is_cancelled());
@@ -1171,6 +1231,20 @@ mod tests {
             !a_card_needs_the_watcher(),
             "nothing is up, so a deferred stop must now be allowed through"
         );
+
+        // Now, and only now, the watcher is handed back. Driven by the last card
+        // going away rather than by a task ending, which is the whole point: on
+        // a grant the receipt's timer gets here long after the follow exited.
+        release_watcher_if_no_card_left();
+        assert!(
+            !COACH_STARTED_WATCHER.load(Ordering::SeqCst),
+            "the last card went away and nothing handed the permission watcher back"
+        );
+
+        // And it is safe to arrive twice, which happens whenever the follow task
+        // and the card's teardown both reach it.
+        release_watcher_if_no_card_left();
+        assert!(!COACH_STARTED_WATCHER.load(Ordering::SeqCst));
     }
 
     /// A source check rather than a behaviour one, deliberately: arming the
