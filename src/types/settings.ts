@@ -47,6 +47,18 @@ export interface ProviderSettings {
    * default. Off runs the CLI with --strict-mcp-config (LAC-4056).
    */
   load_account_mcp?: boolean;
+  /** Where the Local model provider is served (base URL ending in /v1). */
+  endpoint?: string;
+}
+
+/** What the backend found at the Local model endpoint. */
+export interface LocalModelStatus {
+  endpoint: string;
+  /** ready: serves a chat model. empty: answers, serves none. unreachable: no usable answer. */
+  state: "ready" | "empty" | "unreachable";
+  models: string[];
+  /** The model Juno will run, empty when there is none. */
+  model: string;
 }
 
 export interface ToolConfig {
