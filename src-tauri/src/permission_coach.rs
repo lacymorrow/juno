@@ -84,6 +84,18 @@ const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 /// never arrived is worse than no card.
 const WAIT_FOR_SETTINGS: Duration = Duration::from_secs(8);
 
+/// How many consecutive ticks may find no System Settings window before the
+/// card decides they closed it.
+///
+/// Not one. The window list can come back without System Settings in it while
+/// the window is still open: switching panes, moving between Spaces, or a
+/// moment while it is being dragged. At one tick of tolerance a single such
+/// read ended the coaching for good, 250ms in, with the window still on screen
+/// and the switch still unflipped. Three ticks is 750ms of absence, which is
+/// far longer than any of those and far shorter than a person closing a window
+/// and noticing a card is still up.
+const MISSES_BEFORE_GONE: u32 = 3;
+
 /// How long a card may stay up at all. Somebody who walked away mid-task does
 /// not come back to Juno still pointing at a window.
 const UP_FOR_AT_MOST: Duration = Duration::from_secs(120);
@@ -592,6 +604,7 @@ fn no_card_is_up() -> bool {
 async fn follow_until_done(app: &AppHandle, id: u64, token: CancellationToken) {
     let started = Instant::now();
     let mut ever_found = false;
+    let mut misses: u32 = 0;
     let mut interval = tokio::time::interval(FOLLOW_EVERY);
 
     loop {
@@ -609,6 +622,7 @@ async fn follow_until_done(app: &AppHandle, id: u64, token: CancellationToken) {
         match settings_window().await {
             Some(settings) => {
                 ever_found = true;
+                misses = 0;
                 if let Err(e) = show_beside(app, id, settings) {
                     warn!("Could not place the coaching card: {}", e);
                 }
@@ -616,9 +630,20 @@ async fn follow_until_done(app: &AppHandle, id: u64, token: CancellationToken) {
             None if ever_found => {
                 // They closed System Settings. Whether or not they flipped the
                 // switch, they are done being coached.
-                info!("System Settings has gone; putting the coaching card away");
-                put_away(app, id);
-                return;
+                //
+                // Only once it has been absent for several ticks running: one
+                // read with no System Settings window in it does not mean the
+                // window is gone (see `MISSES_BEFORE_GONE`).
+                misses += 1;
+                if misses >= MISSES_BEFORE_GONE {
+                    info!("System Settings has gone; putting the coaching card away");
+                    put_away(app, id);
+                    return;
+                }
+                debug!(
+                    "System Settings was not in the window list ({} of {}); keeping the card",
+                    misses, MISSES_BEFORE_GONE
+                );
             }
             None => {
                 if started.elapsed() > WAIT_FOR_SETTINGS {
