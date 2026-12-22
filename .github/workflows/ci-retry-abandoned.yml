@@ -55,7 +55,10 @@ jobs:
           echo "$verdict"
           case "$verdict" in
             "retry "*)
-              gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }"
+              # GitHub can reject a re-run for a few seconds after a run
+              # completes; one short retry, then the step fails visibly.
+              gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }" ||
+                { sleep 15; gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }"; }
               echo "::notice::re-ran abandoned rust-macos (attempt $RUN_ATTEMPT of $MAX_ATTEMPTS used)"
               ;;
           esac
