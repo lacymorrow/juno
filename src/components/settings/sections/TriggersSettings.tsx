@@ -1134,25 +1134,30 @@ function TriggerSentence({
                 works too.
               </p>
             )}
-            <span
-              className={cn(
-                "ml-auto flex shrink-0 items-center gap-1.5 text-[11px]",
-                alwaysListening ? "text-[#34C759]" : "text-muted-foreground",
-              )}
-            >
+            {/* A draft is not saved, so nothing is listening for it yet. */}
+            {key !== DRAFT_ID && (
               <span
                 className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  alwaysListening ? "bg-[#34C759]" : "bg-muted-foreground/50",
+                  "ml-auto flex shrink-0 items-center gap-1.5 text-[11px]",
+                  alwaysListening ? "text-[#34C759]" : "text-muted-foreground",
                 )}
-              />
-              {alwaysListening ? "Listening" : "Needs mic + always-listening"}
-            </span>
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    alwaysListening ? "bg-[#34C759]" : "bg-muted-foreground/50",
+                  )}
+                />
+                {alwaysListening ? "Listening" : "Needs mic + always-listening"}
+              </span>
+            )}
           </div>
-          <p className="text-[11px] leading-snug text-muted-foreground">
-            Experimental. Juno can miss the phrase, and the microphone stays
-            on while this row is on.
-          </p>
+          {key !== DRAFT_ID && (
+            <p className="text-[11px] leading-snug text-muted-foreground">
+              Experimental. Juno can miss the phrase, and the microphone stays
+              on while this row is on.
+            </p>
+          )}
         </div>
       )}
 
