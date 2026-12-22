@@ -213,8 +213,9 @@ pub fn plan_from_classification(
 ///
 /// It is not free, which is the part worth knowing before copying this
 /// pattern: it narrows who may hold the Classifier role. Forced tool use is
-/// rejected by Opus 5.5, Sonnet 5.5, Fable 5.2, Mythos 5.2, Fable 5.1 and
-/// Mythos 5.1. `{"type": "disabled"}` is rejected by all of those **and** by
+/// rejected by Opus 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5, Fable 5.2,
+/// Mythos 5.2, Fable 5.1 and Mythos 5.1. `{"type": "disabled"}` is rejected
+/// by all of those **and** by
 /// Fable 5, Mythos 5 and Mythos Preview. So the second gate is strictly
 /// tighter than the first, `claude-fable-5` is the row that proves they
 /// differ, and
@@ -603,22 +604,26 @@ mod tests {
         //
         // Two constraints gate the role now, and they are not the same set.
         // The request also sends `thinking: {"type": "disabled"}`. Per the
-        // live Thinking page configuration table (read 2026-11-16, LAC-8375),
-        // Opus 5.5, Sonnet 5.5 and the whole Fable and Mythos line all answer
-        // that with a 400 — Sonnet 5.5's lowest setting is `"between_tools"`
-        // instead. So the second gate excludes more than the first does, and
+        // live thinking/turn-off Availability table (re-read 2026-12-22,
+        // LAC-10591: Opus 5, Haiku 5.5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
+        // Sonnet 5, Sonnet 4.6 and Haiku 4.5 are the whole accept list), Opus
+        // 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5 and the whole Fable and Mythos
+        // line all answer that with a 400 — the 5.5/5.6 Sonnets' lowest setting
+        // is `"between_tools"` instead. So the second gate excludes more
+        // than the first does, and
         // `claude-fable-5` is the row that proves they differ: it accepts
         // forced `tool_choice`, clearing gate one, and rejects `"disabled"`,
         // failing gate two. A future move of this role has to check both,
         // against that table rather than against this comment (LAC-8408).
         assert_eq!(classifier, model_ids::CLAUDE_HAIKU_5_5);
-        assert_eq!(chat, model_ids::CLAUDE_SONNET_5_5);
+        assert_eq!(chat, model_ids::CLAUDE_SONNET_5_6);
     }
 
     /// `build_classifier_request` sends `thinking: {"type": "disabled"}`
     /// unconditionally, so the Classifier role may only be held by a model the
-    /// live docs document as accepting that value. Opus 5.5, Sonnet 5.5 and the
-    /// whole Fable and Mythos line answer it with a 400, and
+    /// live docs document as accepting that value. Opus 5.6, Sonnet 5.6, Opus
+    /// 5.5, Sonnet 5.5 and the whole Fable and Mythos line answer it with a
+    /// 400, and
     /// `plan_from_classification` maps every error to `None`, which is
     /// indistinguishable from "routing is switched off" — so getting this wrong
     /// kills routing silently on every query while still paying for the call.
