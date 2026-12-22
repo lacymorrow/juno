@@ -1291,15 +1291,20 @@ mod tests {
         // would match itself and the test would pass with the real call
         // deleted — the exact thing it is here to catch.
         let source = include_str!("permission_coach.rs");
+        // Each needle pins that the call is *there*, never what its argument is
+        // spelled. Ownership moved from a task-local `ours` to a module-level
+        // flag in b7640a6f — the fix for the leak this very test guards — and a
+        // needle reading `(ours)` went red for it. A test that fails when its
+        // own bug is fixed costs a CI cycle to disprove and teaches nothing.
         assert!(
-            source.contains(concat!("ensure_permissions", "_monitoring(&app)")),
+            source.contains(concat!("ensure_permissions", "_monitoring(")),
             "the follow no longer arms permission monitoring, so a card raised \
              outside PermissionsFlow or Onboarding can never leave on the grant"
         );
         assert!(
-            source.contains(concat!("release_permissions", "_monitoring(ours)")),
-            "the follow arms monitoring and never hands it back, so one coaching \
-             card leaves a 1s native permission poll running for the life of the app"
+            source.contains(concat!("release_permissions", "_monitoring(")),
+            "nothing hands the permission watcher back, so one coaching card \
+             leaves a 1s native permission poll running for the life of the app"
         );
         assert!(
             source.contains(concat!("pub(crate) fn ", "a_card_needs_the_watcher")),
