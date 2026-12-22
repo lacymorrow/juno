@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.356] - 2026-12-22
+
+### Added
+
+- **models:** Opus 5.6 and Sonnet 5.6 (LAC-10591) (#1294) (77e0c16d)
+
+### Fixed
+
+- **juno-build:** say when GitHub never gave the build a runner, and ask again (LAC-10636) (#1296) (e5b343d3)
+
 ## [0.8.355] - 2026-12-20
 
 ### Fixed
@@ -2349,7 +2359,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.355...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.356...HEAD
+[0.8.356]: https://github.com/lacymorrow/juno/compare/cua-v0.8.355...v0.8.356
 [0.8.355]: https://github.com/lacymorrow/juno/compare/cua-v0.8.354...v0.8.355
 [0.8.354]: https://github.com/lacymorrow/juno/compare/cua-v0.8.353...v0.8.354
 [0.8.353]: https://github.com/lacymorrow/juno/compare/cua-v0.8.352...v0.8.353
