@@ -72,9 +72,12 @@ pub async fn set_gravity_wells_enabled(
         tracing::warn!("[Bar] Could not announce the gravity wells switch: {e}");
     }
     tracing::info!("[Bar] gravity wells {}", if enabled { "on" } else { "off" });
-    store
-        .save()
-        .map_err(|e| format!("Failed to save settings store: {e}"))
+    store.save().map_err(|e| {
+        // Logged as well as returned: someone flipping this from the console
+        // may not read the error, and it means the change is lost at relaunch.
+        tracing::warn!("[Bar] gravity wells switch not saved, lost at relaunch: {e}");
+        format!("Failed to save settings store: {e}")
+    })
 }
 
 #[cfg(test)]
