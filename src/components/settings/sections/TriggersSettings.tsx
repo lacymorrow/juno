@@ -1085,12 +1085,16 @@ function TriggerSentence({
           {/* How it ends, generated from the gesture, so this line can only
               ever describe the row it sits in. */}
           <span className="text-[12px] text-muted-foreground">
-            {GESTURE_ENDING[trigger.gesture]}
+            {isVoice && key === DRAFT_ID
+              ? "Press Return to save."
+              : GESTURE_ENDING[trigger.gesture]}
           </span>
         </div>
 
         <Switch
           checked={trigger.enabled}
+          // An unsaved Say draft is not armed yet: dim the switch until Return saves it.
+          disabled={isVoice && key === DRAFT_ID}
           onCheckedChange={(checked) =>
             onPatch(key, { enabled: checked }, { immediate: true })
           }

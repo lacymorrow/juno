@@ -87,6 +87,24 @@ describe("a new row is a draft until it is finished", () => {
     );
   });
 
+  it("a Say draft says Return saves it, and the hint goes once it is saved", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: /Add wake phrase/ }));
+    const input = await screen.findByLabelText("Wake phrase");
+    expect(screen.getByText("Press Return to save.")).toBeTruthy();
+    const draftSwitch = screen.getByRole("switch", { name: /^Enable Say/ });
+    expect((draftSwitch as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(input, { target: { value: "computer" } });
+    expect(screen.getByText("Press Return to save.")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByText("Press Return to save.")).toBeNull());
+    expect(
+      (screen.getByRole("switch", { name: /^Enable Say/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
   it("deleting a wake phrase draft saves nothing", async () => {
     await mount();
     fireEvent.click(screen.getByRole("button", { name: /Add wake phrase/ }));
