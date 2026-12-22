@@ -36,11 +36,12 @@
  * `dock=corner` (bottom-right) or `dock=top-left` to show its page curl, and
  * `dock=bottom`, `dock=left` or `dock=right` for a notch on that edge.
  *
- * `permission=microphone|accessibility|automation_safari|automation_system_events`
- * stages Juno reaching for a permission
- * it does not have: the ask is recorded and then announced, as
+ * `permission=<capability key>` stages Juno reaching for a permission it does
+ * not have: the ask is recorded and then announced, as
  * `permission_gate::ask_inner` does both. Any look that can draw the card
- * should end up showing it; the ones that cannot are LAC-7208.
+ * should end up showing it; the ones that cannot are LAC-7208. The keys are
+ * `microphone`, `accessibility`, `automation_safari` and
+ * `automation_system_events`.
  *
  * The Island also takes `demo=hover` (the pointer over the capsule; with
  * `tip=<control>` the native forwarded hover rests on that control, e.g.
@@ -237,7 +238,7 @@ const PERMISSION_ASKS: Record<string, Record<string, unknown>> = {
   // Unlike the two above, these are transcribed *exactly*: the capture's claim
   // is that this copy and this button reach the screen, so a drifted
   // transcript would be a picture of copy the app does not ship.
-  // `automation_copy_matches_the_backend` pins both against permission_gate.rs.
+  // `src/test/automation-card-copy.test.ts` pins both against the Rust.
   automation_safari: {
     permission: "automation_safari",
     action: "read the page you are looking at in Safari",

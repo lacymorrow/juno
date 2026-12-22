@@ -51,6 +51,7 @@ const previewAsk = (key: string) => {
   };
   return {
     permission: field("permission"),
+    action: field("action"),
     title: field("title"),
     detail: field("detail"),
     primary_action: field("primary_action"),
@@ -61,6 +62,8 @@ const previewAsk = (key: string) => {
 describe("the Automation card's copy", () => {
   const gate = joinRustContinuations(read("src-tauri/src/permission_gate.rs"));
   const automation = joinRustContinuations(read("src-tauri/src/platform/automation.rs"));
+  // The call sites, so each staged `action` can be shown to be a real one.
+  const safari = joinRustContinuations(read("src-tauri/src/agent/tools/safari_tools.rs"));
 
   // Tripwires. Every assertion below is a substring search, and a substring
   // search against an empty or unparsed haystack is the classic gate that
@@ -68,6 +71,7 @@ describe("the Automation card's copy", () => {
   it("read both Rust modules, and resolved their continuations", () => {
     expect(gate.length).toBeGreaterThan(5000);
     expect(automation.length).toBeGreaterThan(1000);
+    expect(safari.length).toBeGreaterThan(5000);
     // If continuations stopped being resolved, a known multi-line literal
     // would still be split and this would fail.
     expect(gate).toContain("It is one switch in System Settings");
@@ -80,24 +84,36 @@ describe("the Automation card's copy", () => {
   });
 
   /**
-   * `what_it_unlocks`'s own body, and nothing else in the file.
+   * One function's body, and nothing else in the file.
    *
-   * Scoping this is load-bearing, not tidiness. `AutomationTarget` has several
+   * Scoping is load-bearing here, not tidiness. `AutomationTarget` has several
    * `match self` blocks whose arms are shaped identically — one of them maps
    * the same variants to bundle ids — so a file-wide search for
    * `Self::SystemEvents => "..."` silently returns `com.apple.systemevents`
    * and pins the card's title to a bundle id. That is what this test did on
-   * its first run, and it is why the assertion below composes an expected
-   * title instead of merely checking that some string is present.
+   * its first run, and it is why the assertions below compose an expected
+   * value instead of merely checking that some string is present somewhere.
+   *
+   * `end` assumes rustfmt's 4-space indent: a method's closing brace is the
+   * first `\n    }` after it. A nested block or a re-indent would truncate the
+   * window rather than widen it, and a truncated window fails the "exactly
+   * two arms" and "exactly N variants" assertions loudly. Failing narrow is
+   * the safe direction; a window that grows is the one that lies.
    */
-  const unlocksBody = (() => {
-    const start = automation.indexOf("pub fn what_it_unlocks");
-    if (start === -1) throw new Error("what_it_unlocks is gone from automation.rs");
-    const after = automation.slice(start);
+  const fnBody = (src: string, signature: string) => {
+    const start = src.indexOf(signature);
+    if (start === -1) throw new Error(`${signature} is gone`);
+    const after = src.slice(start);
     const end = after.indexOf("\n    }");
-    if (end === -1) throw new Error("could not find the end of what_it_unlocks");
+    if (end === -1) throw new Error(`could not find the end of ${signature}`);
     return after.slice(0, end);
-  })();
+  };
+
+  const unlocksBody = fnBody(automation, "pub fn what_it_unlocks");
+  // Same reasoning for `detail`: the sentences below are long, but a bare
+  // `gate.toContain(...)` would also pass if one of them only appeared in a
+  // comment or a test further down the file.
+  const detailBody = fnBody(gate, "pub fn detail");
 
   const unlocks = (variant: "SystemEvents" | "Safari") => {
     const m = new RegExp(`Self::${variant} => "([^"]+)"`).exec(unlocksBody);
@@ -131,9 +147,16 @@ describe("the Automation card's copy", () => {
     // Title, composed as Rust composes it.
     expect(ask.title).toBe(TITLE_TEMPLATE.replace("{}", unlocks(variant)));
 
-    // Detail, verbatim out of the gate.
+    // Detail, verbatim out of `Capability::detail` itself — not merely
+    // somewhere in the file.
     expect(ask.detail.length).toBeGreaterThan(80);
-    expect(gate).toContain(ask.detail);
+    expect(detailBody).toContain(ask.detail);
+
+    // The reason the ask carries. Never rendered by `PermissionNotice`, so it
+    // cannot drift visibly — it is pinned because that is the point: it
+    // proves the staged payload is one a real call site actually makes,
+    // rather than a plausible-looking invention that happens to render well.
+    expect(safari).toContain(`"${ask.action}"`);
 
     // The button. Automation is the one capability with nothing in System
     // Settings to open, so it must be the Allow-Automation branch and not the
