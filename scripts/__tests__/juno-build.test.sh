@@ -89,6 +89,22 @@ annotation_for() {
   env PATH="$stub/bin:$PATH" STUB="$stub" JB_SCRIPT="$PWD/$script" "$stub/driver" "$1"
 }
 
+# Fixture paths are keyed by the API path the script actually requests, so they
+# have to use the script's own `repo`, not a copy of it. Hardcoding
+# `lacymorrow/juno` here would make every case fail confusingly the day that
+# changes. Read it out of the script the same way the driver does.
+cat > "$stub/repo-probe" <<'PRB'
+#!/usr/bin/env bash
+set -uo pipefail
+JUNO_BUILD_LIB=1 source "$JB_SCRIPT" >/dev/null 2>&1
+printf '%s' "${repo:-}"
+PRB
+chmod +x "$stub/repo-probe"
+repo=$(env PATH="$stub/bin:$PATH" STUB="$stub" JB_SCRIPT="$PWD/$script" "$stub/repo-probe")
+# Tripwire: an empty read would turn every fixture path into `repos//...`, which
+# no case would match, and all nine would fail for a reason none of them names.
+[[ -n "$repo" ]] || { echo "could not read \$repo from $script" >&2; exit 1; }
+
 jobs_json() { # jobs_json <id:conclusion> ...
   local out="" j id concl
   for j in "$@"; do
@@ -114,8 +130,8 @@ echo "juno-build: not_acquired_annotation"
 # 1. The real starvation, as seen on run 51095399624. GitHub attaches the
 #    capacity notice alongside it, so the acquisition sentence is not first.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/1/jobs" "$(jobs_json 11:cancelled)"
-fixture "repos/lacymorrow/juno/check-runs/11/annotations" "$(annotations_json "$CAPACITY" "$NOT_ACQUIRED")"
+fixture "repos/$repo/actions/runs/1/jobs" "$(jobs_json 11:cancelled)"
+fixture "repos/$repo/check-runs/11/annotations" "$(annotations_json "$CAPACITY" "$NOT_ACQUIRED")"
 got=$(annotation_for 1 || true)
 is "a starved run returns the acquisition sentence" "$got" "$NOT_ACQUIRED"
 asked "  and it got there by reading the annotation" "check-runs/11/annotations"
@@ -125,8 +141,8 @@ asked "  and it got there by reading the annotation" "check-runs/11/annotations"
 #    Matching the shape, or the capacity notice, re-dispatches a build somebody
 #    deliberately stopped.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/2/jobs" "$(jobs_json 22:cancelled)"
-fixture "repos/lacymorrow/juno/check-runs/22/annotations" "$(annotations_json "$CANCELED" "$CAPACITY")"
+fixture "repos/$repo/actions/runs/2/jobs" "$(jobs_json 22:cancelled)"
+fixture "repos/$repo/check-runs/22/annotations" "$(annotations_json "$CANCELED" "$CAPACITY")"
 got=$(annotation_for 2 || true)
 is_empty "a hand-cancelled run returns nothing, despite the same shape" "$got"
 asked "  and that verdict was read, not assumed" "check-runs/22/annotations"
@@ -134,8 +150,8 @@ asked "  and that verdict was read, not assumed" "check-runs/22/annotations"
 # 3. The capacity notice alone is not starvation. It is advisory and appears on
 #    healthy slow builds.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/3/jobs" "$(jobs_json 33:failure)"
-fixture "repos/lacymorrow/juno/check-runs/33/annotations" "$(annotations_json "$CAPACITY")"
+fixture "repos/$repo/actions/runs/3/jobs" "$(jobs_json 33:failure)"
+fixture "repos/$repo/check-runs/33/annotations" "$(annotations_json "$CAPACITY")"
 got=$(annotation_for 3 || true)
 is_empty "the macOS capacity notice alone is not starvation" "$got"
 
@@ -143,8 +159,8 @@ is_empty "the macOS capacity notice alone is not starvation" "$got"
 #    acquisition sentence here on purpose: if the conclusion filter stopped
 #    working, this case would start passing the sentence through.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/4/jobs" "$(jobs_json 44:skipped)"
-fixture "repos/lacymorrow/juno/check-runs/44/annotations" "$(annotations_json "$NOT_ACQUIRED")"
+fixture "repos/$repo/actions/runs/4/jobs" "$(jobs_json 44:skipped)"
+fixture "repos/$repo/check-runs/44/annotations" "$(annotations_json "$NOT_ACQUIRED")"
 got=$(annotation_for 4 || true)
 is_empty "a skipped job is excluded even carrying the sentence" "$got"
 unasked "  and is not even asked about" "check-runs/44/annotations"
@@ -152,26 +168,40 @@ unasked "  and is not even asked about" "check-runs/44/annotations"
 # 5. Several jobs, the starved one last. Proves the loop keeps going instead of
 #    deciding on the first job it sees.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/5/jobs" "$(jobs_json 51:failure 52:cancelled)"
-fixture "repos/lacymorrow/juno/check-runs/51/annotations" "$(annotations_json 'Process completed with exit code 1.')"
-fixture "repos/lacymorrow/juno/check-runs/52/annotations" "$(annotations_json "$NOT_ACQUIRED")"
+fixture "repos/$repo/actions/runs/5/jobs" "$(jobs_json 51:failure 52:cancelled)"
+fixture "repos/$repo/check-runs/51/annotations" "$(annotations_json 'Process completed with exit code 1.')"
+fixture "repos/$repo/check-runs/52/annotations" "$(annotations_json "$NOT_ACQUIRED")"
 got=$(annotation_for 5 || true)
 is "a later job's annotation is still found" "$got" "$NOT_ACQUIRED"
 
 # 6. GitHub has changed this sentence's casing before; the match is
 #    deliberately case-insensitive.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/6/jobs" "$(jobs_json 66:cancelled)"
-fixture "repos/lacymorrow/juno/check-runs/66/annotations" \
+fixture "repos/$repo/actions/runs/6/jobs" "$(jobs_json 66:cancelled)"
+fixture "repos/$repo/check-runs/66/annotations" \
   "$(annotations_json 'The job was NOT ACQUIRED by Runner of type hosted')"
 got=$(annotation_for 6 || true)
 is_set "the match ignores case" "$got"
+
+# 6b. The match is anchored on `job was not acquired by Runner`, not the looser
+#     `not acquired by Runner`. This message is synthetic - GitHub has not been
+#     observed emitting it - but without this case the anchor is untested, and
+#     dropping it back to the loose phrase would still pass every case above.
+#     The cost of a false positive here is one extra dispatch, not a wrong
+#     build, which is why the anchor is the whole guard and not a hard filter.
+reset
+fixture "repos/$repo/actions/runs/61/jobs" "$(jobs_json 611:cancelled)"
+fixture "repos/$repo/check-runs/611/annotations" \
+  "$(annotations_json 'This workflow was not acquired by Runner administrators for review.')"
+got=$(annotation_for 61 || true)
+is_empty "a loose 'not acquired by Runner' mention is not starvation" "$got"
+asked "  and that verdict was read, not assumed" "check-runs/611/annotations"
 
 # 7. An unreadable annotations endpoint must fail CLOSED and still return 0.
 #    Returning non-zero would abort the caller under `set -e`; inventing a
 #    diagnosis would blame GitHub for a real build failure.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/7/jobs" "$(jobs_json 77:cancelled)"
+fixture "repos/$repo/actions/runs/7/jobs" "$(jobs_json 77:cancelled)"
 # no annotations fixture: the stub exits 22 with an error body, as gh does
 if got=$(annotation_for 7); then
   is_empty "an unreadable annotation returns nothing, exit 0" "$got"
@@ -193,7 +223,7 @@ fi
 #    edit that leaves a non-zero status here kills the script on the one path
 #    that was trying to explain why the build failed.
 reset
-fixture "repos/lacymorrow/juno/actions/runs/9/jobs" '{"total_count":0,"jobs":[]}'
+fixture "repos/$repo/actions/runs/9/jobs" '{"total_count":0,"jobs":[]}'
 if got=$(annotation_for 9); then
   is_empty "a run with no jobs returns nothing, exit 0" "$got"
 else

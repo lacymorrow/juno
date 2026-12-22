@@ -145,12 +145,18 @@ fetch_release() {
 # `skipped` is excluded because it never wanted a runner, and a missing or
 # unreadable annotation prints nothing, so an API hiccup falls through to the
 # ordinary error path rather than inventing a diagnosis.
+#
+# The match is anchored on `job was not acquired by Runner` rather than the
+# looser `not acquired by Runner`, which would also fire on some future message
+# that merely mentions a runner not being acquired (a self-hosted pool notice,
+# say). Case-insensitive because GitHub has changed this sentence's casing
+# before.
 not_acquired_annotation() {
   local id="$1" job note
   while read -r job; do
     [[ -n "$job" ]] || continue
     note=$(gh api "repos/$repo/check-runs/$job/annotations" \
-      --jq 'map(select(.message | test("not acquired by Runner"; "i")) | .message) | first // empty' \
+      --jq 'map(select(.message | test("job was not acquired by Runner"; "i")) | .message) | first // empty' \
       2>/dev/null) || continue
     if [[ -n "$note" ]]; then
       printf '%s\n' "$note"
