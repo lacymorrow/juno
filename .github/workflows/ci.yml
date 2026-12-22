@@ -469,10 +469,20 @@ jobs:
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
             scripts/dictation-score.sh \
-            scripts/juno-build.sh
+            scripts/juno-build.sh \
+            scripts/__tests__/juno-build.test.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh
+
+      # `juno-build` tells a tester why a branch build died. GitHub concludes a
+      # starved macOS job as `cancelled` with no runner and no steps, which is
+      # byte-identical to one cancelled by hand, so the only discriminator is a
+      # sentence in the check-run annotation. Reading it wrong in the permissive
+      # direction re-dispatches a build somebody meant to stop (LAC-10636).
+      # Exercised here against a stubbed gh, since the shape is GitHub's.
+      - name: Diagnose a starved branch build against stubbed gh
+        run: scripts/__tests__/juno-build.test.sh
 
       # The release notarizes a DMG exactly once, and a lost verdict costs a
       # 50-minute build (LAC-6333). The re-poll that recovers it is exercised

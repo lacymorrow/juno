@@ -254,7 +254,7 @@ build_branch() {
       fi
 
       say ""
-      say "The build ended with: $build_conclusion. Last lines of the failing step:"
+      say "The build ended with: ${build_conclusion:-unknown}. Last lines of the failing step:"
       gh run view "$run" --repo "$repo" --log-failed 2>/dev/null | tail -30 >&2 || true
       die "full log: https://github.com/$repo/actions/runs/$run"
     done
@@ -270,21 +270,27 @@ build_branch() {
 }
 
 # ---------------------------------------------------------------- main
-if [[ "${args[0]:-}" == "promote" ]]; then
-  promote "${args[1]:-}"
-  exit 0
-fi
+# `JUNO_BUILD_LIB=1 source scripts/juno-build.sh` defines the functions and does
+# nothing else, so a test can call one of them against a stubbed `gh`. That is
+# how scripts/__tests__/juno-build.test.sh exercises not_acquired_annotation,
+# whose job is to read a shape of GitHub's API that nothing here controls.
+if [[ -z "${JUNO_BUILD_LIB:-}" ]]; then
+  if [[ "${args[0]:-}" == "promote" ]]; then
+    promote "${args[1]:-}"
+    exit 0
+  fi
 
-target="${args[0]:-}"
-if [[ -z "$target" ]]; then
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-    || die "run this inside a Juno checkout, or name a branch or tag"
-  target=$(git rev-parse --abbrev-ref HEAD)
-  [[ "$target" != "HEAD" ]] || die "detached HEAD; name a branch or tag"
-fi
+  target="${args[0]:-}"
+  if [[ -z "$target" ]]; then
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+      || die "run this inside a Juno checkout, or name a branch or tag"
+    target=$(git rev-parse --abbrev-ref HEAD)
+    [[ "$target" != "HEAD" ]] || die "detached HEAD; name a branch or tag"
+  fi
 
-if is_release "$target"; then
-  fetch_release "$target"
-else
-  build_branch "$target"
+  if is_release "$target"; then
+    fetch_release "$target"
+  else
+    build_branch "$target"
+  fi
 fi
