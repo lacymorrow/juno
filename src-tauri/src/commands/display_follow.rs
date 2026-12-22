@@ -14,6 +14,28 @@
 //! takes effect at once.
 
 use crate::settings::manager::SettingsManager;
+use crate::settings::FloatingBarSettings;
+
+/// The one change the setter makes. Its own function so a test can hold the
+/// "writes only this field" promise to account.
+fn apply_follow(bar: &mut FloatingBarSettings, enabled: bool) {
+    bar.follow_cursor_display = enabled;
+}
+
+/// What the follower should be after a write, which is what the store now
+/// holds. `update_floating_bar_settings` saves first and announces after, so
+/// an error can mean "saved, announcement failed" as well as "not saved":
+/// on any error the value is read back rather than guessed. `None` when even
+/// that read fails, and then the follower is left as it was.
+fn follower_after_write(
+    written: Result<bool, String>,
+    read_back: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    match written {
+        Ok(saved) => Some(saved),
+        Err(_) => read_back(),
+    }
+}
 
 /// Whether the bar follows the cursor between displays.
 #[tauri::command]
@@ -34,22 +56,82 @@ pub async fn set_follow_cursor_display_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     let manager = SettingsManager::new(app_handle)?;
-    manager
-        .update_floating_bar_settings(|bar| bar.follow_cursor_display = enabled)
-        .await?;
-    #[cfg(target_os = "macos")]
-    crate::platform::cursor_follow::set_enabled(enabled);
-    tracing::info!(
-        "[Bar] display follow {}",
-        if enabled { "on" } else { "off" }
+    let written = manager
+        .update_floating_bar_settings(|bar| apply_follow(bar, enabled))
+        .await;
+    let stored = match &written {
+        Ok(_) => None,
+        Err(_) => manager
+            .get_floating_bar_settings()
+            .await
+            .ok()
+            .map(|bar| bar.follow_cursor_display),
+    };
+    let follower = follower_after_write(
+        written
+            .as_ref()
+            .map(|bar| bar.follow_cursor_display)
+            .map_err(Clone::clone),
+        || stored,
     );
-    Ok(())
+    if let Some(on) = follower {
+        #[cfg(target_os = "macos")]
+        crate::platform::cursor_follow::set_enabled(on);
+        tracing::info!("[Bar] display follow {}", if on { "on" } else { "off" });
+    }
+    written.map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_follow, follower_after_write};
     use crate::constants::settings::defaults;
     use crate::settings::FloatingBarSettings;
+
+    #[test]
+    fn the_setter_writes_only_its_own_field() {
+        let mut before = serde_json::to_value(FloatingBarSettings::default()).unwrap();
+        // Every other field set away from its default, so a write that reset
+        // one would show.
+        let mut bar: FloatingBarSettings = serde_json::from_value(before.clone()).unwrap();
+        bar.agent_cursor_color = "purple".into();
+        bar.show_glow_border = !bar.show_glow_border;
+        before = serde_json::to_value(&bar).unwrap();
+
+        apply_follow(&mut bar, false);
+        let mut after = serde_json::to_value(&bar).unwrap();
+        assert_eq!(
+            after["follow_cursor_display"],
+            serde_json::Value::Bool(false)
+        );
+        after["follow_cursor_display"] = before["follow_cursor_display"].clone();
+        assert_eq!(after, before, "only follow_cursor_display may change");
+    }
+
+    #[test]
+    fn the_follower_takes_the_saved_value() {
+        assert_eq!(
+            follower_after_write(Ok(false), || panic!("no read back needed")),
+            Some(false)
+        );
+        assert_eq!(follower_after_write(Ok(true), || None), Some(true));
+    }
+
+    #[test]
+    fn a_write_error_still_applies_what_the_store_holds() {
+        // Saved, then the announcement failed: the store says off, so off.
+        assert_eq!(
+            follower_after_write(Err("emit failed".into()), || Some(false)),
+            Some(false)
+        );
+        // Not saved: the store still says on, so the follower stays on.
+        assert_eq!(
+            follower_after_write(Err("save failed".into()), || Some(true)),
+            Some(true)
+        );
+        // Unreadable: leave the follower alone.
+        assert_eq!(follower_after_write(Err("x".into()), || None), None);
+    }
 
     /// Hiding the row must not change what anyone gets: on by default, and
     /// an install whose saved section predates the field reads it as on.

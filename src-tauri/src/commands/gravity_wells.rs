@@ -29,8 +29,14 @@ fn enabled_from(stored: Option<&Value>) -> bool {
         .unwrap_or(defaults::GRAVITY_WELLS_ENABLED)
 }
 
+/// What a reset announces: the key was deleted, so the bar is told the
+/// default. Read by `settings::reset::refresh_running_app`.
+pub(crate) fn reset_announcement() -> (&'static str, bool) {
+    (GRAVITY_WELLS_CHANGED, defaults::GRAVITY_WELLS_ENABLED)
+}
+
 /// What the store says about gravity wells.
-pub fn is_enabled(app: &tauri::AppHandle) -> bool {
+fn is_enabled(app: &tauri::AppHandle) -> bool {
     let store = app.store(SETTINGS_STORE_FILE).ok();
     let stored = store
         .as_ref()
@@ -72,6 +78,11 @@ mod tests {
     fn missing_key_keeps_todays_behaviour() {
         assert!(enabled_from(None));
         const { assert!(defaults::GRAVITY_WELLS_ENABLED) };
+    }
+
+    #[test]
+    fn a_reset_tells_the_bar_the_wells_are_back_on() {
+        assert_eq!(reset_announcement(), ("bar-gravity-wells-changed", true));
     }
 
     #[test]

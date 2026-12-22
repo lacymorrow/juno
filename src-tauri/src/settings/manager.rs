@@ -1105,6 +1105,16 @@ mod tests {
         );
     }
 
+    /// The hidden gravity wells switch lives beside the sections, so a reset
+    /// only puts it back on by deleting its key.
+    #[test]
+    fn reset_deletes_the_gravity_wells_switch() {
+        assert!(STANDALONE_FLAGS.contains(&store_keys::GRAVITY_WELLS_ENABLED));
+        // Display follow is a section field, so writing the default sections
+        // resets it; it must not be listed here.
+        assert!(!STANDALONE_FLAGS.contains(&"follow_cursor_display"));
+    }
+
     /// The flags a reset deletes sit beside the sections. One that was also a
     /// section would be deleted out from under the settings that own it.
     #[test]

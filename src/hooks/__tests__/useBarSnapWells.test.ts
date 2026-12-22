@@ -148,6 +148,7 @@ describe("gravity wells off (hidden setting)", () => {
 import { invoke } from "@tauri-apps/api/core";
 import {
   barRehomeSettled,
+  barSnapBusy,
   isBarDragging,
   rehomeDisplay,
   resetBarRehome,
@@ -1115,5 +1116,112 @@ describe("the hop keeps the chosen well on the non-steady path too", () => {
       unmount();
       listeners.clear();
     }
+  });
+});
+
+describe("gravity wells off: the rest of the gesture (hidden setting)", () => {
+  const shows = () => vi.mocked(emit).mock.calls.filter(([n]) => n === EVENTS.SNAP_WELLS_SHOW).length;
+  const hides = () => vi.mocked(emit).mock.calls.filter(([n]) => n === EVENTS.SNAP_WELLS_HIDE).length;
+  const persisted = () =>
+    vi.mocked(invoke).mock.calls.filter(([c]) => c === COMMANDS.BAR_SET_BAR_POSITION).map(([, a]) => a);
+
+  beforeEach(() => {
+    resetBarSnapState();
+    resetBarRehome();
+    resetSteady();
+    resetDockSlots();
+    resetGravityWells();
+    win.position = { x: 700, y: 400 };
+    win.setPosition.mockClear();
+    vi.mocked(emit).mockClear();
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async () => {});
+  });
+  afterEach(() => {
+    resetGravityWells();
+    resetSteady();
+    win.setPosition.mockImplementation(async () => {});
+  });
+
+  it("tears down cleanly when the indicator was never shown, and the next drag with wells on still shows and hides it", async () => {
+    setGravityWellsEnabled(false);
+    await armBarSnap({ x: 150, y: 20 });
+    expect(barSnapBusy()).toBe(true);
+    cursor = { x: 673, y: 331 };
+    await settleBarSnap();
+    expect(shows()).toBe(0);
+    // Nothing was shown, so nothing is hidden, and nothing is left armed.
+    expect(hides()).toBe(0);
+    expect(barSnapBusy()).toBe(false);
+    expect(isBarDragging()).toBe(false);
+
+    setGravityWellsEnabled(true);
+    await armBarSnap({ x: 150, y: 20 });
+    await settleBarSnap();
+    expect(shows()).toBe(1);
+    expect(hides()).toBe(1);
+    expect(barSnapBusy()).toBe(false);
+  });
+
+  it("loads the switch itself when nothing loaded it first", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED ? false : undefined,
+    );
+    await armBarSnap({ x: 150, y: 20 });
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith(COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED);
+    expect(shows()).toBe(0);
+    await settleBarSnap();
+  });
+
+  it("shows nothing when the drag ended while the switch was still loading", async () => {
+    let answer: (v: boolean) => void = () => {};
+    vi.mocked(invoke).mockImplementation((cmd) =>
+      cmd === COMMANDS.BAR_GET_GRAVITY_WELLS_ENABLED
+        ? new Promise((r) => {
+            answer = r as (v: boolean) => void;
+          })
+        : Promise.resolve(undefined),
+    );
+    const arming = armBarSnap({ x: 150, y: 20 });
+    await settleBarSnap();
+    answer(true);
+    await arming;
+    expect(shows()).toBe(0);
+  });
+
+  it("lands a steady look exactly under the cursor, measured from its footprint", async () => {
+    const docked = steadyLayout(wellForSlot({ fx: 0.5, fy: 1 }, 0, steadyWells(ONE, SPEC))!, ONE[0], SPEC);
+    registerSteady("floating-bar", SPEC);
+    setSteadyLayout("floating-bar", docked);
+    setGravityWellsEnabled(false);
+    // Pressed 44 x 38 points into the footprint, which sits inside a far
+    // larger window.
+    await armBarSnap({ x: docked.anchor.x + 44, y: docked.anchor.y + 38 });
+    cursor = { x: 600, y: 400 };
+    await settleBarSnap();
+    expect(persisted().at(-1)).toEqual({ x: 600 - 44, y: 400 - 38 });
+  });
+
+  it("pulls a bar left over an edge back on when its display changes, and leaves one fully on it alone", async () => {
+    setGravityWellsEnabled(false);
+    win.setPosition.mockImplementation(async (p: { x: number; y: number }) => {
+      win.position = { x: p.x, y: p.y };
+    });
+    renderHook(() => useBarDisplayFollow());
+    for (let i = 0; i < 100 && !listeners.has(EVENTS.BAR_DISPLAYS_CHANGED); i += 1) await tick(10);
+
+    // 300 x 200 window, its right 60 points past the display's edge (as if
+    // the resolution had just dropped), centre still on it.
+    win.position = { x: 1200, y: 300 };
+    fireEvent(EVENTS.BAR_DISPLAYS_CHANGED, { x: 100, y: 100, follow: false });
+    await barRehomeSettled();
+    expect(win.setPosition.mock.calls.at(-1)?.[0]).toMatchObject({ x: 1440 - 300, y: 300 });
+    expect(persisted().at(-1)).toEqual({ x: 1140, y: 300 });
+
+    win.setPosition.mockClear();
+    win.position = { x: 500, y: 300 };
+    fireEvent(EVENTS.BAR_DISPLAYS_CHANGED, { x: 100, y: 100, follow: false });
+    await barRehomeSettled();
+    expect(win.setPosition).not.toHaveBeenCalled();
   });
 });
