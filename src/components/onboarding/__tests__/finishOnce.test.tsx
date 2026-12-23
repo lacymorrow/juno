@@ -72,4 +72,35 @@ describe("finishing setup", () => {
 
     expect(onComplete).toHaveBeenCalledTimes(1);
   }, 15000);
+
+  // LAC-10718: onComplete closes the setup window, which destroys the webview
+  // this code runs in, so a restart invoke issued after it never ran. The mock
+  // cannot see a window die, so pin the contract instead: the restart path asks
+  // for completion WITHOUT the close, then issues the restart.
+  it("restarts without closing the window it is running in", async () => {
+    const order: string[] = [];
+    const onComplete = vi.fn(async (options?: { close?: boolean }) => {
+      order.push(options?.close === false ? "complete-no-close" : "complete-close");
+    });
+    const base = invoke.getMockImplementation();
+    invoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === COMMANDS.PERMISSIONS_AWAITING_RELAUNCH) return ["microphone"];
+      if (cmd === COMMANDS.PERMISSIONS_RESTART_AFTER_PERMISSIONS) {
+        order.push("restart");
+        return null;
+      }
+      return base ? base(cmd, args) : null;
+    });
+    render(<OnboardingFlow onComplete={onComplete} />);
+    const slow = { timeout: 5000 };
+
+    fireEvent.click(await screen.findByRole("button", { name: "Get Started" }, slow));
+    await screen.findByText("Pick how Juno looks", {}, slow);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Restart Juno/ }, slow));
+
+    await vi.waitFor(() => expect(order).toContain("restart"));
+    expect(order).toEqual(["complete-no-close", "restart"]);
+  }, 15000);
 });
+
