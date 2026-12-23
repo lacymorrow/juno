@@ -1,0 +1,15 @@
+# Fingerprints gitleaks' default `generic-api-key` rule matches on test
+# sentinels, not on secrets. Each is a deliberately fake, deliberately
+# secret-shaped string a test asserts is *redacted* before it reaches a log or
+# a forwarded payload (LAC-9338): the sentinel has to look real or the test
+# proves nothing.
+#
+# They are listed here because `gitleaks protect --staged` scans every staged
+# line, so a merge that stages the whole tree re-flags files nobody touched.
+# Fingerprints carry a line number, so an edit to one of these files stops
+# matching and the value is flagged again, which is the direction to fail in.
+src/lib/__tests__/logShape.test.ts:generic-api-key:12
+src/lib/__tests__/logShape.test.ts:generic-api-key:20
+src/lib/__tests__/forwardLogs.test.ts:generic-api-key:219
+src/lib/__tests__/forwardLogs.test.ts:generic-api-key:220
+src/lib/__tests__/forwardLogs.test.ts:generic-api-key:228
