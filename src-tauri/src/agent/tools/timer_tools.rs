@@ -384,10 +384,9 @@ impl TimerManager {
         for id in ids {
             if let Some(timer) = self.remove_timer(&id).await {
                 info!(
-                    "[TimerManager] Cancelled {} {} ({})",
+                    "[TimerManager] Cancelled {} {}",
                     timer.timer_type.label(),
-                    timer.id,
-                    timer.description
+                    timer.id
                 );
                 cancelled.push(timer);
             }
