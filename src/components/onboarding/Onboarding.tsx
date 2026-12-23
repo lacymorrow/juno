@@ -897,7 +897,8 @@ function PermissionRow({
 }
 
 interface OnboardingFlowProps {
-  onComplete: () => void;
+  /** `close: false` records completion but leaves the window for the caller. */
+  onComplete: (options?: { close?: boolean }) => void | Promise<void>;
   onSkip?: () => void;
   permissionsAlreadyGranted?: boolean;
   isDevelopmentMode?: boolean;
@@ -2022,7 +2023,9 @@ export default function OnboardingFlow({
     if (!finishedRef.current) {
       finishedRef.current = true;
       try {
-        await onComplete();
+        // Keep the window: closing it destroys this webview, and the restart
+        // invoke below would run in a window that no longer exists (LAC-10718).
+        await onComplete({ close: false });
       } catch (error) {
         console.warn("[Onboarding] could not record completion before restart:", error);
       }
