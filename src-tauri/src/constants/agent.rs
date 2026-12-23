@@ -153,6 +153,8 @@ pub mod tool_names {
     // Image tools (LAC-4206). The pair LAC-4204 extends.
     pub const GENERATE_IMAGE: &str = "generate_image";
     pub const EDIT_IMAGE: &str = "edit_image";
+    // Palette tool (LAC-4184): real colors out of a photo.
+    pub const DOMINANT_COLORS: &str = "dominant_colors";
 
     // Computer use actions
     pub const ACTION_SCREENSHOT: &str = "screenshot";

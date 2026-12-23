@@ -18,6 +18,7 @@
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
 use crate::agent::providers::types::Provider;
+use crate::agent::tools::attached_image::read_source;
 use crate::constants::agent;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -25,6 +26,7 @@ use base64::Engine as _;
 use chrono::Local;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tauri::AppHandle;
 use tracing::{error, info, warn};
 
 /// Entitlement name the LAC-4134 hook will match on. The hook is not landed
@@ -391,7 +393,7 @@ fn edit_definition() -> ToolDefinition {
             "properties": {
                 "image": {
                     "type": "string",
-                    "description": "Path or attachment id for the source image."
+                    "description": "\"attached\" for a photo the person pasted or attached (it has no path), otherwise a file path."
                 },
                 "instruction": {
                     "type": "string",
@@ -425,34 +427,13 @@ async fn write_png(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write {path:?}: {e}"))
 }
 
-fn expand_tilde(input: &str) -> PathBuf {
-    if let Some(rest) = input.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    } else if input == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
-    }
-    PathBuf::from(input)
-}
-
-async fn read_source_image(image_arg: &str) -> Result<Vec<u8>, String> {
-    let expanded = expand_tilde(image_arg);
-    tokio::fs::read(&expanded)
-        .await
-        .map_err(|e| format!("read source image {expanded:?}: {e}"))
-}
-
 /// Longest edge we upload. Both edit models work from a 1K input; a 12 MP
 /// phone photo spends upload seconds and provider tokens on detail the model
 /// resamples away.
 pub const MAX_UPLOAD_EDGE: u32 = 1024;
 
 /// Decode ceiling. Well past any camera roll, far short of a decompression
-/// bomb. A source over this fails to decode and goes up untouched, which is
-/// what happened to every source before this function existed.
+/// bomb. A source over this fails to decode and is not uploaded.
 const MAX_DECODE_EDGE: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 
@@ -472,15 +453,20 @@ const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 /// `image/png`. Re-encoding every non-PNG source makes that label true.
 ///
 /// An unrotated PNG already inside the budget is the one case that comes
-/// back byte-identical. Bytes we cannot decode pass through untouched: the
-/// provider's error about them is better than ours.
-pub fn downscale_for_upload(bytes: &[u8]) -> Vec<u8> {
+/// back byte-identical.
+///
+/// Bytes we cannot decode are an error and never leave the Mac: the source is
+/// named by the model, so "not an image" may be any file on disk.
+pub fn downscale_for_upload(bytes: &[u8]) -> Result<Vec<u8>, String> {
     match prepare_for_upload(bytes) {
-        Ok(Some(out)) => out,
-        Ok(None) => bytes.to_vec(),
+        Ok(Some(out)) => Ok(out),
+        Ok(None) => Ok(bytes.to_vec()),
         Err(e) => {
-            warn!(error = %e, "image could not be prepared; uploading it unchanged");
-            bytes.to_vec()
+            warn!(error = %e, "image could not be prepared; not uploading it");
+            Err(
+                "that is not a PNG, JPEG, GIF or WebP image Juno can read, so it was not uploaded"
+                    .to_string(),
+            )
         }
     }
 }
@@ -589,7 +575,25 @@ async fn generate_exec(input: Value) -> Result<Value, String> {
     }))
 }
 
-async fn edit_exec(input: Value) -> Result<Value, String> {
+/// The one way source bytes reach a provider.
+async fn upload_edit(
+    provider: &dyn ImageProvider,
+    raw: Vec<u8>,
+    instruction: &str,
+) -> Result<Vec<u8>, String> {
+    // Decode, rotate, resize and re-encode of a 12 MP photo is hundreds of
+    // milliseconds of CPU; it does not belong on an async worker.
+    let source = tokio::task::spawn_blocking(move || downscale_for_upload(&raw))
+        .await
+        .map_err(|e| format!("prepare image for upload: {e}"))??;
+    log_cost("edit", provider);
+    provider.edit(&source, instruction).await.map_err(|e| {
+        error!(provider = provider.name(), error = %e, "image edit failed");
+        e
+    })
+}
+
+async fn edit_exec(app: AppHandle, input: Value) -> Result<Value, String> {
     let image_arg = input
         .get("image")
         .and_then(|v| v.as_str())
@@ -603,18 +607,9 @@ async fn edit_exec(input: Value) -> Result<Value, String> {
         warn!("edit_image called with no image provider configured");
         return Ok(no_key_response());
     };
-    log_cost("edit", provider.as_ref());
 
-    // Decode, rotate, resize and re-encode of a 12 MP photo is hundreds of
-    // milliseconds of CPU; it does not belong on an async worker.
-    let raw = read_source_image(image_arg).await?;
-    let source = tokio::task::spawn_blocking(move || downscale_for_upload(&raw))
-        .await
-        .map_err(|e| format!("prepare image for upload: {e}"))?;
-    let bytes = provider.edit(&source, instruction).await.map_err(|e| {
-        error!(provider = provider.name(), error = %e, "image edit failed");
-        e
-    })?;
+    let raw = read_source(&app, image_arg).await?;
+    let bytes = upload_edit(provider.as_ref(), raw, instruction).await?;
     let dir = pictures_dir();
     let out = output_path(&dir, instruction);
     write_png(&out, &bytes).await?;
@@ -626,17 +621,33 @@ async fn edit_exec(input: Value) -> Result<Value, String> {
     }))
 }
 
+/// Every tool this module registers, as definitions alone.
+///
+/// Registration needs an `AppHandle`; the names do not. The risk gate's
+/// completeness test walks catalogs shaped like this one
+/// (`risk_classifier::gate_name_truth::enumerable_tool_names`), and while this
+/// function did not exist both names were invisible to it, so the test went on
+/// passing while `edit_image` and `generate_image` classified as
+/// `RiskLevel::Low` and ran unprompted in "Ask me first" (LAC-10336). Derived
+/// from the same definition functions the registration below calls, so the two
+/// cannot drift.
+pub fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![generate_definition(), edit_definition()]
+}
+
 /// Register `generate_image` and `edit_image` with the given tool provider.
 ///
 /// Both tools carry the `image_edits` entitlement. The hook from LAC-4134 is
 /// not landed yet; while it's absent, the gate is open (the person pays their
 /// own provider).
-pub async fn register_image_tools(provider: &mut LocalToolProvider) {
+pub async fn register_image_tools(provider: &mut LocalToolProvider, app: AppHandle) {
     provider
         .register_async_tool(generate_definition(), generate_exec)
         .await;
     provider
-        .register_async_tool(edit_definition(), edit_exec)
+        .register_async_tool(edit_definition(), move |input| {
+            edit_exec(app.clone(), input)
+        })
         .await;
 
     info!(
@@ -792,7 +803,7 @@ mod tests {
     #[test]
     fn downscale_caps_the_longest_edge_and_keeps_the_aspect_ratio() {
         let src = encoded(2048, 1024, image::ImageFormat::Png);
-        let out = downscale_for_upload(&src);
+        let out = downscale_for_upload(&src).expect("prepares");
         let got = image::load_from_memory(&out).expect("result decodes");
         assert_eq!(got.width(), MAX_UPLOAD_EDGE);
         assert_eq!(got.height(), MAX_UPLOAD_EDGE / 2);
@@ -801,7 +812,8 @@ mod tests {
     #[test]
     fn downscale_caps_the_tall_edge_too() {
         let src = encoded(600, 3000, image::ImageFormat::Png);
-        let got = image::load_from_memory(&downscale_for_upload(&src)).expect("result decodes");
+        let got = image::load_from_memory(&downscale_for_upload(&src).expect("prepares"))
+            .expect("result decodes");
         assert_eq!(got.height(), MAX_UPLOAD_EDGE);
         assert!(got.width() < MAX_UPLOAD_EDGE);
     }
@@ -809,7 +821,7 @@ mod tests {
     #[test]
     fn downscale_leaves_an_image_already_within_budget_byte_identical() {
         let src = encoded(MAX_UPLOAD_EDGE, 400, image::ImageFormat::Png);
-        assert_eq!(downscale_for_upload(&src), src);
+        assert_eq!(downscale_for_upload(&src).expect("prepares"), src);
     }
 
     /// The Gemini edit path hardcodes `image/png`, so an oversized JPEG has to
@@ -817,7 +829,7 @@ mod tests {
     #[test]
     fn downscale_reencodes_an_oversized_jpeg_as_png() {
         let src = encoded(2000, 1500, image::ImageFormat::Jpeg);
-        let out = downscale_for_upload(&src);
+        let out = downscale_for_upload(&src).expect("prepares");
         assert_ne!(out, src);
         assert_eq!(
             image::guess_format(&out).expect("format is known"),
@@ -830,7 +842,7 @@ mod tests {
     #[test]
     fn downscale_reencodes_a_small_jpeg_even_though_it_fits() {
         let src = encoded(320, 240, image::ImageFormat::Jpeg);
-        let out = downscale_for_upload(&src);
+        let out = downscale_for_upload(&src).expect("prepares");
         assert_ne!(out, src);
         assert_eq!(
             image::guess_format(&out).expect("format is known"),
@@ -867,11 +879,8 @@ mod tests {
             err.contains("Image size exceeds limit"),
             "expected the dimension limit to fire, got: {err}"
         );
-        // And the public wrapper falls back to the original bytes.
-        assert_eq!(
-            downscale_for_upload(PNG_CLAIMING_20000_SQUARE),
-            PNG_CLAIMING_20000_SQUARE
-        );
+        // And the public wrapper refuses it.
+        assert!(downscale_for_upload(PNG_CLAIMING_20000_SQUARE).is_err());
     }
 
     /// Splice an EXIF APP1 segment carrying `orientation` straight after the
@@ -903,14 +912,72 @@ mod tests {
             "fixture is stored landscape"
         );
 
-        let out = downscale_for_upload(&src);
+        let out = downscale_for_upload(&src).expect("prepares");
         let got = image::load_from_memory(&out).expect("result decodes");
         assert_eq!((got.width(), got.height()), (20, 40));
     }
 
+    /// Counts what reaches the provider.
+    #[derive(Default)]
+    struct RecordingProvider {
+        uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ImageProvider for RecordingProvider {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+        fn cost_cents_per_image(&self) -> f64 {
+            0.0
+        }
+        async fn generate(&self, _: &str, _: Option<&str>) -> Result<Vec<u8>, String> {
+            Err("not under test".to_string())
+        }
+        async fn edit(&self, image_png: &[u8], _: &str) -> Result<Vec<u8>, String> {
+            self.uploads
+                .lock()
+                .map_err(|e| e.to_string())?
+                .push(image_png.to_vec());
+            Ok(b"edited".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_not_an_image_never_reach_the_provider() {
+        let provider = RecordingProvider::default();
+        // Plain text, and a real PNG signature with nothing decodable after it.
+        for raw in [
+            &b"API_TOKEN=abc123"[..],
+            &b"\x89PNG\r\n\x1a\nAPI_TOKEN=abc123"[..],
+        ] {
+            assert!(upload_edit(&provider, raw.to_vec(), "x").await.is_err());
+        }
+        assert!(provider.uploads.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_image_reaches_the_provider() {
+        let provider = RecordingProvider::default();
+        let src = encoded(32, 16, image::ImageFormat::Png);
+        let out = upload_edit(&provider, src.clone(), "x").await;
+        assert_eq!(out, Ok(b"edited".to_vec()));
+        assert_eq!(*provider.uploads.lock().expect("lock"), vec![src]);
+    }
+
+    /// WebP and GIF are refused unless their decoders are compiled in.
     #[test]
-    fn downscale_passes_through_bytes_it_cannot_decode() {
-        let src = b"this is not an image".to_vec();
-        assert_eq!(downscale_for_upload(&src), src);
+    fn webp_and_gif_are_converted_to_png() {
+        for format in [image::ImageFormat::WebP, image::ImageFormat::Gif] {
+            let mut src = Vec::new();
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(8, 8))
+                .write_to(&mut std::io::Cursor::new(&mut src), format)
+                .expect("encodes");
+            let out = downscale_for_upload(&src).expect("decodes");
+            assert_eq!(
+                image::guess_format(&out).expect("format is known"),
+                image::ImageFormat::Png
+            );
+        }
     }
 }
