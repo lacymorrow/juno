@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.358] - 2026-12-23
+
+### Fixed
+
+- **onboarding:** restart Juno before the setup window closes (LAC-10718) (#1304) (672083f6)
+
 ## [0.8.357] - 2026-12-23
 
 ### Added
@@ -2365,7 +2371,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.357...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.358...HEAD
+[0.8.358]: https://github.com/lacymorrow/juno/compare/cua-v0.8.357...v0.8.358
 [0.8.357]: https://github.com/lacymorrow/juno/compare/cua-v0.8.356...v0.8.357
 [0.8.356]: https://github.com/lacymorrow/juno/compare/cua-v0.8.355...v0.8.356
 [0.8.355]: https://github.com/lacymorrow/juno/compare/cua-v0.8.354...v0.8.355
