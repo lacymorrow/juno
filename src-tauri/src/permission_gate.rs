@@ -1008,6 +1008,10 @@ mod tests {
         //
         // `user_asked` skips the rate limit, so a history another test left
         // behind can never turn the first half into a vacuous pass.
+        // Start from nothing, so a panic in an earlier run of this test cannot
+        // leave an ask behind that makes a later one pass on stale state.
+        forget_standing_ask();
+
         let now = Instant::now();
         let announced = record_ask(Capability::ScreenRecording, "take a screenshot", true, now)
             .expect("a person pressing something is always worth asking about");
