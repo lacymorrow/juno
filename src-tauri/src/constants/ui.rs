@@ -19,28 +19,27 @@ pub mod window_labels {
     pub const INTRO: &str = "intro";
 }
 
-/// Agent session identity colors (LAC-1432 / LAC-2830 spec section 2).
-/// Fixed 8-color palette assigned slot-by-slot as parallel agent sessions spawn.
-/// Identity colors are used for cursor overlay rings, roster dots, and labels —
-/// never for status dots, which keep the existing blue/yellow/green semantics.
+/// Agent session identity colors, in start order (LAC-9902, approved session
+/// dots spec in docs/design/session-dots/README.md). The macOS system colors,
+/// the same five the Settings swatch row offers. One color per session for its
+/// cursor, name tag, island dot and roster dot. Session 1 wears the color
+/// chosen in Settings and the rest follow in this order, skipping that one
+/// (see agents::session::session_palette). Past five sessions the colors
+/// repeat. Status dots never use these.
 /// NOTE: keep doc comments in this module free of curly braces — the
 /// generate-ts-constants.js module parser drops constants that follow one.
 pub mod agent_session_colors {
-    pub const SLOT_0: &str = "#3B82F6"; // blue
-    pub const SLOT_1: &str = "#10B981"; // emerald
-    pub const SLOT_2: &str = "#F59E0B"; // amber
-    pub const SLOT_3: &str = "#F43F5E"; // rose
-    pub const SLOT_4: &str = "#8B5CF6"; // violet
-    pub const SLOT_5: &str = "#06B6D4"; // cyan
-    pub const SLOT_6: &str = "#F97316"; // orange
-    pub const SLOT_7: &str = "#EC4899"; // pink
+    pub const SLOT_0: &str = "#0A84FF"; // blue
+    pub const SLOT_1: &str = "#FF9F0A"; // orange
+    pub const SLOT_2: &str = "#30D158"; // green
+    pub const SLOT_3: &str = "#FF375F"; // pink
+    pub const SLOT_4: &str = "#BF5AF2"; // purple
 }
 
 /// The color of the glow around Juno's cursor, chosen in Settings, Appearance.
 /// Persisted as the id; the hex values are the macOS system colors.
-/// The primary agent's cursor wears this color. Parallel sessions after the
-/// first keep their roster identity color from agent_session_colors, so the
-/// cursor on screen matches the dot beside that session.
+/// The first session wears this color, and so does its cursor. Later
+/// sessions take the next agent_session_colors entry, skipping this one.
 /// NOTE: keep doc comments in this module free of curly braces, the
 /// generate-ts-constants.js module parser drops constants that follow one.
 pub mod agent_cursor_colors {

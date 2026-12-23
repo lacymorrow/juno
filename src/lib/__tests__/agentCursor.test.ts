@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { UI } from "@/lib/constants.generated";
 import {
   ARROW_SHAPE,
   INITIAL_OVERLAY_STATE,
@@ -62,6 +63,33 @@ describe("agent cursor geometry", () => {
 });
 
 describe("overlay state", () => {
+  it("applies a label-only update to the tag and nothing else (LAC-10398)", () => {
+    const label = (step: string) => ({ name: "Calc", step });
+    let s = overlayReducer(INITIAL_OVERLAY_STATE, {
+      type: "update",
+      update: update({ foreground: true, state: "clicking", label: label("left click") }),
+    });
+    const before = s.cursors[0];
+    s = overlayReducer(s, {
+      type: "update",
+      update: update({ foreground: true, x: 999, label: label("press key"), label_only: true }),
+    });
+    expect(s.cursors[0].label?.step).toBe("press key");
+    expect(s.cursors[0]).toMatchObject({
+      x: before.x,
+      y: before.y,
+      pulse: before.pulse,
+      look: before.look,
+      visible: true,
+    });
+    // A refresh for a cursor the page does not draw creates nothing.
+    const empty = overlayReducer(INITIAL_OVERLAY_STATE, {
+      type: "update",
+      update: update({ label_only: true }),
+    });
+    expect(empty.cursors).toHaveLength(0);
+  });
+
   it("shows a cursor on its first update without gliding in from nowhere", () => {
     const s = overlayReducer(INITIAL_OVERLAY_STATE, { type: "update", update: update() });
     expect(s.cursors).toHaveLength(1);
@@ -104,7 +132,7 @@ describe("overlay state", () => {
     let s = overlayReducer(INITIAL_OVERLAY_STATE, { type: "update", update: update() });
     s = overlayReducer(s, {
       type: "update",
-      update: update({ agent_id: "s2", color: "#10B981" }),
+      update: update({ agent_id: "s2", color: UI.AGENT_SESSION_COLORS_SLOT_1 }),
     });
     s = overlayReducer(s, { type: "fade", id: "s1" });
     expect(s.cursors.find((c) => c.id === "s1")?.visible).toBe(false);
