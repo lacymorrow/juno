@@ -24,6 +24,7 @@ use tauri::{
     AppHandle, Manager, ResourceId, RunEvent, Runtime, State,
 };
 
+mod atomic;
 mod error;
 mod store;
 
