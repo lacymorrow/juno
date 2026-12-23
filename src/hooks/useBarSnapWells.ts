@@ -26,7 +26,7 @@
  */
 
 
-import { useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import {
@@ -46,6 +46,14 @@ import {
   type Well,
 } from "@/lib/snapWells";
 import { nearestNotchWell, notchWells } from "@/lib/notchWells";
+import {
+  GRAVITY_WELLS_DRAG_TIMEOUT_MS,
+  freeWell,
+  gravityWellsEnabled,
+  loadGravityWells,
+  restingWell,
+  setGravityWellsEnabled,
+} from "@/lib/gravityWells";
 import {
   getDockIntent,
   monitorIndexAt,
@@ -388,6 +396,34 @@ export async function armBarSnap(grabOffset: { x: number; y: number }): Promise<
   // Shown again even if the last drag never said it had ended: the overlay
   // may have hidden itself since, and a show is idempotent.
   footprintGrab = grabOffset;
+  let steady: ReturnType<typeof getSteady> = null;
+  try {
+    steady = getSteady(getCurrentWindow().label);
+  } catch {
+    steady = null;
+  }
+  // A steady look's window is mostly empty room; the wells, the prediction,
+  // the ring and the landing are all about its resting footprint (the anchor
+  // rect), so the grab is re-expressed from that footprint's top-left. Done
+  // before anything can return early: the settle reads it with the wells off
+  // too, and a window-relative grab would land the bar off the cursor.
+  if (steady?.layout) {
+    footprintGrab = {
+      x: grabOffset.x - steady.layout.anchor.x,
+      y: grabOffset.y - steady.layout.anchor.y,
+    };
+  }
+  // The hidden gravity wells switch. Normally already known (asked by
+  // `useBarDisplayFollow` at mount, or announced), and then this costs
+  // nothing. A bar window that never mounted that hook waits for the first
+  // answer at most GRAVITY_WELLS_DRAG_TIMEOUT_MS, once.
+  await loadGravityWells(GRAVITY_WELLS_DRAG_TIMEOUT_MS);
+  // Released while that was in flight: the settle has already run, and an
+  // overlay shown now would never be hidden.
+  if (!snapArmed) return;
+  // Gravity wells off: nothing to aim at, so no drop indicator. The settle
+  // still runs, to put the steady frame back where the bar was dropped.
+  if (!gravityWellsEnabled()) return;
   overlayShown = true;
   // One overlay per display. Building a missing one is slow and must not hold
   // up the others; a new one asks for the payload once it is listening.
@@ -395,16 +431,7 @@ export async function armBarSnap(grabOffset: { x: number; y: number }): Promise<
     console.debug("barSnap: could not prepare the overlays:", error),
   );
   try {
-    const win = getCurrentWindow();
-    // A steady look's window is mostly empty room; the wells, the prediction
-    // and the ring are all about its resting footprint (the anchor rect), so
-    // the grab is re-expressed from that footprint's top-left.
-    const steady = getSteady(win.label);
-    if (steady?.layout) {
-      footprintGrab = {
-        x: grabOffset.x - steady.layout.anchor.x,
-        y: grabOffset.y - steady.layout.anchor.y,
-      };
+    if (steady?.layout && footprintGrab) {
       lastShowPayload = {
         windowWidth: steady.layout.anchor.width,
         windowHeight: steady.layout.anchor.height,
@@ -414,7 +441,7 @@ export async function armBarSnap(grabOffset: { x: number; y: number }): Promise<
         notchWells: steady.spec.wells === "notch" ? 1 : 0,
       };
     } else {
-      const logical = await logicalWindowSize(win);
+      const logical = await logicalWindowSize(getCurrentWindow());
       lastShowPayload = { ...logical, grabOffsetX: grabOffset.x, grabOffsetY: grabOffset.y };
     }
     await emit(EVENTS.SNAP_WELLS_SHOW, lastShowPayload);
@@ -563,7 +590,8 @@ export async function settleBarSnap(): Promise<void> {
     const rects = toMonitorRects(monitors);
     const wells = computeWells(rects, { ...logical, includeCenter: true });
     const aim = (await releasedFootprintOrigin(monitors)) ?? origin;
-    const target = nearestWell(aim, wells);
+    const size = { width: logical.windowWidth, height: logical.windowHeight };
+    const target = restingWell(gravityWellsEnabled(), aim, size, wells, rects);
     if (!target) return;
     await animateWindowTo(win, origin, { x: target.x, y: target.y });
     setDockSlot(win.label, { fx: target.fx, fy: target.fy });
@@ -599,10 +627,13 @@ async function settleSteady(win: AppWindow, spec: SteadySpec, layout: SteadyLayo
     y: origin.y + layout.anchor.y,
   };
   const wells = steadyWells(rects, spec);
-  const target =
+  const snap = () =>
     spec.wells === "notch"
       ? nearestNotchWell(anchorNow, layout.anchor, wells)
       : nearestWell(anchorNow, wells);
+  // With gravity wells off the footprint rests where it was dropped, so the
+  // glide below has no distance to cover.
+  const target = restingWell(gravityWellsEnabled(), anchorNow, layout.anchor, wells, rects, snap);
   if (!target) return;
   const next = steadyLayoutFor(target, rects, spec);
   if (!next) return;
@@ -685,6 +716,15 @@ export function barSnapBusy(): boolean {
 export function useBarDisplayFollow(paused = false): void {
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+
+  // The hidden gravity wells switch: read once, then kept current, so a
+  // toggle applies on the next drop without a restart.
+  useEffect(() => {
+    void loadGravityWells();
+  }, []);
+  useEventListener<boolean>(EVENTS.BAR_GRAVITY_WELLS_CHANGED, (payload) => {
+    setGravityWellsEnabled(payload);
+  });
 
   // `useEventListener` keeps the latest handler in a ref, so the listeners are
   // registered once and still see the current `paused`.
@@ -808,6 +848,17 @@ async function rehomeBar(request: RehomeRequest): Promise<void> {
   const wells = steady
     ? steadyWells(rects, steady.spec)
     : computeWells(rects, { ...logical, includeCenter: true });
+
+  // Gravity wells off: a bar the person put down somewhere stays there while
+  // its display is still here. The display may have changed size or moved
+  // (that is the only way a same-display re-home is asked for), so the
+  // footprint is pulled back inside it rather than left hanging off an edge.
+  // Moving it to another display (following the cursor, or its own display
+  // gone) still needs a well to land in, below.
+  if (!gravityWellsEnabled() && targetIdx === current) {
+    await reclampFreeBar(win, steady, rects, wells, origin, logical);
+    return;
+  }
   // The slot the person chose; a bar that was never dropped anywhere goes to
   // the well nearest where it is.
   const slot = getDockIntent(win.label);
@@ -824,6 +875,39 @@ async function rehomeBar(request: RehomeRequest): Promise<void> {
   }
   setDockProjection(win.label, { fx: target.fx, fy: target.fy });
   await invoke(COMMANDS.BAR_SET_BAR_POSITION, { x: target.x, y: target.y }).catch(() => {});
+}
+
+/**
+ * Gravity wells off and the bar's display changed under it: keep the bar
+ * where it is, pulled back inside the display if it now hangs over an edge.
+ * A bar that is already fully on the display is not touched.
+ */
+async function reclampFreeBar(
+  win: AppWindow,
+  steady: ReturnType<typeof getSteady>,
+  rects: MonitorRect[],
+  wells: Well[],
+  origin: { x: number; y: number },
+  logical: { windowWidth: number; windowHeight: number },
+): Promise<void> {
+  const layout = steady?.layout;
+  // The footprint the person placed: a steady look's resting anchor, or the
+  // whole window for a look that is not steady.
+  const at = layout ? { x: origin.x + layout.anchor.x, y: origin.y + layout.anchor.y } : origin;
+  const size = layout
+    ? { width: layout.anchor.width, height: layout.anchor.height }
+    : { width: logical.windowWidth, height: logical.windowHeight };
+  const free = freeWell(at, size, wells, rects);
+  if (!free) return;
+  if (free.x === Math.round(at.x) && free.y === Math.round(at.y)) return;
+  if (steady && layout) {
+    const next = steadyLayoutFor(free, rects, steady.spec);
+    if (!next) return;
+    await swapSteadyLayout(win.label, next, applySteadyFrame);
+  } else {
+    await win.setPosition(new LogicalPosition(free.x, free.y));
+  }
+  await invoke(COMMANDS.BAR_SET_BAR_POSITION, { x: free.x, y: free.y }).catch(() => {});
 }
 
 /** Forget any queued re-home. For tests. */
