@@ -594,25 +594,49 @@ pub fn ask_now(app_handle: &AppHandle, capability: Capability, action: &str) {
 }
 
 fn ask_inner(app_handle: &AppHandle, capability: Capability, action: &str, user_asked: bool) {
-    if !user_asked && !may_ask(capability, Instant::now()) {
+    let Some(ask) = record_ask(capability, action, user_asked, Instant::now()) else {
+        return;
+    };
+
+    if let Err(e) = app_handle.emit(events::permissions::NEEDED, ask) {
+        tracing::error!("Failed to emit permission request: {}", e);
+    }
+}
+
+/// Write the ask down, and hand back what to announce.
+///
+/// Recording is the question; the event is only the nudge. So the thing that
+/// gets announced is *returned by* the recording step rather than built beside
+/// it: there is no announcement without a write, which is the bug this path
+/// exists to fix (juno#946). `None` means Juno stays quiet.
+///
+/// Split out of [`ask_inner`] so it can be tested at all — the emit needs an
+/// `AppHandle` and this does not. The test drives this against the real slot
+/// on purpose; over a hand-made slot it would pass with the write deleted.
+fn record_ask(
+    capability: Capability,
+    action: &str,
+    user_asked: bool,
+    now: Instant,
+) -> Option<PermissionAsk> {
+    if !user_asked && !may_ask(capability, now) {
         tracing::debug!(
             "Not asking again for {} so soon (wanted it for '{}')",
             capability.key(),
             action
         );
-        return;
+        return None;
     }
 
     let ask = PermissionAsk::new(capability, action);
 
     // Recorded before it is announced, so a surface the event opens (the
-    // Pill's pane, the Island's chat face) finds the ask waiting for it. The
-    // event is the nudge; this is the question.
+    // Pill's pane, the Island's chat face) finds the ask waiting for it.
     match STANDING.lock() {
         Ok(mut slot) => {
             *slot = Some(StandingAsk {
                 ask: ask.clone(),
-                made_at: Instant::now(),
+                made_at: now,
             });
         }
         // Nothing to gain by refusing to ask: the event still reaches a
@@ -620,9 +644,7 @@ fn ask_inner(app_handle: &AppHandle, capability: Capability, action: &str, user_
         Err(e) => tracing::error!("Could not record the permission ask: {}", e),
     }
 
-    if let Err(e) = app_handle.emit(events::permissions::NEEDED, ask) {
-        tracing::error!("Failed to emit permission request: {}", e);
-    }
+    Some(ask)
 }
 
 /// Gate an action on a permission being granted.
@@ -905,6 +927,12 @@ mod tests {
 
     // ── The ask outlives the event that announced it (juno#946) ────────────
 
+    /// A slot of your own to test against. Reach for this rather than
+    /// `STANDING`: the real one is process-wide and shared by every test
+    /// thread, and exactly one test below writes it
+    /// (`an_ask_is_written_down_before_it_is_announced_and_not_now_takes_it_away`,
+    /// which has to, because the write is the thing it pins). A second writer
+    /// would race it. Same reason `may_ask_in` and `standing_ask_in` exist.
     fn standing(capability: Capability, made_at: Instant) -> Option<StandingAsk> {
         Some(StandingAsk {
             ask: PermissionAsk::new(capability, "left_click"),
@@ -966,13 +994,38 @@ mod tests {
     }
 
     #[test]
-    fn not_now_is_an_answer_that_does_not_come_back() {
-        // Against the real slot, because that is what the dismiss command
-        // touches. Nothing else in these tests writes it: `ask_inner` needs an
-        // AppHandle, so this is the only writer and it cannot race another.
-        if let Ok(mut slot) = STANDING.lock() {
-            *slot = standing(Capability::ScreenRecording, Instant::now());
-        }
+    fn an_ask_is_written_down_before_it_is_announced_and_not_now_takes_it_away() {
+        // Both halves run here, against the real slot, in one test on purpose.
+        //
+        // The write is the fix: every other test in this module builds a slot
+        // by hand, so all of them still pass with the write in `record_ask`
+        // deleted — which is juno#946 back again, an event announced with no
+        // record behind it. Only a test that drives the real path catches that.
+        //
+        // And one test, because `STANDING` is process-wide and shared by every
+        // test thread. Two tests writing it would race each other; these two
+        // claims in sequence cannot. For the same reason it starts from
+        // nothing: the first assertion is then about this write, and not about
+        // state some other test in this process left in the slot. `user_asked`
+        // skips the rate limit, so a `LAST_ASKED` history cannot make the
+        // first half vacuous either.
+        forget_standing_ask();
+
+        let now = Instant::now();
+        let announced = record_ask(Capability::ScreenRecording, "take a screenshot", true, now)
+            .expect("a person pressing something is always worth asking about");
+
+        let recorded = STANDING
+            .lock()
+            .ok()
+            .and_then(|mut slot| standing_ask_in(&mut slot, now))
+            .expect("the ask has to be on record before anyone is told about it");
+        assert_eq!(
+            recorded, announced,
+            "a surface that opens later must find the question that was announced"
+        );
+
+        // "Not now" is an answer that does not come back.
         forget_standing_ask();
         let still_there = STANDING.lock().map(|slot| slot.is_some()).unwrap_or(false);
         assert!(!still_there, "Not now has to take the ask away for good");
