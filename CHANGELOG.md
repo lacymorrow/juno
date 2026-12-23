@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.357] - 2026-12-23
+
+### Added
+
+- **bar:** hide 'Follow me across displays' from Settings, add hidden gravity wells switch (#1257) (90f8f27f)
+
 ## [0.8.356] - 2026-12-22
 
 ### Added
@@ -2359,7 +2365,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic, OpenAI, and Gemini are available as providers
 - Juno runs from a CLI entry point without the UI
 
-[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.356...HEAD
+[Unreleased]: https://github.com/lacymorrow/juno/compare/v0.8.357...HEAD
+[0.8.357]: https://github.com/lacymorrow/juno/compare/cua-v0.8.356...v0.8.357
 [0.8.356]: https://github.com/lacymorrow/juno/compare/cua-v0.8.355...v0.8.356
 [0.8.355]: https://github.com/lacymorrow/juno/compare/cua-v0.8.354...v0.8.355
 [0.8.354]: https://github.com/lacymorrow/juno/compare/cua-v0.8.353...v0.8.354
