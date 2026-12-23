@@ -226,6 +226,8 @@ jobs:
   # draw on every push from a 5-slot pool, and the required check below cannot
   # see a job it does not `need`.
   rust-macos:
+    # This name is matched verbatim by scripts/ci-retry-abandoned.sh (LAC-10653).
+    # Rename it there too, or abandoned-queue retries silently stop.
     name: Rust (macOS fmt + clippy + test)
     needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'
@@ -466,6 +468,8 @@ jobs:
             scripts/stamp-macos-floor.sh \
             scripts/__tests__/stamp-macos-floor.test.sh \
             scripts/ci-rust-relevant.sh \
+            scripts/ci-retry-abandoned.sh \
+            scripts/__tests__/ci-retry-abandoned.test.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
             scripts/verify-lac5007.sh \
@@ -473,6 +477,11 @@ jobs:
             scripts/juno-build.sh \
             scripts/__tests__/juno-build.test.sh \
             scripts/dictation-score.sh
+
+      # Which abandoned macOS jobs ci-retry-abandoned.yml re-runs (LAC-10653):
+      # abandoned yes; failure, supersede cancel and exhausted attempts no.
+      - name: Retry decision for abandoned macOS jobs
+        run: scripts/__tests__/ci-retry-abandoned.test.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh
