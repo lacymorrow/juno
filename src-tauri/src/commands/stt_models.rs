@@ -983,14 +983,7 @@ pub async fn stt_models_status(app: &AppHandle) -> Result<SttModelsStatus, Strin
         crate::model_host::ensure_in_background();
     }
 
-    // "Not available on this network" above a row whose Download works would
-    // be wrong about that row.
-    let some_still_download = models.iter().any(|m| m.mirrored && !m.downloaded);
-    let network_note = if network == crate::model_host::HostStatus::Blocked && some_still_download {
-        Some(SOME_NOT_ON_THIS_NETWORK.to_string())
-    } else {
-        network.note().map(str::to_string)
-    };
+    let network_note = network_note_for(network, &models);
 
     Ok(SttModelsStatus {
         arch,
@@ -1056,6 +1049,27 @@ async fn write_below_recommended_since(app: &AppHandle, value: Option<u64>) {
         .await
     {
         warn!("[SttModels] Could not record the model clock: {}", e);
+    }
+}
+
+/// The line above the Models list for the current network state.
+///
+/// While the network is blocked, any row still missing is either one whose
+/// Download works (mirrored) or one that cannot be fetched here at all. The
+/// blanket "Not available on this network." is wrong about the first kind and
+/// reads as a verdict on whatever the person just installed, so it appears
+/// only when nothing is missing to be scoped to. Keying this on `mirrored`
+/// alone made the soft line vanish the moment the last mirrored row landed,
+/// leaving "Balanced is now active. Not available on this network." (LAC-10422).
+fn network_note_for(
+    network: crate::model_host::HostStatus,
+    models: &[SttModelInfo],
+) -> Option<String> {
+    let some_missing = models.iter().any(|m| !m.downloaded);
+    if network == crate::model_host::HostStatus::Blocked && some_missing {
+        Some(SOME_NOT_ON_THIS_NETWORK.to_string())
+    } else {
+        network.note().map(str::to_string)
     }
 }
 
@@ -2427,6 +2441,58 @@ async fn honour_saved_model(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(id: &str, mirrored: bool, downloaded: bool) -> SttModelInfo {
+        SttModelInfo {
+            id: id.to_string(),
+            engine: "whisper".to_string(),
+            name: id.to_string(),
+            size_mb: 1,
+            downloaded,
+            bundled: false,
+            active: false,
+            tier: None,
+            tier_name: None,
+            recommended: false,
+            speed: 1,
+            accuracy: 1,
+            removal_activates: None,
+            mirrored,
+        }
+    }
+
+    #[test]
+    fn blocked_network_note_stays_soft_while_any_row_is_missing() {
+        use crate::model_host::{HostStatus, NOT_ON_THIS_NETWORK};
+        // A mirrored row still downloadable.
+        let pending_mirrored = [row("a", true, false), row("b", false, false)];
+        assert_eq!(
+            network_note_for(HostStatus::Blocked, &pending_mirrored).as_deref(),
+            Some(SOME_NOT_ON_THIS_NETWORK)
+        );
+        // LAC-10422: every mirrored row on disk, unmirrored rows still missing.
+        let only_unmirrored_missing = [
+            row("a", true, true),
+            row("b", false, false),
+            row("c", false, false),
+        ];
+        assert_eq!(
+            network_note_for(HostStatus::Blocked, &only_unmirrored_missing).as_deref(),
+            Some(SOME_NOT_ON_THIS_NETWORK)
+        );
+        assert_ne!(SOME_NOT_ON_THIS_NETWORK, NOT_ON_THIS_NETWORK);
+        // Not blocked: the soft line never appears.
+        assert_eq!(
+            network_note_for(HostStatus::Reachable, &only_unmirrored_missing),
+            HostStatus::Reachable.note().map(str::to_string)
+        );
+        // Blocked with nothing missing keeps the status's own note.
+        let all_here = [row("a", true, true), row("b", false, true)];
+        assert_eq!(
+            network_note_for(HostStatus::Blocked, &all_here).as_deref(),
+            Some(NOT_ON_THIS_NETWORK)
+        );
+    }
 
     #[test]
     fn an_intel_mac_never_downloads_loads_or_keeps_parakeet() {
