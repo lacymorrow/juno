@@ -470,6 +470,8 @@ jobs:
             scripts/ci-rust-relevant.sh \
             scripts/ci-retry-abandoned.sh \
             scripts/__tests__/ci-retry-abandoned.test.sh \
+            scripts/release-retry-abandoned.sh \
+            scripts/__tests__/release-retry-abandoned.test.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
             scripts/verify-lac5007.sh \
@@ -482,6 +484,10 @@ jobs:
       # abandoned yes; failure, supersede cancel and exhausted attempts no.
       - name: Retry decision for abandoned macOS jobs
         run: scripts/__tests__/ci-retry-abandoned.test.sh
+
+      # Same decision for the release builds (release-retry-abandoned.yml).
+      - name: Retry decision for abandoned release builds
+        run: scripts/__tests__/release-retry-abandoned.test.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh
