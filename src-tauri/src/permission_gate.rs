@@ -1004,12 +1004,11 @@ mod tests {
         //
         // And one test, because `STANDING` is process-wide and shared by every
         // test thread. Two tests writing it would race each other; these two
-        // claims in sequence cannot.
-        //
-        // `user_asked` skips the rate limit, so a history another test left
-        // behind can never turn the first half into a vacuous pass.
-        // Start from nothing, so a panic in an earlier run of this test cannot
-        // leave an ask behind that makes a later one pass on stale state.
+        // claims in sequence cannot. For the same reason it starts from
+        // nothing: the first assertion is then about this write, and not about
+        // state some other test in this process left in the slot. `user_asked`
+        // skips the rate limit, so a `LAST_ASKED` history cannot make the
+        // first half vacuous either.
         forget_standing_ask();
 
         let now = Instant::now();
