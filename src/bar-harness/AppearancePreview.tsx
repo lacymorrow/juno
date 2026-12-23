@@ -1141,9 +1141,19 @@ export default function AppearancePreview() {
       const { lastSubmittedValue, currentError, spokenText, ...frame } = heldFrame(holdState);
       // Re-sent every 400ms: a bar subscribes some time after its first paint
       // (the host fetches its config first), and a held frame must still land.
+      let signalSent = false;
       const hold = () => {
         if (cancelled) return;
         emitFrame(frame, { lastSubmittedValue, currentError, spokenText });
+        // `signal=approval` or `signal=retry:N` (of 3): the two flame inputs
+        // that are not bar states, staged through the events they ride on.
+        const signal = new URLSearchParams(window.location.search).get("signal");
+        if (signal === "approval" && !signalSent) {
+          signalSent = true;
+          void emit(EVENTS.TOOLS_APPROVAL_REQUEST, {});
+        } else if (signal?.startsWith("retry:")) {
+          void emit(EVENTS.TOOLS_AGENT_RETRYING, { attempt: Number(signal.slice(6)) || 1, max: 3 });
+        }
         later(hold, 400);
       };
       hold();
