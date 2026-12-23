@@ -66,14 +66,20 @@ export const COMPOSER_PAD_Y = 9;
 /** A pasted picture's thumbnail in the composer, and the gap under the row. */
 export const THUMB_PX = 32;
 export const THUMB_GAP = 6;
+/** The line under the thumbnails naming pictures the draft could not keep. */
+export const NOTICE_PX = 14;
+export const NOTICE_GAP = 4;
 
 /**
  * The composer's height for a measured text height, plus the row of pasted
- * pictures above the text when there are any.
+ * pictures above the text when there are any, and the line under that row
+ * when some of them were too big to keep with the draft.
  */
-export function composerHeightFor(textHeight: number, images = 0): number {
+export function composerHeightFor(textHeight: number, images = 0, notice = false): number {
   const text = Math.min(COMPOSER_MAX_TEXT_PX, Math.max(COMPOSER_LINE_PX, textHeight));
-  return text + 2 * COMPOSER_PAD_Y + (images > 0 ? THUMB_PX + THUMB_GAP : 0);
+  const thumbs = images > 0 ? THUMB_PX + THUMB_GAP : 0;
+  const line = images > 0 && notice ? NOTICE_PX + NOTICE_GAP : 0;
+  return text + 2 * COMPOSER_PAD_Y + thumbs + line;
 }
 
 /**
