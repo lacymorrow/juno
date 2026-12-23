@@ -927,6 +927,12 @@ mod tests {
 
     // ── The ask outlives the event that announced it (juno#946) ────────────
 
+    /// A slot of your own to test against. Reach for this rather than
+    /// `STANDING`: the real one is process-wide and shared by every test
+    /// thread, and exactly one test below writes it
+    /// (`an_ask_is_written_down_before_it_is_announced_and_not_now_takes_it_away`,
+    /// which has to, because the write is the thing it pins). A second writer
+    /// would race it. Same reason `may_ask_in` and `standing_ask_in` exist.
     fn standing(capability: Capability, made_at: Instant) -> Option<StandingAsk> {
         Some(StandingAsk {
             ask: PermissionAsk::new(capability, "left_click"),
