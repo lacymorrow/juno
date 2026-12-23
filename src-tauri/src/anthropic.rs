@@ -190,6 +190,29 @@ pub enum QueryOutcome {
     /// The request was not carried out. Holds the reply the person was given,
     /// never the raw error (headless runs excepted, where the error is the reply).
     Failed(String),
+    /// Nothing happened: an approval was waiting, or the run that asked for one
+    /// was still going. Only an unattended query ends this way, and its caller
+    /// decides when to try again.
+    Deferred,
+}
+
+/// Who is behind a query, which decides what it may do to a waiting approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuerySource {
+    /// A person typed, spoke or clicked it. It can answer an approval.
+    Person,
+    /// Juno started it on its own (an automation, a timer). Its text may be
+    /// anything, including model-written "send it", so it never answers,
+    /// denies or corrects an approval. It does not start while one is waiting
+    /// or while the run that asked is still going. That is checked once, on the
+    /// way in.
+    Unattended,
+}
+
+/// Whether this query must not run yet. A query that runs replaces the turn in
+/// progress, which would end its wait for approval or cut off what was approved.
+async fn held_for_approval(state: &AppState, source: QuerySource) -> bool {
+    source == QuerySource::Unattended && state.unattended_must_wait().await
 }
 
 impl QueryOutcome {
@@ -440,6 +463,7 @@ pub async fn submit_query(
         query,
         images,
         QueryOrigin::Other,
+        QuerySource::Person,
         state,
         app_handle,
         WhenBusy::Replace,
@@ -448,18 +472,19 @@ pub async fn submit_query(
     .map(|_| ())
 }
 
-/// [`submit_query`], also reporting how the run ended, for callers that have
-/// nobody watching the chat (scheduled automations).
-pub(crate) async fn run_query(
+/// The way in for queries nobody is behind (scheduled automations, timers).
+/// Returns how the run ended, or [`QueryOutcome::Deferred`] without having done
+/// anything while [`AppState::unattended_must_wait`].
+pub(crate) async fn run_unattended_query(
     query: String,
-    images: Option<Vec<String>>,
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<QueryOutcome, String> {
     submit(
         query,
-        images,
+        None,
         QueryOrigin::Other,
+        QuerySource::Unattended,
         state,
         app_handle,
         WhenBusy::Replace,
@@ -476,19 +501,34 @@ pub async fn submit_person_message(
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    submit(query, images, origin, state, app_handle, WhenBusy::Wait)
-        .await
-        .map(|_| ())
+    submit(
+        query,
+        images,
+        origin,
+        QuerySource::Person,
+        state,
+        app_handle,
+        WhenBusy::Wait,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn submit(
     query: String,
     images: Option<Vec<String>>,
     origin: QueryOrigin,
+    source: QuerySource,
     state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
     when_busy: WhenBusy,
 ) -> Result<QueryOutcome, String> {
+    // Ahead of everything else: the lines below reset state the waiting turn
+    // is still using.
+    if held_for_approval(&state, source).await {
+        return Ok(QueryOutcome::Deferred);
+    }
+
     // Length only: a query can be the person's own words for Juno's memory.
     info!(
         "Received query for event-driven processing ({} chars)",
@@ -505,20 +545,20 @@ async fn submit(
     }
 
     // --- Answer a pending per-send approval (LAC-4058) by voice (LAC-4066) ---
-    // Every query source funnels through here, including the push-to-talk /
-    // hotkey and cloud-voice transcripts. While a connector send is waiting on
-    // its approval sheet, a short spoken (or typed) yes/no resolves it through
-    // the same approve/deny state the sheet buttons use, instead of starting a
-    // new agent turn. This runs before the query is announced to any surface,
-    // so nothing is left in a working state. A no-op when nothing is pending or
-    // the text is not a clear yes/no.
+    // Every query a person is behind funnels through here, including the
+    // push-to-talk / hotkey and cloud-voice transcripts. While a connector send
+    // is waiting on its approval sheet, a short spoken (or typed) yes/no
+    // resolves it through the same approve/deny state the sheet buttons use,
+    // instead of starting a new agent turn. This runs before the query is
+    // announced to any surface, so nothing is left in a working state. A no-op
+    // when nothing is pending or the text is not a clear yes/no.
     //
     // A waiting text or email (the send gate) is answered only by "send it" or
     // the Send button. A bare yes leaves it waiting and Juno says the phrase;
     // anything else said here is a correction the waiting gate hands back to
     // the agent, so nothing is sent and the message is redone.
     use crate::agent::providers::cli_approval::PendingAnswer;
-    match approval_answer(&state, trimmed_query, has_images).await {
+    match approval_answer(&state, trimmed_query, has_images, source).await {
         PendingAnswer::NotAnAnswer => {}
         PendingAnswer::Answered => {
             info!("Query answered a pending tool approval: {}", trimmed_query);
@@ -598,16 +638,21 @@ async fn submit(
     result
 }
 
-/// Whether this message answers a waiting approval. Only words do: a message
-/// carrying a picture is a message of its own, and answering with it would
-/// throw the picture away.
+/// Whether this message answers a waiting approval. Only a person's words do.
+///
+/// A message carrying a picture is a message of its own, and answering with it
+/// would throw the picture away (LAC-9339). Nobody is behind an unattended
+/// query, and its text is whatever was written when the automation or timer was
+/// set up, so "send it" in it is not consent (LAC-9486). Either way the ask is
+/// left for the person.
 async fn approval_answer(
     state: &AppState,
     text: &str,
     has_images: bool,
+    source: QuerySource,
 ) -> crate::agent::providers::cli_approval::PendingAnswer {
     use crate::agent::providers::cli_approval::{self, AnswerSource, PendingAnswer};
-    if has_images {
+    if has_images || source == QuerySource::Unattended {
         return PendingAnswer::NotAnAnswer;
     }
     cli_approval::answer_pending_approval(state, text, AnswerSource::Deliberate).await
@@ -665,10 +710,16 @@ pub(crate) fn spawn_queued_turns(app_handle: tauri::AppHandle, turn: Turn, messa
     });
 }
 
-/// Whether a query served as a local intent may announce that the run is over.
-/// Only when no agent run is executing: a Replace submission lands beside a
-/// live run, and closing the announcement then ends that run's reply.
-fn local_intent_may_close_announcement(state: &AppState) -> bool {
+/// Whether a path that starts no agent run of its own may announce that the
+/// work is over. Only when no agent run is executing.
+///
+/// A query served as a local intent, and a submit or microphone start that
+/// failed before its turn, both land beside a live run without stopping it. The
+/// announcement and the execution flag are one call, so closing it there would
+/// end that run's reply mid-stream (LAC-10163) and release held unattended work
+/// into it ([`crate::state::AppState::unattended_must_wait`], LAC-9486). The
+/// live run's own end closes the announcement instead.
+pub(crate) fn may_close_announcement(state: &AppState) -> bool {
     !state.is_agent_executing()
 }
 
@@ -758,7 +809,7 @@ async fn run_turn(
             // announcement instead. Capture closes itself when the microphone
             // shuts, which has already happened by the time a spoken command
             // reaches this line.
-            if local_intent_may_close_announcement(&state) {
+            if may_close_announcement(&state) {
                 if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
                     &app_handle,
                     false,
@@ -2886,10 +2937,136 @@ mod end_notice_tests {
 
 #[cfg(test)]
 mod approval_answer_tests {
-    use super::approval_answer;
+    use super::{approval_answer, held_for_approval, may_close_announcement, QuerySource};
+    use crate::agent::local_intents::parse_local_intent;
     use crate::agent::providers::cli_approval::PendingAnswer;
+    use crate::agent::tools::mac_apps::send;
     use crate::state::{AppState, ToolApprovalRequest};
     use serde_json::json;
+
+    /// One of each kind of approval, since each is answered by its own rules.
+    fn waiting_approvals() -> [ToolApprovalRequest; 3] {
+        let ask = |id: &str, tool: &str| {
+            ToolApprovalRequest::new(id.into(), tool.into(), json!({}), "An ask".into())
+        };
+        [
+            ask("send", "send_message").with_message(json!({})),
+            ask("permission", "list_reminders").with_permission(json!({})),
+            ask("tool", "run_terminal_command"),
+        ]
+    }
+
+    /// LAC-9486: a scheduled run that fired while an approval waited was taken
+    /// as the answer: it denied the ask, or became a "correction" to a send,
+    /// or approved it if the words happened to say so.
+    #[tokio::test]
+    async fn an_unattended_query_never_answers_denies_or_corrects_an_approval() {
+        let state = AppState::new(None);
+        for request in waiting_approvals() {
+            let id = request.tool_id.clone();
+            for text in [
+                "send it",
+                "continue",
+                "yes",
+                "no",
+                "check my mail and summarise it",
+            ] {
+                state.clear_pending_tool_approvals().await;
+                state.add_pending_tool_approval(request.clone()).await;
+
+                assert!(held_for_approval(&state, QuerySource::Unattended).await);
+                assert_eq!(
+                    approval_answer(&state, text, false, QuerySource::Unattended).await,
+                    PendingAnswer::NotAnAnswer,
+                    "{id}: {text}"
+                );
+                assert_eq!(
+                    state.get_tool_approval_status(&id).await,
+                    None,
+                    "{id}: {text}"
+                );
+                assert_eq!(send::take_correction(&id), None, "{id}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_is_never_held_and_still_answers() {
+        let state = AppState::new(None);
+        let [send_ask, ..] = waiting_approvals();
+        state.add_pending_tool_approval(send_ask).await;
+
+        assert!(!held_for_approval(&state, QuerySource::Person).await);
+        assert_eq!(
+            approval_answer(&state, "send it", false, QuerySource::Person).await,
+            PendingAnswer::Answered
+        );
+        assert_eq!(state.get_tool_approval_status("send").await, Some(true));
+        // Answered but not yet collected: that turn is about to send.
+        assert!(held_for_approval(&state, QuerySource::Unattended).await);
+    }
+
+    #[tokio::test]
+    async fn an_unattended_query_runs_when_nothing_is_waiting() {
+        let state = AppState::new(None);
+        assert!(!held_for_approval(&state, QuerySource::Unattended).await);
+
+        // A request left behind by a waiter that was dropped holds nothing up.
+        //
+        // This still ages the request by subtraction, which needs the machine
+        // to have been up for the window: `Instant` cannot represent a time
+        // before boot, and there is no way to reach `approval_waiting` with a
+        // dead request without one. The window itself is pinned without a
+        // clock by `an_abandoned_ask_stops_counting_after_its_window` below;
+        // what this adds on top is the wiring, that `approval_waiting` is the
+        // thing consulting it (LAC-10471).
+        let [mut abandoned, ..] = waiting_approvals();
+        abandoned.timeout_seconds = 0;
+        let window = abandoned.abandon_after_secs();
+        abandoned.asked_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(window + 1))
+            .unwrap_or_else(|| {
+                panic!(
+                    "this machine has been up for less than {}s, so no Instant is \
+                     that far back; nothing is wrong with Juno, re-run it later",
+                    window + 1
+                )
+            });
+        state.add_pending_tool_approval(abandoned).await;
+        assert!(!held_for_approval(&state, QuerySource::Unattended).await);
+    }
+
+    /// The abandonment window, with the clock out of it. A waiter that was
+    /// dropped never removes its request, so `approval_waiting` has to stop
+    /// counting one eventually or a single dropped future holds every
+    /// automation for the rest of the run (LAC-10471).
+    #[test]
+    fn an_abandoned_ask_stops_counting_after_its_window() {
+        use std::time::Duration;
+        let [ask, ..] = waiting_approvals();
+
+        // Its own timeout, half as long again, plus 30s of slow-loop grace.
+        let mut sixty = ask.clone();
+        sixty.timeout_seconds = 60;
+        assert_eq!(sixty.abandon_after_secs(), 120);
+        assert!(sixty.is_live_after(Duration::from_secs(119)));
+        assert!(!sixty.is_live_after(Duration::from_secs(120)));
+
+        // The 30 is a floor, not a scale: a zero timeout keeps the grace, so an
+        // ask nobody has had a chance to answer is not already abandoned.
+        let mut none = ask.clone();
+        none.timeout_seconds = 0;
+        assert_eq!(none.abandon_after_secs(), 30);
+        assert!(none.is_live_after(Duration::from_secs(29)));
+        assert!(!none.is_live_after(Duration::from_secs(30)));
+
+        // A timeout large enough to overflow the arithmetic saturates rather
+        // than wrapping to a window in the past, which would read as abandoned.
+        let mut huge = ask;
+        huge.timeout_seconds = u64::MAX;
+        assert_eq!(huge.abandon_after_secs(), u64::MAX);
+        assert!(huge.is_live_after(Duration::from_secs(u64::MAX - 1)));
+    }
 
     /// Empty words read as a correction to a waiting send, which denies it. A
     /// picture sent while one waits must leave it alone (LAC-9339).
@@ -2910,7 +3087,7 @@ mod approval_answer_tests {
 
         for text in ["", "send it", "make it twenty minutes"] {
             assert_eq!(
-                approval_answer(&state, text, true).await,
+                approval_answer(&state, text, true, QuerySource::Person).await,
                 PendingAnswer::NotAnAnswer,
                 "{text:?}"
             );
@@ -2919,9 +3096,50 @@ mod approval_answer_tests {
 
         // The same words alone still answer it.
         assert_eq!(
-            approval_answer(&state, "send it", false).await,
+            approval_answer(&state, "send it", false, QuerySource::Person).await,
             PendingAnswer::Answered
         );
+    }
+
+    /// LAC-9486 / LAC-10163: words a person says that answer nothing and
+    /// resolve to a local intent ("pause Spotify" while a tool ask waits) must
+    /// leave every seam alone: the ask is not answered, the live run is not
+    /// announced as over, and the unattended work held behind the ask stays
+    /// held. A generic tool ask is the case: its text goes to
+    /// `parse_spoken_approval`, which owns "not an answer". A waiting *send*
+    /// reads anything but the phrase as a correction, which is a different
+    /// contract (`a_message_with_a_picture_never_answers_a_waiting_send`).
+    ///
+    /// These are the three ordered checks a query passes through, and each
+    /// one's discriminator is a separate field (`source`, `has_images`, the
+    /// text itself). This pins the discriminators and the invariant. It does
+    /// not pin their call order in `submit`, which no unit test can reach:
+    /// that is held by the comment there and by the `QueryOutcome::Deferred`
+    /// return being first.
+    #[tokio::test]
+    async fn a_persons_local_intent_answers_nothing_and_releases_nothing() {
+        let state = AppState::new(None);
+        let [.., tool_ask] = waiting_approvals();
+        state.add_pending_tool_approval(tool_ask).await;
+        state
+            .mark_agent_execution_started("live-run".to_string())
+            .expect("no run was executing");
+
+        // The words are a local intent, and not an answer to the ask.
+        assert!(parse_local_intent("pause Spotify").is_some());
+        assert_eq!(
+            approval_answer(&state, "pause Spotify", false, QuerySource::Person).await,
+            PendingAnswer::NotAnAnswer
+        );
+        assert_eq!(state.get_tool_approval_status("tool").await, None);
+
+        // A person is never held, and serving the intent beside a live run
+        // must not close that run's announcement.
+        assert!(!held_for_approval(&state, QuerySource::Person).await);
+        assert!(!may_close_announcement(&state));
+
+        // The ask it did not answer still holds unattended work.
+        assert!(held_for_approval(&state, QuerySource::Unattended).await);
     }
 }
 
@@ -3066,7 +3284,7 @@ mod cli_setup_card_tests {
 
 #[cfg(test)]
 mod local_intent_announcement_tests {
-    use super::local_intent_may_close_announcement;
+    use super::may_close_announcement;
     use crate::state::AppState;
 
     /// LAC-10163: an automation saying "pause Spotify" while a reply is
@@ -3079,7 +3297,7 @@ mod local_intent_announcement_tests {
             .mark_agent_execution_started("live-run".to_string())
             .unwrap();
 
-        assert!(!local_intent_may_close_announcement(&state));
+        assert!(!may_close_announcement(&state));
         assert!(state.is_agent_executing());
     }
 
@@ -3088,6 +3306,6 @@ mod local_intent_announcement_tests {
     #[test]
     fn a_local_intent_with_nothing_running_closes_the_announcement() {
         let state = AppState::new(None);
-        assert!(local_intent_may_close_announcement(&state));
+        assert!(may_close_announcement(&state));
     }
 }

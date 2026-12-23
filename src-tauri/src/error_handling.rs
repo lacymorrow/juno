@@ -7,7 +7,7 @@
 use crate::constants::{errors::templates, events};
 use std::fmt;
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 // Helper function for error formatting - properly handles template substitution
 fn format_error(template: &str, context: &str, error: impl std::fmt::Display) -> String {
@@ -191,23 +191,29 @@ pub mod utils {
         // Stop TTS if running
         crate::tts::stop_speech();
 
-        // Stop agent execution. Clearing the flag and announcing it are one
-        // call: doing them separately is how the two drifted apart elsewhere
-        // in this lifecycle, and an error path is the worst place to leave the
-        // menu bar showing an agent that has already failed.
-        if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
-            app_handle, false, None, None,
-        )
-        .await
-        {
-            error!(
-                "{}",
-                format_error(
-                    templates::FAILED_TO_EMIT,
-                    "agent-active event after error recovery",
-                    e
-                )
-            );
+        // Every caller got here having failed before a run of its own started
+        // (a voice submit that was refused, a microphone that never opened), so
+        // a run that is executing belongs to something else and this must not
+        // end it. With none going, the menu bar must not be left showing an
+        // agent that has already failed: clearing the flag and announcing it
+        // are one call, which is why the check is on the outside.
+        if crate::anthropic::may_close_announcement(&app_handle.state::<crate::state::AppState>()) {
+            if let Err(e) = crate::state_management::handle_agent_execution_state_transition(
+                app_handle, false, None, None,
+            )
+            .await
+            {
+                error!(
+                    "{}",
+                    format_error(
+                        templates::FAILED_TO_EMIT,
+                        "agent-active event after error recovery",
+                        e
+                    )
+                );
+            }
+        } else {
+            info!("Agent start failed beside a live run; leaving the run's state alone");
         }
     }
 
