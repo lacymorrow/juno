@@ -7,6 +7,7 @@ Every short demo worth recording, one feature per clip. Each clip is 10 to 30 se
 - Juno must start with an empty chat. Show only the staged `~/Desktop/@` folder, test contacts and test events. Never show real messages, mail or files.
 - Record the screen silently first and add the voice afterwards (see [video-juno-demo/storyboard.md](video-juno-demo/storyboard.md)).
 - Each clip makes one point, and the post leads with that point, not with the feature name.
+- Film only jobs that a direct answer, Spotlight or the app itself could not do faster. Driving an app is the means, never the point. Good jobs need judgment over messy input or work across several pages or apps: compare and shop, read documents and act on them, fill a form from a file, find and book.
 
 Status key: **proven** = run for real · **built** = merged, never run against the real app · **held** = waiting on a ticket or a decision.
 
@@ -36,7 +37,7 @@ These come from the scorecard walk ([LAC-4244](https://zero.hyrax-boga.ts.net/LA
 | # | Clip | What happens on screen | The point | Status |
 |---|---|---|---|---|
 | 15 | Folder card with an Open button | "What's in the @ folder on my desktop?" A card of files appears; press Open and Finder shows the folder. | Ask a question and get a button back. | proven (rig, [LAC-4085](https://zero.hyrax-boga.ts.net/LAC-4085)) |
-| 16 | Calculator, hands off | "Open Calculator and multiply 64 by 64." The app does the math and Juno says the answer. | It drives the app; your mouse never moves. | proven |
+| 16 | ~~Calculator, hands off~~ | Cut 2026-12-24. | Never demo the Calculator. If someone asks what 64 times 64 is, they want the answer, not a tour of an app they could have opened themselves. | cut |
 | 17 | It never touches your mouse | Juno works in an app while you keep typing somewhere else. The ghost cursor shows what it's doing. | It uses the accessibility tree, not your pointer. | built (#749, #750, #722) |
 | 18 | Something groovy | "Find something groovy to listen to." Music starts playing. | | rig scene exists, take not yet reviewed |
 
