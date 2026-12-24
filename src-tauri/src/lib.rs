@@ -1592,6 +1592,3 @@ mod tests {
 // macOS tracking functionality moved to platform::macos::mouse_tracking module
 
 // --- Enhanced Tray Menu Management now handled by menu::tray_menu module ---
-
-// TEMPORARY (reverted in the next commit): stops CI at Clippy to prove the cache fix.
-fn ort_cache_proof_stop_at_clippy() {}
