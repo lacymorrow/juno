@@ -48,6 +48,8 @@ jobs:
           workspaces: ". -> target"
           shared-key: dictation-score
           cache-on-failure: true
+          # Must travel with target when saving on failure: see ci.yml.
+          cache-directories: ~/Library/Caches/ort.pyke.io
 
       # The models are downloaded each run on purpose. They are about 2 GB, and
       # keeping them in the Actions cache would push the Rust build caches out.
