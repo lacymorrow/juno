@@ -1,0 +1,50 @@
+name: Set up pinned Rust
+description: >-
+  Install the toolchain pinned in rust-toolchain.toml and remove every other
+  one. Run it after checkout and before rust-cache.
+
+# release-tauri.yml repeats these steps inline: it checks out the tag it
+# builds, and older tags do not have this file. It shares a cache key with
+# build-branch.yml, so change both together.
+
+inputs:
+  targets:
+    description: Comma-separated targets to add
+    default: ""
+  components:
+    description: Comma-separated components to add
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+        [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+    - name: Install Rust (pinned toolchain)
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+
+    # rust-cache hashes every installed toolchain into its key, not only the
+    # one cargo runs. The runner image ships its own stable, so without this
+    # each new stable Rust makes every cache cold.
+    - name: Remove other Rust toolchains
+      shell: bash
+      env:
+        CHANNEL: ${{ steps.toolchain.outputs.channel }}
+      run: |
+        installed=$(rustup toolchain list --quiet)
+        for toolchain in $installed; do
+          case "$toolchain" in
+            "$CHANNEL"-*) ;;
+            *) rustup toolchain uninstall "$toolchain" ;;
+          esac
+        done

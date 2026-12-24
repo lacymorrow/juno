@@ -343,6 +343,22 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
+      # rust-cache hashes every installed toolchain into its key, and the runner
+      # image ships its own stable, so each new stable made this cache cold.
+      # Same steps as .github/actions/setup-rust, inline because this job checks
+      # out the tag it builds and older tags do not have that action.
+      - name: Remove other Rust toolchains
+        env:
+          CHANNEL: ${{ steps.toolchain.outputs.channel }}
+        run: |
+          installed=$(rustup toolchain list --quiet)
+          for toolchain in $installed; do
+            case "$toolchain" in
+              "$CHANNEL"-*) ;;
+              *) rustup toolchain uninstall "$toolchain" ;;
+            esac
+          done
+
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
         with:
