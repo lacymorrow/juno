@@ -58,7 +58,7 @@ pub fn in_cli_frame(frame: &Value) -> bool {
 
 /// The whole reply, for a turn that opened no bubble of its own.
 pub fn reply() -> Reply {
-    Reply::card(DISPLAY, LINE)
+    Reply::card(DISPLAY.to_string(), LINE)
 }
 
 /// The frame as Claude CLI 2.1.358 sends it, ids removed.
