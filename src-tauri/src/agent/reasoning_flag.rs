@@ -24,12 +24,12 @@ macro_rules! flagged_line {
 }
 
 /// What the person hears, and the words of [`DISPLAY`].
-pub const LINE: &str = line!();
+pub const LINE: &str = flagged_line!();
 
 /// What the person reads: the line, and the way to carry on. A provider that
 /// already opened a bubble closes it on this, so one event is one message.
 pub const DISPLAY: &str = concat!(
-    line!(),
+    flagged_line!(),
     "\n\n<NewChatButton label=\"Start new chat\" primary />"
 );
 
