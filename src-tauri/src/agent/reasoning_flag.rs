@@ -17,7 +17,7 @@ use crate::agent::local_intents::Reply;
 
 const CATEGORY: &str = "reasoning_extraction";
 
-macro_rules! line {
+macro_rules! flagged_line {
     () => {
         "Claude mistook that for a request to see its private reasoning, so it didn't answer. Start a new chat and ask again."
     };
