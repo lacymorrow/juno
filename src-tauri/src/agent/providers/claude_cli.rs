@@ -97,6 +97,23 @@ fn forget_session(conversation_id: &str) {
     }
 }
 
+/// After a turn that failed: keep the session for the next message, or drop it.
+///
+/// A session Claude flagged for asking after its reasoning can keep getting
+/// flagged, so it is never resumed. The next message starts a fresh one.
+pub(super) fn settle_failed_session(
+    conversation_id: &str,
+    session_id: Option<&str>,
+    error: &AgentError,
+) {
+    if matches!(error, AgentError::ReasoningFlagged) {
+        info!("[ClaudeCLI] Claude flagged this session; the next message starts a new one");
+        forget_session(conversation_id);
+    } else if let Some(session_id) = session_id {
+        remember_session(conversation_id, session_id);
+    }
+}
+
 /// Which Juno conversation this run belongs to.
 pub(super) async fn conversation_id_for(app_handle: &Option<tauri::AppHandle>) -> Option<String> {
     use tauri::Manager;
@@ -1424,7 +1441,7 @@ impl ClaudeCliBrain {
                     Err(e) => {
                         // The turn actually started and then failed. Re-running it on
                         // the one-shot path would bill the user twice for one message.
-                        remember_session(conversation_id, &turn.session_id);
+                        settle_failed_session(conversation_id, Some(&turn.session_id), &e);
                         return Err(e);
                     }
                 }
@@ -1601,6 +1618,9 @@ impl ClaudeCliBrain {
                         match result {
                             Ok(r) => r,
                             Err(e) => {
+                                if let Some(ref id) = conversation {
+                                    settle_failed_session(id, None, &e);
+                                }
                                 stream.close(Self::stream_failure_text(&e));
                                 return Err(e);
                             }
@@ -1629,6 +1649,9 @@ impl ClaudeCliBrain {
                 match stream_future.await {
                     Ok(r) => r,
                     Err(e) => {
+                        if let Some(ref id) = conversation {
+                            settle_failed_session(id, None, &e);
+                        }
                         stream.close(Self::stream_failure_text(&e));
                         return Err(e);
                     }
@@ -1761,6 +1784,7 @@ impl ClaudeCliBrain {
         match e {
             AgentError::Timeout(_) => "Claude Code stopped responding".to_string(),
             AgentError::UsageLimit(_) => "Usage limit reached".to_string(),
+            AgentError::ReasoningFlagged => "Claude didn't answer".to_string(),
             other => format!("Error: {}", other),
         }
     }
@@ -1786,6 +1810,8 @@ impl ClaudeCliBrain {
         let mut final_result: Option<String> = None;
         // The CLI saying the plan ran out (LAC-9323): kept, never shown.
         let mut usage_limit: Option<crate::agent::usage_limit::UsageLimit> = None;
+        // Claude declining the turn as a request for its reasoning. Same.
+        let mut reasoning_flagged = false;
         // Shared <TTS> extraction so the CLI speaks like the API provider.
         let mut tts_stream = crate::agent::tts_tags::TtsTagStream::new();
         let mut spoken_blocks: Vec<String> = Vec::new();
@@ -1896,6 +1922,10 @@ impl ClaudeCliBrain {
                                 crate::agent::usage_limit::UsageLimit::from_cli_frame(&parsed)
                             {
                                 usage_limit = Some(limit);
+                                continue;
+                            }
+                            if crate::agent::reasoning_flag::in_cli_frame(&parsed) {
+                                reasoning_flagged = true;
                                 continue;
                             }
                             crate::turn_timing::mark(crate::turn_timing::Stage::LlmFirstToken);
@@ -2026,6 +2056,9 @@ impl ClaudeCliBrain {
 
         if let Some(limit) = usage_limit {
             return Err(AgentError::UsageLimit(limit));
+        }
+        if reasoning_flagged {
+            return Err(AgentError::ReasoningFlagged);
         }
 
         // Flush the parser: a partial tag becomes display text, an unterminated
@@ -4544,6 +4577,19 @@ mod tests {
         // A new chat is a new id, so it gets no session and starts clean.
         assert_eq!(resume_id_for("a-different-conversation"), None);
         forget_session(convo);
+        assert_eq!(resume_id_for(convo), None);
+    }
+
+    #[test]
+    fn a_flagged_session_is_not_resumed_and_other_failures_are() {
+        let convo = "conversation-that-was-flagged";
+        settle_failed_session(convo, Some("session-1"), &AgentError::Terminated);
+        assert_eq!(resume_id_for(convo), Some("session-1".to_string()));
+        // The one-shot path has no id to offer; the one it had stays.
+        settle_failed_session(convo, None, &AgentError::Terminated);
+        assert_eq!(resume_id_for(convo), Some("session-1".to_string()));
+
+        settle_failed_session(convo, Some("session-1"), &AgentError::ReasoningFlagged);
         assert_eq!(resume_id_for(convo), None);
     }
 

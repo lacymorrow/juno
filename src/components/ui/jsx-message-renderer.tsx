@@ -4,6 +4,7 @@ import {
   OpenButton,
   CopyButton,
   CliSetupButton,
+  NewChatButton,
   InertButton,
 } from "@/components/ui/agent-actions";
 import {
@@ -278,6 +279,7 @@ const registry = {
   OpenButton,
   CopyButton,
   CliSetupButton,
+  NewChatButton,
 } as Record<string, React.ComponentType<any>>;
 
 /** Registry entries that are icons: drawn small and quiet, whatever the agent asks. */

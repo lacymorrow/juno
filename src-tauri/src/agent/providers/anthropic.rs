@@ -256,6 +256,9 @@ struct AnthropicMessageResponse {
     content: Vec<ApiContentBlock>,
     _model: String,
     stop_reason: String, // e.g., "end_turn", "tool_use", "max_tokens"
+    /// Why, when `stop_reason` is "refusal".
+    #[serde(default)]
+    stop_details: Option<Value>,
     _stop_sequence: Option<String>,
     /// Thinking blocks the API dropped from the request it just answered. Present on every
     /// response while the thinking block-binding controls beta is on the request, empty
@@ -556,6 +559,11 @@ const THINKING_CACHE_LIMIT: usize = 64;
 /// Shown when the API declines a request with `stop_reason: "refusal"`.
 const REFUSAL_MESSAGE: &str =
     "I can't help with that request. If it was a mistake, try rephrasing or narrowing it down.";
+
+/// The stop reason a streamed refusal is given when its category is
+/// `reasoning_extraction`, so the turn ends in its own error and the cost log
+/// can tell the two apart.
+const REASONING_REFUSAL: &str = "refusal:reasoning_extraction";
 
 impl AnthropicBrain {
     /// Creates a new AnthropicBrain with the provided API key and optional configuration.
@@ -1827,6 +1835,13 @@ impl AnthropicBrain {
                                     delta.get("stop_reason").and_then(|r| r.as_str())
                                 {
                                     stop_reason = reason.to_string();
+                                    if reason == "refusal"
+                                        && crate::agent::reasoning_flag::in_stop_details(
+                                            delta.get("stop_details"),
+                                        )
+                                    {
+                                        stop_reason = REASONING_REFUSAL.to_string();
+                                    }
                                 }
                             }
                             // A mid-stream server-side fallback re-reports the
@@ -3022,6 +3037,7 @@ impl AnthropicBrain {
                     // TTS content was already extracted and processed during streaming
                     Ok(AgentAction::Finish(final_display_text))
                 }
+                REASONING_REFUSAL => Err(AgentError::ReasoningFlagged),
                 "refusal" => {
                     // Safety classifiers declined the request (HTTP 200). Any partial output
                     // is not a complete answer, so present a clear message instead.
@@ -3127,6 +3143,13 @@ impl AnthropicBrain {
                     // Non-streaming mode: return the response text as-is
                     // TTS XML processing only works in streaming mode
                     Ok(AgentAction::Finish(response_text))
+                }
+                "refusal"
+                    if crate::agent::reasoning_flag::in_stop_details(
+                        response_body.stop_details.as_ref(),
+                    ) =>
+                {
+                    Err(AgentError::ReasoningFlagged)
                 }
                 "refusal" => {
                     log::warn!("Anthropic returned stop_reason=refusal; discarding partial output");

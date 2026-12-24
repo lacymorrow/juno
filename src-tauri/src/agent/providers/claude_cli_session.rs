@@ -1348,6 +1348,9 @@ struct TurnEnd {
     text: Option<String>,
     /// The turn ended because the plan ran out (LAC-9323).
     limit: Option<crate::agent::usage_limit::UsageLimit>,
+    /// Claude declined the turn as a request for its reasoning. The process
+    /// and its session are done with: a flagged session keeps getting flagged.
+    reasoning_flagged: bool,
 }
 
 /// Renders one turn's frames: the same frames, through the same one-shot path
@@ -1377,6 +1380,8 @@ struct TurnRenderer {
     muted: bool,
     /// Set by a limit message; read when the turn's `result` arrives.
     limit: Option<crate::agent::usage_limit::UsageLimit>,
+    /// Set by the CLI's flagged message; read the same way.
+    reasoning_flagged: bool,
     /// Which model this turn ran on, for the cost log. Empty when the renderer
     /// was built without one, in which case the turn is not priced — better a
     /// missing row than one attributed to the wrong model.
@@ -1401,6 +1406,7 @@ impl TurnRenderer {
             spoken: Vec::new(),
             muted: false,
             limit: None,
+            reasoning_flagged: false,
             model: String::new(),
         }
     }
@@ -1465,6 +1471,10 @@ impl TurnRenderer {
                 // that follows ends the turn and carries it out as `limit`.
                 if let Some(limit) = crate::agent::usage_limit::UsageLimit::from_cli_frame(frame) {
                     self.limit = Some(limit);
+                    return None;
+                }
+                if crate::agent::reasoning_flag::in_cli_frame(frame) {
+                    self.reasoning_flagged = true;
                     return None;
                 }
                 let message = frame.get("message")?;
@@ -1543,6 +1553,7 @@ impl TurnRenderer {
                 return Some(TurnEnd {
                     aborted,
                     limit,
+                    reasoning_flagged: std::mem::take(&mut self.reasoning_flagged),
                     text: frame
                         .get("result")
                         .and_then(Value::as_str)
@@ -1599,6 +1610,8 @@ impl TurnRenderer {
 /// How a turn Claude started came to an end.
 enum OwnTurnEnd {
     Finished(Option<String>),
+    /// Claude declined it as a request for its reasoning.
+    Flagged,
     /// Escape, or a turn that overran and was interrupted.
     Cancelled,
     /// The process went away mid-turn.
@@ -1642,6 +1655,11 @@ impl OwnTurn {
                 let text = self.renderer.complete(raw);
                 (text.clone(), text, false)
             }
+            OwnTurnEnd::Flagged => (
+                crate::agent::reasoning_flag::reply().display,
+                String::new(),
+                false,
+            ),
             OwnTurnEnd::Cancelled => ("Cancelled".to_string(), String::new(), true),
             // Fail silently: the bubble keeps what it already showed.
             OwnTurnEnd::Lost => (self.renderer.accumulated.clone(), String::new(), true),
@@ -1765,6 +1783,15 @@ async fn run_own_turn(
         if let Some(done) = end.take() {
             break if cancel_deadline.is_some() || done.aborted {
                 OwnTurnEnd::Cancelled
+            } else if done.reasoning_flagged {
+                // The next message must not land in this session.
+                session.kill();
+                super::claude_cli::settle_failed_session(
+                    conversation_id,
+                    None,
+                    &AgentError::ReasoningFlagged,
+                );
+                OwnTurnEnd::Flagged
             } else {
                 OwnTurnEnd::Finished(done.text)
             };
@@ -1847,6 +1874,16 @@ impl TurnFailure {
             error: AgentError::UsageLimit(limit),
             shown: "Usage limit reached",
             process_idle: true,
+        }
+    }
+
+    /// Claude declined the turn as a request for its reasoning. The process
+    /// goes: its session would carry the flag into the next message.
+    fn reasoning_flagged() -> Self {
+        Self {
+            error: AgentError::ReasoningFlagged,
+            shown: "Claude didn't answer",
+            process_idle: false,
         }
     }
 
@@ -2091,6 +2128,8 @@ async fn stream_turn(
                     if let Some(turn) = own.take() {
                         let end = if done.aborted || turn.renderer.muted {
                             OwnTurnEnd::Cancelled
+                        } else if done.reasoning_flagged {
+                            OwnTurnEnd::Flagged
                         } else {
                             OwnTurnEnd::Finished(done.text)
                         };
@@ -2113,6 +2152,9 @@ async fn stream_turn(
                     }
                     if let Some(limit) = done.limit {
                         break Some(TurnFailure::usage_limit(limit));
+                    }
+                    if done.reasoning_flagged {
+                        break Some(TurnFailure::reasoning_flagged());
                     }
                     final_result = done.text;
                     break None;
@@ -2887,6 +2929,33 @@ mod tests {
             "the abandoned step is never recorded as failed: {:?}",
             turn.pending_tools.terminals
         );
+    }
+
+    /// The CLI's own error text never becomes the answer, and the process is
+    /// not kept: its session would be flagged again.
+    #[test]
+    fn a_flagged_turn_shows_no_provider_text_and_ends_its_session() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        assert!(turn
+            .feed(&crate::agent::reasoning_flag::flagged_frame())
+            .is_none());
+        assert!(turn.accumulated.is_empty());
+        let end = turn
+            .feed(
+                &json!({ "type": "result", "subtype": "success", "is_error": true,
+                "stop_reason": "refusal", "terminal_reason": "api_error",
+                "result": "API Error: Opus 5.6's safeguards flagged this message" }),
+            )
+            .expect("ended");
+        assert!(end.reasoning_flagged);
+        assert!(!end.aborted);
+        assert!(!survives(&TurnFailure::reasoning_flagged()));
+
+        // The next turn starts clean.
+        let next = turn
+            .feed(&json!({ "type": "result", "subtype": "success", "result": "Hi." }))
+            .expect("ended");
+        assert!(!next.reasoning_flagged);
     }
 
     #[test]

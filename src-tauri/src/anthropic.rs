@@ -2048,6 +2048,22 @@ async fn execute_agent_internal(
                         limit.plain_line(crate::connectivity::current().answerer()),
                     )
                 }
+                AgentError::ReasoningFlagged if !crate::cli::headless::is_headless_mode() => {
+                    // Not an answer and not Juno's failure. One plain line and
+                    // a button for a new chat; nothing is sent again by itself.
+                    warn!("Agent run declined by Claude (reasoning_extraction)");
+                    let reply = crate::agent::reasoning_flag::reply();
+                    let spoken = reply.spoken.clone();
+                    crate::agent::local_intents::emit_reply_message(
+                        &app_handle,
+                        reply,
+                        crate::constants::ui::agent_status::FINISHED,
+                    );
+                    (
+                        crate::constants::ui::agent_status::FINISHED.to_string(),
+                        spoken,
+                    )
+                }
                 AgentError::LlmError(_) if is_network_error => {
                     // A lost connection is not a failure. End the turn with a
                     // plain answer saying what happened, spoken in whatever
