@@ -1,9 +1,10 @@
 //! Juno's own copy of the two speech models, for networks that block Hugging
-//! Face.
+//! Face and for a pinned revision Hugging Face no longer serves.
 //!
 //! The files are assets on the `models-v1` GitHub release, byte for byte what
 //! Hugging Face serves at the revisions named below. Hugging Face is always
-//! asked first; this is used only once `model_host` has settled on `Blocked`.
+//! asked first; this is used once `model_host` has settled on `Blocked`, and
+//! for the dictation model also when the download fails for good (a 404).
 //! Every file is checked against its SHA-256 before anything loads it.
 //!
 //! Only the default dictation model and Juno's voice are here. Changing a file
