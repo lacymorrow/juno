@@ -106,7 +106,7 @@ pub(super) fn settle_failed_session(
     session_id: Option<&str>,
     error: &AgentError,
 ) {
-    if matches!(error, AgentError::ReasoningFlagged) {
+    if matches!(error, AgentError::ReasoningFlagged { .. }) {
         info!("[ClaudeCLI] Claude flagged this session; the next message starts a new one");
         forget_session(conversation_id);
     } else if let Some(session_id) = session_id {
@@ -1784,7 +1784,9 @@ impl ClaudeCliBrain {
         match e {
             AgentError::Timeout(_) => "Claude Code stopped responding".to_string(),
             AgentError::UsageLimit(_) => "Usage limit reached".to_string(),
-            AgentError::ReasoningFlagged => "Claude didn't answer".to_string(),
+            AgentError::ReasoningFlagged { .. } => {
+                crate::agent::reasoning_flag::DISPLAY.to_string()
+            }
             other => format!("Error: {}", other),
         }
     }
@@ -2058,7 +2060,7 @@ impl ClaudeCliBrain {
             return Err(AgentError::UsageLimit(limit));
         }
         if reasoning_flagged {
-            return Err(AgentError::ReasoningFlagged);
+            return Err(AgentError::ReasoningFlagged { shown: true });
         }
 
         // Flush the parser: a partial tag becomes display text, an unterminated
@@ -4589,7 +4591,11 @@ mod tests {
         settle_failed_session(convo, None, &AgentError::Terminated);
         assert_eq!(resume_id_for(convo), Some("session-1".to_string()));
 
-        settle_failed_session(convo, Some("session-1"), &AgentError::ReasoningFlagged);
+        settle_failed_session(
+            convo,
+            Some("session-1"),
+            &AgentError::ReasoningFlagged { shown: true },
+        );
         assert_eq!(resume_id_for(convo), None);
     }
 

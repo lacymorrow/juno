@@ -2981,7 +2981,12 @@ impl AnthropicBrain {
                 accumulated_text = display;
             }
 
-            let final_display_text = accumulated_text;
+            // A flagged turn's bubble ends on what the person can do about it.
+            let final_display_text = if stop_reason == REASONING_REFUSAL {
+                crate::agent::reasoning_flag::DISPLAY.to_string()
+            } else {
+                accumulated_text
+            };
 
             // Cancelled mid-answer: close the bubble on what was already shown
             // and end the turn. Neither the tools it asked for nor the rest of
@@ -3037,7 +3042,7 @@ impl AnthropicBrain {
                     // TTS content was already extracted and processed during streaming
                     Ok(AgentAction::Finish(final_display_text))
                 }
-                REASONING_REFUSAL => Err(AgentError::ReasoningFlagged),
+                REASONING_REFUSAL => Err(AgentError::ReasoningFlagged { shown: true }),
                 "refusal" => {
                     // Safety classifiers declined the request (HTTP 200). Any partial output
                     // is not a complete answer, so present a clear message instead.
@@ -3149,7 +3154,7 @@ impl AnthropicBrain {
                         response_body.stop_details.as_ref(),
                     ) =>
                 {
-                    Err(AgentError::ReasoningFlagged)
+                    Err(AgentError::ReasoningFlagged { shown: false })
                 }
                 "refusal" => {
                     log::warn!("Anthropic returned stop_reason=refusal; discarding partial output");

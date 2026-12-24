@@ -17,8 +17,21 @@ use crate::agent::local_intents::Reply;
 
 const CATEGORY: &str = "reasoning_extraction";
 
-/// What the person reads and hears.
-pub const LINE: &str = "Claude mistook that for a request to see its private reasoning, so it didn't answer. Start a new chat and ask again.";
+macro_rules! line {
+    () => {
+        "Claude mistook that for a request to see its private reasoning, so it didn't answer. Start a new chat and ask again."
+    };
+}
+
+/// What the person hears, and the words of [`DISPLAY`].
+pub const LINE: &str = line!();
+
+/// What the person reads: the line, and the way to carry on. A provider that
+/// already opened a bubble closes it on this, so one event is one message.
+pub const DISPLAY: &str = concat!(
+    line!(),
+    "\n\n<NewChatButton label=\"Start new chat\" primary />"
+);
 
 /// Whether a refusal's `stop_details` names this category.
 pub fn in_stop_details(details: Option<&Value>) -> bool {
@@ -43,12 +56,9 @@ pub fn in_cli_frame(frame: &Value) -> bool {
         && in_stop_details(frame.pointer("/message/stop_details"))
 }
 
-/// The reply: the line, and the way to carry on.
+/// The whole reply, for a turn that opened no bubble of its own.
 pub fn reply() -> Reply {
-    Reply::card(
-        format!("{LINE}\n\n<NewChatButton label=\"Start new chat\" primary />"),
-        LINE,
-    )
+    Reply::card(DISPLAY, LINE)
 }
 
 /// The frame as Claude CLI 2.1.358 sends it, ids removed.

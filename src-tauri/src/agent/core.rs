@@ -60,9 +60,10 @@ pub enum AgentError {
     #[error("Usage limit reached")]
     UsageLimit(crate::agent::usage_limit::UsageLimit),
     /// Claude read the turn as a request for its reasoning and declined it.
-    /// The session it happened in is not resumed.
+    /// The session it happened in is not resumed. `shown` when the turn's own
+    /// bubble already ends on the reply, so it is not added a second time.
     #[error("{}", crate::agent::reasoning_flag::LINE)]
-    ReasoningFlagged,
+    ReasoningFlagged { shown: bool },
     /// The conversation no longer fits the model's context window
     /// (LAC-10493). The run loop sheds the history and sends the question once
     /// more; only a second refusal reaches the person, and then as a plain

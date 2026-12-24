@@ -1656,7 +1656,7 @@ impl OwnTurn {
                 (text.clone(), text, false)
             }
             OwnTurnEnd::Flagged => (
-                crate::agent::reasoning_flag::reply().display,
+                crate::agent::reasoning_flag::DISPLAY.to_string(),
                 String::new(),
                 false,
             ),
@@ -1789,7 +1789,7 @@ async fn run_own_turn(
                 super::claude_cli::settle_failed_session(
                     conversation_id,
                     None,
-                    &AgentError::ReasoningFlagged,
+                    &AgentError::ReasoningFlagged { shown: true },
                 );
                 OwnTurnEnd::Flagged
             } else {
@@ -1881,8 +1881,8 @@ impl TurnFailure {
     /// goes: its session would carry the flag into the next message.
     fn reasoning_flagged() -> Self {
         Self {
-            error: AgentError::ReasoningFlagged,
-            shown: "Claude didn't answer",
+            error: AgentError::ReasoningFlagged { shown: true },
+            shown: crate::agent::reasoning_flag::DISPLAY,
             process_idle: false,
         }
     }
