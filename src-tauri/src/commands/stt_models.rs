@@ -1312,8 +1312,9 @@ async fn remove_staging(staging: &Path, validators: &Path) {
     let _ = tokio::fs::remove_dir_all(validators).await;
 }
 
-/// Download a model from Hugging Face, or from Juno's own copy when this
-/// network blocks Hugging Face and the model has one.
+/// Download a model from Hugging Face, or from Juno's own copy when the model
+/// has one and this network blocks Hugging Face or Hugging Face no longer
+/// serves the file (see [`mirror_may_help`]).
 async fn download_from_any_host(
     app: &AppHandle,
     def: &ModelDef,
@@ -1388,7 +1389,7 @@ async fn download_from_any_host(
 /// `Permanent`). The copy is checksummed, so trying it after either is safe.
 /// A lost connection or a full disk would fail the same way from the copy, and
 /// a cancel means stop.
-fn mirror_may_help(outcome: &Result<(), FetchError>, cancelled: bool) -> bool {
+pub(super) fn mirror_may_help(outcome: &Result<(), FetchError>, cancelled: bool) -> bool {
     !cancelled
         && matches!(
             outcome,
@@ -2763,7 +2764,10 @@ mod tests {
             &Err(FetchError::Permanent("x".into())),
             true
         ));
-        assert!(!mirror_may_help(&Err(FetchError::Network("x".into())), false));
+        assert!(!mirror_may_help(
+            &Err(FetchError::Network("x".into())),
+            false
+        ));
         assert!(!mirror_may_help(&Err(FetchError::NoSpace), false));
         assert!(!mirror_may_help(&Err(FetchError::Cancelled), false));
     }
