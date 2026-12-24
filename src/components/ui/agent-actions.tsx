@@ -4,6 +4,7 @@
  * - QueryButton: Submit a new query to the agent
  * - OpenButton: Open a URL, file path or app
  * - CopyButton: Copy text to clipboard
+ * - NewChatButton: Leave this conversation for an empty one
  * - Actions: the row they sit in, at most one primary
  *
  * All three are the shadcn `Button` at `size="card"` (24px, no icon), so they
@@ -12,12 +13,13 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { Button } from "@/components/ui/button";
 import { useReplyIsCurrent } from "@/components/ui/reply-context";
 import { cn } from "@/lib/utils";
 import { shapeOf } from "@/lib/logShape";
-import { COMMANDS } from "@/lib/constants.generated";
+import { COMMANDS, EVENTS } from "@/lib/constants.generated";
 import { Children, cloneElement, isValidElement, useState, useCallback, useEffect, useRef } from "react";
 
 /**
@@ -151,6 +153,52 @@ export function QueryButton({ query, label, primary, className }: QueryButtonPro
       </Button>
       {status === "error" && (
         <span className="text-[11px] text-muted-foreground">Could not send that. Try again.</span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================
+// NewChatButton: leave this conversation for an empty one
+// ============================================================
+
+/**
+ * Under a reply that says this conversation cannot go on
+ * (`agent/reasoning_flag.rs`). The same two steps as New Chat in the tray:
+ * Rust moves to a new conversation, then whichever window shows the chat
+ * clears its view. It sends nothing.
+ */
+export function NewChatButton({ label, primary, className }: ButtonCommonProps & { label?: string }) {
+  const [status, setStatus] = useState<"idle" | "working" | "error">("idle");
+
+  const handleClick = useCallback(async () => {
+    setStatus("working");
+    try {
+      await invoke(COMMANDS.CONVERSATIONS_NEW_CONVERSATION);
+      await emit(EVENTS.MENU_NEW_CHAT_REQUESTED);
+      setStatus("idle");
+    } catch (err) {
+      console.warn("NewChatButton: could not start a new chat", shapeOf(err));
+      setStatus("error");
+    }
+  }, []);
+
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        disabled={status === "working"}
+        className={className}
+      >
+        {label || "Start new chat"}
+      </Button>
+      {status === "error" && (
+        <span role="alert" className="text-[11px] text-muted-foreground">
+          Could not start a new chat. Try again.
+        </span>
       )}
     </span>
   );
