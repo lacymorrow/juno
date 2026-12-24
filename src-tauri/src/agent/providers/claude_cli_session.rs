@@ -2958,6 +2958,25 @@ mod tests {
         assert!(!next.reasoning_flagged);
     }
 
+    /// The CLI tries once more after a first refusal. When that answers, the
+    /// turn is an ordinary answer.
+    #[test]
+    fn a_refusal_the_cli_recovers_from_is_not_a_flagged_turn() {
+        let mut turn = TurnRenderer::new(None, "m".to_string());
+        assert!(turn
+            .feed(
+                &json!({ "type": "stream_event", "event": { "type": "message_delta",
+                "delta": { "stop_reason": "refusal",
+                    "stop_details": { "category": "reasoning_extraction" } } } })
+            )
+            .is_none());
+        let end = turn
+            .feed(&json!({ "type": "result", "subtype": "success", "result": "Done." }))
+            .expect("ended");
+        assert!(!end.reasoning_flagged);
+        assert_eq!(end.text.as_deref(), Some("Done."));
+    }
+
     #[test]
     fn a_stopped_turn_shows_nothing_more_and_ends_aborted() {
         let mut turn = TurnRenderer::new(None, "m".to_string());
