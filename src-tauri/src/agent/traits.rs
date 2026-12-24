@@ -48,6 +48,23 @@ pub trait MemoryManager: Send + Sync {
         self.clean_orphaned_tool_calls().await // Default implementation calls the regular method
     }
 
+    /// Shed as much history as possible, because the provider refused the
+    /// request for being larger than the model can read (LAC-10493).
+    ///
+    /// This is the last resort, not ordinary pruning. Ordinary pruning works
+    /// to a *message count* and keeps a floor, so a single oversized turn
+    /// inside that floor can never be removed and every resend of the
+    /// conversation is refused identically: the loop reported in
+    /// github.com/lacymorrow/juno#1274. Shedding answers the provider's own
+    /// verdict instead of an estimate, and is allowed to break the floor.
+    ///
+    /// Returns whether anything was actually shed. `false` means the history
+    /// is already as small as it gets, so sending it again is pointless and
+    /// the caller must not retry. The default implementation sheds nothing.
+    async fn shed_for_context_overflow(&mut self) -> Result<bool, AgentError> {
+        Ok(false)
+    }
+
     // Potential future additions:
     // async fn summarize_memory(&self) -> Result<String, AgentError>;
     // async fn prune_memory(&mut self, max_tokens: usize) -> Result<(), AgentError>;

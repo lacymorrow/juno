@@ -36,10 +36,12 @@
  * `dock=corner` (bottom-right) or `dock=top-left` to show its page curl, and
  * `dock=bottom`, `dock=left` or `dock=right` for a notch on that edge.
  *
- * `permission=microphone|accessibility` stages Juno reaching for a permission
- * it does not have: the ask is recorded and then announced, as
+ * `permission=<capability key>` stages Juno reaching for a permission it does
+ * not have: the ask is recorded and then announced, as
  * `permission_gate::ask_inner` does both. Any look that can draw the card
- * should end up showing it; the ones that cannot are LAC-7208.
+ * should end up showing it; the ones that cannot are LAC-7208. The keys are
+ * `microphone`, `accessibility`, `automation_safari` and
+ * `automation_system_events`.
  *
  * The Island also takes `demo=hover` (the pointer over the capsule; with
  * `tip=<control>` the native forwarded hover rests on that control, e.g.
@@ -226,6 +228,34 @@ const PERMISSION_ASKS: Record<string, Record<string, unknown>> = {
       "Accessibility lets Juno click and type for you. It is one switch in System Settings, and you can turn it back off whenever you like.",
     primary_action: "open_settings",
     primary_label: "Open Settings",
+  },
+  // The two Automation asks, which are the only ones whose card cannot be
+  // reached on a granted machine: `require_automation` returns `Ok` and the
+  // card is never built (LAC-7405). They are also the only capability macOS
+  // would otherwise ask about itself, so the card exists to get in front of
+  // that dialog, and the only evidence it does is a capture like this one.
+  //
+  // Unlike the two above, these are transcribed *exactly*: the capture's claim
+  // is that this copy and this button reach the screen, so a drifted
+  // transcript would be a picture of copy the app does not ship.
+  // `src/test/automation-card-copy.test.ts` pins both against the Rust.
+  automation_safari: {
+    permission: "automation_safari",
+    action: "read the page you are looking at in Safari",
+    title: "Juno can read the page you are looking at once you allow it",
+    detail:
+      "macOS will ask whether Juno may control Safari, so Juno can read the page in front of you. It asks once for each app, so you may see this again for a different one. You can turn it back off in System Settings whenever you like.",
+    primary_action: "allow_automation",
+    primary_label: "Allow",
+  },
+  automation_system_events: {
+    permission: "automation_system_events",
+    action: "see which app is in front",
+    title: "Juno can press keys and work menus for you once you allow it",
+    detail:
+      "macOS will ask whether Juno may control System Events, the part of your Mac that presses keys and opens menus. It asks once for each app, so you may see this again for a different one. You can turn it back off in System Settings whenever you like.",
+    primary_action: "allow_automation",
+    primary_label: "Allow",
   },
 };
 

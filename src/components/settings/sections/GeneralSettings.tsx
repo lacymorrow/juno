@@ -19,8 +19,6 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
     saving: barAppearanceLoading,
     change: handleBarAppearanceChange,
   } = useBarAppearance();
-  const [followCursorDisplay, setFollowCursorDisplay] = useState(true);
-  const [followCursorLoading, setFollowCursorLoading] = useState(false);
   const [cursorColor, setCursorColor] = useState<string>(UI.AGENT_CURSOR_COLORS_DEFAULT);
   const [cursorColorSaving, setCursorColorSaving] = useState(false);
   const [launchGreeting, setLaunchGreeting] = useState(true);
@@ -34,14 +32,11 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
         const enabled = await invoke<boolean>(COMMANDS.AUTOSTART_IS_AUTOSTART_ENABLED);
         setAutoLaunchEnabled(enabled);
 
-        // Load "follow cursor across displays"
+        // "Follow me across displays" is a hidden setting now
+        // (`set_follow_cursor_display_enabled`), so only the cursor colour is read.
         const barSettings = await invoke<{
-          follow_cursor_display?: boolean;
           agent_cursor_color?: string;
         }>(COMMANDS.SETTINGS_GET_FLOATING_BAR_SETTINGS);
-        if (typeof barSettings?.follow_cursor_display === "boolean") {
-          setFollowCursorDisplay(barSettings.follow_cursor_display);
-        }
         if (typeof barSettings?.agent_cursor_color === "string") {
           setCursorColor(barSettings.agent_cursor_color);
         }
@@ -92,28 +87,6 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
       setAutoLaunchEnabled(currentStatus);
     } finally {
       setAutoLaunchLoading(false);
-    }
-  };
-
-  const handleFollowCursorChange = async (enabled: boolean) => {
-    if (followCursorLoading) return;
-    setFollowCursorLoading(true);
-    try {
-      // Read-modify-write: this command takes the whole settings object.
-      const current = await invoke<Record<string, unknown>>(
-        COMMANDS.SETTINGS_GET_FLOATING_BAR_SETTINGS,
-      );
-      await invoke(COMMANDS.SETTINGS_SET_FLOATING_BAR_SETTINGS, {
-        settings: { ...current, follow_cursor_display: enabled },
-      });
-      setFollowCursorDisplay(enabled);
-    } catch (error) {
-      console.error("Failed to update follow-cursor setting:", error);
-      toast.error("Failed to update setting", {
-        description: error as string,
-      });
-    } finally {
-      setFollowCursorLoading(false);
     }
   };
 
@@ -176,18 +149,6 @@ export default function GeneralSettings(_props: SettingsSectionProps) {
             />
           }
         />
-        <SettingsRow
-          htmlFor="follow-cursor-display"
-          label="Follow me across displays"
-          description="The bar moves to whichever display your cursor is on."
-        >
-          <Switch
-            id="follow-cursor-display"
-            checked={followCursorDisplay}
-            onCheckedChange={handleFollowCursorChange}
-            disabled={followCursorLoading}
-          />
-        </SettingsRow>
         <SettingsRow
           id="cursor-color"
           label={<span id="cursor-color-label">Cursor color</span>}

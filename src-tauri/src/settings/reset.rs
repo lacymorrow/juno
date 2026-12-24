@@ -193,6 +193,13 @@ pub async fn refresh_running_app(app: &AppHandle, before: &Before) {
         }
     }
 
+    // The bar keeps the hidden gravity wells switch in memory; the reset
+    // deleted the key, so it is back on its default.
+    let (event, wells_on) = crate::commands::gravity_wells::reset_announcement();
+    if let Err(e) = app.emit(event, wells_on) {
+        warn!("[Settings] Reset could not announce the gravity wells switch: {e}");
+    }
+
     // The bar draws from its own copy of the config.
     crate::commands::ui_commands::reload_bar_config(app).await;
 

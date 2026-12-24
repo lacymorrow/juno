@@ -226,6 +226,8 @@ jobs:
   # draw on every push from a 5-slot pool, and the required check below cannot
   # see a job it does not `need`.
   rust-macos:
+    # This name is matched verbatim by scripts/ci-retry-abandoned.sh (LAC-10653).
+    # Rename it there too, or abandoned-queue retries silently stop.
     name: Rust (macOS fmt + clippy + test)
     needs: [changes, lockfile]
     if: needs.changes.outputs.rust == 'true'
@@ -466,12 +468,32 @@ jobs:
             scripts/stamp-macos-floor.sh \
             scripts/__tests__/stamp-macos-floor.test.sh \
             scripts/ci-rust-relevant.sh \
+            scripts/ci-retry-abandoned.sh \
+            scripts/__tests__/ci-retry-abandoned.test.sh \
             scripts/check-rust-skip-reads.sh \
             scripts/__tests__/ci-rust-relevant.test.sh \
+            scripts/verify-lac5007.sh \
+            scripts/__tests__/verify-lac5007.test.sh \
+            scripts/juno-build.sh \
+            scripts/__tests__/juno-build.test.sh \
             scripts/dictation-score.sh
+
+      # Which abandoned macOS jobs ci-retry-abandoned.yml re-runs (LAC-10653):
+      # abandoned yes; failure, supersede cancel and exhausted attempts no.
+      - name: Retry decision for abandoned macOS jobs
+        run: scripts/__tests__/ci-retry-abandoned.test.sh
 
       - name: Render the report against stubbed gh
         run: scripts/__tests__/release-failure-report.test.sh
+
+      # `juno-build` tells a tester why a branch build died. GitHub concludes a
+      # starved macOS job as `cancelled` with no runner and no steps, which is
+      # byte-identical to one cancelled by hand, so the only discriminator is a
+      # sentence in the check-run annotation. Reading it wrong in the permissive
+      # direction re-dispatches a build somebody meant to stop (LAC-10636).
+      # Exercised here against a stubbed gh, since the shape is GitHub's.
+      - name: Diagnose a starved branch build against stubbed gh
+        run: scripts/__tests__/juno-build.test.sh
 
       # The release notarizes a DMG exactly once, and a lost verdict costs a
       # 50-minute build (LAC-6333). The re-poll that recovers it is exercised
@@ -501,3 +523,14 @@ jobs:
         run: |
           scripts/__tests__/ci-rust-relevant.test.sh
           scripts/check-rust-skip-reads.sh
+
+      # Background mode's promise is that drafting a mail message does not take
+      # the screen you are typing on (LAC-5007). The test that proves it needs
+      # Mail, a screen and an Automation grant, so it runs on a Mac by hand -
+      # but it reads the shipped AppleScript out of mail.rs, and that link is
+      # exactly what a refactor breaks silently. This runs the part that needs
+      # no Mail: the extraction, the `activate` guard the bug was about, and the
+      # scoring fixtures, including the two that must come out inconclusive
+      # rather than pass.
+      - name: LAC-5007 harness, the part that runs without a Mac
+        run: scripts/__tests__/verify-lac5007.test.sh

@@ -18,17 +18,20 @@ use std::collections::HashMap;
 /// declared per model in `agent::providers::types` — not duplicated here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApiVersion {
-    /// Computer Use API 2025-01-24 (Haiku 4.5)
+    /// Computer Use API 2025-01-24 — the oldest version still in that table.
     Computer20250124,
-    /// Computer Use API 2025-11-24 (Opus 4.5 and the 5 generation)
+    /// Computer Use API 2025-11-24 — one `computer` tool with an `action` field.
     Computer20251124,
     /// The `computer_toolset_20260801` toolset — GA on the Claude API, so it
     /// takes **no beta header**, and it is a toolset rather than a single tool:
     /// 17 member tools, dispatched on (`name`, `toolset_name`) instead of
     /// `input.action`, and a request entry with no `name` field.
     ///
-    /// Claude Opus 5.5 accepts computer use *only* through this toolset on the
-    /// Claude API and returns an error for `computer_20251124`.
+    /// Some models accept computer use *only* through this toolset and return a
+    /// 400 for `computer_20251124`. That set is **not** the current lineup and is
+    /// not derivable from a model's `availability`: a legacy model can still be
+    /// toolset-only. Read `ModelDefinition::computer_use`, never the version
+    /// number (#580).
     ComputerToolset20260801,
 }
 

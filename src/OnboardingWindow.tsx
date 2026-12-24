@@ -103,7 +103,8 @@ export default function OnboardingWindow() {
     }
   };
 
-  const handleOnboardingComplete = async () => {
+  const handleOnboardingComplete = async (options?: { close?: boolean }) => {
+    const close = options?.close ?? true;
     await stopListeningForGlobeKey();
     try {
       // Use backend command to mark onboarding as completed
@@ -117,10 +118,11 @@ export default function OnboardingWindow() {
       }
 
       // Close the onboarding window via backend
-      await invoke(COMMANDS.ONBOARDING_CLOSE_ONBOARDING_WINDOW);
+      if (close) await invoke(COMMANDS.ONBOARDING_CLOSE_ONBOARDING_WINDOW);
     } catch (error) {
       console.error("Error completing onboarding:", error);
       // Try to close anyway
+      if (!close) return;
       try {
         await invoke(COMMANDS.ONBOARDING_CLOSE_ONBOARDING_WINDOW);
       } catch (closeError) {

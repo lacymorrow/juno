@@ -73,6 +73,30 @@ pub fn capture_backend() -> CaptureBackend {
     capture_backend_for(host_macos_major())
 }
 
+/// Env var QA sets to make `capture_display_buffer` skip ScreenCaptureKit and
+/// run the CoreGraphics exclude-self composite on a Mac where SCK works
+/// (LAC-10181). Honoured only by debug builds and CI branch builds.
+pub const FORCE_COREGRAPHICS_ENV: &str = "JUNO_FORCE_CG_SCREENSHOT";
+
+/// Pure half of `force_coregraphics_screenshot`: the switch counts only when
+/// the build allows it and the value is exactly `1`.
+fn force_coregraphics_requested(build_allows: bool, value: Option<&str>) -> bool {
+    build_allows && value == Some("1")
+}
+
+/// True when QA asked for the CoreGraphics fallback on a host that has
+/// ScreenCaptureKit. Not a setting. A release build (no `debug_assertions`,
+/// `JUNO_BUILD_KIND` unset) ignores the variable, so a person's environment
+/// can never change what Juno shows the model. `build-branch.yml` builds in
+/// release mode and sets `JUNO_BUILD_KIND=branch`, which is why that counts too.
+pub fn force_coregraphics_screenshot() -> bool {
+    let build_allows = cfg!(debug_assertions) || option_env!("JUNO_BUILD_KIND") == Some("branch");
+    force_coregraphics_requested(
+        build_allows,
+        std::env::var(FORCE_COREGRAPHICS_ENV).ok().as_deref(),
+    )
+}
+
 /// The host's macOS major version, read once and cached.
 ///
 /// On every host this binary can actually run on, this is the real major
@@ -278,5 +302,15 @@ mod tests {
         assert_eq!(parse_leading_u32("14"), Some(14));
         assert_eq!(parse_leading_u32(""), None);
         assert_eq!(parse_leading_u32("v14"), None);
+    }
+
+    #[test]
+    fn force_switch_needs_both_the_build_and_the_exact_value() {
+        assert!(force_coregraphics_requested(true, Some("1")));
+        // A release build ignores it however it is spelled.
+        assert!(!force_coregraphics_requested(false, Some("1")));
+        assert!(!force_coregraphics_requested(true, None));
+        assert!(!force_coregraphics_requested(true, Some("0")));
+        assert!(!force_coregraphics_requested(true, Some("true")));
     }
 }

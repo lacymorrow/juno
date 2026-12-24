@@ -546,16 +546,19 @@ mod tests {
         }
     }
 
-    /// Opus 5.5 is Juno's default, so this is the rate that sets the price.
-    /// Hand-computed from the live table (2026-10-16): $4 input, $20 output,
-    /// $0.20 cache read, $5 cache write per MTok.
+    /// Opus 5.6 is Juno's default, so this is the rate that sets the price.
+    /// Hand-computed from the live table (re-read 2026-12-22, LAC-10591): $4
+    /// input, $20 output, $0.20 cache read, $5 cache write per MTok — the same
+    /// four figures Opus 5.5 carried, which is why the arithmetic below did not
+    /// move when the default did. Re-read them anyway; a price is one of the
+    /// six axes a new model in a line can change (LAC-4856).
     #[test]
-    fn opus_5_5_costs_what_the_published_rates_say() {
+    fn opus_5_6_costs_what_the_published_rates_say() {
         let price = catalog_price(
             &Provider::Anthropic,
-            crate::agent::providers::types::model_ids::CLAUDE_OPUS_5_5,
+            crate::agent::providers::types::model_ids::CLAUDE_OPUS_5_6,
         )
-        .expect("Opus 5.5 is in the catalog");
+        .expect("Opus 5.6 is in the catalog");
         // 10k fresh input, 2k output, 100k cache reads, 5k cache writes.
         //   0.010 * 4.00 = 0.040
         //   0.002 * 20.00 = 0.040
@@ -563,7 +566,7 @@ mod tests {
         //   0.005 * 5.00 = 0.025
         //                = 0.125
         let cost =
-            cost_usd(price, &usage(10_000, 2_000, 100_000, 5_000)).expect("Opus 5.5 is metered");
+            cost_usd(price, &usage(10_000, 2_000, 100_000, 5_000)).expect("Opus 5.6 is metered");
         assert!(
             (cost - 0.125).abs() < 1e-9,
             "expected $0.125, got ${cost:.9}"

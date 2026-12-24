@@ -1059,11 +1059,12 @@ where
 /// The switches stored under their own keys, outside [`AppSettings`]. Each one
 /// reads its default when the key is missing (see `cli_approval::is_enabled`,
 /// `router::is_enabled`, `claude_cli_session`), so deleting the key resets it.
-const STANDALONE_FLAGS: [&str; 4] = [
+const STANDALONE_FLAGS: [&str; 5] = [
     store_keys::CLI_PERSISTENT_SESSION_ENABLED,
     store_keys::CLI_ASK_BEFORE_SEND_ENABLED,
     store_keys::SMART_ROUTING_ENABLED,
     store_keys::COST_LOGGING_ENABLED,
+    store_keys::GRAVITY_WELLS_ENABLED,
 ];
 
 fn read_notifications(store: &Store<Wry>) -> bool {
@@ -1102,6 +1103,16 @@ mod tests {
             default_sections().len(),
             "an entry is written that AppSettings does not have"
         );
+    }
+
+    /// The hidden gravity wells switch lives beside the sections, so a reset
+    /// only puts it back on by deleting its key.
+    #[test]
+    fn reset_deletes_the_gravity_wells_switch() {
+        assert!(STANDALONE_FLAGS.contains(&store_keys::GRAVITY_WELLS_ENABLED));
+        // Display follow is a section field, so writing the default sections
+        // resets it; it must not be listed here.
+        assert!(!STANDALONE_FLAGS.contains(&"follow_cursor_display"));
     }
 
     /// The flags a reset deletes sit beside the sections. One that was also a

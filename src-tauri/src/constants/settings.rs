@@ -62,6 +62,11 @@ pub mod store_keys {
     /// picks the model for each request and whether it needs the computer.
     /// See agent/router.rs
     pub const SMART_ROUTING_ENABLED: &str = "smart_routing_enabled";
+    /// Hidden, no UI. Whether the bar glides into a gravity well (the snap
+    /// targets around each display) when it is dropped. On unless explicitly
+    /// set to false; off leaves the bar exactly where it was let go.
+    /// See `commands/gravity_wells.rs`.
+    pub const GRAVITY_WELLS_ENABLED: &str = "gravity_wells_enabled";
     pub const VOICE_TRANSCRIPTION: &str = "voice_transcription";
     pub const TRIGGERS: &str = "triggers";
     /// Auto-update behaviour: the auto-check flag and the channel.
@@ -212,6 +217,9 @@ pub mod defaults {
     /// what the person asked Juno to do, in token counts, to a file on disk;
     /// that is a measurement someone opts into, not a default.
     pub const COST_LOGGING_ENABLED: bool = false;
+    /// The bar snaps into a gravity well on release, as it always has. Off is
+    /// the hidden opt-out for people who want to put it anywhere.
+    pub const GRAVITY_WELLS_ENABLED: bool = true;
     pub const DICTATION_CLIPBOARD_ENABLED: bool = true;
     /// Dictation gets a grammar and punctuation pass from Apple's on-device
     /// model before it is typed. Off by default: it rewrites what the person

@@ -12,6 +12,7 @@ use crate::agent::core::{
     Role, // Removed ToolCall, ToolResult
 };
 // use crate::agent::tool_logger; // Added for logging
+use crate::agent::context_overflow::ContextOverflow;
 use crate::agent::tools::permission_policy::ApprovalOutcome;
 use crate::agent::traits::{AgentBrain, AgentRunnable, MemoryManager, ToolProvider};
 use crate::constants::events;
@@ -157,6 +158,14 @@ where
     brain: Arc<dyn AgentBrain + Send + Sync>, // Use trait object directly
     max_steps: u32,
     current_step: u32,
+    /// Whether this turn has executed a tool batch yet.
+    ///
+    /// Read only by the context-overflow recovery, which must not shed the
+    /// history once the turn has acted: the shed drops the record of what was
+    /// done, and the retry would start the task over (review of #1287). Set
+    /// the moment a non-empty batch is committed to, not when it finishes, so
+    /// a batch that half ran still counts. Reset per `run`.
+    tools_ran_this_turn: bool,
     app_handle: Arc<AppHandle>, // Added AppHandle for logging
     /// Parallel-session registry row this run belongs to, when session
     /// tracking is active. Lets the approval wait surface `NeedsInput` in
@@ -207,6 +216,49 @@ struct WatchedApp {
 /// closes the app has closed it before the next click.
 const LIVENESS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What the person is told, inline, when a conversation grew past what the
+/// model can read and Juno restarted from their last message (LAC-10493).
+///
+/// It names what happened and what Juno did about it, in that order, because
+/// the next answer may not know things the conversation already covered.
+pub const CONTEXT_SHED_NOTICE: &str =
+    "This chat got too long for the model to read, so I'm starting again from your last message.";
+
+/// What a turn does when the provider refuses the conversation as too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverflowNext {
+    /// Drop the history back to the person's question and ask once more.
+    ShedAndRetry,
+    /// Already shed once this run, so nothing smaller is left to send.
+    RefusedAfterShedding,
+    /// Tools have already run this turn. Shedding drops the record of what
+    /// they did, so a retry would start the task over and could do it twice.
+    WouldRepeatWork,
+}
+
+/// The decision behind the run loop's overflow recovery, as a pure function so
+/// it can be tested without an `AppHandle` (review of #1287).
+///
+/// `tools_ran` is the safety gate, and it is the important one. The shed keeps
+/// only the person's last question, which drops every record of what this turn
+/// already did. If the turn has sent an email, written a file or submitted a
+/// form, restarting from the question invites the model to do it again. Those
+/// actions are not ours to repeat silently, so a turn that has already acted
+/// ends on the plain line instead. Nothing is lost that was not lost anyway:
+/// before this fix that turn died in Juno's generic failure.
+///
+/// The reported bug is unaffected. There the conversation outgrew the model on
+/// a fresh question, before any tool ran, which is exactly `ShedAndRetry`.
+pub(crate) const fn overflow_next(already_shed: bool, tools_ran: bool) -> OverflowNext {
+    if already_shed {
+        OverflowNext::RefusedAfterShedding
+    } else if tools_ran {
+        OverflowNext::WouldRepeatWork
+    } else {
+        OverflowNext::ShedAndRetry
+    }
+}
+
 impl<M, T> DefaultAgentRunner<M, T>
 where
     M: MemoryManager + Send + Sync + 'static,
@@ -230,6 +282,7 @@ where
             brain: Arc::new(brain),
             max_steps,
             current_step: 0,
+            tools_ran_this_turn: false,
             app_handle: Arc::new(app_handle), // Store AppHandle
             session_id: None,
             pending_images: None,
@@ -258,6 +311,7 @@ where
             brain: Arc::from(brain), // Convert Box to Arc
             max_steps,
             current_step: 0,
+            tools_ran_this_turn: false,
             app_handle: Arc::new(app_handle), // Store AppHandle
             session_id: None,
             pending_images: None,
@@ -484,6 +538,19 @@ where
         );
         self.state = new_state;
         // TODO: Emit state change events if needed (e.g., for UI updates)
+    }
+
+    /// The one way a turn ends on a context overflow, so both give-up paths
+    /// report the same state and the same error (review of #1287). `why` says
+    /// which path it was; the numbers come from the provider's own refusal.
+    async fn give_up_on_overflow(&mut self, overflow: ContextOverflow, why: &str) -> AgentError {
+        log::error!(
+            "Provider refused the conversation as too long ({}); {why}, ending the turn",
+            overflow.describe()
+        );
+        self.transition_state(AgentState::Failed("Context window exceeded".to_string()))
+            .await;
+        AgentError::ContextTooLong(overflow)
     }
 
     /// Enhanced tool execution with intelligent batching support
@@ -1655,6 +1722,33 @@ where
         crate::agent::tool_logger::emit_stream_end(&self.app_handle, message_id, display);
     }
 
+    /// Tell the person, inline, that the earlier conversation was dropped
+    /// (LAC-10493).
+    ///
+    /// Starting over silently is the wrong trade: the model is about to answer
+    /// without the context it had, so the person has to know why the next
+    /// answer may repeat work or ask something it was already told. One line,
+    /// and it is not spoken: a dictation user asked a question, not for a
+    /// progress report.
+    ///
+    /// Emitted as a complete stream cycle with no `agent_state`, which the
+    /// chat reads as closing one message rather than the run, so the retried
+    /// turn streams into its own message after it (the same shape
+    /// `retired_model::announce` uses).
+    fn announce_context_shed(&self) {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let text = CONTEXT_SHED_NOTICE.to_string();
+        crate::agent::tool_logger::emit_stream_start(&self.app_handle, message_id.clone());
+        crate::agent::tool_logger::emit_streaming_text_chunk(
+            &self.app_handle,
+            text.clone(),
+            Some(message_id.clone()),
+            None,
+        );
+        let _ = crate::conversation_history::take_streamed(&message_id);
+        crate::agent::tool_logger::emit_stream_end(&self.app_handle, message_id, text);
+    }
+
     /// Safety net for brains that leave `<TTS>` blocks in their final text
     /// instead of extracting them while streaming (OpenAI, Gemini, rig, the
     /// Anthropic non-streaming path). Speaks each block through the normal TTS
@@ -1710,6 +1804,9 @@ where
 
         self.transition_state(AgentState::Thinking).await;
         self.current_step = 0;
+        // A fresh turn has done nothing yet, so an overflow on its first step
+        // is safe to shed and retry.
+        self.tools_ran_this_turn = false;
         log::info!(
             "DefaultAgentRunner::run starting loop. current_step reset to: {}, max_steps: {}",
             self.current_step,
@@ -1725,6 +1822,12 @@ where
             ))
             .await?;
         }
+
+        // A provider refusing the conversation as too long is recovered from
+        // once per run, and once only (LAC-10493). A second refusal after the
+        // history has already been shed means nothing smaller is available, so
+        // it ends the turn instead of asking again forever.
+        let mut shed_for_overflow = false;
 
         loop {
             // --- Cancellation Check (Start of Loop) ---
@@ -1843,7 +1946,63 @@ where
             let _ = app_state.update_agent_current_step(self.current_step);
 
             // Execute one step of the agent loop, passing the cloned receiver
-            let action = self.step(step_cancel_rx.clone()).await?;
+            let action = match self.step(step_cancel_rx.clone()).await {
+                Ok(action) => action,
+                Err(AgentError::ContextTooLong(overflow)) => {
+                    // The conversation outgrew the model. Sending it again
+                    // cannot work, because the history that overflowed is
+                    // still in memory. Shed it down to the person's question and
+                    // ask once more. Without this the turn ends in Juno's
+                    // generic failure and every retry fails identically
+                    // (LAC-10493).
+                    match overflow_next(shed_for_overflow, self.tools_ran_this_turn) {
+                        OverflowNext::RefusedAfterShedding => {
+                            return Err(self
+                                .give_up_on_overflow(overflow, "refused again after shedding")
+                                .await);
+                        }
+                        OverflowNext::WouldRepeatWork => {
+                            return Err(self
+                                .give_up_on_overflow(
+                                    overflow,
+                                    "this turn has already run tools, so shedding could repeat them",
+                                )
+                                .await);
+                        }
+                        OverflowNext::ShedAndRetry => {}
+                    }
+                    shed_for_overflow = true;
+
+                    let shed = {
+                        let mut mem = self.memory.lock().await;
+                        mem.shed_for_context_overflow().await
+                    };
+                    // A shed that fails is still an overflow the turn cannot
+                    // answer, so it leaves through the same exit rather than
+                    // `?` into the generic failure arm with the state machine
+                    // left in Thinking. Unreachable today (the shed only
+                    // returns `Ok`), kept consistent on purpose (review of
+                    // #1287).
+                    let shed = match shed {
+                        Ok(shed) => shed,
+                        Err(e) => {
+                            log::error!("Shedding the history failed: {e}");
+                            return Err(self
+                                .give_up_on_overflow(overflow, "the shed itself failed")
+                                .await);
+                        }
+                    };
+                    if !shed {
+                        return Err(self
+                            .give_up_on_overflow(overflow, "nothing left to shed")
+                            .await);
+                    }
+
+                    self.announce_context_shed();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             // Handle agent action
             match action {
@@ -1974,6 +2133,12 @@ where
                     log::warn!("ExecuteTool action received with empty tool call list. Switching to Think.");
                     return Ok(AgentAction::Think); // Return Think if no tools to call
                 }
+
+                // From here the turn may act on the world, so a later context
+                // overflow must not shed its history and start over. Set
+                // before execution, not after: a batch that half ran has
+                // already had its effect (review of #1287).
+                self.tools_ran_this_turn = true;
 
                 self.transition_state(AgentState::Executing).await;
                 log::info!("Executing {} tool call(s)", tool_calls.len());
@@ -3018,5 +3183,135 @@ mod batch_halt_tests {
             branch.contains("self.show_unstreamed_reply("),
             "a brain that does not stream has nothing showing its reply"
         );
+    }
+
+    /// The reported bug: the conversation outgrew the model on a fresh
+    /// question, before this turn did anything. That is the one case that
+    /// sheds and asks again.
+    #[test]
+    fn a_fresh_turn_sheds_and_retries() {
+        assert_eq!(overflow_next(false, false), OverflowNext::ShedAndRetry);
+    }
+
+    /// Shedding keeps only the person's question, which drops the record of
+    /// what this turn already did. Restarting from the question could send the
+    /// same email or write the same file a second time, so a turn that has
+    /// acted never retries, however much shedding would save (review of
+    /// #1287). This is the assertion that stops Juno repeating work.
+    #[test]
+    fn a_turn_that_already_ran_tools_is_never_restarted() {
+        assert_eq!(overflow_next(false, true), OverflowNext::WouldRepeatWork);
+        assert_ne!(overflow_next(false, true), OverflowNext::ShedAndRetry);
+    }
+
+    /// One shed per run. A second refusal means nothing smaller is available,
+    /// so asking again is the forever loop this issue is about.
+    #[test]
+    fn a_second_refusal_never_sheds_again() {
+        assert_eq!(
+            overflow_next(true, false),
+            OverflowNext::RefusedAfterShedding
+        );
+        // Having already shed outranks the tool gate: both end the turn, and
+        // the log should say which came first.
+        assert_eq!(
+            overflow_next(true, true),
+            OverflowNext::RefusedAfterShedding
+        );
+    }
+
+    /// Exactly one of the four input pairs retries. Written as a sweep so a
+    /// new input to the decision cannot quietly widen what gets restarted.
+    #[test]
+    fn only_a_fresh_unshed_turn_retries() {
+        let retries: Vec<(bool, bool)> =
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .filter(|&(shed, tools)| overflow_next(shed, tools) == OverflowNext::ShedAndRetry)
+                .collect();
+        assert_eq!(retries, [(false, false)]);
+    }
+
+    /// **A tripwire, not a behavioural test.** It reads this file's own source
+    /// and asserts the recovery branch is still wired, because `run` needs an
+    /// `AppHandle` and cannot be driven from a unit test. Same shape as the
+    /// non-streaming test above, and for the same reason: the bug in juno#1274
+    /// was a missing branch, not a wrong one, and nothing else here would
+    /// notice the branch being deleted.
+    ///
+    /// So: it proves the wiring exists, it does not prove the wiring is right.
+    /// It is **expected to break on a rename or a refactor of the arm** (it
+    /// already did once, in the review of #1287). When it breaks, re-anchor it
+    /// on whatever the arm now says. Do not delete it, and do not read a
+    /// failure here as a behavioural regression on its own: check the arm, then
+    /// the anchor. The behaviour itself is covered by the `shed_*` tests in
+    /// `memory_manager.rs` and the classifier tests in `context_overflow.rs`.
+    #[test]
+    fn an_overflow_sheds_the_history_and_asks_once_more() {
+        let source = include_str!("agent_runner.rs");
+        let (_, after) = source
+            .split_once("Err(AgentError::ContextTooLong(overflow)) => {")
+            .expect("the run loop no longer recovers from a context overflow");
+        let branch = after
+            .split_once("Err(e) => return Err(e),")
+            .map(|(before, _)| before)
+            .expect("the overflow arm no longer ends before the catch-all");
+
+        assert!(
+            branch.contains("mem.shed_for_context_overflow().await"),
+            "the overflow arm resends the history the provider just refused"
+        );
+        assert!(
+            branch.contains("continue;"),
+            "the overflow arm sheds the history and then never asks again"
+        );
+        assert!(
+            branch.contains("overflow_next(shed_for_overflow, self.tools_ran_this_turn)"),
+            "the arm no longer asks overflow_next, so a second overflow can shed and retry \
+             forever, or a turn that already ran tools can be restarted and repeat them"
+        );
+        assert!(
+            branch.contains("if !shed {"),
+            "a shed that removed nothing still costs a retry the provider will refuse"
+        );
+        assert!(
+            branch.contains("self.announce_context_shed()"),
+            "the person is not told the earlier conversation was dropped"
+        );
+        // Both give-up paths leave through the one helper, which is what ends
+        // the turn on the overflow rather than on Juno's generic failure:
+        // `anthropic.rs` keys the plain line off this variant.
+        assert_eq!(
+            branch.matches("give_up_on_overflow(").count(),
+            4,
+            "a give-up path reports something other than the overflow"
+        );
+
+        // And the helper is what carries the variant, so read its body too:
+        // the assertion above would otherwise pass against a helper that
+        // reported Juno's generic failure instead.
+        let (_, helper) = source
+            .split_once("async fn give_up_on_overflow(")
+            .expect("the overflow give-up helper is gone");
+        let helper = helper
+            .split_once("\n    }")
+            .map(|(before, _)| before)
+            .expect("the helper no longer ends where it used to");
+        assert!(
+            helper.contains("AgentState::Failed") && helper.contains("ContextTooLong"),
+            "the give-up helper no longer ends the turn on the overflow"
+        );
+    }
+
+    /// The notice is what the person reads when their conversation restarts,
+    /// so it says what happened and is not an error.
+    #[test]
+    fn the_shed_notice_says_what_happened() {
+        assert!(CONTEXT_SHED_NOTICE.contains("too long"));
+        assert!(
+            !CONTEXT_SHED_NOTICE.contains("wrong"),
+            "nothing went wrong; the chat outgrew the model"
+        );
+        assert!(!CONTEXT_SHED_NOTICE.contains('\u{2014}'), "no em dashes");
     }
 }

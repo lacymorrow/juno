@@ -1,0 +1,26 @@
+LAC-5007: `open -g` holds the front through a COLD app launch
+Measured on zero, 2026-12-20, from an agent run. Mail was not running.
+
+The earlier transcript in this directory (open-g-holds-the-front.txt) measured
+`-g` against an app that was already running, which is focus theft #2 from the
+ticket. This is focus theft #1: the launch itself, the shape of
+
+  cd ~/Desktop/"Jenny's Folder" && open -a Mail "Headphones receipt.pdf" ...
+
+which is what background_shell.rs rewrites to `open -g -a Mail ...`.
+
+  frontmost before: Google Chrome
+  $ open -g -j -a Mail
+  t+1s frontmost: Google Chrome
+  t+2s frontmost: Google Chrome
+  t+3s frontmost: Google Chrome
+  t+4s frontmost: Google Chrome
+  t+5s frontmost: Google Chrome
+  t+6s frontmost: Google Chrome
+  Mail running: pid 63385
+
+Mail reached a running state without ever holding the front. Mail was then
+SIGTERMed, since this run is what started it.
+
+Frontmost read through System Events, the same instrument scripts/watch-frontmost.sh
+and scripts/verify-lac5007.sh use.
