@@ -126,6 +126,25 @@ const MAC_APP_WRITE_TOOLS: &[&str] = &[
 /// and no standing "do not ask again" waives.
 const MAC_APP_DELETE_TOOLS: &[&str] = &["calendar_delete_event"];
 
+/// Image tools that spend money at a provider and leave a PNG behind.
+///
+/// Registered by `agent::tools::image_tools::register_image_tools`, declared by
+/// its `tool_definitions`. Both were absent from this file entirely: no arm, no
+/// entry in [`DELIBERATELY_UNGATED_TOOLS`], so both classified as
+/// `RiskLevel::Low` and ran unprompted in "Ask me first", the mode whose name
+/// is a promise to ask. `edit_image` is the sharper of the two, because its
+/// `image` argument is a path the *model* chooses: in that mode Juno would read
+/// a file off this Mac, upload it to Gemini or OpenAI, and write a new file,
+/// without a card.
+///
+/// Medium, not High. Both spend and both write a file, which is what Medium
+/// means everywhere else here (a Mac app write, a scheduled task removed), and
+/// Medium asks in "Ask me first" only. High would ask in the default mode too,
+/// which would put a card in front of every SwatchPicker tap, the one-tap
+/// gesture LAC-4184 exists to build. The upload path itself is guarded
+/// separately by the checked reader from LAC-10299.
+const IMAGE_WRITE_TOOLS: &[&str] = &["generate_image", "edit_image"];
+
 /// Tools that send something to another person: a text, an email.
 ///
 /// Nothing on this Mac takes a sent message back. These carry the
@@ -242,6 +261,11 @@ pub const DELIBERATELY_UNGATED_TOOLS: &[&str] = &[
     "mail_unread",
     "mail_search",
     "notes_search",
+    // Counts the colours in a picture and reports them. It decodes bytes that
+    // are already on this Mac, in process, writes nothing and sends nothing.
+    // The two image tools next to it in `image_tools.rs` do both, and are
+    // classified Medium for it.
+    "dominant_colors",
     // Starts something the person asked for and watches happen: a FaceTime
     // call rings on screen and is hung up with one click, the way Siri does it.
     "facetime_call",
@@ -282,6 +306,7 @@ pub fn guarded_tool_names() -> Vec<&'static str> {
         .chain(SCHEDULING_TOOLS)
         .chain(MAC_APP_WRITE_TOOLS)
         .chain(MAC_APP_DELETE_TOOLS)
+        .chain(IMAGE_WRITE_TOOLS)
         .chain(SEND_TOOLS)
         .copied()
         .collect();
@@ -395,6 +420,10 @@ pub fn classify_risk(tool_name: &str, tool_input: &Value) -> RiskLevel {
         // Deleting a calendar event asks in every mode. Pinned by
         // `mac_app_tests::deleting_a_calendar_event_asks_in_every_mode`.
         name if MAC_APP_DELETE_TOOLS.contains(&name) => RiskLevel::Critical,
+
+        // Making or editing a picture: money at a provider, and a PNG written
+        // into ~/Pictures. Asks in "Ask me first", not in the default mode.
+        name if IMAGE_WRITE_TOOLS.contains(&name) => RiskLevel::Medium,
 
         // Sending a text or an email. Critical so the level alone already asks
         // everywhere; the Send consequence on top decides how it asks.
@@ -1484,8 +1513,15 @@ mod tests {
 ///
 /// Scope, stated plainly so the gap is not mistaken for coverage. The catalogs
 /// walked here are the ones that are a plain function returning definitions:
-/// `crate::tools::list_tool_definitions`, the browser and Safari families, and
-/// the Anthropic computer-use family. The desktop, display, window, timer,
+/// `crate::tools::list_tool_definitions`, the browser and Safari families, the
+/// Mac app family, the image and palette tools, and the Anthropic computer-use
+/// family. The image and palette catalogs were added by LAC-10336: their
+/// definitions were private to their own modules, so this test could not see
+/// `generate_image`, `edit_image` or `dominant_colors` and went on passing
+/// while the first two ran unprompted in "Ask me first". A family being
+/// registered behind an `AppHandle` does not put it out of reach: only the
+/// `register_*` call needs the handle, and a `tool_definitions()` beside it
+/// costs nothing. The desktop, display, window, timer,
 /// schedule, accessibility, self-awareness and basic families build their
 /// lists inline inside `register_*` functions that need an `AppHandle` and an
 /// `AppState`, so there is nothing to walk without refactoring registration
@@ -1518,6 +1554,12 @@ mod gate_name_truth {
             names.insert(definition.name);
         }
         for definition in crate::agent::tools::mac_apps::tool_definitions() {
+            names.insert(definition.name);
+        }
+        for definition in crate::agent::tools::image_tools::tool_definitions() {
+            names.insert(definition.name);
+        }
+        for definition in crate::agent::tools::palette_tool::tool_definitions() {
             names.insert(definition.name);
         }
         for definition in
@@ -1926,5 +1968,146 @@ mod mac_app_tests {
                 "{name}: {sentence}"
             );
         }
+    }
+}
+
+/// The two image tools and the gate that stops them.
+///
+/// `edit_image` and `generate_image` were in no arm and on no list, so both
+/// were `RiskLevel::Low` and ran unprompted in every mode, "Ask me first"
+/// included: a path the model chose, read off this Mac, uploaded to Gemini or
+/// OpenAI, and a PNG written back, with no card. The completeness test could
+/// not see it because their definitions were private to `image_tools.rs`
+/// (LAC-10336).
+///
+/// Each assertion here is pinned to the name the tool registers under, so a
+/// rename, a lost arm, or a mode that starts covering them fails the build
+/// rather than going quiet.
+#[cfg(test)]
+mod image_tool_tests {
+    use super::*;
+    use crate::agent::tools::permission_policy::{
+        describe_action, requires_approval, PermissionMode,
+    };
+    use crate::agent::tools::{image_tools, palette_tool};
+    use crate::constants::agent::tool_names;
+    use serde_json::json;
+
+    /// A realistic call: the model picks a path on disk and an instruction.
+    fn an_edit() -> Value {
+        json!({
+            "image": "/Users/me/Pictures/kitchen.png",
+            "instruction": "repaint the walls sage green",
+        })
+    }
+
+    #[test]
+    fn editing_an_image_asks_in_ask_first_and_not_in_the_default_mode() {
+        // The name the tool registers under is the name the gate classifies.
+        let registered: Vec<String> = image_tools::tool_definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(registered.iter().any(|n| n == tool_names::EDIT_IMAGE));
+        assert_eq!(tool_names::EDIT_IMAGE, "edit_image");
+        assert!(guarded_tool_names().contains(&"edit_image"));
+
+        let risk = classify_risk(tool_names::EDIT_IMAGE, &an_edit());
+        assert_eq!(
+            risk,
+            RiskLevel::Medium,
+            "edit_image spends at a provider and writes a file"
+        );
+
+        assert!(
+            requires_approval(PermissionMode::AskFirst, &risk, false),
+            "\"Ask me first\" sends a picture off this Mac with no card"
+        );
+        assert!(
+            !requires_approval(PermissionMode::AskWhenRisky, &risk, false),
+            "the default mode gained a card, so a SwatchPicker tap is no longer one tap"
+        );
+        assert!(!requires_approval(PermissionMode::DontAsk, &risk, false));
+    }
+
+    #[test]
+    fn generating_an_image_asks_in_ask_first_and_not_in_the_default_mode() {
+        let registered: Vec<String> = image_tools::tool_definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(registered.iter().any(|n| n == tool_names::GENERATE_IMAGE));
+        assert_eq!(tool_names::GENERATE_IMAGE, "generate_image");
+        assert!(guarded_tool_names().contains(&"generate_image"));
+
+        let risk = classify_risk(
+            tool_names::GENERATE_IMAGE,
+            &json!({"prompt": "a sage green kitchen"}),
+        );
+        assert_eq!(risk, RiskLevel::Medium);
+        assert!(requires_approval(PermissionMode::AskFirst, &risk, false));
+        assert!(!requires_approval(
+            PermissionMode::AskWhenRisky,
+            &risk,
+            false
+        ));
+    }
+
+    /// Reading the colours out of a picture already on this Mac asks nowhere,
+    /// which is the decision `DELIBERATELY_UNGATED_TOOLS` records. If it ever
+    /// starts uploading, this is the test that has to be changed on purpose.
+    #[test]
+    fn reading_a_palette_asks_in_no_mode() {
+        let registered: Vec<String> = palette_tool::tool_definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(registered.iter().any(|n| n == tool_names::DOMINANT_COLORS));
+        assert_eq!(tool_names::DOMINANT_COLORS, "dominant_colors");
+        assert!(DELIBERATELY_UNGATED_TOOLS.contains(&"dominant_colors"));
+
+        let risk = classify_risk(tool_names::DOMINANT_COLORS, &json!({"image": "attached"}));
+        assert_eq!(risk, RiskLevel::Low);
+        for mode in [
+            PermissionMode::AskFirst,
+            PermissionMode::AskWhenRisky,
+            PermissionMode::DontAsk,
+        ] {
+            assert!(!requires_approval(mode, &risk, false), "{mode:?} asks");
+        }
+    }
+
+    /// The card has to say what is about to happen to which picture. The
+    /// generic fallback would read "Use edit image", which passes the
+    /// underscore check in `gate_name_truth` and still tells a person nothing.
+    #[test]
+    fn the_card_names_the_picture_and_the_change() {
+        let sentence = describe_action(tool_names::EDIT_IMAGE, &an_edit());
+        assert!(
+            sentence.contains("kitchen.png"),
+            "the card does not name the picture: {sentence:?}"
+        );
+        assert!(
+            sentence.contains("sage green"),
+            "the card does not say what changes: {sentence:?}"
+        );
+        assert!(!sentence.starts_with("Use "), "{sentence:?}");
+
+        // The pasted-photo sentinel is not a path, so it is not read as one.
+        let attached = describe_action(
+            tool_names::EDIT_IMAGE,
+            &json!({"image": "attached", "instruction": "remove the chair"}),
+        );
+        assert!(
+            attached.contains("attached photo"),
+            "a pasted photo reads as a filename: {attached:?}"
+        );
+
+        let made = describe_action(
+            tool_names::GENERATE_IMAGE,
+            &json!({"prompt": "a sage green kitchen"}),
+        );
+        assert!(made.contains("sage green"), "{made:?}");
+        assert!(!made.starts_with("Use "), "{made:?}");
     }
 }

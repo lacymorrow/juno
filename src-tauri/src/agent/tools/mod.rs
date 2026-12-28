@@ -25,6 +25,7 @@
 
 pub mod accessibility_tools; // Native macOS accessibility tools for element-level interaction
 pub mod anthropic_computer_use; // Add the new Anthropic Computer Use tools
+pub mod attached_image; // The pasted photo, for tools that take an image (LAC-4184)
 pub mod ax_targeting; // Accessibility-first targeting: element listing, working window, window pictures
 pub mod basic_tools; // Ensure basic_tools is declared
 pub mod browser_controller;
@@ -39,6 +40,7 @@ pub mod exploration_reasoning; // Exploration-Then-Reasoning Paradigm from GUI-X
 pub mod image_tools; // Image generate + edit tools (LAC-4206; LAC-4204 extends)
 pub mod mac_apps; // Reminders, Calendar and Contacts through EventKit and Contacts
 pub mod mcp_integration;
+pub mod palette_tool; // dominant_colors: real colors out of a photo (LAC-4184)
 pub mod path_security; // Shared canonicalization + workspace-boundary enforcement for file tools
 pub mod permission_policy; // The one decision: does this action need asking, and what do we call it
 pub mod safari_tools; // Native Safari DOM automation with AppleScript injection

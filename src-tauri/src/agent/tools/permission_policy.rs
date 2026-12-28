@@ -330,6 +330,31 @@ pub fn describe_action(tool_name: &str, tool_input: &Value) -> String {
             _ => "Turn Do Not Disturb on".to_string(),
         },
 
+        // Making and editing pictures. The generic fallback would read "Use
+        // generate image", which names the tool and says nothing about the two
+        // things a person would want to know: that it costs money at a
+        // provider, and that `edit_image` sends a file off this Mac to get
+        // there. Which picture leads, then what changes to it: the picture is
+        // the part a person recognises, and the part worth stopping over if it
+        // is not the one they meant.
+        "generate_image" => match field("prompt") {
+            Some(prompt) => format!("Make a picture of {}", clip(prompt, 80)),
+            None => "Make a picture".to_string(),
+        },
+        "edit_image" => {
+            let what = match short_path(field("image").unwrap_or("")) {
+                // The pasted-photo sentinel is not a path; say what it is.
+                Some(name) if name != "attached" => format!("the photo {}", name),
+                _ => "the attached photo".to_string(),
+            };
+            match field("instruction") {
+                Some(instruction) => {
+                    format!("Change {}: {}", what, clip(instruction, 80))
+                }
+                None => format!("Change {}", what),
+            }
+        }
+
         "create_scheduled_automation" => {
             "Set up a task that runs on its own later, without you here".to_string()
         }
