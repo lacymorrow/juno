@@ -168,6 +168,10 @@ impl SettingsManager {
         // Every section goes to the store and to disk as one write, so no
         // other save can land between two of its sections.
         self.write_entries(Self::entries_of(settings)?).await?;
+        crate::agents::apply_first_session_color(
+            &self.app_handle,
+            &settings.floating_bar.agent_cursor_color,
+        );
 
         // A whole-settings write changes every section, so it says so about
         // every section. See `emit_every_section_changed`.
@@ -388,6 +392,7 @@ impl SettingsManager {
             to_json("floating bar settings", settings)?,
         )])
         .await?;
+        crate::agents::apply_first_session_color(&self.app_handle, &settings.agent_cursor_color);
 
         self.app_handle
             .emit(events::FLOATING_BAR_SETTINGS_CHANGED, settings)
@@ -716,6 +721,7 @@ impl SettingsManager {
                 },
             )
             .await?;
+        crate::agents::apply_first_session_color(&self.app_handle, &saved.agent_cursor_color);
 
         self.app_handle
             .emit(events::FLOATING_BAR_SETTINGS_CHANGED, &saved)
@@ -871,6 +877,9 @@ impl SettingsManager {
         if crate::constants::ui::bar_appearances::is_hidden(&bar.bar_appearance) {
             bar.bar_appearance = crate::constants::ui::bar_appearances::DEFAULT.to_string();
         }
+        // The first session wears the chosen cursor color; keep that answer
+        // current wherever the section is read (LAC-9902).
+        crate::agents::set_first_session_color(&bar.agent_cursor_color);
         Ok(bar)
     }
 

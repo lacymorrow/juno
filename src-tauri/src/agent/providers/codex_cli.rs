@@ -706,6 +706,8 @@ impl CodexCliBrain {
         let mut spoken_blocks: Vec<String> = Vec::new();
         let mut failure: Option<String> = None;
         let mut messages_seen = 0usize;
+        // Tags this run's computer steps with its session (LAC-10367).
+        let mut _thread_claim = None;
 
         loop {
             match lines.next_line().await {
@@ -741,6 +743,9 @@ impl CodexCliBrain {
                         warn!("[CodexCLI] Turn failed: {}", message);
                         failure = Some(message);
                     }
+                    ExecEvent::ThreadStarted(thread_id) => {
+                        _thread_claim = crate::agent::tool_logger::claim_step(&thread_id);
+                    }
                     ExecEvent::Other => {}
                 },
                 Ok(None) => break,
@@ -774,6 +779,8 @@ impl CodexCliBrain {
 /// What one `codex exec --json` line means to Juno.
 #[derive(Debug, PartialEq, Eq)]
 enum ExecEvent {
+    /// The run's thread id, which Codex repeats on each of its tool calls.
+    ThreadStarted(String),
     /// A finished assistant message.
     AgentMessage(String),
     /// The turn failed, with the CLI's message.
@@ -787,6 +794,10 @@ fn parse_exec_line(line: &str) -> ExecEvent {
         return ExecEvent::Other;
     };
     match parsed.get("type").and_then(Value::as_str).unwrap_or("") {
+        "thread.started" => match parsed.get("thread_id").and_then(Value::as_str) {
+            Some(id) => ExecEvent::ThreadStarted(id.to_string()),
+            None => ExecEvent::Other,
+        },
         "item.completed" => {
             let Some(item) = parsed.get("item") else {
                 return ExecEvent::Other;
@@ -1017,6 +1028,20 @@ mod tests {
         );
         assert_eq!(
             parse_exec_line("Reading additional input from stdin..."),
+            ExecEvent::Other
+        );
+    }
+
+    /// `exec` names its thread once, before any tool call; the run claims it
+    /// so those calls are tagged (LAC-10367).
+    #[test]
+    fn exec_names_its_thread_first() {
+        assert_eq!(
+            parse_exec_line(r#"{"type":"thread.started","thread_id":"01a27f5d-1135"}"#),
+            ExecEvent::ThreadStarted("01a27f5d-1135".to_string())
+        );
+        assert_eq!(
+            parse_exec_line(r#"{"type":"thread.started"}"#),
             ExecEvent::Other
         );
     }

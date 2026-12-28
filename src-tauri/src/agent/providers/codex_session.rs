@@ -1013,6 +1013,9 @@ pub async fn run_turn(req: TurnRequest<'_>) -> Result<TurnOutcome, AgentError> {
         Origin::Warm => req.query,
         Origin::Spare | Origin::Cold => req.opening,
     };
+    // Held to the end of the turn: Codex names only its thread on a tool call,
+    // so this is what tags the turn's computer steps (LAC-10367).
+    let _thread_claim = crate::agent::tool_logger::claim_step(&thread_id);
     crate::turn_timing::note_llm(origin.timing_label(), &req.thread.model);
     crate::turn_timing::mark(crate::turn_timing::Stage::LlmRequestSent);
     let started = server
