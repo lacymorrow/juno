@@ -40,13 +40,13 @@ export const PERMISSION_MODES: readonly PermissionModeOption[] = [
     value: "ask_first",
     name: "Ask me first",
     consequence:
-      "Juno checks with you before it runs a command, saves a file, or types into a page. Looking things up on the web is not checked. You will answer a lot of questions.",
+      "Juno checks with you before it runs a command or saves a file. Looking things up on the web is not checked, and ordinary clicking and typing is not either. You will answer a lot of questions.",
   },
   {
     value: "ask_when_risky",
     name: "Ask about risky things",
     consequence:
-      "Juno gets on with ordinary work and stops to ask before anything that could delete your files, install software, or spend money.",
+      "Juno gets on with ordinary work and stops to ask before its tools delete files, install software, or open a payment page.",
   },
   {
     value: "dont_ask",
@@ -64,7 +64,7 @@ export const PERMISSION_MODES: readonly PermissionModeOption[] = [
  * is would be the same defect as the setting that did nothing.
  */
 export const PERMISSION_FLOOR =
-  "Whichever you pick, Juno always asks before something it cannot undo: using sudo, deleting a folder, writing into system files, or typing a password or a card number into a page.";
+  "Whichever you pick, Juno asks before using sudo or rm -rf, emptying the Trash, writing into system files, deleting a calendar event, or sending with its Mail and Messages tools. Clicking and typing on your screen does not always ask.";
 
 /** What Juno never asks about, so the list is not a mystery. */
 export const PERMISSION_NEVER_ASKS =
