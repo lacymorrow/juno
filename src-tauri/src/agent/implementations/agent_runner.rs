@@ -719,6 +719,14 @@ where
                 return Ok(false);
             }
 
+            // What the action lands on is only knowable now: an earlier call in
+            // this batch may be what put focus in a password field.
+            if let Some(why) = self.check_screen(tool_call, cancel_rx).await? {
+                self.record_declined(why, batch, start_index, i, tool_results_cache)
+                    .await?;
+                return Ok(true);
+            }
+
             // Execute without individual approval (already approved for batch)
             log::info!(
                 "Executing batched tool {}/{}: {}",
@@ -997,6 +1005,186 @@ where
         Ok(())
     }
 
+    /// Put one question on screen and wait for the answer.
+    ///
+    /// Settles the row on every way out, and returns `Err(Terminated)` when the
+    /// run is stopped while the question is up.
+    async fn await_approval(
+        &self,
+        request: crate::state::ToolApprovalRequest,
+        event: serde_json::Value,
+        cancel_rx: &crate::state::CancelReceiver,
+    ) -> Result<ApprovalOutcome, AgentError> {
+        let app_state = self.app_handle.state::<crate::state::AppState>();
+        let request_id = request.tool_id.clone();
+        let timeout_seconds = request.timeout_seconds;
+        let description = request.description.clone();
+
+        app_state.add_pending_tool_approval(request).await;
+        if let Err(e) = self.app_handle.emit(events::tools::APPROVAL_REQUEST, event) {
+            log::error!("Failed to emit approval request: {}", e);
+        }
+
+        // Surface the wait in the parallel-session registry: the switcher
+        // row flips to "Needs input" and a background (unfocused) session
+        // fires a notification so the user knows to come look (LAC-1432).
+        let marked_needs_input = self.mark_session_needs_input(&description).await;
+
+        // Poll for up to timeout_seconds at 50 ms intervals.
+        let mut remaining = (timeout_seconds * 1000 / 50) as i64;
+        let mut approved = false;
+
+        while remaining > 0 && !approved {
+            if *cancel_rx.borrow() {
+                log::info!("Cancellation detected during approval wait");
+                app_state.remove_tool_approval(&request_id).await;
+                self.emit_approval_resolved(&request_id, ApprovalOutcome::Cancelled);
+                if marked_needs_input {
+                    // Guarded restore: no-ops when the cancel already moved
+                    // the session to Cancelling via the registry.
+                    self.clear_session_needs_input().await;
+                }
+                return Err(AgentError::Terminated);
+            }
+
+            match app_state.get_tool_approval_status(&request_id).await {
+                Some(true) => {
+                    approved = true;
+                    log::info!("Tool batch approved");
+                    break;
+                }
+                Some(false) => {
+                    log::info!("Tool batch denied by user");
+                    break;
+                }
+                None => {}
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            remaining -= 1;
+        }
+
+        app_state.remove_tool_approval(&request_id).await;
+        if marked_needs_input {
+            self.clear_session_needs_input().await;
+        }
+
+        // Settle the row, always.
+        //
+        // The old code denied a timed-out batch in the backend and emitted
+        // nothing, so the frontend's `approval_state` stayed `pending` and the
+        // Allow and Don't allow buttons sat there doing nothing for the rest of
+        // the conversation. Every way this wait can end now reports itself;
+        // `ApprovalOutcome` has no pending variant, so a new exit path cannot
+        // forget to.
+        let outcome = if approved {
+            ApprovalOutcome::Allowed
+        } else if remaining <= 0 {
+            ApprovalOutcome::TimedOut
+        } else {
+            ApprovalOutcome::Denied
+        };
+        self.emit_approval_resolved(&request_id, outcome);
+        Ok(outcome)
+    }
+
+    /// Ask before one on-screen action that types a password or presses a
+    /// control that sends, deletes or spends (`screen_risk`). `None` to run it,
+    /// otherwise why not, for the model.
+    ///
+    /// Every mode asks and no standing grant covers it.
+    async fn check_screen(
+        &self,
+        tool_call: &crate::agent::core::ToolCall,
+        cancel_rx: &crate::state::CancelReceiver,
+    ) -> Result<Option<&'static str>, AgentError> {
+        use crate::agent::tools::anthropic_computer_use as computer;
+
+        let session_id = self.session_id.as_ref().map(|id| id.as_str().to_string());
+        let Some(hazard) =
+            computer::screen_hazard_for(&tool_call.name, &tool_call.input, session_id.as_deref())
+                .await
+        else {
+            return Ok(None);
+        };
+
+        let description = hazard.description();
+        // No input on the request: it may be the password.
+        let request = crate::state::ToolApprovalRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            tool_call.name.clone(),
+            serde_json::json!({}),
+            description.clone(),
+        )
+        .with_risk(crate::state::RiskLevel::Critical)
+        .with_timeout(crate::agent::providers::cli_approval::APPROVAL_TIMEOUT_SECS)
+        .with_conversation(
+            session_id
+                .clone()
+                .unwrap_or_else(crate::state::default_conversation_key),
+        );
+        let event = serde_json::json!({
+            "tool_name": request.tool_name,
+            "tool_id": request.tool_id,
+            "tool_input": request.tool_input,
+            "description": request.description,
+            "timestamp": request.timestamp,
+            "risk_level": request.risk_level,
+            "target_app": request.target_app,
+            "timeout_seconds": request.timeout_seconds,
+            "is_batch": false,
+            "batch_size": 1,
+            "always_allow_label": serde_json::Value::Null,
+        });
+
+        log::info!("Waiting for user approval: {}", description);
+        let in_front = computer::app_in_front();
+        if self.await_approval(request, event, cancel_rx).await? != ApprovalOutcome::Allowed {
+            return Ok(Some("Juno did not run this: it was not allowed"));
+        }
+        let still_there = computer::still_lands_on(
+            &hazard,
+            in_front,
+            &tool_call.name,
+            &tool_call.input,
+            session_id.as_deref(),
+        )
+        .await;
+        Ok((!still_there).then_some(
+            "Juno did not run this: the screen changed while it was waiting. Look again",
+        ))
+    }
+
+    /// Record the call the gate stopped, and the ones behind it.
+    async fn record_declined(
+        &mut self,
+        why: &str,
+        batch: &[crate::agent::core::ToolCall],
+        start_index: usize,
+        declined_index: usize,
+        tool_results_cache: &mut [(
+            crate::agent::core::ToolCall,
+            Option<Result<crate::agent::core::ToolResult, AgentError>>,
+        )],
+    ) -> Result<(), AgentError> {
+        let Some(tool_call) = batch.get(declined_index) else {
+            return Ok(());
+        };
+        let result = Ok(crate::agent::core::ToolResult {
+            call_id: tool_call.id.clone(),
+            output: serde_json::json!({
+                "is_error": true,
+                "error": why,
+            }),
+        });
+        if let Some(slot) = tool_results_cache.get_mut(start_index + declined_index) {
+            slot.1 = Some(result.clone());
+        }
+        self.add_tool_result_to_memory(tool_call, result).await?;
+        self.record_unexecuted_after_failure(batch, start_index, declined_index, tool_results_cache)
+            .await
+    }
+
     /// Check approval for a batch of tools.
     ///
     /// There is exactly one decision here and it is
@@ -1107,10 +1295,11 @@ where
             approval_request
         };
 
-        // Add to pending approvals
-        app_state
-            .add_pending_tool_approval(approval_request.clone())
-            .await;
+        log::info!(
+            "Waiting for user approval — batch: {}, risk: {:?}",
+            batch_description,
+            max_risk
+        );
 
         // Emit approval request event (risk_level + target_app added for UI)
         let approval_event = serde_json::json!({
@@ -1138,80 +1327,10 @@ where
             }
         });
 
-        if let Err(e) = self
-            .app_handle
-            .emit(events::tools::APPROVAL_REQUEST, approval_event)
-        {
-            log::error!("Failed to emit batch approval request: {}", e);
-        }
-
-        log::info!(
-            "Waiting for user approval — batch: {}, risk: {:?}",
-            batch_description,
-            max_risk
-        );
-
-        // Surface the wait in the parallel-session registry: the switcher
-        // row flips to "Needs input" and a background (unfocused) session
-        // fires a notification so the user knows to come look (LAC-1432).
-        let marked_needs_input = self.mark_session_needs_input(&batch_description).await;
-
-        // Poll for up to timeout_seconds at 50 ms intervals.
-        let poll_iterations = (approval_request.timeout_seconds * 1000 / 50) as i64;
-        let mut remaining = poll_iterations;
-        let mut approved = false;
-
-        while remaining > 0 && !approved {
-            if *cancel_rx.borrow() {
-                log::info!("Cancellation detected during approval wait");
-                app_state.remove_tool_approval(&batch_id).await;
-                self.emit_approval_resolved(&batch_id, ApprovalOutcome::Cancelled);
-                if marked_needs_input {
-                    // Guarded restore: no-ops when the cancel already moved
-                    // the session to Cancelling via the registry.
-                    self.clear_session_needs_input().await;
-                }
-                return Err(AgentError::Terminated);
-            }
-
-            match app_state.get_tool_approval_status(&batch_id).await {
-                Some(true) => {
-                    approved = true;
-                    log::info!("Tool batch approved");
-                    break;
-                }
-                Some(false) => {
-                    log::info!("Tool batch denied by user");
-                    break;
-                }
-                None => {}
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            remaining -= 1;
-        }
-
-        app_state.remove_tool_approval(&batch_id).await;
-        if marked_needs_input {
-            self.clear_session_needs_input().await;
-        }
-
-        // Settle the row, always.
-        //
-        // The old code denied a timed-out batch in the backend and emitted
-        // nothing, so the frontend's `approval_state` stayed `pending` and the
-        // Allow and Don't allow buttons sat there doing nothing for the rest of
-        // the conversation. Every way this wait can end now reports itself;
-        // `ApprovalOutcome` has no pending variant, so a new exit path cannot
-        // forget to.
-        let outcome = if approved {
-            ApprovalOutcome::Allowed
-        } else if remaining <= 0 {
-            ApprovalOutcome::TimedOut
-        } else {
-            ApprovalOutcome::Denied
-        };
-        self.emit_approval_resolved(&batch_id, outcome);
+        let outcome = self
+            .await_approval(approval_request, approval_event, cancel_rx)
+            .await?;
+        let approved = outcome == ApprovalOutcome::Allowed;
 
         if !approved {
             log::warn!("Tool batch execution denied: {}", outcome.reason());
