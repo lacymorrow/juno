@@ -137,6 +137,39 @@ impl AppState {
 }
 ```
 
+### `state::<AppState>()` is the normal read, and bare is not a bug
+
+`app_handle.state::<AppState>()` panics if the state was never managed. Juno
+reads it bare at **150** call sites and through `try_state` at **46**, which
+looks like an inconsistency worth sweeping. It is not, and the question that
+settles it is not "is this an error path" but **"when was this state
+managed"** (LAC-10471).
+
+`AppState` is managed on the *builder*, not in `setup()`:
+`.manage(app_state)` is in place before any plugin hook, command or event
+handler can run, so a bare read cannot fail. All three builders do it
+(`lib.rs`, `startup.rs` for the headless path, `testing/harness.rs`), and
+`every_tauri_builder_manages_app_state` in `state.rs` fails if a fourth one
+forgets. It searches for builders rather than listing the known three, so a
+new file is covered the day it lands. **That test is the thing holding this
+up, so keep it green rather than converting call sites.**
+
+The three postures, so the mix reads as deliberate:
+
+| Posture | When | Example |
+|---|---|---|
+| Bare `state::<AppState>()` | the default, for builder-managed state | most of the 150 |
+| `try_state::<AppState>()` | optional, where a sensible default beats a hard dependency | `commands/sound.rs` plays the sound anyway; `agent/tool_logger.rs` skips a timestamp |
+| `try_state::<T>()` | **required**, for anything managed inside `setup()` | the `VoiceController` in `handle_voice_error` |
+
+Only the third is a correctness rule. Converting a bare `AppState` read to
+`try_state` removes no panic that could ever have fired, and it buys a silent
+`None` branch nothing tests, so do not do it to "harden" a path. If you add
+`.manage(..)` inside `setup()`, every reader of that state uses `try_state`.
+
+`handle_voice_error` holds both at once: it hedges on the controller and reads
+`AppState` bare two lines later. That is the rule, not a leftover.
+
 ### Memory Management
 
 ```rust
