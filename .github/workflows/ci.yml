@@ -256,6 +256,16 @@ jobs:
           # Keep what was compiled even when a later step fails or the job is
           # cancelled, so one bad run does not make the next one cold as well.
           cache-on-failure: true
+          # Any job that saves on failure needs this too. ort-sys downloads
+          # onnxruntime here from its build script, and only linking copies it
+          # into target. A job that stops in between (a Clippy error) saves a
+          # target that says the download is done; without the library beside
+          # it every later run fails with "could not find native static library
+          # `onnxruntime`", and an exact key match is never saved over.
+          # Not ORT_CACHE_DIR under target: rust-cache deletes the files of
+          # folders it does not know there and leaves the empty directories,
+          # which ort-sys takes for a finished download.
+          cache-directories: ~/Library/Caches/ort.pyke.io
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
