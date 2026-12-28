@@ -17,10 +17,21 @@ demo rig's director (`~/repo/marketing-videos/tools/juno-demo-rig/`).
 - **From the CI build of the PR's head commit**, installed with
   `scripts/juno-build.sh <branch>`. Never from a dev build: it has a different
   bundle identifier and different permissions, so it can look and behave
-  differently.
+  differently. Build a PR branch, never `main`: the build workflow cancels
+  in-progress runs per ref, so a `main` build is usually killed by the next
+  merge. A feature that already merged is shot from the current release
+  (`/Applications/Juno.app` on graphite, once it is at or past the merge),
+  and the PR body names the version.
 - **On the recording Mac (graphite), on its main display only.** It has the
   staged desktop and the privacy checks. Nobody's working desktop is ever
   recorded.
+- **Over ssh works.** `juno-cua` (at `/usr/local/bin`, not on ssh's `PATH`)
+  can click and type, and `screencapture` can shoot windows and regions. A
+  window-only still (`screencapture -o -l<window id>`) leaves the rest of the
+  screen out of frame, so it needs no staged desktop. Clips and desktop-region
+  stills still need the stage. Check nobody is at the keyboard first
+  (`HIDIdleTime`), back up Juno's `app_settings.json`, and put back every
+  setting, pref and the pointer when you finish.
 
 A feature a person can see does not pass QA without its capture. Backend, CI,
 docs and dependency changes need none.
@@ -50,6 +61,10 @@ the capture is wandering.
 - Juno at its defaults: default appearance, default window sizes, default
   accent. Change a setting only when the setting is the feature.
 - English, 100% text size, no accessibility zoom.
+- macOS at its defaults too, where a pref shows up in frame. graphite is a
+  working Mac with its own Finder and scroll-bar prefs (path bar, status bar,
+  full path in the title, scroll bars always shown). Switch those back to the
+  macOS defaults for the shot, then restore them.
 
 ## Stills
 
@@ -59,7 +74,12 @@ the capture is wandering.
   even margin around the thing, the same margin on every side.
 - The state a person would land on. No hover highlight, text cursor or tooltip
   unless that is the feature.
-- Light and dark, same framing, same state.
+- Light and dark, same framing, same state. Juno follows the system
+  appearance and has no theme setting of its own, so flip macOS (`osascript
+  -e 'tell application "System Events" to tell appearance preferences to set
+  dark mode to true'`) and flip it back. A surface that does not follow
+  appearance needs one still, and the PR says why: the Island and the notch
+  card are always dark, and the DMG window is a fixed picture.
 
 ## Clips
 
@@ -73,6 +93,10 @@ the capture is wandering.
 - Pointer visible, moving at the speed of a hand. No corrections, no typos, no
   waiting on a spinner longer than the feature really takes.
 - Same framing rules as stills: the window, or an even-margin region.
+- When the pointer is scripted, give the recording twice the time the actions
+  look like they need (`screencapture -v -V <seconds> -R<region>`), then trim
+  the tail. Each `juno-cua` call takes a few hundred milliseconds, so a tight
+  window ends before the last click lands.
 
 ## Names and place
 
@@ -89,6 +113,10 @@ shortcut-sentence-empty.png
 The changelog on junebug.ai and the social posts read from this folder, so a
 name has to make sense to someone who never saw the PR.
 
+No size or source suffix (`-2x`, `-ci`, `-retina`): every still is 2x by
+rule, so a suffix says nothing. A re-shoot replaces the old file in the same
+PR, so a folder never holds two candidates for one shot.
+
 ## Where it goes
 
 1. **The PR description**: every file embedded, stills as a light and dark
@@ -99,11 +127,17 @@ name has to make sense to someone who never saw the PR.
    docs page, the README), replace its picture or add this one in the same
    change, and say which page on the card. If no page does, write
    "Docs: no page" on the card. Do not invent a page to hold a picture.
+   The junebug.ai docs pages carry their own 1280x800 clips, named by slug in
+   juno-www `content/docs-media.json` and made by the docs rig. A window still
+   from here does not fit that format, so do not swap it in. If the page's clip
+   still shows the old behaviour, or its slot is empty, say so on the card and
+   file it to the docs rig's owner.
 
 ## Before it passes
 
 - Frame 0 of every clip is the feature, not a blank.
-- Every still exists in light and dark with matching framing.
+- Every still exists in light and dark with matching framing, unless the
+  surface does not follow appearance (see Stills).
 - Nothing private in any frame. Check the whole frame, not the middle.
 - Sizes and names match this page.
 - The capture shows what the PR says it does. If the build does something
