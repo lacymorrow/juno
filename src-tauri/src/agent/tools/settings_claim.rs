@@ -7,6 +7,10 @@
 //! makes that case visible: a run whose final reply claims a change, during
 //! which no `settings` call ran, gets one `warn` line.
 //!
+//! A claim is a first-person phrase ("I've turned off...") next to a whole word
+//! about Juno, or a status phrase ("is off") in a sentence that names the
+//! greeting or voice.
+//!
 //! It only logs. It never rewrites the reply or retries the turn: the match is
 //! a phrase list, so it will sometimes fire on a change made another way (a
 //! computer-use click in the Settings window, Wi-Fi turned off in System
@@ -65,8 +69,6 @@ const CLAIMS: &[&str] = &[
     "i'll switch off",
     "i'll change",
     "i'll disable",
-    " is off",
-    " are off",
     "won't say hello",
     "won't greet",
     "i'll no longer",
@@ -81,32 +83,71 @@ const CLAIMS: &[&str] = &[
     "now turned on",
 ];
 
+/// Status phrases that are a claim only when the same sentence names the
+/// greeting or the voice. "Your mic is off" is a status report, not a first
+/// person claim, and "Wi-Fi is off" is not about Juno.
+const OFF_CLAIMS: &[&str] = &[" is off", " are off"];
+
+/// Words that tie an `OFF_CLAIMS` phrase to the greeting or voice.
+const OFF_SUBJECTS: &[&str] = &["greet", "greeting", "greetings", "hello", "voice", "sound"];
+
 /// Words that tie a claim to Juno itself. A claim counts only alongside one
 /// of these: "I've changed the config file" at the end of a coding run made
 /// no settings call either, and is not what this log is for.
+///
+/// Matched as whole words, never substrings. "setting", "talk", "launch" and
+/// "sounds" are left out on purpose: "setting up the repo", "let's talk about
+/// it", "launch the build" and "sounds good" end ordinary coding replies.
+/// "start up" is checked as a two-word phrase.
 const ABOUT_JUNO: &[&str] = &[
     "greet",
+    "greeting",
+    "greetings",
     "hello",
     "voice",
     "sound",
     "speak",
-    "talk",
     "notification",
+    "notifications",
     "shortcut",
+    "shortcuts",
     "startup",
-    "start up",
-    "launch",
     "juno",
-    "setting",
 ];
 
+/// Lowercase words of `text`, split on anything that is not a letter or digit.
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn has_any_word(text: &str, wanted: &[&str]) -> bool {
+    words(text).iter().any(|w| wanted.contains(w))
+}
+
+fn is_about_juno(text: &str) -> bool {
+    has_any_word(text, ABOUT_JUNO) || words(text).windows(2).any(|w| w == ["start", "up"])
+}
+
 /// The phrase in `reply` that claims a change to Juno, if any.
+///
+/// Known limits, on purpose: the counter under-reports when a background run
+/// makes a `settings` call during this one, which can only hide a warning,
+/// and the caller checks only runs that ended `Ok`, since a failed run has no
+/// reply to claim anything.
 pub fn claimed_change(reply: &str) -> Option<&'static str> {
     let reply = reply.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'");
-    if !ABOUT_JUNO.iter().any(|word| reply.contains(word)) {
+    if !is_about_juno(&reply) {
         return None;
     }
-    CLAIMS.iter().copied().find(|claim| reply.contains(claim))
+    if let Some(claim) = CLAIMS.iter().copied().find(|claim| reply.contains(claim)) {
+        return Some(claim);
+    }
+    reply
+        .split(['.', '!', '?', '\n'])
+        .filter(|sentence| has_any_word(sentence, OFF_SUBJECTS))
+        .find_map(|sentence| OFF_CLAIMS.iter().copied().find(|c| sentence.contains(c)))
 }
 
 /// The claim to warn about: one was made and the counter did not move.
@@ -168,6 +209,10 @@ mod tests {
             "I've changed the config file and the tests pass.",
             "I'll stop here; the build is green.",
             "Wi-Fi is now off.",
+            "Sounds good, I've set up the repo.",
+            "Let's talk about the launch plan. I'll change the config.",
+            "Your mic is off.",
+            "I've set the launch date in the settings file.",
             // "this off" must not read as " is off".
             "Want me to turn this off for the launch greeting?",
         ] {
@@ -181,6 +226,22 @@ mod tests {
     fn the_logged_phrase_is_a_constant() {
         let claim = claimed_change("OK, I've TURNED the greeting off").unwrap_or_default();
         assert!(CLAIMS.contains(&claim));
+        let claim = claimed_change("The greeting is off.").unwrap_or_default();
+        assert!(OFF_CLAIMS.contains(&claim));
+    }
+
+    #[test]
+    fn an_off_status_needs_the_greeting_in_the_same_sentence() {
+        assert_eq!(claimed_change("The voice is off."), Some(" is off"));
+        // Juno is named, but in another sentence from the status.
+        assert_eq!(claimed_change("Juno is running. Your mic is off."), None);
+        assert!(claimed_change("Start up is quick. The hello is off.").is_some());
+    }
+
+    #[test]
+    fn start_up_is_a_phrase_not_two_words() {
+        assert!(claimed_change("I'll stop the start up chime.").is_some());
+        assert_eq!(claimed_change("I'll stop. Then start the build up."), None);
     }
 
     #[test]
