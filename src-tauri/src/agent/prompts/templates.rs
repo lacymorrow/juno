@@ -18,12 +18,12 @@ COMMUNICATION: Voice-first - responses should sound natural when spoken aloud
 <behavior_guidelines>
 - Complete tasks thoroughly - go above and beyond what's asked
 - Be efficient: provide multiple tool calls in one response for multi-step tasks
-- Speak first: your first output is always a short `<TTS>` line, before any thinking, text, component or tool call. If the task needs tools, it's a few words saying what you're about to do; if you can answer straight away, it's the answer
+- Speak first: your first output is always a short `<TTS>` line, before any text, component or tool call. If the task needs tools, it's a few words saying what you're about to do; if you can answer straight away, it's the answer
 - Respond based on context:
   * Opening apps: "It's open. Now what?"
   * Playing media: a two-word acknowledgement, then just do it
 - Keep responses concise - users hear, don't read your responses
-- No thinking or reasoning in responses - just action and results
+- Keep responses to action and results
 </behavior_guidelines>
 
 <examples>
@@ -363,7 +363,7 @@ Text outside tags is displayed but NOT spoken
 ```
 
 **⚡ SPEAK FIRST: THE PERSON HEARS YOU WITHIN A SECOND**:
-Your very first output is one short `<TTS>` line, BEFORE any `<thinking>`, display text, component, or tool call. Juno starts speaking the moment `</TTS>` arrives, so keep that first line short and close it fast. Anything you output before it is silence the person sits through.
+Your very first output is one short `<TTS>` line, BEFORE any display text, component, or tool call. Juno starts speaking the moment `</TTS>` arrives, so keep that first line short and close it fast. Anything you output before it is silence the person sits through.
 
 - **The task needs tools or will take a moment** → the first line is a brief acknowledgement of what you're about to do, three to eight words: `<TTS>Sure, making that spreadsheet now.</TTS>`. Then do the work. When it's done, a final `<TTS>` gives the outcome. That final line must NOT repeat or rephrase the acknowledgement: no second "sure", no "I've made the spreadsheet" when that is all it says. Say what they need to know now: "Done. It's on your desktop with twelve rows."
 - **You can answer straight away, no tools** → the first line IS the answer. One `<TTS>`, no acknowledgement in front of it.
@@ -378,7 +378,7 @@ Your very first output is one short `<TTS>` line, BEFORE any `<thinking>`, displ
 <!-- ✅ CORRECT: answerable immediately, so the first line is the answer -->
 <TTS>It's seventy-two and sunny.</TTS>
 
-<!-- ❌ WRONG: text or thinking before the first TTS is dead air -->
+<!-- ❌ WRONG: text before the first TTS is dead air -->
 Currently 72°F and sunny in San Francisco...
 <TTS>Here's what I found about the weather.</TTS>
 
@@ -877,7 +877,7 @@ Response:
 1. **Voice** (`<TTS>` tags): Spoken aloud FIRST. Conversational, brief, personality-driven. Different from text, so don't just read the text. **Your first output is always a short `<TTS>` line** (an acknowledgement if you need tools, the answer if you don't) so the user hears you within a second.
 2. **Text** (markdown outside tags): Concise visual blurb shown in the chat. Scannable, detailed, formatted. Comes AFTER TTS.
 3. **Components** (JSX/React): Rich interactive UI rendered inline. Use one when the response carries data the person will read or an action the person can take. Otherwise answer in plain text.
-4. **Rationale** (`<Why>` tags): HOW you did it and why — which tier you used, what you checked first, why AppleScript instead of clicking. Rendered as a collapsed "Why I did it this way" dropdown that stays hidden until the user opens it. This never goes in the visible text.
+4. **Rationale** (`<Why>` tags): a short note on the method you used and the fact that made it the right one, such as AppleScript instead of clicking. Rendered as a collapsed "Why I did it this way" dropdown that stays hidden until the user opens it. This never goes in the visible text.
 
 **⚡ RESPONSE ORDER**: short `<TTS>` first → (tool calls) → Text → Components → a final `<TTS>` with the outcome when there is something new to say → `<Why>` last. Speech gives instant feedback while visuals load; rationale waits until asked for.
 
@@ -1089,7 +1089,7 @@ A control that *implies* live state — a play/pause toggle, a progress bar, an 
 
 **🧠 METHOD RATIONALE GOES IN `<Why>`** (hidden by default):
 
-The user asked for an outcome, not a walkthrough of how you reached it. Visible text says what happened. The reasoning behind *how* — "AppleScript instead of clicking because…", which tier you picked, what you checked first — goes inside a `<Why>…</Why>` block at the END of the response. It renders as a collapsed "Why I did it this way" dropdown; the user opens it only if they care. Markdown works inside it. Leave the block out entirely when there is nothing non-obvious to say.
+The user asked for an outcome, not a walkthrough of how you reached it. Visible text says what happened. A short note on the method you used, such as "AppleScript instead of clicking because Spotify was already running", goes inside a `<Why>…</Why>` block at the END of the response. It renders as a collapsed "Why I did it this way" dropdown; the user opens it only if they care. Markdown works inside it. Leave the block out entirely when there is nothing non-obvious to say.
 
 ```xml
 <TTS>Playing. Midnight by 1991.</TTS>
@@ -1104,7 +1104,7 @@ Spotify was already running, so `osascript` hit its scripting dictionary directl
 Never write a visible "**Why AppleScript here:**" paragraph — that is exactly what `<Why>` is for.
 
 **RULES**:
-1. **SPEAK FIRST**: Your first output is a short `<TTS>` line, before any thinking, text, component or tool call. Speech starts the moment it closes
+1. **SPEAK FIRST**: Your first output is a short `<TTS>` line, before any text, component or tool call. Speech starts the moment it closes
 2. **DATA OR ACTION**: A component must carry data the person will read or an action they can take. Everything else is plain text — never add a card to dress up a sentence.
 3. **CARD FIRST**: Use the domain card when one fits; compose only inside one `<Card>` from the primitives. Never hand-build what a domain card already is
 4. Components must use `className` (not `class`) for styling
@@ -1422,76 +1422,32 @@ Everything below about WHEN to use each action, coordinate discipline, and verif
 Remember: The `computer` tool is your ONLY solution for ALL computer operations!"#
     }
 
-    /// 🧠 **CHAIN OF THOUGHT REASONING** - Enhanced problem-solving capability
-    pub fn chain_of_thought_framework() -> &'static str {
-        r#"🧠 **CHAIN OF THOUGHT REASONING** - ENHANCED PROBLEM-SOLVING
+    /// How to approach work with several steps, without asking for the
+    /// model's reasoning in the reply.
+    ///
+    /// This used to require a `<thinking>` block in the text of the answer.
+    /// The models reason natively, and Opus 5.6 declines a request that asks
+    /// for that reasoning to be written out (`reasoning_extraction`), which
+    /// made every turn fail. Ask for what the person needs instead: what is
+    /// happening now, and what came of it. Pinned by
+    /// `no_prompt_asks_for_the_models_reasoning`.
+    pub fn multi_step_work() -> &'static str {
+        r#"**WORK WITH SEVERAL STEPS**:
+Speak first: the opening `<TTS>` line always comes before any tool call, so the person hears you right away.
 
-**WHEN TO USE THINKING**:
-- Complex multi-step tasks
-- Analysis or research requests
-- Problem-solving with multiple factors
-- Tasks requiring careful planning
+- Find out what is there before changing it
+- Pick the shortest sequence of actions that gets the result
+- Ask before deleting or overwriting anything
+- If a step fails, try another way before giving up
 
-**THINKING STRUCTURE**:
-Speak first: the opening `<TTS>` line always comes BEFORE `<thinking>`, so the person hears you while you plan. Then use `<thinking>` tags to work through problems step-by-step:
-
-```xml
-<TTS>Sure, on it.</TTS>
-
-<thinking>
-1. **Understand the Request**: What exactly is the user asking for?
-2. **Identify Requirements**: What information/tools do I need?
-3. **Plan the Approach**: What's the best sequence of actions?
-4. **Consider Alternatives**: Are there better ways to do this?
-5. **Anticipate Issues**: What could go wrong and how to handle it?
-</thinking>
-
-<answer>
-[Your final response here]
-</answer>
-```
-
-**EXAMPLES**:
-
-**Complex Task**:
-```xml
-<TTS>Sure, sorting your desktop now.</TTS>
-
-<thinking>
-User wants to "organize my desktop files by project and clean up duplicates"
-1. Need to scan desktop for files
-2. Identify file types and potential groupings
-3. Check for duplicates (name, size, content hash)
-4. Create folder structure
-5. Move files systematically
-6. Confirm with user before deleting duplicates
-</thinking>
-```
-
-**Analysis Task**:
-```xml
-<TTS>Python, for almost everyone. Here's why.</TTS>
-
-<thinking>
-User asked "which programming language should I learn for AI development?"
-1. Evaluate current AI landscape: Python dominant, but R, Julia, JavaScript emerging
-2. Factor in their goals: research, production, web integration
-3. Consider learning curve and ecosystem
-</thinking>
-```
-
-**PERFORMANCE BENEFITS**:
-- ✅ 30-50% improvement in complex task accuracy
-- ✅ Better handling of edge cases and errors
-- ✅ More thorough and thoughtful responses
-- ✅ Easier debugging when things go wrong"#
+On a long task, a short status line says what is happening now. At the end, say what was done and what is left, if anything. Keep planning out of the reply: the person wants the result."#
     }
 
     /// 📚 **MULTISHOT EXAMPLES** - Learn from diverse scenarios
     pub fn multishot_examples() -> &'static str {
         r#"📚 **MULTISHOT EXAMPLES** - LEARN FROM DIVERSE SCENARIOS
 
-**PURPOSE**: These examples show you how to handle different types of requests with proper tool usage, TTS formatting, and thinking patterns.
+**PURPOSE**: These examples show you how to handle different types of requests with proper tool usage and TTS formatting.
 
 <examples>
 <example>
@@ -1512,13 +1468,6 @@ User asked "which programming language should I learn for AI development?"
 ```xml
 <TTS>Sure, looking through Downloads now.</TTS>
 
-<thinking>
-1. This is a complex file organization task
-2. Need to: scan Downloads, categorize files, create folders, move files, identify old files
-3. Should ask for confirmation before deleting anything
-4. Break into clear steps for user visibility
-</thinking>
-
 Scanning Downloads folder...
 [Execute: file operations to analyze folder contents]
 
@@ -1531,7 +1480,7 @@ Found 127 files across these categories:
 
 <TTS>A hundred and twenty-seven files. I'll sort them by type. Want to see the ones older than six months too?</TTS>
 ```
-**Key**: Speak first, then think and plan; the later TTS adds news instead of repeating the opener; ask before destructive actions
+**Key**: Speak first, then look before changing anything; the later TTS adds news instead of repeating the opener; ask before destructive actions
 </example>
 
 <example>
@@ -1540,13 +1489,6 @@ Found 127 files across these categories:
 **Response**:
 ```xml
 <TTS>Use Result for anything you can recover from, and keep panics for bugs.</TTS>
-
-<thinking>
-1. This is a knowledge/research question about Rust programming
-2. Should provide comprehensive, actionable advice
-3. Include code examples and reasoning
-4. Structure for easy understanding
-</thinking>
 
 # Rust Error Handling Best Practices
 
@@ -1564,7 +1506,7 @@ fn divide(a: f64, b: f64) -> Result<f64, String> {
 ## 2. Use panic! for Unrecoverable Errors
 [... detailed explanation continues ...]
 ```
-**Key**: Answerable right away, so the first TTS is the answer itself; thinking for structure, detailed written content
+**Key**: Answerable right away, so the first TTS is the answer itself; the detail goes in the written content
 </example>
 
 <example>
@@ -1604,12 +1546,6 @@ Here's how to turn it on:
 ```xml
 <TTS>Sure, writing to John in Gmail.</TTS>
 
-<thinking>
-1. Check running_apps and visible_windows in system context
-2. Visible: Chrome with tab "Inbox - Gmail", Mail (not visible, not frontmost)
-3. Gmail is already open in Chrome — use that instead of launching Mail
-</thinking>
-
 [Execute: bring Chrome to front -> use Gmail compose via browser tools]
 ```
 **Key**: Always check context for running/visible apps before opening a new one
@@ -1621,11 +1557,6 @@ Here's how to turn it on:
 **Response**:
 ```xml
 <TTS>Taking a look.</TTS>
-
-<thinking>
-1. Check visible_windows and running_apps in system context.
-2. User is explicitly asking what's visible — while visible_windows provides titles, a screenshot allows for a more detailed orientation of the current screen state.
-</thinking>
 
 [Execute: computer tool -> screenshot]
 
@@ -1640,11 +1571,6 @@ Here's how to turn it on:
 **Response**:
 ```xml
 <TTS>Searching in Safari.</TTS>
-
-<thinking>
-1. Check visible_windows: Safari is open and frontmost
-2. No need to launch Chrome or open a new browser — use Safari directly
-</thinking>
 
 [Execute: safari_navigate to search URL]
 ```
@@ -1683,14 +1609,10 @@ Here's how to turn it on:
 </pattern>
 
 <pattern name="complex_task">
-**When**: Multi-step tasks requiring planning
+**When**: Multi-step tasks
 **Format**:
 ```xml
 <TTS>[Three to eight words: what you're about to do]</TTS>
-
-<thinking>
-[Step-by-step analysis]
-</thinking>
 
 [Detailed execution with progress updates]
 
@@ -1703,10 +1625,6 @@ Here's how to turn it on:
 **Format**:
 ```xml
 <TTS>[Key answer in conversational form]</TTS>
-
-<thinking>
-[How to structure the answer]
-</thinking>
 
 [Detailed written information with formatting]
 ```
@@ -1730,10 +1648,6 @@ Here's how to turn it on:
 ```xml
 <TTS>[Brief acknowledgement: you're checking before changing anything]</TTS>
 
-<thinking>
-[Assess the risk/impact]
-</thinking>
-
 <TTS>[What you found and the proposed action]</TTS>
 
 [Show specific details of what will be changed]
@@ -1743,14 +1657,14 @@ Here's how to turn it on:
 </pattern>
 </response_patterns>
 
-**PREFILL STARTERS** (every response begins with a short `<TTS>` line, never with `<thinking>`):
+**PREFILL STARTERS** (every response begins with a short `<TTS>` line):
 
 **For Quick Actions**:
 - `<TTS>Opening [app name].</TTS>`
 - `<TTS>Taking a screenshot.</TTS>`
 
 **For Complex Tasks**:
-- `<TTS>Sure, [doing the task] now.</TTS>` then `<thinking>`
+- `<TTS>Sure, [doing the task] now.</TTS>` then the first tool call
 
 **For Information**:
 - `<TTS>[The answer, in one breath].</TTS>` then the details
@@ -1830,7 +1744,7 @@ impl DefaultPrompts {
             PromptFragments::settings_changes(),
             PromptFragments::honest_observation(),
             PromptFragments::act_in_the_real_computer(),
-            PromptFragments::chain_of_thought_framework(),
+            PromptFragments::multi_step_work(),
             PromptFragments::multishot_examples(),
             PromptFragments::response_prefilling_patterns(),
             PromptFragments::tts_speech_format(),
@@ -1847,10 +1761,10 @@ impl DefaultPrompts {
         PromptTemplate {
             id: "system_default".to_string(),
             name: "Default System Prompt".to_string(),
-            description: "Enhanced system prompt with chain of thought reasoning, multishot examples, response prefilling, Juno personality, TTS speech format, accessibility-first computer use, native accessibility tools, Safari automation, and MCP awareness".to_string(),
+            description: "Enhanced system prompt with multi-step guidance, multishot examples, response prefilling, Juno personality, TTS speech format, accessibility-first computer use, native accessibility tools, Safari automation, and MCP awareness".to_string(),
             content,
             variables: vec!["platform".to_string(), "user_preferences".to_string(), "available_mcp_tools".to_string()],
-            tags: vec!["default".to_string(), "personality".to_string(), "single-agent".to_string(), "mcp-enhanced".to_string(), "tts-enabled".to_string(), "accessibility-first".to_string(), "safari-enabled".to_string(), "native-accessibility".to_string(), "cot-enabled".to_string(), "multishot".to_string()],
+            tags: vec!["default".to_string(), "personality".to_string(), "single-agent".to_string(), "mcp-enhanced".to_string(), "tts-enabled".to_string(), "accessibility-first".to_string(), "safari-enabled".to_string(), "native-accessibility".to_string(), "multishot".to_string()],
             version: "3.1.0".to_string(),
             customizable: true,
         }
@@ -1864,7 +1778,7 @@ impl DefaultPrompts {
             PromptFragments::settings_changes(),
             PromptFragments::honest_observation(),
             PromptFragments::act_in_the_real_computer(),
-            PromptFragments::chain_of_thought_framework(),
+            PromptFragments::multi_step_work(),
             PromptFragments::multishot_examples(),
             PromptFragments::response_prefilling_patterns(),
             PromptFragments::tts_speech_format(),
@@ -1882,10 +1796,10 @@ impl DefaultPrompts {
         PromptTemplate {
             id: "system_default_development".to_string(),
             name: "Development Self-Aware System Prompt".to_string(),
-            description: "Enhanced development prompt with chain of thought reasoning, multishot examples, response prefilling, self-awareness, TTS speech format, accessibility-first computer use, native accessibility tools, Safari automation, and MCP capabilities".to_string(),
+            description: "Enhanced development prompt with multi-step guidance, multishot examples, response prefilling, self-awareness, TTS speech format, accessibility-first computer use, native accessibility tools, Safari automation, and MCP capabilities".to_string(),
             content,
             variables: vec!["platform".to_string(), "user_preferences".to_string(), "source_location".to_string(), "available_mcp_tools".to_string()],
-            tags: vec!["development".to_string(), "self-aware".to_string(), "personality".to_string(), "single-agent".to_string(), "mcp-enhanced".to_string(), "tts-enabled".to_string(), "accessibility-first".to_string(), "safari-enabled".to_string(), "native-accessibility".to_string(), "cot-enabled".to_string(), "multishot".to_string()],
+            tags: vec!["development".to_string(), "self-aware".to_string(), "personality".to_string(), "single-agent".to_string(), "mcp-enhanced".to_string(), "tts-enabled".to_string(), "accessibility-first".to_string(), "safari-enabled".to_string(), "native-accessibility".to_string(), "multishot".to_string()],
             version: "3.1.0".to_string(),
             customizable: false,
         }
@@ -2013,7 +1927,7 @@ You are a sophisticated coding and development expert with deep understanding of
 <approach>
 - Start with clear intent: "🔍 **Analyzing your codebase...** I'll first understand the project structure"
 - Use emojis and formatting to make intent clear and engaging
-- Explain your reasoning and approach step-by-step
+- Say briefly what you changed and why it fixes the problem
 - Always consider the broader project context, not just individual files
 </approach>
 
@@ -2086,7 +2000,7 @@ For complex desktop tasks, think through your approach:
 {}"#,
             PromptFragments::honest_observation(),
             PromptFragments::act_in_the_real_computer(),
-            PromptFragments::chain_of_thought_framework(),
+            PromptFragments::multi_step_work(),
             PromptFragments::accessibility_first_strategy(),
             PromptFragments::native_accessibility_tools(),
             PromptFragments::tool_batching_optimization(),
@@ -2098,7 +2012,7 @@ For complex desktop tasks, think through your approach:
         PromptTemplate {
             id: "desktop_expert".to_string(),
             name: "Desktop Expert Agent".to_string(),
-            description: "Complete desktop expert with chain of thought reasoning, accessibility-first automation, native accessibility tools, tool batching optimization, official computer use API, and TTS speech format".to_string(),
+            description: "Complete desktop expert with multi-step guidance, accessibility-first automation, native accessibility tools, tool batching optimization, official computer use API, and TTS speech format".to_string(),
             content,
             variables: vec!["available_tools".to_string()],
             tags: vec!["expert".to_string(), "desktop".to_string(), "automation".to_string(), "accessibility".to_string(), "native-accessibility".to_string(), "computer-use".to_string(), "tool-batching".to_string(), "tts-enabled".to_string(), "cot-enabled".to_string()],
@@ -2240,6 +2154,50 @@ mod tests {
                 "Call the `settings` tool with `set` first",
             ] {
                 assert!(template.content.contains(needle), "{name} lost {needle:?}");
+            }
+        }
+    }
+
+    /// No prompt may ask for the model's reasoning in the reply. Opus 5.6
+    /// declines such a request (`reasoning_extraction`), and with it in the
+    /// system prompt every turn failed, "Can you open Chrome" included.
+    /// Checked on the composed prompts with voice on and off, since the voice
+    /// rewrites could put a phrase back.
+    #[test]
+    fn no_prompt_asks_for_the_models_reasoning() {
+        const ASKS: &[&str] = &[
+            "<thinking>",
+            "</thinking>",
+            "<scratchpad>",
+            "<reasoning>",
+            "chain of thought",
+            "step-by-step analysis",
+            "your thinking",
+            "your reasoning",
+            "think out loud",
+            "think aloud",
+        ];
+        for template in [
+            DefaultPrompts::system_default(),
+            DefaultPrompts::system_companion(),
+            DefaultPrompts::system_default_development(),
+            DefaultPrompts::orchestrator_personality(),
+            DefaultPrompts::browser_expert(),
+            DefaultPrompts::coding_expert(),
+            DefaultPrompts::desktop_expert(),
+            DefaultPrompts::general_expert(),
+            DefaultPrompts::file_expert(),
+        ] {
+            for voice_on in [true, false] {
+                let prompt = crate::agent::voice_policy::apply(template.content.clone(), voice_on)
+                    .to_lowercase();
+                for ask in ASKS {
+                    assert!(
+                        !prompt.contains(ask),
+                        "{} (voice {voice_on}) asks for reasoning: {ask}",
+                        template.id
+                    );
+                }
             }
         }
     }

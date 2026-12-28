@@ -13,6 +13,7 @@
  *   scene=continuation  the "Stop or continue?" row pending, stopped, continued
  *   scene=overflow      a conversation that outgrew the model, shed and answered
  *   scene=overflow-exhausted  the same, still refused after shedding
+ *   scene=reasoning-flagged  Claude declined the turn; the way on is a new chat
  *   theme=light|dark    (default light)
  *
  * Unlinked, never reachable through normal UI. Only this route imports it.
@@ -78,6 +79,11 @@ const SHED_NOTICE =
 const TOO_LONG_REPLY =
   "This chat is too long for the model to read. Start a new chat and tell me where to pick up.";
 
+// `reasoning_flag::DISPLAY` (`src-tauri/src/agent/reasoning_flag.rs`), by hand too.
+const FLAGGED_REPLY = `Claude mistook that for a request to see its private reasoning, so it didn't answer. Start a new chat and ask again.
+
+<NewChatButton label="Start new chat" primary />`;
+
 const SCENES: Record<string, ChatMessage[]> = {
   // The first reply has moved on twice: the person answered in words, then
   // asked for something else and got a form. The buttons and the form from
@@ -105,6 +111,12 @@ const SCENES: Record<string, ChatMessage[]> = {
     user("Here are the twelve screenshots, compare them all.", 0),
     reply(SHED_NOTICE, 2),
     reply(TOO_LONG_REPLY, 8),
+  ],
+  // Claude read the turn as a request for its reasoning. The turn's own bubble
+  // closes on the reply, so there is one message, not two.
+  "reasoning-flagged": [
+    user("Can you open Chrome and check my calendar?", 0),
+    reply(FLAGGED_REPLY, 4),
   ],
   continuation: [
     user("Rename every screenshot on the Desktop by date.", 0),

@@ -9,6 +9,7 @@ pub mod local_intents; // Deterministic requests answered without a model round-
 pub mod multi_agent; // Multi-agent orchestration system
 pub mod prompts; // Centralized prompt management system
 pub mod providers;
+pub mod reasoning_flag; // Claude declining a turn it read as asking for its reasoning
 pub mod router; // Smart routing beta: a model and a route per request
 pub mod tool_logger;
 pub mod tool_title; // The words for a tool call, one place for both providers

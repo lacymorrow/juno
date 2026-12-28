@@ -99,12 +99,12 @@ const REWRITES: &[(&str, &str)] = &[
         "finish with only the `<NowPlayingCard>`",
     ),
     (
-        "proper tool usage, TTS formatting, and thinking patterns",
-        "proper tool usage and thinking patterns",
+        "proper tool usage and TTS formatting",
+        "proper tool usage",
     ),
     (
-        "Speak first: the opening `<TTS>` line always comes BEFORE `<thinking>`, so the person hears you while you plan. Then use",
-        "Use",
+        "Speak first: the opening `<TTS>` line always comes before any tool call, so the person hears you right away.\n\n",
+        "",
     ),
     ("WITHOUT duplicate TTS.", "without repeating it."),
     (
