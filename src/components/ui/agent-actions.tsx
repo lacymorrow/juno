@@ -425,6 +425,54 @@ export function CliSetupButton({ tool, retry, primary, className }: CliSetupButt
 }
 
 // ============================================================
+// ProviderRecoveryButton — Juno has no AI to talk to (LAC-7687)
+// ============================================================
+
+interface ProviderRecoveryButtonProps extends ButtonCommonProps {
+  /** Accepted so model-authored JSX still parses, and ignored: the label is fixed here. */
+  label?: string;
+}
+
+/**
+ * Display only: Rust turns Advanced settings on and shows the Providers pane
+ * (`open_provider_settings`). The label is fixed in this component, never read
+ * from a prop, so a model-written reply cannot dress this button up as
+ * something else, the rule `CliSetupButton` follows.
+ */
+export function ProviderRecoveryButton({ primary, className }: ProviderRecoveryButtonProps) {
+  const [failed, setFailed] = useState(false);
+
+  const handleClick = useCallback(async () => {
+    try {
+      await invoke(COMMANDS.WINDOWS_OPEN_PROVIDER_SETTINGS);
+      setFailed(false);
+    } catch (err) {
+      console.warn("ProviderRecoveryButton: open failed", shapeOf(err));
+      setFailed(true);
+    }
+  }, []);
+
+  return (
+    <span className="inline-flex flex-col items-end gap-1">
+      <Button
+        type="button"
+        size="card"
+        variant={primary ? "default" : "secondary"}
+        onClick={handleClick}
+        className={className}
+      >
+        Open Providers
+      </Button>
+      {failed && (
+        <span role="status" className="text-[11px] text-muted-foreground">
+          Settings didn&apos;t open. Try again.
+        </span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================
 // CopyButton — copy text to clipboard
 // ============================================================
 

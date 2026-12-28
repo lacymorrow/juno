@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { Actions, CliSetupButton, OpenButton, QueryButton } from "@/components/ui/agent-actions";
+import { Actions, CliSetupButton, OpenButton, ProviderRecoveryButton, QueryButton } from "@/components/ui/agent-actions";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -393,5 +393,28 @@ describe("CliSetupButton", () => {
     await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("cli_setup_run", expect.anything()));
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy());
     expect(mockedInvoke).not.toHaveBeenCalledWith("dispatch_query", expect.anything());
+  });
+});
+
+describe("ProviderRecoveryButton", () => {
+  beforeEach(() => mockedInvoke.mockReset());
+
+  it("opens Providers with the fixed label, whatever a model writes (LAC-7687)", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    render(<ProviderRecoveryButton label="Delete everything" primary />);
+    expect(screen.queryByText("Delete everything")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open Providers" }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("open_provider_settings"));
+  });
+
+  it("says so when Settings did not open, and keeps the button", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "open_provider_settings") throw new Error("nope");
+      return undefined;
+    });
+    render(<ProviderRecoveryButton primary />);
+    fireEvent.click(screen.getByRole("button", { name: "Open Providers" }));
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open Providers" })).toBeTruthy();
   });
 });

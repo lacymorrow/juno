@@ -236,6 +236,8 @@ pub mod windows {
     /// Escape on the idle bar: the last rung, off the screen
     pub const HIDE_FLOATING_BAR: &str = "hide_floating_bar";
     pub const OPEN_SETTINGS_WINDOW: &str = "open_settings_window";
+    /// Settings on the Providers pane, Advanced switched on (no-provider recovery card)
+    pub const OPEN_PROVIDER_SETTINGS: &str = "open_provider_settings";
     /// Tap a suggested-reply chip under a locally served reply
     pub const RUN_REPLY_CHIP: &str = "run_reply_chip";
     pub const CLOSE_WINDOW: &str = "close_window";

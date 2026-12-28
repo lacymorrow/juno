@@ -424,6 +424,30 @@ async fn point_at(
     Ok(result)
 }
 
+/// Show the Providers pane, turning Advanced on first.
+///
+/// The pane sits behind the Advanced switch (LAC-7682), so a plain "open
+/// Settings" would land somewhere that does not have it. This is the one
+/// button a person with no AI to talk to needs, so it does both steps.
+/// Advanced stays on afterwards, the same as when the agent's `settings`
+/// tool shows an advanced row.
+#[tauri::command]
+pub async fn open_provider_settings(app: AppHandle) -> Result<(), String> {
+    if !advanced_on(&app).await {
+        set_advanced(&app, true).await?;
+    }
+    show(
+        &app,
+        Navigation {
+            pane: Some("ai"),
+            row: None,
+            reload: false,
+            suggest: None,
+        },
+    )
+    .await
+}
+
 /// The sidebar switch's own write path, which also tells an open window.
 async fn set_advanced(app: &AppHandle, enabled: bool) -> Result<(), String> {
     crate::commands::settings::set_advanced_settings_enabled(app.clone(), enabled).await

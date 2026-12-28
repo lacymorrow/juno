@@ -1453,19 +1453,36 @@ async fn execute_agent_internal(
                     // answers with a card, so it gets the card too, never the
                     // raw "not found" text (LAC-9860).
                     {
-                        if let AgentError::CliSetup { message, .. } = &e {
-                            warn!("Brain init refused, the CLI needs setup: {}", message);
-                            let conversation =
-                                crate::agent::providers::cli_setup::conversation_of_turn(
-                                    &app_handle,
+                        // Nothing to talk to at all (a CLI Juno picked signed
+                        // out or went away, or setup was left for later): one
+                        // line and a button to Providers (LAC-7687).
+                        let card = match &e {
+                            AgentError::CliSetup { message, .. } => {
+                                warn!("Brain init refused, the CLI needs setup: {}", message);
+                                let conversation =
+                                    crate::agent::providers::cli_setup::conversation_of_turn(
+                                        &app_handle,
+                                    )
+                                    .await;
+                                cli_setup_card(
+                                    &e,
+                                    &query,
+                                    conversation.as_deref(),
+                                    crate::cli::headless::is_headless_mode(),
                                 )
-                                .await;
-                            if let Some(reply) = cli_setup_card(
-                                &e,
-                                &query,
-                                conversation.as_deref(),
-                                crate::cli::headless::is_headless_mode(),
-                            ) {
+                            }
+                            AgentError::NoProvider(_)
+                                if !crate::cli::headless::is_headless_mode() =>
+                            {
+                                Some(
+                                    crate::agent::providers::no_provider_recovery::current_reply()
+                                        .await,
+                                )
+                            }
+                            _ => None,
+                        };
+                        {
+                            if let Some(reply) = card {
                                 let spoken = reply.spoken.clone();
                                 crate::agent::local_intents::emit_reply_message(
                                     &app_handle,
