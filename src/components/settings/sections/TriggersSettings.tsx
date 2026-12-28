@@ -293,15 +293,21 @@ const DEFAULT_BINDINGS: Partial<Record<string, string>> = {
   "hold:dictation": "Fn+Control",
 };
 
-/** A new row. The id is the backend's to hand out. */
+/**
+ * The id a row has while it is only a draft. The backend never sees it: a draft
+ * lives in this window until its first binding or phrase is committed, then is
+ * saved with an empty id like any new row and replaced by the id Rust hands out.
+ */
+const DRAFT_ID = "__draft__";
+
+/** A new row, not yet saved. A Say row starts with no phrase: nobody typed one. */
 function defaultsFor(gesture: Gesture, target: TriggerTarget): Trigger {
   return {
-    id: "",
+    id: DRAFT_ID,
     gesture,
     target,
     binding: null,
-    phrase:
-      gesture === "say" ? (target === "agent" ? "juno" : "transcribe") : null,
+    phrase: gesture === "say" ? "" : null,
     require_hey_prefix: false,
     enabled: true,
   };
@@ -427,6 +433,43 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
     [applyTriggers],
   );
 
+  // A row the person has added but not finished. It is drawn after the saved
+  // rows and never sent to Rust, so cancelling it leaves nothing behind: no
+  // unbound row, and no wake phrase nobody typed.
+  const [draft, setDraft] = useState<Trigger | null>(null);
+  const draftRef = useRef<Trigger | null>(null);
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  /**
+   * Save a draft as a real row, once it has a valid binding or phrase. Keeps
+   * the draft on a refusal, so the editor stays open and the person can try
+   * another key. The id comes back with the saved list.
+   */
+  const inFlightRef = useRef(false);
+  const commitDraft = useCallback(async (finished: Trigger) => {
+    // One save at a time: a second Enter or a second key press while the first
+    // is still out would write the row twice.
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const next = [...triggersRef.current, { ...finished, id: "" }];
+    try {
+      const saved = await invoke<Trigger[]>(COMMANDS.TRIGGERS_SET_TRIGGERS, {
+        triggers: next,
+      });
+      persistedRef.current = saved;
+      setTriggers(saved);
+      setDraft(null);
+      setEditingKey(null);
+    } catch (e) {
+      toast.error(errStr(e));
+      throw e;
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, []);
+
   /**
    * Record a binding on one row. The single path for it, so a key captured by
    * pressing it and one recorded in the editor behave identically. Whether the
@@ -434,13 +477,19 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
    */
   const setBindingFor = useCallback(
     async (id: string, binding: Binding | null) => {
+      if (id === DRAFT_ID) {
+        const current = draftRef.current;
+        if (!current || !binding) return;
+        await commitDraft({ ...current, binding });
+        return;
+      }
       const next = triggersRef.current.map((t) =>
         t.id === id ? { ...t, binding } : t,
       );
       setTriggers(next);
       await applyTriggers(next);
     },
-    [applyTriggers],
+    [applyTriggers, commitDraft],
   );
 
   // While a key row's editor is open on the keyboard tab, ask the backend to
@@ -501,6 +550,11 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
 
   const patchTrigger = useCallback(
     (id: string, patch: Partial<Trigger>, opts: { immediate?: boolean } = {}) => {
+      if (id === DRAFT_ID) {
+        // Edits to a draft stay local until it is committed.
+        setDraft((d) => (d ? { ...d, ...patch } : d));
+        return;
+      }
       const next = triggersRef.current.map((t) =>
         t.id === id ? { ...t, ...patch } : t,
       );
@@ -511,36 +565,40 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
     [applyTriggers, scheduleSave],
   );
 
-  const addTrigger = useCallback(
-    async (gesture: Gesture, target: TriggerTarget) => {
-      const created = defaultsFor(gesture, target);
-      const next = [...triggers, created];
-      setTriggers(next);
-      // The id comes back with the saved list, so the record flow waits for it:
-      // a row cannot be edited before it has an identity to be edited by.
-      try {
-        const saved = await invoke<Trigger[]>(COMMANDS.TRIGGERS_SET_TRIGGERS, {
-          triggers: next,
-        });
-        persistedRef.current = saved;
-        setTriggers(saved);
-        if (gesture === "say") return; // a Say row edits its phrase in place
-        const added = saved[saved.length - 1];
-        if (!added) return;
-        setBindingTab((prev) => ({ ...prev, [added.id]: "keyboard" }));
-        setEditingKey(added.id);
-      } catch (e) {
-        // A new row is blank, so it cannot be the thing a rule refuses. Any
-        // refusal here is about the save itself.
-        setTriggers(persistedRef.current);
-        toast.error(errStr(e));
-      }
-    },
-    [triggers],
-  );
+  const addTrigger = useCallback((gesture: Gesture, target: TriggerTarget) => {
+    // Nothing is saved. A key row opens the recorder; a Say row waits for a
+    // phrase. Only the first valid binding or phrase writes it.
+    setDraft(defaultsFor(gesture, target));
+    if (gesture === "say") {
+      setEditingKey(null);
+      return;
+    }
+    setBindingTab((prev) => ({ ...prev, [DRAFT_ID]: "keyboard" }));
+    setEditingKey(DRAFT_ID);
+  }, []);
+
+  // Wake phrases are advanced-only. Turning advanced off takes a half-typed Say
+  // draft with it, so it cannot reappear, unseen, when advanced comes back.
+  useEffect(() => {
+    if (!advanced && draftRef.current?.gesture === "say") setDraft(null);
+  }, [advanced]);
+
+  /** A Say draft is committed once it has a phrase to answer to. */
+  const commitSayDraft = useCallback(() => {
+    const current = draftRef.current;
+    if (!current || current.gesture !== "say") return;
+    const phrase = (current.phrase ?? "").trim();
+    if (!phrase) return;
+    commitDraft({ ...current, phrase }).catch(ignoreHandled);
+  }, [commitDraft]);
 
   const removeTrigger = useCallback(
     (id: string) => {
+      if (id === DRAFT_ID) {
+        setDraft(null);
+        if (editingKey === id) setEditingKey(null);
+        return;
+      }
       const next = triggers.filter((t) => t.id !== id);
       setTriggers(next);
       if (editingKey === id) setEditingKey(null);
@@ -571,9 +629,13 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
     ? (ALL_TARGETS.find((target) => !taken.has(`say:${target}`)) ?? null)
     : null;
 
-  const visibleTriggers = advanced
+  const savedVisible = advanced
     ? triggers
     : triggers.filter((t) => t.gesture !== "say");
+  const visibleTriggers =
+    draft && (advanced || draft.gesture !== "say")
+      ? [...savedVisible, draft]
+      : savedVisible;
 
   /* --------------------------- loading / error --------------------------- */
 
@@ -614,7 +676,7 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => void addTrigger("say", nextSayTarget)}
+          onClick={() => addTrigger("say", nextSayTarget)}
         >
           <Mic className="size-3.5" />
           Add wake phrase
@@ -622,9 +684,7 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
       )}
       <Button
         size="sm"
-        onClick={() =>
-          void addTrigger(nextSentence.gesture, nextSentence.target)
-        }
+        onClick={() => addTrigger(nextSentence.gesture, nextSentence.target)}
       >
         <Plus className="size-3.5" />
         Add shortcut
@@ -694,7 +754,13 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
               }));
               setEditingKey(trigger.id);
             }}
-            onCloseEditor={() => setEditingKey(null)}
+            onCloseEditor={() => {
+              setEditingKey(null);
+              // Closing the recorder on a draft is Cancel: the row was never
+              // saved, so it simply goes.
+              if (trigger.id === DRAFT_ID) setDraft(null);
+            }}
+            onCommitPhrase={commitSayDraft}
             onTabChange={(tab) =>
               setBindingTab((prev) => ({ ...prev, [trigger.id]: tab }))
             }
@@ -842,6 +908,8 @@ interface TriggerSentenceProps {
       key recorded by pressing it and one chosen here take the same path. */
   onSetBinding: (id: string, binding: Binding | null) => Promise<void>;
   onRemove: () => void;
+  /** Enter in a Say draft's phrase field: save it if it has a phrase. Blur never commits, so Delete can discard. */
+  onCommitPhrase: () => void;
   /** Row anchor for search and the agent's `settings` tool, if this row has one. */
   anchor?: string;
 }
@@ -881,6 +949,7 @@ function TriggerSentence({
   onPatch,
   onSetBinding,
   onRemove,
+  onCommitPhrase,
 }: TriggerSentenceProps) {
   const key = trigger.id;
   const isVoice = trigger.gesture === "say";
@@ -965,6 +1034,10 @@ function TriggerSentence({
                 onChange={(e) => onPatch(key, { phrase: e.target.value })}
                 placeholder={trigger.target === "agent" ? "juno" : "transcribe"}
                 aria-label="Wake phrase"
+                autoFocus={key === DRAFT_ID}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && key === DRAFT_ID) onCommitPhrase();
+                }}
                 className="h-6 w-28 px-2 font-mono text-[13px]"
               />
             </>

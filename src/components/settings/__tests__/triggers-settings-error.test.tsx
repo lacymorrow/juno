@@ -365,25 +365,19 @@ describe("no gesture on the screen is a double tap", () => {
     expect(items.some((i) => /double/i.test(i.textContent ?? ""))).toBe(false);
   });
 
-  it("adds a shortcut with one press, no menu to get wrong", async () => {
+  it("adds a shortcut with one press, open on the recorder, and saves nothing yet", async () => {
     renderScreen();
     await screen.findByLabelText("Enable Hold to talk to Juno");
 
     fireEvent.click(screen.getByRole("button", { name: /Add shortcut/ }));
 
-    await waitFor(() => {
-      const added = invoke.mock.calls.find(
-        ([cmd]) => cmd === COMMANDS.TRIGGERS_SET_TRIGGERS,
-      );
-      expect(added).toBeTruthy();
-      // The next sentence nobody has yet: a hold already talks to Juno, so
-      // the one it adds dictates.
-      const list = (added?.[1] as { triggers: Array<Record<string, unknown>> })
-        .triggers;
-      expect(list[list.length - 1]).toMatchObject({
-        gesture: "hold",
-        target: "dictation",
-      });
-    });
+    // The next sentence nobody has yet: a hold already talks to Juno, so the
+    // one it adds dictates. It is a draft: drawn, recorder open, not saved.
+    expect(
+      await screen.findByRole("button", { name: /Edit binding for Hold to dictate/ }),
+    ).toBeTruthy();
+    expect(
+      invoke.mock.calls.some(([cmd]) => cmd === COMMANDS.TRIGGERS_SET_TRIGGERS),
+    ).toBe(false);
   });
 });
