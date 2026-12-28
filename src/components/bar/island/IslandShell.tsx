@@ -122,7 +122,8 @@ export function IslandShell({
         <BarFlameBorder
           color={flame.color}
           intensity={flame.intensity}
-          pulse={flame.pulse}
+          breath={flame.breath}
+          accent={flame.accent}
           radius={size.radius}
         />
       )}
