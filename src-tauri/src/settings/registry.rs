@@ -397,6 +397,7 @@ setting_keys! {
     PlaySounds,
     OpenAtLogin,
     LaunchGreeting,
+    LaunchAnimation,
     CursorColor,
     AgentShortcut,
     DictationShortcut,
@@ -451,6 +452,14 @@ impl SettingKey {
                 "startup greeting",
                 "launch greeting",
                 "say hello",
+            ],
+            SettingKey::LaunchAnimation => &[
+                "launch animation",
+                "intro",
+                "intro animation",
+                "smoke",
+                "fade in",
+                "startup animation",
             ],
             _ => &[],
         }
@@ -582,6 +591,15 @@ impl SettingKey {
                 "launch-greeting",
                 V::Bool,
                 "audio.launch_greeting",
+            ),
+            K::LaunchAnimation => row(
+                self,
+                "general.launch_animation",
+                "Animate her arrival",
+                Pane::General,
+                "launch-animation",
+                V::Bool,
+                "floating_bar.launch_animation",
             ),
             K::CursorColor => row(
                 self,
