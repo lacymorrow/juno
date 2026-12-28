@@ -50,13 +50,14 @@ pub mod model_ids {
     // ships, the old row goes `Legacy` in the same change (a test enforces it).
     //
     // `CLAUDE_OPUS_4_5` (`claude-opus-4-5-20251101`): `Deprecated`
-    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-5`
-    // (verified live 2026-12-01, LAC-9474; still `Deprecated` with the same
-    // dates when re-read 2026-12-07, LAC-10022).
+    // 2026-11-23, retirement 2027-01-22, replacement `claude-opus-5-6` or
+    // `claude-opus-5-5` (verified live 2026-12-01, LAC-9474; still
+    // `Deprecated` with the same dates when re-read 2026-12-28, LAC-10799,
+    // where the page had added Opus 5.6 to the replacement column).
     //
     // Every other row here reads `Active`, Haiku 4.5 included (re-read
-    // 2026-12-07 against the full deprecations status table: 13 of this
-    // catalog's 14 rows `Active`, Opus 4.5 the one exception).
+    // 2026-12-28 against the full deprecations status table: 15 of this
+    // catalog's 16 rows `Active`, Opus 4.5 the one exception).
     //
     // Do not act on an announced retirement date alone: verify the page says
     // `Retired`. Keep each date here rather than in notes elsewhere, because
@@ -278,11 +279,14 @@ impl ComputerUse {
 /// This tracks the provider's own lifecycle label, not any tool version.
 /// For Anthropic that is the split on
 /// <https://platform.claude.com/docs/en/about-claude/models/overview>: the
-/// "Latest models" table is `Current` (Fable 5.2, Opus 5.5, Sonnet 5.5,
+/// "Latest models" table is `Current` (Fable 5.2, Opus 5.6, Sonnet 5.6,
 /// Haiku 5.5) and every older row of "All models" is `Legacy` (Fable 5.1,
-/// Fable 5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 5,
-/// Sonnet 4.6, Haiku 4.5). Note "All models" lists the current four as well,
-/// so it is not itself the legacy list.
+/// Fable 5, Opus 5.5, Opus 5, Opus 4.8, Opus 4.7, Opus 4.6, Opus 4.5,
+/// Sonnet 5.5, Sonnet 5, Sonnet 4.6, Haiku 4.5). Note "All models" lists the
+/// current four as well, so it is not itself the legacy list. Both lists
+/// re-read live 2026-12-28 (LAC-10799); Opus 5.5 and Sonnet 5.5 crossed from
+/// the first to the second on 2026-12-22 (LAC-10591), so read the page rather
+/// than this sentence.
 ///
 /// `Legacy` models stay callable. The chat picker (`ChatInput`) hides them,
 /// except the selected one (LAC-9116). The Settings picker, mounted only while
@@ -337,10 +341,10 @@ pub struct ModelDefinition {
     /// "Beta requires computer-use-2025-01-24" is **not** toolset-GA; a row
     /// with no beta annotation is. The **Earlier tool versions** table names
     /// the models for each earlier version and corroborates it. Both read
-    /// live 2026-12-07 (LAC-10022). Groups as of that date, Claude API:
+    /// live 2026-12-28 (LAC-10799). Groups as of that date, Claude API:
     ///
-    /// - toolset only (in neither earlier-version row): Fable 5.2, Opus 5.5,
-    ///   Sonnet 5.5, Haiku 5.5
+    /// - toolset only (in neither earlier-version row): Fable 5.2, Opus 5.6,
+    ///   Opus 5.5, Sonnet 5.6, Sonnet 5.5, Haiku 5.5
     /// - toolset and `computer_20251124`: Fable 5.1, Fable 5, Opus 5,
     ///   Opus 4.8, Sonnet 5
     /// - `computer_20251124` only: Opus 4.7, Opus 4.6, Opus 4.5, Sonnet 4.6
@@ -429,7 +433,7 @@ impl ModelDefinition {
     /// version, never from `availability` and never from `toolset_ga`.
     ///
     /// This picks a request shape. It is not a visibility rule and not an
-    /// advanced opt-in: Juno's default model (Opus 5.5) is one of these, so a
+    /// advanced opt-in: Juno's default model (Opus 5.6) is one of these, so a
     /// picker that filtered on it would hide the default and the only
     /// `is_recommended` Anthropic row (LAC-6396, LAC-8407). That is why it is
     /// no longer serialized to the frontend at all (LAC-7431) — the only
