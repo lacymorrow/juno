@@ -334,8 +334,12 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
   // question is asked about the rows being drawn, so the answer cannot describe
   // anything else, and it is never hidden on a timer while it is still true.
   const issues = useDerivedIssues(triggers, listIssues, !loading);
+  // A recorded key the backend refused. The row goes back to its stored key,
+  // so nothing derived can describe the refusal any more; the sentence is kept
+  // here until that row is edited again or the pane remounts (LAC-10580).
+  const [refusals, setRefusals] = useState<Record<string, string>>({});
   const issueFor = (id: string) =>
-    issues.find((i) => i.trigger_id === id)?.message ?? null;
+    issues.find((i) => i.trigger_id === id)?.message ?? refusals[id] ?? null;
 
   // Which key row has its binding editor open, and which capture tab it shows.
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -438,7 +442,17 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
         t.id === id ? { ...t, binding } : t,
       );
       setTriggers(next);
-      await applyTriggers(next);
+      setRefusals(({ [id]: _cleared, ...rest }) => rest);
+      try {
+        await applyTriggers(next);
+      } catch (e) {
+        // A refused key must not stay on the chip: the stored value is the old
+        // one, and the screen would lie until the pane remounts. Keep the
+        // sentence, drop the value. (Unexplained failures already reverted.)
+        setTriggers(persistedRef.current);
+        setRefusals((prev) => ({ ...prev, [id]: errStr(e) }));
+        throw e;
+      }
     },
     [applyTriggers],
   );
@@ -472,7 +486,9 @@ export default function TriggersSettings({ settings }: SettingsSectionProps) {
       if (!capturing || !editingKey) return;
       const shortcut = payload?.shortcut || FN_SHORTCUT;
       setEditingKey(null);
-      void setBindingFor(editingKey, { kind: "keyboard", shortcut });
+      void setBindingFor(editingKey, { kind: "keyboard", shortcut }).catch(
+        ignoreHandled,
+      );
     },
   );
 

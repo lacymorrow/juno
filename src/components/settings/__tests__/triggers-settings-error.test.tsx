@@ -213,6 +213,35 @@ describe("a trigger conflict is a field state, not a remembered refusal", () => 
     );
   });
 
+  it("puts a refused recorded key back to the stored key (LAC-10580)", async () => {
+    mountBackend([
+      row("row-hold", "hold", "agent", "Option+J"),
+      row("row-tap", "tap", "dictation", "Fn"),
+    ]);
+    // The recorder's own pre-check passes; only the save refuses.
+    const backend = invoke.getMockImplementation()!;
+    invoke.mockImplementation((c: string, a?: Record<string, unknown>) =>
+      c === COMMANDS.SHORTCUTS_VALIDATE_KEYBOARD_SHORTCUT
+        ? Promise.resolve("Valid shortcut")
+        : backend(c, a),
+    );
+    renderScreen();
+    await screen.findByLabelText("Enable Hold to talk to Juno");
+    const chip = () => screen.getByLabelText("Edit binding for Tap to dictate").textContent;
+    const before = chip();
+    expect(before).toContain("🌐");
+
+    screen.getByLabelText("Edit binding for Tap to dictate").click();
+    const recorder = await screen.findByLabelText("Shortcut");
+    fireEvent.keyDown(recorder, { code: "KeyJ", altKey: true });
+    fireEvent.keyUp(recorder, { code: "KeyJ", altKey: true });
+
+    const saves = () =>
+      invoke.mock.calls.filter((c) => c[0] === COMMANDS.TRIGGERS_SET_TRIGGERS).length;
+    await waitFor(() => expect(saves()).toBe(1));
+    await waitFor(() => expect(chip()).toBe(before));
+  });
+
   it("clears when the binding is removed entirely", async () => {
     mountBackend(TWO_ROWS);
     renderScreen();
