@@ -973,6 +973,31 @@ describe("IslandBar: pasted images", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove image 1" }));
     expect(screen.getAllByRole("img", { name: /Pasted image/ })).toHaveLength(1);
   });
+
+  it("a picture too big to keep with the draft is marked, and a line under the row says so (LAC-10125)", async () => {
+    backend.answers.get_draft = { conversationId: "c1", text: "", images: [], source: null };
+    render(<IslandBar />);
+    await send(UI.BAR_STATES_INPUT);
+    act(() => pasteImage(composer()));
+    await act(async () => {});
+    // One fits: nothing said.
+    expect(screen.queryByTestId("island-too-big")).toBeNull();
+    // Together they pass the cap: Rust keeps the first and names the second.
+    backend.answers.save_draft = [1];
+    act(() => pasteImage(composer()));
+    await act(async () => {});
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "One picture was too big to keep with your draft",
+    );
+    const thumbs = screen.getByTestId("island-thumbs").children;
+    expect(thumbs[0]).not.toHaveAttribute("data-too-big");
+    expect(thumbs[1]).toHaveAttribute("data-too-big");
+    // Taking the big one out clears the mark and the line.
+    backend.answers.save_draft = [];
+    fireEvent.click(screen.getByRole("button", { name: "Remove image 2" }));
+    await act(async () => {});
+    expect(screen.queryByTestId("island-too-big")).toBeNull();
+  });
 });
 
 describe("IslandBar: wake phrase, dot, roster, tooltips", () => {

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import {
   PromptInputHeader,
   usePromptInputAttachments,
 } from "@/components/ai-elements/prompt-input";
-import { useDraft } from "@/hooks/useDraft";
+import { leftOutNotice, useDraft } from "@/hooks/useDraft";
 import { dataUrlToFile } from "@/lib/dataUrlToFile";
 
 interface ComposerDraftProps {
@@ -67,16 +67,19 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
     [add, clear],
   );
 
-  useDraft(query, onQueryChange, { images, replace });
+  const tooBig = useDraft(query, onQueryChange, { images, replace });
 
   const shown = files.filter((file) => file.mediaType?.startsWith("image/"));
   if (shown.length === 0) return null;
   return (
-    <PromptInputHeader className="gap-2">
+    <PromptInputHeader className="flex-wrap gap-2">
       {shown.map((file, index) => (
         <div
           key={file.id}
-          className="relative size-14 overflow-hidden rounded-md border border-border"
+          data-too-big={tooBig.includes(index) || undefined}
+          className={`relative size-14 overflow-hidden rounded-md border ${
+            tooBig.includes(index) ? "border-destructive" : "border-border"
+          }`}
         >
           <img
             src={file.url}
@@ -94,6 +97,15 @@ export function ComposerDraft({ query, onQueryChange }: ComposerDraftProps) {
           </button>
         </div>
       ))}
+      {tooBig.length > 0 && (
+        <p
+          role="status"
+          className="flex basis-full items-center gap-1 text-xs text-destructive"
+        >
+          <AlertCircle className="size-3" aria-hidden />
+          {leftOutNotice(tooBig.length)}
+        </p>
+      )}
     </PromptInputHeader>
   );
 }

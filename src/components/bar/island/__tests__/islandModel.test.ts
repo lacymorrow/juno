@@ -33,6 +33,8 @@ import {
   ROSTER_ROOM,
   SYSTEM_RED,
   THUMB_GAP,
+  NOTICE_GAP,
+  NOTICE_PX,
   THUMB_PX,
   canSend,
   chatSizeFor,
@@ -272,6 +274,12 @@ describe("pasted images", () => {
   it("the thumbnails add one row above the text", () => {
     expect(composerHeightFor(COMPOSER_LINE_PX, 2) - composerHeightFor(COMPOSER_LINE_PX)).toBe(THUMB_PX + THUMB_GAP);
   });
+  it("the too-big notice adds one line under the thumbnails, and only when there are thumbnails", () => {
+    expect(composerHeightFor(COMPOSER_LINE_PX, 2, true) - composerHeightFor(COMPOSER_LINE_PX, 2)).toBe(
+      NOTICE_PX + NOTICE_GAP,
+    );
+    expect(composerHeightFor(COMPOSER_LINE_PX, 0, true)).toBe(composerHeightFor(COMPOSER_LINE_PX));
+  });
 });
 
 describe("hover, dot and roster", () => {
@@ -391,7 +399,7 @@ describe("islandFrameFor: the window is only what the moment needs", () => {
     const composer = islandFrameFor({ ...base, face: "compose", shape: { width: ISLAND_WIDTH, height: 36 } });
     const short = islandFrameFor({ ...base, face: "answer", shape: { width: ISLAND_WIDTH, height: 120 } });
     expect(short).toEqual(composer);
-    fits({ width: ISLAND_WIDTH, height: composerHeightFor(COMPOSER_MAX_TEXT_PX, 3) }, composer);
+    fits({ width: ISLAND_WIDTH, height: composerHeightFor(COMPOSER_MAX_TEXT_PX, 3, true) }, composer);
     expect((composer.width * composer.height) / (1440 * 900)).toBeLessThan(0.08);
   });
 

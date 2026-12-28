@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { COMMANDS, EVENTS } from "@/lib/constants.generated";
@@ -21,9 +21,20 @@ export interface DraftPictures {
 }
 
 const NO_PICTURES: string[] = [];
+const NO_POSITIONS: number[] = [];
 
 const samePictures = (a: string[], b: string[]) =>
   a.length === b.length && a.every((url, index) => url === b[index]);
+
+const samePositions = (a: number[], b: number[]) =>
+  a.length === b.length && a.every((n, index) => n === b[index]);
+
+/** The line shown under the pictures a draft could not keep (`useDraft`'s answer). */
+export function leftOutNotice(count: number): string {
+  return count === 1
+    ? "One picture was too big to keep with your draft"
+    : `${count} pictures were too big to keep with your draft`;
+}
 
 /** Anything else is no answer at all: the box is left as it is. */
 function isDraft(value: unknown): value is Draft {
@@ -55,8 +66,10 @@ export function useDraft(
   setText: (text: string) => void,
   pictures?: DraftPictures,
   onRestore?: () => void,
-): void {
+): number[] {
   const images = pictures?.images ?? NO_PICTURES;
+  /** Positions of pictures the last save could not keep (`save_draft`). */
+  const [leftOut, setLeftOut] = useState<number[]>(NO_POSITIONS);
 
   // The box as last rendered, and what to call, read by callbacks.
   const box = useRef({ text, images });
@@ -77,16 +90,31 @@ export function useDraft(
 
   const save = useCallback((changed: { text?: string; images?: string[] }) => {
     stored.current = { ...stored.current, ...changed };
+    const conversationId = conversation.current;
     void Promise.resolve(
-      invoke(COMMANDS.DRAFTS_SAVE_DRAFT, {
-        conversationId: conversation.current,
+      invoke<unknown>(COMMANDS.DRAFTS_SAVE_DRAFT, {
+        conversationId,
         text: changed.text ?? box.current.text,
         images: changed.images ?? null,
       }),
-    ).catch(() => {});
+    )
+      .then((answer) => {
+        // Only a save that carried pictures can say anything about them, and
+        // only while the box still shows the conversation it saved.
+        if (!changed.images || conversationId !== conversation.current) return;
+        const positions = Array.isArray(answer)
+          ? answer.filter((n): n is number => Number.isInteger(n))
+          : NO_POSITIONS;
+        setLeftOut((previous) =>
+          samePositions(previous, positions) ? previous : positions,
+        );
+      })
+      .catch(() => {});
   }, []);
 
   const show = useCallback((draft: Draft) => {
+    // Positions describe one conversation's pictures, not the next one's.
+    if (draft.conversationId !== conversation.current) setLeftOut(NO_POSITIONS);
     conversation.current = draft.conversationId;
     const before = stored.current;
     stored.current = {
@@ -153,4 +181,6 @@ export function useDraft(
     if (conversation.current === null) touched.current.images = true;
     else if (!samePictures(images, stored.current.images)) save({ images });
   }, [images, save]);
+
+  return leftOut;
 }
