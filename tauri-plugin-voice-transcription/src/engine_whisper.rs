@@ -124,23 +124,23 @@ impl WhisperSession {
             return Ok(text);
         }
 
-        let mut segments = Vec::with_capacity(n.max(0) as usize);
+        let mut raw = Vec::with_capacity(n.max(0) as usize);
         for i in 0..n {
             if let Ok(seg) = state.full_get_segment_text(i) {
-                // A segment with no readable span gets a zero-length one,
-                // which `caption_boilerplate` keeps rather than judges. The
-                // conversion and fallbacks live in `from_whisper`, where they
-                // are unit tested: this file needs a loaded model to run.
-                // `audio` is the exact buffer `.full(params, audio)` decoded above
-                // (same binding), so t0/t1 index it with no offset or padding.
-                segments.push(TimedSegment::from_whisper(
+                raw.push((
                     seg,
                     state.full_get_segment_t0(i).ok(),
                     state.full_get_segment_t1(i).ok(),
-                    audio,
                 ));
             }
         }
+        // A segment with no readable span gets a zero-length one, which
+        // `caption_boilerplate` keeps rather than judges. The conversion,
+        // fallbacks and blank-segment folding live in `from_whisper_all`,
+        // where they are unit tested: this file needs a loaded model to run.
+        // `audio` is the exact buffer `.full(params, audio)` decoded above, so
+        // t0/t1 index it with no offset or padding.
+        let segments = TimedSegment::from_whisper_all(raw, audio);
         Ok(caption_boilerplate::keep_spoken(&segments))
     }
 }

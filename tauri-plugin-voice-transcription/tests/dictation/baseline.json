@@ -40,11 +40,11 @@
       "whole_wer": 7.81
     },
     "large-v3": {
-      "cut_wer": 3.22,
+      "cut_wer": 3.19,
       "extra_breaks": 15,
-      "measured": "2026-11-30",
-      "reference_words": 621,
-      "whole_wer": 2.42
+      "measured": "2026-12-18",
+      "reference_words": 627,
+      "whole_wer": 2.39
     }
   }
 }

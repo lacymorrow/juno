@@ -35,6 +35,13 @@
 //!    hallucination from the drop. A cough, a sigh or a breath can, and is
 //!    typed.
 //!
+//! Two widenings of rule 1 (LAC-10467), both from large-v3 clips of a sigh,
+//! typing and a keyboard. A segment with no letter or digit (`.`) is folded
+//! into the next one by [`TimedSegment::from_whisper_all`], so ". Thank you."
+//! split in two is judged whole. And [`LEADING_INTERJECTIONS`] in front of a
+//! stock phrase ("Whew. Thank you.") count as part of it; there rule 4 is
+//! skipped, because the burst is the sigh and `noise-sigh.wav` reads voiced.
+//!
 //! A segment is dropped only when rules 1 to 3 hold **and** rule 4 finds no
 //! burst, so a quiet speaker saying "Thank you." keeps it (their segment is
 //! short, or their audio has a burst) and so does someone reading a list of
@@ -174,7 +181,15 @@ pub const STOCK_PHRASES: &[&str] = &[
     "subtitles by the amaraorg community",
     "transcription by eso",
     "translation by eso",
+    // Whisper's caption-credit hallucination over keyboard noise. Three words,
+    // so it needs a span over 3 s to fall under 1 w/s.
+    "captions by gettranscribedcom",
 ];
+
+/// Non-speech sounds Whisper writes as a word before a stock phrase ("Whew.
+/// Thank you." over a sigh). A run of these in front of a stock phrase is part
+/// of the same invention: the burst that would protect it is the sigh itself.
+const LEADING_INTERJECTIONS: &[&str] = &["whew", "phew", "sigh", "hmm", "hm"];
 
 /// One decoded Whisper segment and the span of the recording it claims.
 ///
@@ -225,6 +240,39 @@ impl TimedSegment {
             segment.end_ms.saturating_add(VOICED_END_SLACK_MS),
         );
         segment
+    }
+
+    /// Builds the segments of one decode from `(text, t0, t1)` as whisper
+    /// reported them. A segment with no letter or digit in it (`.`) is folded
+    /// into the one after it, text and span, so ". Thank you." split as `.`
+    /// then ` Thank you.` is judged as one stock phrase over its whole span,
+    /// with the burst check run over that whole span. Kept text is unchanged.
+    pub fn from_whisper_all(
+        raw: Vec<(String, Option<i64>, Option<i64>)>,
+        audio: &[f32],
+    ) -> Vec<Self> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut carry: Option<(String, Option<i64>)> = None;
+        for (text, t0, t1) in raw {
+            if is_blank_or_interjection(&text) {
+                let (mut held, start) = carry.take().unwrap_or((String::new(), t0));
+                held.push_str(&text);
+                carry = Some((held, start));
+                continue;
+            }
+            let (text, t0) = match carry.take() {
+                Some((mut held, start)) => {
+                    held.push_str(&text);
+                    (held, start.or(t0))
+                }
+                None => (text, t0),
+            };
+            out.push(Self::from_whisper(text, t0, t1, audio));
+        }
+        if let Some((held, start)) = carry {
+            out.push(Self::from_whisper(held, start, start, audio));
+        }
+        out
     }
 
     /// An `i64` millisecond difference cast to `f32` is exact at these sizes.
@@ -325,17 +373,57 @@ pub fn normalized(text: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The normalized form of `text`, when the whole of it is a captioned-video
-/// sign-off and nothing else. Empty text never matches: no entry is empty.
-fn stock_phrase(text: &str) -> Option<String> {
+/// Openers of a caption credit. Whisper stamped one over 2.9 s of keyboard
+/// noise, which is 1.03 w/s for three words and slipped under the rate rule.
+const CREDIT_PREFIXES: &[&str] = &[
+    "captions by ",
+    "subtitles by ",
+    "transcription by ",
+    "translation by ",
+];
+
+/// A stock phrase found in a segment's text.
+struct StockMatch {
+    /// Words in the whole text, interjections included, for the rate rule.
+    words: usize,
+    /// The phrase was preceded by [`LEADING_INTERJECTIONS`].
+    after_interjection: bool,
+    /// A caption credit ("captions by ..."): a line nobody dictates, so the
+    /// 1 w/s rate does not apply, only the span floor and the burst check.
+    credit: bool,
+}
+
+/// No letter or digit, or nothing but [`LEADING_INTERJECTIONS`] ("Whew."):
+/// text that cannot stand as a segment of its own.
+fn is_blank_or_interjection(text: &str) -> bool {
+    normalized(text)
+        .split_whitespace()
+        .all(|w| LEADING_INTERJECTIONS.contains(&w))
+}
+
+/// What the whole of `text` is, when it is a captioned-video sign-off, alone or
+/// behind leading interjections, and nothing else. Empty text never matches.
+fn stock_phrase(text: &str) -> Option<StockMatch> {
     let phrase = normalized(text);
-    STOCK_PHRASES.contains(&phrase.as_str()).then_some(phrase)
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    let lead = words
+        .iter()
+        .take_while(|w| LEADING_INTERJECTIONS.contains(w))
+        .count();
+    let rest = words[lead..].join(" ");
+    STOCK_PHRASES
+        .contains(&rest.as_str())
+        .then_some(StockMatch {
+            words: words.len(),
+            after_interjection: lead > 0,
+            credit: CREDIT_PREFIXES.iter().any(|p| rest.starts_with(p)),
+        })
 }
 
 /// Is this the entire text of a segment, and nothing but a captioned-video
 /// sign-off?
 pub fn is_stock_phrase(text: &str) -> bool {
-    stock_phrase(text).is_some()
+    STOCK_PHRASES.contains(&normalized(text).as_str())
 }
 
 /// Is this segment boilerplate invented for audio with no speech in it?
@@ -346,20 +434,23 @@ pub fn is_stock_phrase(text: &str) -> bool {
 /// seconds, which is under the floor, so it is kept: an unjudgeable segment is
 /// not a hallucination.
 pub fn is_invented(segment: &TimedSegment) -> bool {
-    !segment.voiced && reads_as_invented(segment)
+    match judge(segment) {
+        Some(after_interjection) => after_interjection || !segment.voiced,
+        None => false,
+    }
 }
 
 /// Rules 1 to 3 alone: what the text and the span say, before the audio has its
 /// say in rule 4.
-fn reads_as_invented(segment: &TimedSegment) -> bool {
-    let Some(phrase) = stock_phrase(&segment.text) else {
-        return false;
-    };
+/// `Some(after_interjection)` when rules 1 to 3 hold.
+fn judge(segment: &TimedSegment) -> Option<bool> {
+    let found = stock_phrase(&segment.text)?;
     let seconds = segment.duration_secs();
     if seconds < MIN_DROP_SECONDS {
-        return false;
+        return None;
     }
-    phrase.split_whitespace().count() as f32 / seconds < MIN_WORDS_PER_SECOND
+    let slow = (found.words as f32 / seconds) < MIN_WORDS_PER_SECOND;
+    (slow || found.credit).then_some(found.after_interjection)
 }
 
 /// Joins the segments of a final decode, leaving out the invented ones.
@@ -370,8 +461,10 @@ fn reads_as_invented(segment: &TimedSegment) -> bool {
 pub fn keep_spoken(segments: &[TimedSegment]) -> String {
     let mut out = String::new();
     for segment in segments {
-        if reads_as_invented(segment) {
-            if !segment.voiced {
+        if let Some(after_interjection) = judge(segment) {
+            // Behind a sigh the burst is the sigh, so it cannot vouch for the
+            // phrase (`noise-sigh.wav` reads voiced).
+            if after_interjection || !segment.voiced {
                 info!(
                     "[CaptionBoilerplate] Dropping {:?} stamped across {:.1}s of audio: nobody talks that slowly",
                     segment.text.trim(),
@@ -898,6 +991,102 @@ mod tests {
         // Callers treat an empty final transcript as "nothing was said": no
         // typing, no clipboard, no query.
         assert_eq!(keep_spoken(&[seg(" Thank you.", 0, 600)]), "");
+    }
+
+    #[test]
+    fn gettranscribed_credit_over_a_long_hold_is_dropped() {
+        assert_eq!(
+            keep_spoken(&[seg("Captions by GetTranscribed.com", 0, 350)]),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_leading_interjection_does_not_hide_a_stock_phrase() {
+        assert_eq!(keep_spoken(&[seg("Whew. Thank you.", 0, 350)]), "");
+        assert_eq!(keep_spoken(&[seg("Hmm, thank you.", 0, 350)]), "");
+    }
+
+    #[test]
+    fn an_interjection_phrase_said_quickly_or_in_a_sentence_is_kept() {
+        assert_eq!(
+            keep_spoken(&[seg("Whew. Thank you.", 0, 120)]),
+            "Whew. Thank you."
+        );
+        assert_eq!(
+            keep_spoken(&[seg("Whew, thank you for the ride.", 0, 350)]),
+            "Whew, thank you for the ride."
+        );
+    }
+
+    #[test]
+    fn a_bare_interjection_is_not_a_stock_phrase() {
+        assert_eq!(keep_spoken(&[seg(" Whew.", 0, 350)]), " Whew.");
+    }
+
+    #[test]
+    fn a_voiced_burst_does_not_save_a_phrase_behind_an_interjection() {
+        let mut s = seg("Whew. Thank you.", 0, 350);
+        s.voiced = true;
+        assert!(is_invented(&s));
+        let mut plain = seg(" Thank you.", 0, 350);
+        plain.voiced = true;
+        assert!(!is_invented(&plain));
+    }
+
+    #[test]
+    fn a_blank_segment_folds_into_the_next_so_the_phrase_is_judged_whole() {
+        let silent = vec![0.0_f32; 16_000 * 4];
+        let raw = vec![
+            (".".to_string(), Some(0), Some(300)),
+            (" Thank you.".to_string(), Some(300), Some(350)),
+        ];
+        let segs = TimedSegment::from_whisper_all(raw, &silent);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, ". Thank you.");
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (0, 3500));
+        assert_eq!(keep_spoken(&segs), "");
+    }
+
+    #[test]
+    fn a_caption_credit_is_dropped_even_when_the_span_is_just_under_three_seconds() {
+        assert_eq!(
+            keep_spoken(&[seg(" Captions by GetTranscribed.com", 0, 292)]),
+            ""
+        );
+        // The floor still protects it.
+        assert!(!is_invented(&seg(
+            " Captions by GetTranscribed.com",
+            0,
+            199
+        )));
+        // Ordinary phrases keep the rate rule.
+        assert!(!is_invented(&seg(" Thank you very much.", 0, 292)));
+    }
+
+    #[test]
+    fn an_interjection_segment_folds_into_the_phrase_after_it() {
+        let silent = vec![0.0_f32; 16_000 * 4];
+        let raw = vec![
+            ("Whew.".to_string(), Some(0), Some(100)),
+            (" Thank you.".to_string(), Some(100), Some(350)),
+        ];
+        let segs = TimedSegment::from_whisper_all(raw, &silent);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(keep_spoken(&segs), "");
+    }
+
+    #[test]
+    fn folding_blanks_keeps_other_text_byte_for_byte() {
+        let silent = vec![0.0_f32; 16_000];
+        let raw = vec![
+            (" Hello".to_string(), Some(0), Some(50)),
+            (".".to_string(), Some(50), Some(60)),
+            (" World".to_string(), Some(60), Some(90)),
+            (" ...".to_string(), Some(90), Some(95)),
+        ];
+        let segs = TimedSegment::from_whisper_all(raw, &silent);
+        assert_eq!(keep_spoken(&segs), " Hello. World ...");
     }
 
     #[test]
