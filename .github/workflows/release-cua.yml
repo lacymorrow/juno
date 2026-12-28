@@ -311,3 +311,41 @@ jobs:
             echo "::error::homebrew-tap HEAD (${REMOTE_HEAD}) is not ${LOCAL_HEAD} after push; formula is stale"
             exit 1
           fi
+
+  # `build` or `homebrew` going red used to say nothing: no required check, no
+  # issue, and the tap stayed a version behind the app (cua-v0.8.356 was
+  # abandoned on 2026-12-22 and nobody was told). This opens one issue per
+  # failing run, mirroring release-tauri.yml's report job (LAC-10653).
+  report:
+    needs: [gate, build, homebrew]
+    if: always() && needs.gate.result == 'success' && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the juno-cua release-failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          BUILD: ${{ needs.build.result }}
+          HOMEBREW: ${{ needs.homebrew.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="juno-cua release is failing"
+          open=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          # A later attempt that publishes (the retry, or a re-dispatch) closes it.
+          if [ "$BUILD" = "success" ] && [ "$HOMEBREW" = "success" ]; then
+            [ -z "$open" ] || gh issue close "$open" --repo "$REPO" --comment "Published: $RUN_URL"
+            exit 0
+          fi
+          body="$TAG was not published to Homebrew. build: $BUILD, homebrew: $HOMEBREW. Run: $RUN_URL
+
+          A build that is cancelled with no steps was dropped from GitHub's macOS queue and is retried automatically (release-retry-abandoned.yml, 3 attempts). Anything else: read the failed step, then re-dispatch with: gh workflow run release-cua.yml --ref main -f tag=$TAG"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi

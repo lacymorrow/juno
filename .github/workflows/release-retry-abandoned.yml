@@ -1,0 +1,61 @@
+name: Release retry (abandoned macOS job)
+
+# Same failure as ci-retry-abandoned.yml, on the release builds: GitHub drops
+# the queued macOS job without a runner and the run ends `failure` with the
+# build `cancelled`, zero steps. On 2026-12-22 that left v0.8.356 and
+# cua-v0.8.356 unpublished until someone re-dispatched by hand (LAC-10653).
+#
+# Only a run that ended `failure` is considered: a person cancelling a run ends
+# it `cancelled`. scripts/release-retry-abandoned.sh then insists the build job
+# itself had no runner and no steps. At most 3 attempts; after that the red run
+# (and the report job's issue) stands.
+#
+# `workflow_run` workflows load from the default branch.
+
+on:
+  workflow_run:
+    workflows: [Release Juno, Release juno-cua]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Retry abandoned release build
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The default branch, never the run's head: this job holds a write token.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/release-retry-abandoned.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Re-run the build job if it was abandoned
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          MAX_ATTEMPTS: "3"
+        run: |
+          set -euo pipefail
+          case "$WORKFLOW_NAME" in
+            "Release Juno") TARGET_JOB=build-tauri ;;
+            "Release juno-cua") TARGET_JOB=build ;;
+            *) echo "::error::unexpected workflow '$WORKFLOW_NAME'"; exit 1 ;;
+          esac
+          export TARGET_JOB
+          verdict=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            | scripts/release-retry-abandoned.sh)
+          echo "$verdict"
+          case "$verdict" in
+            "retry "*)
+              gh run rerun "$RUN_ID" --repo "$REPO" --job "${verdict#retry }"
+              echo "::notice::re-ran abandoned $TARGET_JOB (attempt $RUN_ATTEMPT of $MAX_ATTEMPTS used)"
+              ;;
+          esac
