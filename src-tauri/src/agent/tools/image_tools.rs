@@ -18,6 +18,7 @@
 use crate::agent::core::ToolDefinition;
 use crate::agent::implementations::tool_provider::LocalToolProvider;
 use crate::agent::providers::types::Provider;
+use crate::agent::tools::attached_image::{read_attached, ATTACHED};
 use crate::constants::agent;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -25,6 +26,7 @@ use base64::Engine as _;
 use chrono::Local;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tauri::AppHandle;
 use tracing::{error, info, warn};
 
 /// Entitlement name the LAC-4134 hook will match on. The hook is not landed
@@ -391,7 +393,7 @@ fn edit_definition() -> ToolDefinition {
             "properties": {
                 "image": {
                     "type": "string",
-                    "description": "Path or attachment id for the source image."
+                    "description": "\"attached\" for a photo the person pasted or attached (it has no path), otherwise a file path."
                 },
                 "instruction": {
                     "type": "string",
@@ -589,7 +591,7 @@ async fn generate_exec(input: Value) -> Result<Value, String> {
     }))
 }
 
-async fn edit_exec(input: Value) -> Result<Value, String> {
+async fn edit_exec(app: AppHandle, input: Value) -> Result<Value, String> {
     let image_arg = input
         .get("image")
         .and_then(|v| v.as_str())
@@ -607,7 +609,11 @@ async fn edit_exec(input: Value) -> Result<Value, String> {
 
     // Decode, rotate, resize and re-encode of a 12 MP photo is hundreds of
     // milliseconds of CPU; it does not belong on an async worker.
-    let raw = read_source_image(image_arg).await?;
+    let raw = if image_arg == ATTACHED {
+        read_attached(&app).await?
+    } else {
+        read_source_image(image_arg).await?
+    };
     let source = tokio::task::spawn_blocking(move || downscale_for_upload(&raw))
         .await
         .map_err(|e| format!("prepare image for upload: {e}"))?;
@@ -631,12 +637,14 @@ async fn edit_exec(input: Value) -> Result<Value, String> {
 /// Both tools carry the `image_edits` entitlement. The hook from LAC-4134 is
 /// not landed yet; while it's absent, the gate is open (the person pays their
 /// own provider).
-pub async fn register_image_tools(provider: &mut LocalToolProvider) {
+pub async fn register_image_tools(provider: &mut LocalToolProvider, app: AppHandle) {
     provider
         .register_async_tool(generate_definition(), generate_exec)
         .await;
     provider
-        .register_async_tool(edit_definition(), edit_exec)
+        .register_async_tool(edit_definition(), move |input| {
+            edit_exec(app.clone(), input)
+        })
         .await;
 
     info!(

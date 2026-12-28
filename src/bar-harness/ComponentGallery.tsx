@@ -188,6 +188,17 @@ const CATALOGUE: GalleryEntry[] = [
     ],
   },
   {
+    name: "SwatchPicker",
+    group: "Domain cards",
+    states: [
+      { key: "populated", jsx: `<SwatchPicker title="Greens that fit your room" swatches={[{hex: "#7A9E7E", name: "Sage", role: "walls"}, {hex: "#4F6B52", name: "Fern", role: "walls"}, {hex: "#A3B18A", name: "Olive mist", role: "walls"}, {hex: "#2F4A3A", name: "Forest", role: "walls"}]} />` },
+      { key: "no-title", jsx: `<SwatchPicker swatches={[{hex: "#C9A47E", name: "Clay"}, {hex: "#4A5D6C", name: "Slate"}]} />` },
+      { key: "long-name", note: "a long name truncates; the hex and Copy hex stay put", jsx: `<SwatchPicker title="Trim" swatches={[{hex: "#EDE6D6", name: "Antique parchment with a whisper of linen", role: "trim"}]} />` },
+      { key: "bad-hex", note: "a swatch it cannot draw is dropped, the rest stay", jsx: `<SwatchPicker title="Blues" swatches={[{hex: "blue", name: "Bad"}, {hex: "#3B5B8C", name: "Harbor"}]} />` },
+      { key: "empty", note: "nothing drawable: renders nothing", jsx: `<SwatchPicker title="Nothing" swatches={[]} />` },
+    ],
+  },
+  {
     name: "ImageCard",
     group: "Domain cards",
     states: [
@@ -332,8 +343,8 @@ const CATALOGUE: GalleryEntry[] = [
     name: "Pipeline",
     group: "Pipeline",
     states: [
-      { key: "pending-unknown", note: "unknown tag still arriving", streaming: true, jsx: `<SwatchPicker colors={[{hex: "#7A9E7E", name: "Sag` },
-      { key: "unknown-closed", note: "an unregistered tag that closes becomes its words as prose", jsx: `Pick one:\n\n<SwatchPicker colors={[{hex: "#7A9E7E", name: "Sage"}, {hex: "#C9A47E", name: "Clay"}]} />` },
+      { key: "pending-unknown", note: "unknown tag still arriving", streaming: true, jsx: `<PaletteWheel colors={[{hex: "#7A9E7E", name: "Sag` },
+      { key: "unknown-closed", note: "an unregistered tag that closes becomes its words as prose", jsx: `Pick one:\n\n<PaletteWheel colors={[{hex: "#7A9E7E", name: "Sage"}, {hex: "#C9A47E", name: "Clay"}]} />` },
       { key: "colour-classes", note: "hand-rolled colour, gradient and uppercase classes are dropped", jsx: `<div className="rounded-xl bg-gradient-to-br from-amber-50 to-orange-50 p-3 text-green-700"><div className="text-xs font-medium uppercase tracking-wide text-purple-500">San Francisco</div><div className="text-4xl font-bold text-red-600">54°</div><CheckCircle className="text-green-500" /> Rain</div>` },
       { key: "fallback-keeps-words", note: "malformed close: the card's name and labels survive", jsx: `<TaskSummaryCard title="Organized Downloads" tasks={[{label: "23 images moved", done: true}, {label: "45 documents sorted", done: true}` },
       { key: "skeleton-compact", note: "short cards get one line", streaming: true, jsx: `<LinkCard url="https://developer.apple.com/design/human-interface-guidelines/wid` },
