@@ -73,24 +73,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # The repo pins its toolchain in rust-toolchain.toml. Read the pin so the
-      # installed target lands on the toolchain cargo actually uses (rustup
-      # honors the pin and auto-installs it with only the host target).
-      - name: Read pinned Rust toolchain
-        id: toolchain
-        run: |
-          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
-          [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
       # Universal, to match the release build: the demo is handed to other
       # people and some of them are on Intel Macs. Parakeet is arm64-only and
       # gated accordingly in the voice plugin; the demo dictates with Whisper
       # on Intel.
       - name: Install Rust (pinned toolchain)
-        uses: dtolnay/rust-toolchain@master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Rust
