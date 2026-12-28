@@ -277,7 +277,7 @@ tokio::task::spawn_blocking(|| { std::process::Command::new("say").output() });
 - Use `AgentError` enum for agent errors, `Result<T, String>` for Tauri commands
 - Never use `std::process::exit()` — use `app_handle.exit(0)` for Tauri-managed shutdown
 - No string-based error detection (`.contains("timeout")`) — use structured error types
-- Never use `std::env::set_var()` — it is unsafe in multithreaded programs
+- Never use `std::env::set_var()` — it is unsafe in multithreaded programs (sole exception: `tmpdir_guard::repair()`, first call in `run()`, before any thread)
 - Run `./scripts/detect-string-error-patterns.sh` to check
 
 ### Rust: String Safety
@@ -400,3 +400,7 @@ It is committed into the PR at `docs/changelog/media/<PR number>/` with descript
 - `src/CLAUDE.md` — Frontend-specific guidance
 - `docs/rules/` — Development rules (13 files)
 - `docs/` — Full documentation tree
+
+## Launching Juno for QA (LAC-9916)
+
+Start it with `open -a /path/to/Juno.app`, not from your own shell. A direct launch inherits the shell's `TMPDIR` (agent runs use `paperclip-run-*`, deleted when the run ends). Juno now resets such a `TMPDIR` at startup, but older builds lose a pending update on quit.

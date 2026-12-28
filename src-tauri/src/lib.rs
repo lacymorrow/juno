@@ -84,6 +84,7 @@ pub mod startup_windows; // Which windows are built at launch, in what order, an
 pub mod state;
 pub mod state_management; // Application state management, initialization, and monitoring
 pub mod testing; // Test harness and mock implementations for headless integration tests
+pub mod tmpdir_guard; // repairs an inherited, deleted TMPDIR (LAC-9916)
 pub mod tools;
 pub mod trash; // Deleting is recoverable: the shell session deletes to the Trash
 pub mod triggers; // Unified activation model (methods x targets)
@@ -312,6 +313,8 @@ pub fn exit_code() -> u8 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any thread exists: `set_var` is unsound afterwards.
+    tmpdir_guard::repair();
     startup_timing::begin();
     // Must precede any HTTP client construction anywhere in the process.
     install_crypto_provider();
