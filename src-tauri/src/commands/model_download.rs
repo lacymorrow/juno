@@ -1106,6 +1106,12 @@ mod tests {
         let (_dir, run) = run(&server.url, None, fast_policy(), &cancel).await;
         assert!(matches!(run.result, Err(FetchError::Permanent(_))));
         assert_eq!(run.waits, 0);
+        // What Hugging Face answers for a pinned revision it dropped, so this
+        // has to be an outcome that moves on to Juno's own copy.
+        assert!(super::super::stt_models::mirror_may_help(
+            &run.result.map(|_| ()),
+            false
+        ));
     }
 
     #[tokio::test]
