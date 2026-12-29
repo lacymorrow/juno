@@ -986,7 +986,7 @@ pub fn emit_thinking_end(app_handle: &AppHandle, message_id: String, complete_te
 /// This is the transient "what is about to happen" indicator, NOT the durable
 /// conversation row — tools log that themselves when they execute, through
 /// `log_tool_call_request`. Emitting this as arguments stream in is what turns
-/// several silent seconds into "Clicking 640, 60". Safe to call repeatedly as
+/// several silent seconds into "Clicking". Safe to call repeatedly as
 /// the description sharpens: the payload replaces, it does not append.
 pub fn emit_tool_pending(
     app_handle: &AppHandle,

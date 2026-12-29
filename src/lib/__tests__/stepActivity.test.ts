@@ -22,7 +22,12 @@ describe("stepTitle", () => {
   it("prefers Rust's title, then the AX phrase, then the old sentence, then the tool", () => {
     expect(stepTitle(req({ title: "Reading cleanup.rs" }))).toBe("Reading cleanup.rs");
     expect(stepTitle(req({ ax_action: "left_click", ax_grounded: true, ax_role: "button", ax_label: "Save" }))).toBe(
-      "Clicked button 'Save'",
+      "Clicked Save",
+    );
+    expect(stepTitle(req({ ax_action: "left_click", ax_grounded: true, ax_role: "button" }))).toBe("Clicked a button");
+    // Never the point on the screen.
+    expect(stepTitle(req({ ax_action: "left_click", ax_grounded: false, ax_screen_coordinate: [430, 278] }))).toBe(
+      "Clicked",
     );
     expect(stepTitle(req({ content: "Opening Safari" }))).toBe("Opening Safari");
     expect(stepTitle(req({}))).toBe("x");

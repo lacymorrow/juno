@@ -612,22 +612,37 @@ fn slash_computer_action(label: &str) -> Option<String> {
     )
 }
 
+/// The key the desktop tool files a click's target under before it logs the
+/// call: the name a person would read on the control ("Add to cart"). Not a
+/// tool parameter; the model never sends it.
+pub const TARGET_NAME_KEY: &str = "target_name";
+
+/// The longest control name a title carries.
+const TARGET_MAX: usize = 40;
+
+/// The control a click is for, as one short line, or None when it has no name
+/// worth reading. Scrubbed like every other argument: a control can be named
+/// after what it holds.
+fn target_name(input: &Value) -> Option<String> {
+    let raw = input.get(TARGET_NAME_KEY)?.as_str()?;
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    Some(truncate_for_display(&scrub_tokens(&line), TARGET_MAX))
+}
+
 /// Say what Juno's own desktop tool is about to do. Action names match the
 /// vocabulary in `agent::tools::anthropic_computer_use`.
 fn describe_computer_action(input: &Value) -> Option<String> {
     let action = input.get("action").and_then(|v| v.as_str())?;
 
-    let point = |key: &str| -> Option<String> {
-        let coordinate = input.get(key)?.as_array()?;
-        let x = coordinate.first()?.as_f64()?;
-        let y = coordinate.get(1)?.as_f64()?;
-        Some(format!("({}, {})", x.round() as i64, y.round() as i64))
-    };
-    let at = point("coordinate");
-    // "Clicking (640, 60)" once the point has arrived, plain "Clicking"
-    // until then.
-    let with_point = |verb: &str| match &at {
-        Some(place) => format!("{} {}", verb, place),
+    // "Clicking Add to cart" when the control has a name a person would
+    // read, plain "Clicking" when it has none. Never the point: "(640, 60)"
+    // tells the person watching nothing about what is being clicked.
+    let target = target_name(input);
+    let on_target = |verb: &str| match &target {
+        Some(name) => format!("{} {}", verb, name),
         None => verb.to_string(),
     };
     let text = input.get("text").and_then(|v| v.as_str());
@@ -636,21 +651,15 @@ fn describe_computer_action(input: &Value) -> Option<String> {
         "screenshot" => "Taking a screenshot".to_string(),
         "elements" => "Looking at the screen".to_string(),
         "cursor_position" => "Finding the cursor".to_string(),
-        "mouse_move" => with_point("Moving to"),
-        "left_click" => with_point("Clicking"),
-        "right_click" => with_point("Right-clicking"),
-        "middle_click" => with_point("Middle-clicking"),
-        "double_click" => with_point("Double-clicking"),
-        "triple_click" => with_point("Triple-clicking"),
-        "left_mouse_down" => with_point("Pressing the mouse at"),
-        "left_mouse_up" => with_point("Releasing the mouse at"),
-        "left_click_drag" => {
-            let from = point("start_coordinate").or_else(|| point("coordinate"));
-            match (from, point("end_coordinate")) {
-                (Some(start), Some(end)) => format!("Dragging {} to {}", start, end),
-                _ => with_point("Dragging to"),
-            }
-        }
+        "mouse_move" => "Moving the pointer".to_string(),
+        "left_click" => on_target("Clicking"),
+        "right_click" => on_target("Right-clicking"),
+        "middle_click" => on_target("Middle-clicking"),
+        "double_click" => on_target("Double-clicking"),
+        "triple_click" => on_target("Triple-clicking"),
+        "left_mouse_down" => "Pressing the mouse".to_string(),
+        "left_mouse_up" => "Releasing the mouse".to_string(),
+        "left_click_drag" => "Dragging".to_string(),
         "scroll" => {
             let direction = input
                 .get("scroll_direction")
@@ -750,7 +759,7 @@ mod tests {
         assert_eq!(t("computer/left_click", json!({})), "Clicking");
         assert_eq!(
             t("computer/left_click", json!({"coordinate": [1, 2]})),
-            "Clicking (1, 2)"
+            "Clicking"
         );
         assert_eq!(
             t("computer/press_key()", json!({"text": "cmd+s"})),
@@ -779,12 +788,56 @@ mod tests {
         assert_eq!(title("mcp__juno__computer", click.clone()), "");
         assert_eq!(
             describe_tool_call("mcp__juno__computer", &click).as_deref(),
-            Some("Clicking (640, 60)")
+            Some("Clicking")
         );
         assert_eq!(
             describe_tool_call("computer", &click).as_deref(),
-            Some("Clicking (640, 60)")
+            Some("Clicking")
         );
+    }
+
+    #[test]
+    fn a_click_names_its_target_and_never_its_coordinates() {
+        let t = |input: Value| describe_tool_call("computer", &input).unwrap_or_default();
+        let named = |action: &str, name: &str| json!({"action": action, "coordinate": [640, 60], TARGET_NAME_KEY: name});
+        assert_eq!(
+            t(named("left_click", "Add to cart")),
+            "Clicking Add to cart"
+        );
+        assert_eq!(t(named("double_click", "Notes")), "Double-clicking Notes");
+        assert_eq!(t(named("right_click", "Trash")), "Right-clicking Trash");
+        // A name with no letters in it is no name.
+        assert_eq!(t(named("left_click", "  \n ")), "Clicking");
+        // One line, and short enough for the bar.
+        let long = t(named("left_click", &format!("Buy\nnow {}", "x".repeat(80))));
+        assert!(long.starts_with("Clicking Buy now x"), "got {long}");
+        assert!(
+            long.chars().count() <= "Clicking ".len() + TARGET_MAX,
+            "got {long}"
+        );
+        // No action that carries a point prints it.
+        for action in [
+            "mouse_move",
+            "left_click",
+            "right_click",
+            "middle_click",
+            "double_click",
+            "triple_click",
+            "left_mouse_down",
+            "left_mouse_up",
+        ] {
+            let said = t(json!({"action": action, "coordinate": [640, 60]}));
+            assert!(
+                !said.contains("640") && !said.contains('('),
+                "{action}: {said}"
+            );
+        }
+        let drag = t(json!({
+            "action": "left_click_drag",
+            "start_coordinate": [10, 20],
+            "end_coordinate": [30, 40]
+        }));
+        assert_eq!(drag, "Dragging");
     }
 
     /// A `computer` tool from any other MCP server is not Juno's, and the

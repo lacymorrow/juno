@@ -933,6 +933,49 @@ fn click_target(x: f64, y: f64, window_pin: Option<PinnedWindow>) -> Option<(i32
     }
 }
 
+/// The name a person would read on the control a click is about to land on
+/// ("Add to cart"), for the line shown while the click runs. None when the
+/// action is not a click, the control has no name, or it cannot be found;
+/// the line then says "Clicking" and nothing else.
+///
+/// Read-only: the element's own listing entry when the click names one,
+/// otherwise the same hit-test (~1-5ms) the grounded click does next. Never
+/// its value, so nothing typed into a field can reach the line.
+fn click_target_name(app_handle: &tauri::AppHandle, action: &str, input: &Value) -> Option<String> {
+    if !matches!(
+        action,
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click"
+    ) {
+        return None;
+    }
+    if let Some(element_id) = element_param(input) {
+        return super::ax_targeting::resolve_element(&element_id, None)
+            .ok()?
+            .info
+            .name;
+    }
+    // A click that names a window is aimed inside a picture of that window,
+    // which is only resolved further down; guessing here could name a control
+    // in the wrong window, so say nothing.
+    if input.get("window").is_some_and(|w| !w.is_null()) {
+        return None;
+    }
+    let (x, y) = extract_coordinate(input)?;
+    let (screen_x, screen_y) = coordinates::transform_to_screen_coordinates(x, y);
+    let pin = super::ax_targeting::working_window();
+    let (target_pid, _) = click_target(screen_x, screen_y, pin)?;
+    let element = app_handle
+        .state::<AppState>()
+        .desktop
+        .element_at_position_in_app(target_pid, screen_x, screen_y)?;
+    let attrs = element.attributes();
+    computer_use_ai_sdk::ax_elements::element_name(
+        attrs.label.as_deref(),
+        attrs.description.as_deref(),
+        None,
+    )
+}
+
 /// Attempt an AX-grounded click at the given screen coordinates.
 ///
 /// Performs a fast native hit-test (~1-5ms) via `AXUIElementCopyElementAtPosition`.
@@ -2453,6 +2496,21 @@ pub async fn execute_computer_tool(
     // Enhanced logging with descriptive tool name and action details
     info!("🖥️ Computer Use: {} → {}", descriptive_tool_name, action);
 
+    // What the person reads while this runs: "Clicking Add to cart", never
+    // "computer/click(430, 278)". The control's name rides on the logged
+    // arguments only; the action itself still runs on `input` as sent.
+    let mut logged_input = input.clone();
+    if let Some(name) = click_target_name(app_handle, action, &input) {
+        if let Some(map) = logged_input.as_object_mut() {
+            map.insert(
+                crate::agent::tool_title::TARGET_NAME_KEY.to_string(),
+                Value::String(name),
+            );
+        }
+    }
+    let shown_action = crate::agent::tool_title::describe_tool_call("computer", &logged_input)
+        .unwrap_or_else(|| descriptive_tool_name.clone());
+
     // Record this session's current action so the roster/switcher UI can
     // show what each parallel agent is doing right now. A repaint of the step
     // event emitted just below, not a claim on it: this has no matching end,
@@ -2462,9 +2520,7 @@ pub async fn execute_computer_tool(
         let registry = state_manager.agent_sessions();
         let id = crate::agents::AgentSessionId::from(session_id.to_string());
         if let Some(session) = registry.get(&id).await {
-            session
-                .show_current_action(descriptive_tool_name.clone())
-                .await;
+            session.show_current_action(shown_action.clone()).await;
             crate::agents::broadcast_sessions_updated(app_handle, &registry).await;
         }
     }
@@ -2473,7 +2529,7 @@ pub async fn execute_computer_tool(
     crate::agent::tool_logger::log_enhanced_tool_call_request(
         app_handle,
         &descriptive_tool_name,
-        input.clone(),
+        logged_input,
         Some(format!("Executing computer action: {}", action)),
         Some(&*state_manager),
     )

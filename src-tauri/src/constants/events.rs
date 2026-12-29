@@ -94,7 +94,7 @@ pub mod streaming {
 
     /// A tool the model is about to run, announced from the provider's partial
     /// message stream while its arguments are still arriving — so the UI can
-    /// say "Clicking 640, 60" before the pointer moves rather than after.
+    /// say "Clicking" before the pointer moves rather than after.
     /// Payload has `message_id`, `tool_use_id`, `tool_name` and `description`.
     /// Re-sent as the arguments sharpen, so treat it as a replace, not append.
     pub const TOOL_PENDING: &str = "agent-tool-pending";
