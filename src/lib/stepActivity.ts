@@ -20,17 +20,20 @@ const ACTION_VERB: Record<string, string> = {
   middle_click: "Middle-clicked",
 };
 
-/** The computer-use phrase, kept in TS for this pass because `ax_*` is on the row. */
+/**
+ * The computer-use phrase, kept in TS for this pass because `ax_*` is on the row.
+ * Names the control when it has a name ("Clicked Save"), else its kind
+ * ("Clicked a button"), else just the verb. Never the coordinates: a point on
+ * the screen tells the person nothing about what was clicked.
+ */
 export function formatAxActionTitle(msg: ChatMessage): string | undefined {
   if (!msg.ax_action) return undefined;
   const verb = ACTION_VERB[msg.ax_action] ?? msg.ax_action;
+  const label = msg.ax_label?.trim();
+  if (label) return `${verb} ${label}`;
   if (msg.ax_grounded && msg.ax_role) {
-    const label = msg.ax_label ? ` '${msg.ax_label}'` : "";
-    return `${verb} ${msg.ax_role}${label}`;
-  }
-  if (msg.ax_screen_coordinate) {
-    const [x, y] = msg.ax_screen_coordinate;
-    return `${verb} at (${Math.round(x)}, ${Math.round(y)})`;
+    const article = /^[aeiou]/i.test(msg.ax_role) ? "an" : "a";
+    return `${verb} ${article} ${msg.ax_role}`;
   }
   return verb;
 }

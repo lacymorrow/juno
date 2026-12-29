@@ -2242,7 +2242,7 @@ impl ClaudeCliBrain {
                             {
                                 partial_json.push_str(fragment);
                                 // Read the arguments while they are still
-                                // arriving, so "Clicking 640, 60" shows
+                                // arriving, so "Clicking" shows
                                 // before the pointer moves rather than after.
                                 if let Some(input) = parse_partial_json(partial_json.as_str()) {
                                     if let Some(description) =
@@ -5123,10 +5123,10 @@ echo '{{"type":"result","result":"answered the old way"}}'"#,
         let parsed = parse_partial_json(complete).expect("complete JSON parses");
         assert_eq!(
             describe_tool_call("mcp__juno__computer", &parsed).as_deref(),
-            Some("Clicking (640, 60)")
+            Some("Clicking")
         );
 
-        // Mid-coordinate: the point is not knowable yet, the action is.
+        // Mid-coordinate: the action is already knowable.
         let mid = r#"{"action":"left_click","coordinate":[64"#;
         let parsed = parse_partial_json(mid).expect("partial JSON is repaired");
         assert_eq!(
