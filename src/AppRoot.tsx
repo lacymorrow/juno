@@ -25,6 +25,7 @@ const OnboardingWindow = lazy(() => import("./OnboardingWindow"));
 const DesktopCursorOverlay = lazy(() => import("./components/DesktopCursorOverlay"));
 const SnapWellsOverlay = lazy(() => import("./components/SnapWellsOverlay"));
 const ListeningGlow = lazy(() => import("./components/ListeningGlow"));
+const PermissionCoach = lazy(() => import("./components/PermissionCoach"));
 
 // Diagnostic bench for the floating bar. Lazily loaded so its Tauri stand-in is
 // installed only when the (unlinked) /__bar-harness route is opened directly,
@@ -126,6 +127,9 @@ export function AppRoot() {
                 {transparent("/snap-wells-overlay", <SnapWellsOverlay />, [EVENTS.SNAP_WELLS_SHOW])}
                 {transparent("/listening-overlay", <ListeningGlow />, [
                   EVENTS.ALWAYS_LISTENING_WAKE_WORD_DETECTED,
+                ])}
+                {transparent("/permission-coach", <PermissionCoach />, [
+                  EVENTS.PERMISSIONS_COACH,
                 ])}
                 {transparent("/intro", <IntroReveal />)}
                 {/* Has its own boundary, which tells the framing window. */}

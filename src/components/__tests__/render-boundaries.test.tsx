@@ -51,6 +51,7 @@ vi.mock("@/OnboardingWindow", () => ({ default: surface("onboarding") }));
 vi.mock("@/components/DesktopCursorOverlay", () => ({ default: surface("cursor-overlay") }));
 vi.mock("@/components/SnapWellsOverlay", () => ({ default: surface("snap-wells") }));
 vi.mock("@/components/ListeningGlow", () => ({ default: surface("listening-glow") }));
+vi.mock("@/components/PermissionCoach", () => ({ default: surface("permission-coach") }));
 vi.mock("@/components/intro/IntroReveal", () => ({ IntroReveal: surface("intro") }));
 
 // The main and settings windows throw above their panel boundaries.
@@ -318,6 +319,7 @@ describe("window roots", () => {
     ["/desktop-cursor-overlay", "cursor-overlay"],
     ["/snap-wells-overlay", "snap-wells"],
     ["/listening-overlay", "listening-glow"],
+    ["/permission-coach", "permission-coach"],
     ["/intro", "intro"],
   ])("%s stays transparent and leaves the rest running", async (path, name) => {
     window.history.pushState({}, "", path);
