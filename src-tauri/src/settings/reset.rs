@@ -99,6 +99,12 @@ pub fn secrets_in_section(section: Option<&str>) -> Vec<Secret> {
                     Secret::Provider(_) => "providers",
                     Secret::ElevenLabs | Secret::Replicate => "audio",
                     Secret::CloudDevice => "cloud",
+                    // Connected apps live in the Tools section. The arm is
+                    // unreachable today: `Secret::all()` never yields an MCP
+                    // secret, because one exists only once someone has
+                    // connected that server. It is written out rather than
+                    // wildcarded so a new secret has to declare its owner.
+                    Secret::McpHeader(_) | Secret::McpOAuth(_) => "tools",
                 };
                 owner == section
             })

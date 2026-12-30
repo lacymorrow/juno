@@ -42,6 +42,7 @@ pub mod filesystem;
 pub mod gravity_wells; // Hidden switch: does a dropped bar snap into a well
 pub mod message_queue;
 // floating_bar and floating_panel modules removed - functionality migrated to ui_commands
+pub mod integrations; // Connected apps: connect card, Connected apps group, BYO Composio toggle
 pub mod issue_report; // "Report Issue...": the prefilled GitHub issue form (LAC-5069)
 pub mod keyboard;
 pub mod mcp;
